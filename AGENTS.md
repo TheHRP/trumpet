@@ -55,6 +55,7 @@ These exist today:
 
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
+internal/dataset/   manifests, wholes files, split parts, and path-safe recovery
 internal/keys/      key pairs, private key files, signing and verification
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
@@ -65,7 +66,6 @@ These are proposed, and each is created by the change that first needs it:
 
 ```
 internal/index/     entries, hash chain, segments, catalog
-internal/dataset/   packing, manifests, wholes files, split parts
 internal/feed/      DHT record: fetch, verify, republish
 internal/place/     score, fill, rescue, eviction
 internal/audit/     block audits, verified-holder counts
