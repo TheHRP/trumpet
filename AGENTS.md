@@ -2,7 +2,7 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a scaffold: the binary builds and prints its usage, and no command is implemented yet.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a scaffold: the binary builds, `trumpet keys new` is implemented, and every other command still prints its usage.
 
 ## Stack
 
@@ -56,6 +56,7 @@ These exist today:
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
 internal/dataset/   manifests, wholes files, split parts, and path-safe recovery
+internal/keys/      key pairs, private key files, signing and verification
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
 Makefile            the build, test and lint commands
@@ -64,7 +65,6 @@ Makefile            the build, test and lint commands
 These are proposed, and each is created by the change that first needs it:
 
 ```
-internal/keys/      keys, root statement, key statements, thresholds, timers
 internal/index/     entries, hash chain, segments, catalog
 internal/feed/      DHT record: fetch, verify, republish
 internal/place/     score, fill, rescue, eviction
