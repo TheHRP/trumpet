@@ -56,7 +56,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - **Static build.** Pure Go with cgo off, so the binary needs no libc and no shared libraries. Targets are Linux (amd64, arm64, armv7), macOS (amd64, arm64), Windows (amd64, arm64) and FreeBSD (amd64).
 - **Everything compiled in.** BitTorrent, the DHT, signature checks and the placement logic are in the one file. There is no tracker, web server or database to install.
 - **No config file.** The feed address and a disk budget are the only inputs. Defaults cover the rest, and flags override them.
-- **State is a directory.** Datasets live in one folder beside a small state file. The state file is a cache: delete it and the client rebuilds it by rescanning the folder.
+- **State is a directory.** Datasets live in one folder beside a small state file and a few small durable files. The state file is a cache: delete it and the client rebuilds it by rescanning the folder. The durable files hold what no rescan can recover — the client ID, first-seen times, the local drop list and the eviction ledger — and losing one always takes the slow, safe direction. See [Data directory](#data-directory).
 - **Unprivileged.** It runs as a normal user, opens one port, asks the router for a port mapping, and writes only inside its own folder. It refuses a non-empty folder it did not create.
 - **No self-update.** The binary never replaces itself, so no update channel can wipe disks. Formats are versioned, clients ignore fields they don't know, and the protocol is kept small enough to freeze. Volunteers fetch a new release from GitHub when they choose.
 
@@ -71,6 +71,211 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
+
+## Data directory
+
+Everything a volunteer's client keeps is in one data directory. This section specifies that directory, the state file, and the durable files that hold what a rescan cannot recover. The byte formats of statements, segments, DHT records and index-swarm messages belong to their own tickets.
+
+Three choices below need the maintainer's explicit answer before they are settled: the split between the state file and durable files ("The state file is a cache"), one data directory for several feeds (question 6), and what a budget counts (question 7). Each gives a recommendation and the alternatives.
+
+### Location and marker (questions 1 and 2)
+
+The default data directory is `trumpet-data` in the volunteer's home directory (`$HOME`, or the platform equivalent), so it is `~/trumpet-data` on Unix. `--data-dir <path>` overrides it for every command that opens the data directory. There is no environment variable, working-directory fallback, search path or second location. A data directory in the current working directory is the alternative; it is rejected because running the same command from another folder would create a different client. A per-user OS data directory such as `~/.local/share/trumpet` or `~/Library/Application Support/Trumpet` is rejected too: it hides the folder and differs between systems. The client prints the resolved path at startup. If the home directory cannot be determined, the client asks for `--data-dir` rather than guessing.
+
+The client creates the directory when the path does not exist or is an empty directory. It then writes the marker file, `trumpet-data-dir`, before any other file. The marker is a regular file, not a symbolic link, containing exactly these two lines and a final newline:
+
+```
+trumpet data directory
+format 1
+```
+
+The exact opening rule is:
+
+- A missing path: create the directory and the marker.
+- An existing directory with no entries: create the marker.
+- An existing directory with a valid marker: open it. Unknown files are left alone and are never deleted by a rescan.
+- An existing directory with any entry but no valid marker: refuse, and change nothing in it, not even a temporary file. This includes a directory that holds only `lost+found`.
+- A marker with a newer format, bad contents or an unreadable file: treat it as foreign and refuse. Never rewrite or delete it. A newer Trumpet may use a different layout.
+- A path that is not a directory: refuse.
+- A path that resolves to the filesystem root, the volunteer's home directory or the current working directory: refuse, even if it has a valid marker. A child of any of them is allowed.
+
+The marker is deliberately trivial to restore. Its loss is still fail-closed: a non-empty data directory without it looks foreign, so the client writes nothing until the volunteer restores the two lines or moves the data aside.
+
+### Layout (question 3)
+
+Datasets sit directly under the data directory as `<data directory>/<dataset ID>/`, as in Elephant. A dataset ID is the 40-character lowercase hex BitTorrent v1 info hash. `<feed address>` is one path-safe component; its exact text form belongs to TOOT-19, and the store rejects an address that is not a single confined component. `<hash[0:2]>` is the first two hex characters of a file's SHA-256, and `<file hash>` is the whole hash.
+
+**D** means durable: a rescan reuses it and cannot recreate it, and losing it changes behaviour as the table below says. **R** means rebuilt by rescan: startup rediscovers or recreates it. Public data marked R is refetched if it is missing, so losing it costs time and bandwidth, not a volunteer's instruction. The quarantine payload is D because its location is the record that it must not be seeded and is waiting for erasure.
+
+```
+<data directory>/
+├── trumpet-data-dir                     D  marker
+├── lock                                 R  empty file; the lock itself is kernel state
+├── client-id                            D  random client ID and its creation time
+├── first-seen                           D  append-only entry and key-statement times
+├── drops                                D  append-only local drop list
+├── drops.blocked                        D  fail-closed latch; exists only after drop-list loss
+├── evictions                            D  append-only eviction ledger
+├── state                                R  global state cache
+├── state.tmp                            R  exists only during an atomic state write
+├── control/                             R  short-lived command handoff
+│   ├── <token>.request                  R  a follow or drop request
+│   └── <token>.ack                      R  the running client's answer
+├── torrents/                            R  shared public dataset metadata
+│   └── <dataset ID>.torrent             R
+├── partial/                             R  shared in-progress downloads
+│   └── <dataset ID>/                    R
+├── quarantine/                          R  the container; the payloads below are durable
+│   └── <dataset ID>/                    D  deleted data awaiting its 30-day erasure
+│       ├── manifest                     D
+│       └── <hash[0:2]>/<file hash>      D
+├── <dataset ID>/                        R  one complete, active dataset
+│   ├── manifest                         R
+│   └── <hash[0:2]>/<file hash>          R
+└── feeds/                               R
+    └── <feed address>/                  D  the feed has been followed; losing it forgets the feed only
+        ├── state                        R  per-feed state cache
+        ├── state.tmp                    R  exists only during an atomic state write
+        ├── index.torrent                R  cached index metadata
+        ├── index/                       R  index torrent payload
+        ├── dht-record                   R  last verified DHT record
+        └── key-statements/              R
+            └── <statement hash>         R  verified key statements
+```
+
+The inside of `index/` is the index torrent's payload, including its root statement, segments and key statements. Its internal names are specified with those formats in TOOT-19 and TOOT-25. A dataset folder holds every file its torrent lists and no private staging files. Partial downloads never sit inside a complete dataset folder.
+
+Deleting the state files loses nothing in the D rows. A D row is either a volunteer's instruction, a timer, or data that is deliberately not being seeded.
+
+### The state file is a cache, beside durable facts (the contradiction)
+
+**Maintainer decision required.** The old sentence said that the state file is only a cache, while the design also needs facts that no rescan can recover. The recommended answer is: keep the state file a cache and put those facts in small durable files beside it. This is the only option that keeps "delete the state file and rescan" true without making a restart destructive.
+
+Alternatives, for the maintainer:
+
+- **Recommended: a cache plus durable files.** The layout below. A rescan rebuilds the cache and leaves every durable fact alone.
+- **One file with durable and cached sections.** Deleting it loses the client ID, timers, drop list and eviction allowance. That contradicts the recovery promise and needs a new warning not to delete it. It also makes a torn write more dangerous.
+- **Everything in the cache.** Rejected. A restart could move every placement, forget a local drop, restart every quarantine from zero, and reset the 5% eviction limit.
+
+The durable facts are:
+
+| Fact | Where it lives | What breaks if it is lost | What the client does then |
+| --- | --- | --- | --- |
+| That this folder is Trumpet's | `trumpet-data-dir` | A non-empty folder looks foreign and the client refuses to write | Refuse and change nothing. The volunteer restores the two marker lines or chooses another folder; the client never re-adopts a non-empty folder by itself |
+| Random client ID, and when it was created | `client-id` | Every score changes, so placement moves | Generate a new 32-byte ID from the system secure random source and warn loudly on every start for 30 days. Keep every held dataset. Until 30 days after the new ID's recorded creation, automatic eviction is disabled, so the new identity cannot cause an early erase. Signed deletes, emergency erase and local drop keep their own rules |
+| First-seen time of each entry and key statement | `first-seen` | Quarantine, succession and fork-age checks lose their start times | Record a missing time as "now" when the item is next processed; for an item with a pending timer already known, record "now" when the loss is detected. Every 30-day wait restarts in full. Never use an earlier deadline from the state cache. A fork cannot prove that old history is older than the rebuild |
+| Datasets the volunteer locally dropped | `drops` | A dropped dataset could be fetched again | Fail closed: create `drops.blocked`, keep seeding what is held, and download no dataset not already held. Warn on every start. No timer clears the latch |
+| Whether the drop list is trustworthy | `drops.blocked` | If `drops` is still missing, the next start recreates the latch. If `drops` was restored, there is no need for it | The latch is removed only by the volunteer, after restoring `drops` or deliberately creating a valid empty list and accepting that old drops may be fetched again |
+| Bytes evicted per feed in the last 7 days | `evictions` | The 5% weekly eviction limit could reset | Disable automatic eviction for 7 days and write a `blocked-until` record. Other erase paths are unaffected |
+| Which datasets are in quarantine, and their bytes | `quarantine/<dataset ID>/` | If the folder is gone, the data is gone. If the reason is unavailable, the client cannot safely time the erase | Never move a quarantined dataset back to active just because state is missing. Re-read the feed indexes and the first-seen log; a lost first-seen time restarts 30 days. If no delete entry can be verified, leave it in quarantine, unseeded, with no erase timer. A later entry that lists it again restores it from disk while it is still there; after erasure it is fetched normally |
+| Which feeds have history on disk | `feeds/<feed address>/` | That feed's index, key statements and quarantine reasons disappear; the client cannot rebuild them locally | Leave every shared `<dataset ID>/` folder untouched. Re-run `follow` to follow the feed again. A feed is never followed just because its folder exists, and budgets are command-line inputs that are never guessed after a restart |
+
+Two details keep the loss rules safe:
+
+- A first-seen time in the future relative to the client's clock counts as "now" for elapsed-time calculations. Setting the clock back cannot shorten a wait.
+- The state cache may hold a deadline for display, but it never overrides a durable first-seen record. Losing a record can delay an erase, never bring one forward.
+
+Audit evidence, verified-holder counts, DHT sequence numbers, last feed-check times and self-check progress are also unrecoverable by a rescan, but they are not durable. They live in the state cache. Losing them means re-auditing, re-fetching or re-checking, which can delay a rescue or eviction but cannot trigger an erase.
+
+### State file layout (question 4)
+
+The root `state` and each `feeds/<feed address>/state` use the same versioned text format. The first line is exactly:
+
+```
+trumpet-state 1
+```
+
+Each following line is one record: a record type, an optional key, then tab-separated `name=value` fields. IDs are lowercase hex, integers are decimal, and values contain no whitespace. `<entry hash>` and `<statement hash>` are the hashes defined by the entry and statement formats, written as lowercase hex; those byte layouts belong to TOOT-25 and TOOT-19. Blank lines are ignored. A later duplicate of a record replaces the earlier one. Writers sort records by type and key. These are the records defined now:
+
+| File | Record | Fields | Meaning, all rebuildable |
+| --- | --- | --- | --- |
+| root `state` | `dataset <dataset ID>` | `bytes=<n>`, `complete=yes` or `no`, `last-check=<unix seconds>` | Presence and size of an active dataset, and when its pieces last passed a full check. `bytes` is logical file size, which is physical size while hard links are out of scope |
+| per-feed `state` | `index <index info hash>` | `sequence=<n>`, `checked=<unix seconds>` | Last verified index and when it was checked |
+| per-feed `state` | `record` | `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record |
+| per-feed `state` | `quarantine <dataset ID>` | `entry=<entry hash>` | Which delete entry explains a quarantined dataset for this feed; rebuilt from the index where possible |
+
+Unknown record types and unknown fields are ignored on read and preserved verbatim when the file is rewritten. This is how audit records and later additions can arrive without a format break. A record needed for safety belongs in a durable file, not here.
+
+A state file with an unsupported version, bad syntax or an unreadable body is treated as missing, reported, and rebuilt by rescan. It is never trusted in part. Replacing it is safe because it is only a cache.
+
+Every write is replace-and-rename in the same directory: write `state.tmp` (or the per-feed `state.tmp`), flush it, rename it over `state`, then flush the directory. A crash leaves either the old complete file or the new complete file. Temporary files are never read as state.
+
+The durable files also have versioned headers: `trumpet-client-id 1`, `trumpet-first-seen 1`, `trumpet-drops 1`, `trumpet-drops-blocked 1` and `trumpet-evictions 1`. A durable file with an unknown header is treated as lost under its loss rule, never as empty. `client-id` holds its header, 32 random bytes as 64 hex characters, and `created=<unix seconds>`. `first-seen` and `evictions` are append-only lines with the same tab-separated `name=value` style: `seen=<unix seconds>` with `entry=<entry hash>` or `statement=<statement hash>`, and `time=<unix seconds>` with `feed=<feed address>`, `dataset=<dataset ID>` and `bytes=<n>`. An eviction-loss record is `blocked-until=<unix seconds>`. `drops` has its header and one `dataset=<dataset ID>` line per drop. `drops.blocked` holds `created=<unix seconds>` and `reason=drops-missing`. Each append is one flushed write. A torn final line in `first-seen` is ignored; any other invalid line means that durable file is lost and its loss rule applies. A torn line in `drops` or `evictions` is treated as loss, because ignoring it could fetch a dropped dataset or permit too much eviction.
+
+### Rescan (question 9)
+
+A rescan never reads every piece by default. A full check of 200 GB can take hours, so it happens only when the state cache cannot vouch for a dataset or when the normal 30-day self-check is due.
+
+On startup the client:
+
+1. Opens and locks the data directory, then reads the durable files and applies their loss rules before any network or destructive action.
+2. Reads both state files. For each root `<dataset ID>/`, it checks the expected file names and sizes from the cached torrent, without reading the file contents. If state says the dataset was complete, the files and sizes match, and the torrent metadata matches the ID, the dataset is present and may seed at once. A due 30-day piece check is scheduled in the background, as it is during normal running.
+3. If the state file is missing, or its record is absent or says `complete=no`, the client marks the dataset unverified. It checks every piece in the background and does not seed that dataset or count it as a holder until the check passes. This is the slow path after state loss. It is deliberate: presence-only seeding could serve corrupt bytes, while a full check on every start would make every restart slow.
+4. Refetches missing torrent metadata by dataset ID before it can check or seed that dataset. A torrent that does not match the ID is discarded. Unknown files and malformed folder names are ignored for placement but still count as disk use; they are never deleted by rescan. No dataset path may be a symbolic link or resolve outside the data directory: such a dataset is not seeded, and the client leaves it for the volunteer rather than reading, repairing or deleting through the link.
+5. For `partial/<dataset ID>/`, verifies only the pieces recorded as complete before resuming. A partial dataset is never held, seeded or counted as a copy. Discarding a partial download loses bandwidth, not a dataset copy.
+6. Rebuilds each per-feed state from `feeds/<feed address>/`, validating the index torrent against its info hash and refetching what is missing. For each `quarantine/<dataset ID>/`, it looks for the delete entry in the feed indexes. It never seeds a quarantined dataset and never moves one back to active unless a later entry lists it again. If the delete entry cannot be verified, the dataset stays quarantined with no erase timer.
+7. Applies the normal timers only after the durable first-seen records and the quarantine reasons agree. Rescan itself erases nothing.
+
+A dataset that fails its piece check is incomplete, not held. The client downloads the bad pieces again and seeds it only after it verifies. This is also how silent disk damage is repaired during the ordinary 30-day cycle.
+
+### One process, the lock, and `drop` (question 5)
+
+There is one `follow` process per data directory. It takes an exclusive operating-system lock on `lock` for its lifetime. The lock is released by the kernel when the process exits or dies; the file remaining on disk does not mean the directory is in use. The lock holder is the only process that writes dataset state or deletes files. Short-lived commands have two narrow exceptions while it runs: they may append to `drops`, and they may write transient files in `control/`.
+
+`trumpet drop <dataset>` works in both cases:
+
+- **No running client.** It acquires the lock, appends the dataset ID to `drops`, flushes it, then erases the active dataset, any quarantine copy and any partial download through the store's single delete function, and releases the lock. If the dataset is not held, the ID is still recorded.
+- **A running `follow`.** The short-lived `drop` does not delete anything. It appends and flushes the drop list first, then writes `control/<token>.request` naming the appended offset and waits for `control/<token>.ack`. The running client notices the request (and, independently, new drop-list lines), stops seeding the dataset, erases it at once, and acknowledges the offset. Local drop is immediate by design. If the wait times out, the drop is still durable: the running client or the next startup applies it, and `drop` says so rather than reporting a false success.
+
+The append happens before the erase in both cases. A crash can therefore leave a dropped dataset on disk, but it can never make the client fetch it again. Two concurrent drops append whole lines with one flushed append each. The dataset ID is validated as one dataset ID before any path is built; a path-like ID is refused before anything is written.
+
+A second `follow <address> --space <budget>` while one is running uses the same handoff: it writes a request, the running client adds or updates that feed and acknowledges, and the short-lived process exits. This is how one process follows several feeds without a config file. After a restart the volunteer repeats the `follow` commands; the data directory supplies the history, not the budgets.
+
+### More than one feed (question 6)
+
+**Maintainer decision required.** Recommended: one data directory for all of a volunteer's feeds, one process, datasets shared by ID, and per-feed subfolders for index and state. The alternatives are:
+
+- **One directory per feed.** Simple isolation, but a fork no longer finds the old feed's datasets, and two feeds holding the same dataset store it twice. That contradicts "a fork costs volunteers nothing" unless the directories share hard links, which question 8 defers.
+- **One shared directory, one process per feed.** Rejected. Concurrent writers would race on placement, eviction and the shared dataset folders; the single lock exists to prevent it.
+- **One shared directory, per-feed dataset copies or hard links.** Rejected for the first version for the same reasons as question 8.
+
+Under the recommendation:
+
+- The client ID, first-seen log, drop list and eviction ledger are client-wide. A local drop applies to every feed, and a fork can read the old first-seen history even if the old feed's folder is gone.
+- Each feed has its own `feeds/<feed address>/` for its index, DHT record, key statements and state cache. The index is always held and seeded by every follower, outside scoring.
+- A dataset listed by two feeds is stored once at `<data directory>/<dataset ID>/` and seeded in both swarms. It counts once against each feed's budget. Neither feed subsidises the other, and the sum of budgets is a conservative bound on disk use.
+- A signed delete from one feed marks the dataset deleted for that feed at once. The swarm is per dataset ID, so a copy held for another feed is still seeded and counts for both. The dataset stays active while any other followed feed still lists it. It moves to `quarantine/` only when no followed feed lists it, and then seeding stops. A later entry in any of those feeds, including a fork, moves it back and verifies it before seeding. If several feeds have deletes pending, the physical erase waits for the latest applicable 30-day timer. This can only delay an erase. Emergency erase and local drop still act at once. If another feed's index cannot be read, the client waits rather than guessing that the dataset is unreferenced.
+- A dataset no longer listed by a feed stays on disk until the ordinary eviction rules allow its removal; it is not free space just because an index dropped it.
+
+### What the budget counts, and the smallest budget (question 7)
+
+**Maintainer decision required.** Recommended: a budget is a cap on everything the client writes for that feed, as Elephant's allocated space is, with the reserve inside the budget.
+
+Counted against a feed's budget:
+
+- Its held dataset folders, whether currently listed or not, at logical file size, including catalog datasets. A shared dataset counts in full against each feed that lists it. A held dataset that no feed lists stays charged to the feed that last listed it; if that feed is no longer followed, it becomes unattributed and counts against every remaining feed until it leaves the disk.
+- Its quarantined datasets, in full against every feed whose delete is pending, and its partial downloads, in full against every feed that uses them.
+- Its index, torrent metadata, DHT record, key statements and per-feed state.
+- A conservative full share of the client-level marker, client ID, logs, ledger and control files. They are tiny, but nothing is silently outside the volunteer's disk allowance.
+- The reserve as unwritten headroom: fill may use at most `budget - reserve`. It is not an extra charge on top of the budget. TOOT-43 fixes the reserve's size.
+
+Unattributed files found in a marked data directory count as disk use too, because the volunteer's disk is what matters. They are charged in full to every feed and are never deleted just because they are unknown.
+
+Alternatives, for the maintainer:
+
+- **Datasets only, with metadata, index, partials and quarantine on top.** Rejected: actual disk use could exceed `--space`, which is the one number the volunteer was promised.
+- **Everything above, but with the reserve on top of `--space`.** Stronger disk safety, but the client can write more than the volunteer allowed. Rejected for the same reason.
+- **The recommended rule, but shared datasets split between feeds.** Rejected: one feed could make another exceed its budget by listing the same data, and a fork would change both feeds' accounting.
+
+The smallest budget `follow` accepts is `reserve + one size cap + a metadata allowance`. With a 10 GB size cap and a reserve of one size cap, that is just over 20 GB. A smaller budget cannot hold one largest dataset and stage its replacement, so the client would have to erase before it could download. TOOT-43 settles the exact reserve and fill arithmetic; if the maintainer chooses a smaller minimum, the reserve must change with it, never disappear.
+
+Sizes are decimal: `10 GB` is 10,000,000,000 bytes, and `--space 200G` is 200,000,000,000 bytes. The 4 MiB piece size stays binary. The alternative is binary units for budgets and the size cap (`1 GiB = 2^30` bytes); the maintainer can choose it with question 7. Whichever is chosen, every comparison is made in bytes.
+
+### Hard links (question 8)
+
+Cross-dataset hard links are out of scope for the first version. Each dataset folder is complete and independent, exactly as it is in its torrent. The client does not deduplicate files between datasets, and a rescan may assume one logical size per file.
+
+Elephant's "Hard links" rules show why this is not free: BitTorrent pieces can span file boundaries, a piece write can touch more than one file, and writing through a shared link would corrupt another dataset. Supporting links safely needs private staging for every download, link breaking before every repair, and relinking only after verification. That is a later optimisation with its own ticket, after the independent-dataset path is proven. It must never make one dataset depend on another to be complete.
 
 ## Trust
 
@@ -776,7 +981,6 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The exact score function. A proposal is above.
 - The DHT keys and salts under which the record and key statements are published.
 - The message peers in the index swarm use to pass the DHT record and stats to each other.
-- The layout of the state file.
 - How `survey` turns DHT lookups and audits into a count.
 
 ## Open questions
