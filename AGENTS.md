@@ -55,6 +55,7 @@ These exist today:
 
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
+internal/swarm/     BEP 44 items behind the DHT interface, with a real and a fake implementation
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
 Makefile            the build, test and lint commands
@@ -70,7 +71,6 @@ internal/feed/      DHT record: fetch, verify, republish
 internal/place/     score, fill, rescue, eviction
 internal/audit/     block audits, verified-holder counts
 internal/store/     data directory, state file, quarantine, drop
-internal/swarm/     the BitTorrent and DHT library behind one interface
 ```
 
 Keep the BitTorrent library behind `internal/swarm` so it can be replaced.

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/TheHRP/trumpet/internal/swarm"
 	"github.com/TheHRP/trumpet/internal/swarm/spike"
 )
 
@@ -20,10 +21,11 @@ func main() {
 
 // run returns the process exit code.
 func run(args []string, stderr io.Writer) int {
-	// TOOT-15 and TOOT-16: keep anacrolix/dht and anacrolix/torrent linked into
+	// TOOT-17 and TOOT-16: keep anacrolix/dht and anacrolix/torrent linked into
 	// the binary so make cross proves that both dependencies build and link
-	// for every target. Removed when internal/swarm gets its real interface.
-	if !spike.Linked() {
+	// for every target. The BitTorrent anchor is removed when internal/swarm
+	// grows its torrent interface.
+	if !swarm.Linked() || !spike.Linked() {
 		fmt.Fprintln(stderr, "trumpet: swarm libraries failed to link")
 		return 1
 	}
