@@ -652,9 +652,10 @@ Publish never writes a path that a reader must refuse. A manifest reader refuses
 
 - an absolute path: a leading `/`, a leading `\`, a Windows drive prefix such as `C:`, or a UNC path;
 - any segment `.` or `..`, checking both `/` and `\` so a path cannot become unsafe on another platform;
-- an empty segment, a trailing `/`, NUL or a truncated escape.
+- an empty path, an empty segment, a trailing `/`, NUL or a truncated escape;
+- a backslash anywhere in the path, so the rule is the same on every target.
 
-A literal backslash is valid on Unix and is written escaped. A reader on a platform where `\` is a separator refuses such a path instead of writing a different one. A reader never overwrites a file it already wrote. It resolves all winning paths first, and if a destination already exists, including a case-insensitive collision, it stops with an error.
+A literal backslash is valid in the line format and is escaped there. A reader refuses it anyway so that a restored name cannot change meaning on a platform where it is a separator; publish therefore refuses to emit one. A reader never overwrites a file it already wrote. It resolves all winning paths first, and if a destination already exists, including a case-insensitive collision, it stops with an error.
 
 Lines are sorted by the unescaped path bytes in ascending order, with the hash as a tie-break. A manifest names only files in its own dataset, never itself and never `wholes`.
 
