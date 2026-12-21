@@ -19,14 +19,18 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | Term | Meaning |
 | --- | --- |
 | **Feed** | One archive's signed stream of datasets. A client follows feeds. |
-| **Root statement** | The file that lists a feed's five trustee keys, its operator key, its class and the hash of its content policy. |
-| **Feed address** | The hash of the root statement. It is the only thing a volunteer must obtain, and all trust traces back to it. |
+| **Root statement** | The unsigned file that lists a feed's five trustee keys, its operator key, its class and the hash of its content policy. Its Statement ID is the hash in the feed address. |
+| **Feed address** | The text a volunteer obtains. It carries the root Statement ID and a feed key hint. The hash is the feed's identity and the only trust root; the hint only finds the first DHT record. |
 | **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses any class other than `open` without `--accept-class`. |
 | **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
 | **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
 | **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession. |
 | **Trustee key** | One trustee's key. Thresholds are counted in trustee keys. |
-| **Key statement** | A signed statement that names a new feed key, operator key or trustee. |
+| **Key statement** | A signed statement that names a new feed key, operator key or trustee. It carries a feed hash, sequence number, previous Statement ID, kind and one or more signatures. |
+| **Statement body** | The exact bytes of a statement from its version line through the LF ending its body line. Signatures sign these bytes. A root statement's body is its whole file. |
+| **Statement ID** | SHA-256 of a statement body, written in base32. Signature lines are not included, so adding a signature does not change the ID. |
+| **Key history** | The gapless, hash-linked sequence of key statements that starts at the root statement and fixes the keys in force for a feed. |
+| **Feed key hint** | The feed key public key carried in a feed address to locate the first DHT record. It is not trusted until the root and key history confirm it. |
 | **Succession** | Replacement of the operator key by 3 trustees. It takes effect 30 days after a client first sees it, unless vetoed. |
 | **Veto** | A statement signed by the current operator key that cancels a succession. |
 | **Freeze** | A notice signed by any 3 trustees that a key was compromised at entry N. Clients ignore that key's entries from N on. Immediate, and cannot be vetoed. |

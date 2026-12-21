@@ -11,7 +11,7 @@ An archive publishes a signed feed of datasets into the BitTorrent DHT. A volunt
 | | Elephant | Trumpet |
 | --- | --- | --- |
 | Who decides what a volunteer stores | The operator's server | Each client, from a hash and what it observes |
-| What a client trusts | An HTTPS hostname | Signing keys fixed in the feed address |
+| What a client trusts | An HTTPS hostname | The keys authorized by a root statement fixed by the feed address hash |
 | If the operator vanishes | Data is recoverable, but nothing is placed or repaired | Clients keep placing, repairing and seeding |
 | If the server or domain is hijacked | The attacker assigns anything | No server exists to hijack |
 | Operator's view of copies | Exact, from client polls | Estimated, from a crawl anyone can run |
@@ -30,7 +30,7 @@ The single binary is the first goal, and every other choice gives way to it.
 
 1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root.
 2. **No operator after the first upload.** Publishing needs a key and a seed for a while. Nothing afterwards depends on a machine or domain the archive runs.
-3. **Nothing to hijack.** Every instruction a client acts on is signed by a key named in the feed address.
+3. **Nothing to hijack.** Every instruction a client acts on is signed by a key authorized by the root statement and key history that verify back to the hash in the feed address.
 4. **Rare data first, with no coordinator.** Copies spread evenly by default, and datasets with too few holders pull in more.
 5. **A volunteer's disk is safe.** A signed delete waits 30 days before erasing, and eviction is slow and checked.
 6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client is enough.
@@ -74,7 +74,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 ## Trust
 
-A client trusts keys, never a hostname. The feed address is the hash of a root statement that lists five trustee keys, the operator key, the feed's class and the hash of its written content policy. Everything else is verified back to that hash.
+A client trusts keys, never a hostname. The feed address is text carrying the hash of a root statement and a feed key hint. The root statement lists five trustee keys, the operator key, the feed's class and the hash of its written content policy. Only the hash is trusted; everything else is verified back to it. [Keys, statements and feed addresses](#keys-statements-and-feed-addresses) fixes the exact bytes and the bootstrap checks.
 
 ```mermaid
 flowchart LR
@@ -96,15 +96,308 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 **The feed.** The feed key publishes one small signed record in the DHT, a mutable item as defined in [BEP 44](https://www.bittorrent.org/beps/bep_0044.html). It holds a sequence number and the info hash of the current index torrent, the pattern of [BEP 46](https://bittorrent.org/beps/bep_0046.html). Clients fetch it on a timer and republish it, which needs no private key. Peers in the index swarm also pass the record to each other, so a client cut off from the DHT still hears of updates.
 
-**Key statements.** Statements that name a new feed key, operator key or trustee are published in the DHT under each signer's key and carried inside the index torrent.
+**Key statements.** Statements that name a new feed key, operator key or trustee are published in the DHT under each signer's key and carried inside the index torrent. They form a gapless, hash-linked key history, so a client can order replacements without trusting a host.
 
-**Getting the address.** The feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
+**Getting the address.** The hash in the feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
 
-**Class.** Each feed declares a class in its root statement, such as `open`. The address is a hash of that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
+**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
 
 **Succession.** If the operator is gone, three trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first sees the statement, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession runs its own full 30 days as well. Slow is the accepted price of caution.
 
 **A stolen feed key** can append junk datasets, which the operator key then voids. It cannot retire, delete or rewrite earlier entries.
+
+## Keys, statements and feed addresses
+
+This section is the TOOT-19 design proposal. The bootstrap construction below was decided by the maintainer on 2026-12-21. The other choices become settled when this proposal is approved and merged; they are written as exact rules so that the review judges the same bytes that the code tickets will implement. TOOT-25 keeps the entry and segment formats, and TOOT-72 keeps the freeze, veto, fork and compromise state tables.
+
+The ten questions in TOOT-19 have these answers.
+
+| Question | Answer |
+| --- | --- |
+| 1. Signature algorithm | Ed25519 from Go's standard library, using the 32-byte public key and 64-byte signature form that BEP 44 requires. |
+| 2. Hash | SHA-256 over the exact statement body bytes. The root statement's Statement ID is the hash in the feed address. |
+| 3. Encoding | Versioned text. Keys and hashes are lower-case, unpadded RFC 4648 base32; signatures use the same encoding. Statements have one signed body line and separate signature lines, so the field and signature parser can also serve TOOT-25's entries. |
+| 4. Bootstrap | Decided: the address carries the root-statement hash and a feed key hint. The client finds the feed key's DHT record, fetches the index, and checks the root and key history in that index. There is no introducer server. |
+| 5. First and later feed keys | Sequence 1 is a `new-feed-key` statement signed by the root operator key. A gapless, hash-linked key history orders later statements; the current feed key is the last valid one authorized by the operator key in force. |
+| 6. Address text | `trumpet1-` plus 103 lower-case Crockford base32 symbols and a seven-symbol checksum: 120 characters in all. A dataset ID remains a 40-character hexadecimal info hash, so the two argument forms cannot be confused. |
+| 7. Class | One to 32 ASCII characters matching `[a-z][a-z0-9-]{0,31}`. Only `open` has a defined meaning. |
+| 8. Content policy | The file `policy.txt` at the root of the index torrent. Its SHA-256 is over the exact UTF-8 file bytes, with no normalization. |
+| 9. Private key files | One unencrypted Ed25519 seed per file, mode 0600. There is no passphrase in the first version; this is a known limit. |
+| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (exactly three current trustee signatures), and `new-operator-key` (exactly three current trustee signatures for the delayed form, or exactly four for the immediate form). |
+
+### Common statement encoding
+
+All statements are UTF-8 text restricted to printable ASCII and LF (`0x0a`). There is no CR, tab, trailing space or blank line, and the last line ends with LF. A file has two lines before its signatures:
+
+```text
+trumpet-root 1
+trustee=... trustee=... trustee=... trustee=... trustee=... operator=... class=open policy=...
+```
+
+or:
+
+```text
+trumpet-statement 1
+feed=... sequence=... previous=... kind=... ...
+signature ... ...
+signature ... ...
+```
+
+The first line is the magic and format version. Version 1 fixes SHA-256, Ed25519 and the encodings here; it is not a negotiation field. A reader that does not support a version rejects it rather than guessing.
+
+The second line is the body line. Fields are `name=value`, separated by one space. A name matches `[a-z][a-z0-9-]*`. A value is one or more printable ASCII characters other than space and `=`. Known fields appear in the order given below; unknown fields may only be appended after them. Apart from the five `trustee` fields in a root statement, a name occurs at most once. Unknown fields are still part of the signed and hashed bytes, but version-1 readers give them no meaning. A new meaning that changes authorization requires a new format version.
+
+The **Statement body** is the exact bytes from the start of the file through the LF ending the body line. A signature covers those bytes directly, with no JSON, bencode or other re-encoding and no Ed25519 pre-hash. Appending a signature therefore does not change the bytes already signed. The **Statement ID** is SHA-256 over the Statement body, written as 52 base32 characters. It is not a hash of the signature lines, so adding a signature does not change a statement's ID or the file name derived from it.
+
+A root statement has no signatures and its body is its whole file. A key statement has one or more signature lines after its body:
+
+```text
+signature <52-character signer public key> <103-character signature>
+```
+
+Each signature is over the same Statement body. Signature lines may arrive in any order and must name distinct signer keys. A client may union valid signature lines from copies with the same Statement ID, which lets signers pass one file around offline and also lets each publish the body under its own DHT key. A file with a malformed line, a duplicate signer, or an invalid signature is malformed and is not used.
+
+TOOT-25 must reuse this field and signature grammar for index entries: an entry has one `name=value` body line, followed by signature lines when co-signatures are needed. Its “one signed line” is therefore still one line even for an emergency erase. TOOT-25 chooses the entry fields, kinds and chain hash, not a second encoding.
+
+Keys, Statement IDs and signatures use lower-case RFC 4648 base32 with `=` padding removed. A 32-byte key or hash is 52 characters and a 64-byte signature is 103 characters. Decoders require the exact length and zero padding bits, then re-encode and compare so there is only one text form.
+
+### Root statement
+
+The root statement is the file `root.txt` at the root of the index torrent. It has exactly the fields shown in this order:
+
+```text
+trumpet-root 1
+trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<key> class=<class> policy=<policy hash>
+```
+
+The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity.
+
+The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` has meaning today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
+
+The root Statement ID is SHA-256 over the complete root file. It is the feed's identity and the hash part of its feed address. The root needs no signature: possessing a root file whose ID equals that hash is the proof. A different line ending, field order or spelling is a different feed.
+
+### Key statement kinds
+
+Every key statement starts with these fields in this order:
+
+```text
+feed=<root Statement ID> sequence=<number> previous=<Statement ID> kind=<kind>
+```
+
+`feed` prevents a trustee who serves two feeds from replaying a signature on the other feed. `sequence` is a decimal integer from 1 through 18446744073709551615, with no leading zero. `previous` is the preceding Statement ID, or the root Statement ID at sequence 1. There is no signer-supplied time: compromise timers use each client's own first-seen clock.
+
+Inside the index, a key statement lives at `key-statements/<sequence>-<Statement ID>.txt`, with the sequence in decimal and no leading zero. The name is only a locator; the signed bytes and the chain are what count.
+
+The version-1 kinds are:
+
+| Kind | Kind-specific fields | Required signatures | Effect |
+| --- | --- | --- | --- |
+| `new-feed-key` | `feed-key=<public key>` | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history. The new key must differ from the old one. |
+| `new-trustee` | `trustee=<new key> replaces=<old key>` | Exactly three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
+| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Exactly three distinct current trustee keys for `delayed`, or exactly four for `immediate` | Starts a 30-day succession with the old operator's veto in the three-signature form, or replaces the operator key at once in the four-signature form. The new key must differ from the old operator key. |
+
+The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
+
+The common body and signature lines also carry later kinds. Freeze, veto and fork add their own kind-specific fields and signer rules; an emergency erase can put its operator and trustee co-signatures on the delete entry body using the same signature-line encoding. Carrying an unknown kind is not permission to guess its meaning: an unknown kind that could change key state makes the later key history unverifiable and bootstrap fails closed.
+
+### Key history and the current feed key
+
+The root is sequence 0 of the feed's **Key history**. Sequence 1 must be `new-feed-key`, must name the root Statement ID as `previous`, and must be signed by the operator key in the root. This is how the first feed key is named; the root itself deliberately does not name it.
+
+Every later statement must have the next sequence number and the preceding valid statement's ID. A client verifies the complete gapless chain before it uses a current key. A statement that skips a sequence, points at another parent, names another feed, has an unauthorized signer, or has the wrong signature count is not part of the valid history.
+
+For each valid statement, the client applies the statement to the key state produced by the statements before it. The current feed key is the key named by the last valid `new-feed-key` statement whose signer was the operator in force at that point, subject to the compromise rules defined by TOOT-72. Replaying an old feed-key statement therefore has no effect: its sequence is already occupied and it cannot extend the head of the history.
+
+Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. Bootstrap stops because it cannot establish a unique current feed key; TOOT-72 defines how a live follower handles such a conflict. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
+
+### Publishing statements in BEP 44
+
+A key statement is published under each signer's DHT key as a BEP 44 mutable item. The item's bencoded `v` is one byte string containing the complete statement file, including the signature lines available to that publisher. The BEP 44 signature is a transport check made by that signer's key. The signatures inside the file are the lasting, offline authorization checked again when the statement travels in the index. Neither replaces the other.
+
+The BEP 44 sequence number is independent of the key statement's `sequence`; TOOT-35 specifies the DHT keys and salts. A statement's file bytes, not a re-encoding, are what goes into `v`.
+
+BEP 44 allows at most 1000 bytes in bencoded `v`, not in the raw file. A statement of 100 to 996 bytes therefore has a four-byte bencode prefix (`NNN:`). Every statement intended for the DHT is limited to 996 raw bytes. The largest version-1 kind, with a 20-digit sequence, is:
+
+| Kind and signature count | Raw statement file | Bencoded `v` |
+| --- | ---: | ---: |
+| `new-feed-key`, one operator signature | 417 bytes | 421 bytes |
+| `new-trustee`, three trustee signatures | 811 bytes | 815 bytes |
+| `new-operator-key`, four trustee signatures | 943 bytes | 947 bytes |
+
+The 943-byte case leaves 49 raw bytes below the 996-byte transport limit. The size includes the version line, all common fields, the kind-specific fields, four signer keys and four 103-character signatures. Unknown fields count against the same limit. A file over 996 bytes can still travel in the index, but it cannot be put in BEP 44 and is not a valid version-1 DHT statement.
+
+### Feed address text
+
+A feed address carries two things: the 32-byte root Statement ID and a 32-byte **Feed key hint**. The hash is the feed's identity and the only trust root. The hint says where to look first; it is not trusted as a key until the checks below succeed.
+
+The canonical form is:
+
+```text
+trumpet1-<103 payload symbols>-<7 checksum symbols>
+```
+
+`trumpet1` is the literal prefix and address version 1. The payload is the root hash followed immediately by the feed key hint, encoded together with lower-case Crockford base32 using `0123456789abcdefghjkmnpqrstvwxyz`. Sixty-four bytes become 103 symbols; decoding must yield exactly 64 bytes with zero padding bits and one canonical encoding. The checksum is:
+
+```text
+SHA-256("trumpet feed address\x00" || 0x01 || root hash || feed key hint)[0:4]
+```
+
+Those four bytes are encoded as seven Crockford base32 symbols. The checksum catches typing errors; it adds no authority and does not make a wrong hint safe. A decoder rejects a bad version, length, alphabet, padding or checksum. It may accept upper-case input by lower-casing it first, but canonical output is lower-case.
+
+The complete address is 120 characters and matches:
+
+```text
+^trumpet1-[0-9a-hjkmnp-tv-z]{103}-[0-9a-hjkmnp-tv-z]{7}$
+```
+
+A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
+
+Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
+
+### Bootstrap from a feed address
+
+The chosen construction avoids the bootstrap gap without another trusted service:
+
+1. Parse the address and checksum. Keep the root hash as the identity and the feed key hint as an untrusted lookup hint.
+2. Derive the hint key's BEP 44 target and fetch its mutable record. Verify the record's BEP 44 signature against the hint key. Read the index torrent info hash from the record.
+3. Fetch that index torrent from BitTorrent peers. Read `root.txt` and require SHA-256 of its exact bytes to equal the root hash in the address. If it is missing or different, stop. Nothing from this index is trusted before this check.
+4. Read the key statements in `key-statements/` and rebuild the key history from the root. Require sequence 1 and every later step to verify. Apply any due succession and compromise rules, then require the resulting current feed key to equal the hint. If it does not, reject the record even though its BEP 44 signature is valid.
+5. Read `policy.txt` from the same index and check its exact bytes against the root's policy hash. Show the class and policy to the volunteer. Only then use the index entries.
+
+A wrong or forged hint can make steps 2 to 4 fail. It cannot make a client accept a root statement that does not hash to the address. A malicious index can repeat the real root while lying about key history, but it cannot produce operator or trustee signatures it does not have.
+
+This check establishes that the hint is current **in the key history carried by the fetched index**. It cannot compare that history with one the client was never given. A stale old key can serve an old, internally consistent history; this is one reason the address's offline channel still matters and why a current address is reissued after a key replacement.
+
+The record can lapse if nobody re-puts it; BEP 44 permits storage nodes to expire it after two hours. Existing followers re-put the current record about once an hour, but a new client has no such history. If the lookup finds nothing, it waits and retries, asks the archive or a follower to republish the record, or obtains the index and key statements out of band and performs the same checks. There is no fallback to an unsigned host, an introducer server or a different root. An ordinary DHT bootstrap node at a memorable address may be added beside the public bootstrap nodes, but it carries no trust and is not part of this format.
+
+The three alternatives considered for question 4 were:
+
+| Option | Cost and reason not chosen |
+| --- | --- |
+| (a) Hash plus the target of the root as a BEP 44 immutable item | Needs a second DHT object and a second lookup, a longer address, and continual re-putting of both objects. If the immutable item lapses, a new client is stuck in the same way. |
+| (b) Embed the whole root statement in the address | Makes a several-hundred-character address much harder to read and type. It still does not name a current feed key, so the key-history problem remains. |
+| (c) Hash plus the operator public key | Uses an offline key as an online lookup service or needs delegation, and operator replacement makes the hint stale. The current feed key would still have to be found afterwards. |
+
+The chosen hint is the feed key because that key already publishes the DHT record that points to the index. This adds one lookup and no new object.
+
+**Known limit: a stale hint.** If the feed key is frozen and replaced, address strings already handed out still contain the old hint. Existing followers are not affected: they hold the root, follow key statements and learn the new feed key. A new volunteer using an old string may fail to find a record; in the stale-history case above it may see only the old history. New volunteers need the reissued string, which has the same hash and a new hint. This limit cannot be repaired by trusting the hint more.
+
+### Content policy
+
+The content policy is `policy.txt` at the root of the index torrent. TOOT-25 must preserve that path and the paths `root.txt` and `key-statements/` when it specifies the rest of the index layout. The policy file is UTF-8 without a byte-order mark. Its bytes are hashed exactly as stored: no newline conversion, Unicode normalization or trimming. The root's `policy` field is SHA-256 of those bytes.
+
+`follow` verifies the policy before displaying it. A missing file, invalid UTF-8 or hash mismatch means the index does not satisfy its root and is rejected. The terminal display may escape control characters for safety; that is a display concern and does not alter the bytes.
+
+### Private key files
+
+`trumpet keys` writes one private key per file and never overwrites an existing file:
+
+```text
+trumpet-private-key 1
+seed=<52 base32 characters>
+public=<52 base32 characters>
+```
+
+`seed` is the 32-byte Ed25519 seed and `public` is its derived 32-byte public key, both in the common base32 encoding. The reader rejects a mismatch. On Unix-like systems the file is created with mode 0600 and the command refuses a file that is already accessible by group or others. On systems without Unix permission bits, the command says that the operating system cannot enforce that mode.
+
+There is no passphrase, encryption, key-stretching or agent support in the first version. Anyone who reads the file can use the key. This is a known limit: protect offline keys with the machine's own encrypted storage and backups, and do not mistake mode 0600 for protection from the same user or an administrator.
+
+### Worked test vector
+
+This vector uses real Ed25519 keys and signatures generated with Go's standard library. **Every seed below is public test material. Never use these keys for a feed.** The seeds are `SHA-256("trumpet TOOT-19 test vector: " + role)`, so a test can regenerate them without storing private-key files.
+
+The policy file is one 52-byte line, including its final LF:
+
+```text
+Carry public-domain and openly licensed works only.
+```
+
+Each code block below is a complete file and ends with LF. The long body and signature lines are one physical line each; do not wrap them when turning the vector into test data.
+
+| Role | Seed (hex, test only) | Ed25519 public key (base32) |
+|---|---|---|
+| trustee 1 | `1317b193d1915e5a9a77c4c9b572c8cd621c56f5834d2c4a9a7eff5a4937e60e` | `fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka` |
+| trustee 2 | `9f1c9adc580a096c21b5bc3f3e3f10a5d1365816d59d98a74c007e0676abece5` | `n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a` |
+| trustee 3 | `13abaf718893359f3c949168ee43ddc14e78700c2833853cc0b4bbf51eef7389` | `6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa` |
+| trustee 4 | `e00d9d33459b1729b18bb36a5ea65770813b0be7af5141d3b5dc17a989f9ea09` | `qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta` |
+| trustee 5 | `780f30a9741af316742f9c534908bb5285b3a7a167a2a209bf71dcbeef8dce4e` | `btrvmdv3445cfngklwefbijyojackpm2dnmc7hwhs43tbiflxrpq` |
+| trustee 6 | `b7d7c040a390171080a77335df8dfa179f18ce08612dba9301d602742f7f9b56` | `3pqtejylr4ji3qubgeq2uuk3ikobvvbmjqujh5y4mqqglk2czdaq` |
+| operator 1 | `a9e8dfd6b3bd3baa6e3e1aa46df0d9aae1c64e65748da57be3644985d7cb198f` | `3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q` |
+| operator 2 | `9255107ce257da1d5bca1e3fd986693794ed405f8229e344e6d02544c5757f67` | `vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla` |
+| feed key 1 | `de47f5ca547b7aeb646812a368e5182681673e45d19d2f5a1cea1aae9bb7879f` | `ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq` |
+| feed key 2 | `c45e76f0e606a8f205e7dc471b16770a3e41db6f000bd4c80821b194b11de034` | `klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq` |
+
+Policy bytes (52): `"Carry public-domain and openly licensed works only.\n"`
+Policy SHA-256 (base32): `5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga`
+
+Root statement ID / address hash (base32): `l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq`
+Root file bytes: 453
+
+Current-key address (feed key 2): `trumpet1-bxrk64jbz77hs0jvw7m61v2z442adrc503k8xd6rnbz7kbpqf5qn5p9gav0spj50x854smkfkvqzx3bva7jzmp0gxjz7cvrx53xcswr-tb5fxx8`
+
+Stale-key address (same feed, feed key 1): `trumpet1-bxrk64jbz77hs0jvw7m61v2z442adrc503k8xd6rnbz7kbpqf5qqav2ayhpnvx6qk8frf6hpbyf6e81cdgc06rwbrhhc3fy4dp2k968-zzek7mr`
+
+Address length check: current=120 stale=120
+
+#### Root statement
+
+```text
+trumpet-root 1
+trustee=fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka trustee=n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a trustee=6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa trustee=qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta trustee=btrvmdv3445cfngklwefbijyojackpm2dnmc7hwhs43tbiflxrpq operator=3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q class=open policy=5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga
+```
+
+#### Sequence 1: new feed key 1
+
+Statement ID: `x4i32lllmqpogmz2pbrwmr732dhxjlfikhn74qbojplu5pdl5e6a`
+
+File bytes: 398
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=1 previous=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq kind=new-feed-key feed-key=ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q 3gnvfev3hqhzlfey6z4tv6g3gkcaktmkxpnyf76hfk2sainaia7o54b5v46y3rih76kqq3lhxubxweytig3uo6ngfk7cjgw5r7llqdq
+```
+
+#### Sequence 2: replace trustee 5 with trustee 6
+
+Statement ID: `iinj23mpyhtarxzq6dodfgg24e5hxgu4diyw5emrgd2x3gja2d2q`
+
+File bytes: 792
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=2 previous=x4i32lllmqpogmz2pbrwmr732dhxjlfikhn74qbojplu5pdl5e6a kind=new-trustee trustee=3pqtejylr4ji3qubgeq2uuk3ikobvvbmjqujh5y4mqqglk2czdaq replaces=btrvmdv3445cfngklwefbijyojackpm2dnmc7hwhs43tbiflxrpq
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka 2w7wux3wnij3326a6uhgli2qjrijkpdjjuuw4654kxc2en7dhwfwaca2qd2flnw2wc3ljqeaicp3laxpqujvkiynltcbq5qkyu2doci
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a lnchaoppk5g6xiz6zusd4hohxod2prbmit7imdcvbx6ozdpr5qjyupltuvocwcwmbwenbjlnwrubtwrndtub4ye4yrfkkiriev2cocq
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa yffo2b6ma274vw4goodljixawshvar2oe4ny5f6wzcp5qkt3lmw7h55vwwo5crgnkdhe5djn73g6hfuqycdufsayzpdzov3w4n63qdq
+```
+
+#### Sequence 3: replace operator 1 with operator 2
+
+Statement ID: `yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa`
+
+File bytes: 924
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=iinj23mpyhtarxzq6dodfgg24e5hxgu4diyw5emrgd2x3gja2d2q kind=new-operator-key operator=vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla activation=immediate
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka f5btxwfioyvpik4khlnfzqrsyuirzc3wj4zzqrjft7mn5yvdlmbhtsaie7zvtt3irqfmprrywgk5n7n7hnp4r7lqvfgnzabjrekvgcq
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a agzsor65wuocbelvoi7dlgqab3x35axo246lbyx6rhtuliamh3hdremej4gqbrazqerd52wfrk2efn7zlxmuv3icfblsnyupcgsaody
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa nimcyw6i74xeiqelsdkqdjxm2owsdqajel7nyylk5to2uqilc777hpqe3ndrrvlo5pmdgnhrfuyxwvoawkdhtz4g5m7erle2flil4ay
+signature qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta o2pqof234p5zgt6i7imh5h5cehzvg5j22tfm66lwmnf6bkerlv67l33lx24t3rdm3d2vflxysnzypee67iasatou5j42z3he6d2fkdi
+```
+
+#### Sequence 4: replace feed key 1 with feed key 2
+
+Statement ID: `72y4ahcmibsebydlhkep5ogjv6jyofxvjzhitmzsgldphwpfjoqa`
+
+File bytes: 398
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq
+signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla lsdsszfxvj56e3lh42t5qeynbwmhdd57faubcddumncnqxphuyaua24bgxgqysd5n4ozmqpbszxud4lkorfwihcbyi6mzpgkifqtkci
+```
 
 ## Index and datasets
 
@@ -223,6 +516,7 @@ Known weaknesses:
 - Placement ignores geography and network diversity.
 - Reading the DHT record needs a tool that speaks BEP 44. Stock clients take over only from the index torrent onward.
 - The DHT record lapses unless followers keep republishing it.
+- A feed address with a stale feed key hint cannot bootstrap a new volunteer until it is reissued. Existing followers learn the replacement key from key statements.
 
 ## Starting values
 
@@ -248,8 +542,7 @@ Every number below is a first guess to be tuned against a real swarm.
 
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
-- The byte format of the root statement, key statements, index entries and segments.
-- How a feed address is written as text.
+- The byte format of index entries and segments.
 - The exact score function. A proposal is above.
 - The DHT keys and salts under which the record and key statements are published.
 - The message peers in the index swarm use to pass the DHT record and stats to each other.
