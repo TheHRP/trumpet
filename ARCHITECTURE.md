@@ -76,11 +76,13 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 Everything a volunteer's client keeps is in one data directory. This section specifies that directory, the state file, and the durable files that hold what a rescan cannot recover. The byte formats of statements, segments, DHT records and index-swarm messages belong to their own tickets.
 
-Three choices below need the maintainer's explicit answer before they are settled: the split between the state file and durable files ("The state file is a cache"), one data directory for several feeds (question 6), and what a budget counts (question 7). Each gives a recommendation and the alternatives.
+The maintainer accepted the recommended defaults for the three cross-cutting choices: the split between the state file and durable files ("The state file is a cache"), one data directory for several feeds (question 6), and what a budget counts (question 7). The alternatives remain recorded below.
 
 ### Location and marker (questions 1 and 2)
 
 The default data directory is `trumpet-data` in the volunteer's home directory (`$HOME`, or the platform equivalent), so it is `~/trumpet-data` on Unix. `--data-dir <path>` overrides it for every command that opens the data directory. There is no environment variable, working-directory fallback, search path or second location. A data directory in the current working directory is the alternative; it is rejected because running the same command from another folder would create a different client. A per-user OS data directory such as `~/.local/share/trumpet` or `~/Library/Application Support/Trumpet` is rejected too: it hides the folder and differs between systems. The client prints the resolved path at startup. If the home directory cannot be determined, the client asks for `--data-dir` rather than guessing.
+
+One folder is the whole footprint. The client writes nowhere else: nothing in the home directory outside it, no OS cache or temporary directory, no config file and no helper state. To stop donating space, the volunteer stops `follow` and deletes the data directory. That removes every dataset, index, key, timer, log and preference, and there is no second copy to clean up. If the folder disappears while `follow` is running, the client stops rather than recreating it or writing a replacement.
 
 The client creates the directory when the path does not exist or is an empty directory. It then writes the marker file, `trumpet-data-dir`, before any other file. The marker is a regular file, not a symbolic link, containing exactly these two lines and a final newline:
 
@@ -149,11 +151,11 @@ Deleting the state files loses nothing in the D rows. A D row is either a volunt
 
 ### The state file is a cache, beside durable facts (the contradiction)
 
-**Maintainer decision required.** The old sentence said that the state file is only a cache, while the design also needs facts that no rescan can recover. The recommended answer is: keep the state file a cache and put those facts in small durable files beside it. This is the only option that keeps "delete the state file and rescan" true without making a restart destructive.
+**Decided: a cache plus durable files.** The old sentence said that the state file is only a cache, while the design also needs facts that no rescan can recover. The accepted answer is: keep the state file a cache and put those facts in small durable files beside it. This is the only option that keeps "delete the state file and rescan" true without making a restart destructive.
 
-Alternatives, for the maintainer:
+Alternatives considered:
 
-- **Recommended: a cache plus durable files.** The layout below. A rescan rebuilds the cache and leaves every durable fact alone.
+- **A cache plus durable files.** The layout below. A rescan rebuilds the cache and leaves every durable fact alone.
 - **One file with durable and cached sections.** Deleting it loses the client ID, timers, drop list and eviction allowance. That contradicts the recovery promise and needs a new warning not to delete it. It also makes a torn write more dangerous.
 - **Everything in the cache.** Rejected. A restart could move every placement, forget a local drop, restart every quarantine from zero, and reset the 5% eviction limit.
 
@@ -233,13 +235,13 @@ A second `follow <address> --space <budget>` while one is running uses the same 
 
 ### More than one feed (question 6)
 
-**Maintainer decision required.** Recommended: one data directory for all of a volunteer's feeds, one process, datasets shared by ID, and per-feed subfolders for index and state. The alternatives are:
+**Decided: one data directory for all of a volunteer's feeds**, one process, datasets shared by ID, and per-feed subfolders for index and state. The alternatives were:
 
 - **One directory per feed.** Simple isolation, but a fork no longer finds the old feed's datasets, and two feeds holding the same dataset store it twice. That contradicts "a fork costs volunteers nothing" unless the directories share hard links, which question 8 defers.
 - **One shared directory, one process per feed.** Rejected. Concurrent writers would race on placement, eviction and the shared dataset folders; the single lock exists to prevent it.
 - **One shared directory, per-feed dataset copies or hard links.** Rejected for the first version for the same reasons as question 8.
 
-Under the recommendation:
+Under this layout:
 
 - The client ID, first-seen log, drop list and eviction ledger are client-wide. A local drop applies to every feed, and a fork can read the old first-seen history even if the old feed's folder is gone.
 - Each feed has its own `feeds/<feed address>/` for its index, DHT record, key statements and state cache. The index is always held and seeded by every follower, outside scoring.
@@ -249,7 +251,7 @@ Under the recommendation:
 
 ### What the budget counts, and the smallest budget (question 7)
 
-**Maintainer decision required.** Recommended: a budget is a cap on everything the client writes for that feed, as Elephant's allocated space is, with the reserve inside the budget.
+**Decided: a budget is a cap on everything the client writes for that feed**, as Elephant's allocated space is, with the reserve inside the budget.
 
 Counted against a feed's budget:
 
@@ -261,15 +263,15 @@ Counted against a feed's budget:
 
 Unattributed files found in a marked data directory count as disk use too, because the volunteer's disk is what matters. They are charged in full to every feed and are never deleted just because they are unknown.
 
-Alternatives, for the maintainer:
+Alternatives considered:
 
 - **Datasets only, with metadata, index, partials and quarantine on top.** Rejected: actual disk use could exceed `--space`, which is the one number the volunteer was promised.
 - **Everything above, but with the reserve on top of `--space`.** Stronger disk safety, but the client can write more than the volunteer allowed. Rejected for the same reason.
-- **The recommended rule, but shared datasets split between feeds.** Rejected: one feed could make another exceed its budget by listing the same data, and a fork would change both feeds' accounting.
+- **The accepted rule, but shared datasets split between feeds.** Rejected: one feed could make another exceed its budget by listing the same data, and a fork would change both feeds' accounting.
 
-The smallest budget `follow` accepts is `reserve + one size cap + a metadata allowance`. With a 10 GB size cap and a reserve of one size cap, that is just over 20 GB. A smaller budget cannot hold one largest dataset and stage its replacement, so the client would have to erase before it could download. TOOT-43 settles the exact reserve and fill arithmetic; if the maintainer chooses a smaller minimum, the reserve must change with it, never disappear.
+The smallest budget `follow` accepts is `reserve + one size cap + a metadata allowance`. With a 10 GB size cap and a reserve of one size cap, that is just over 20 GB. A smaller budget cannot hold one largest dataset and stage its replacement, so the client would have to erase before it could download. TOOT-43 settles the exact reserve and fill arithmetic; the minimum moves with the reserve and never disappears.
 
-Sizes are decimal: `10 GB` is 10,000,000,000 bytes, and `--space 200G` is 200,000,000,000 bytes. The 4 MiB piece size stays binary. The alternative is binary units for budgets and the size cap (`1 GiB = 2^30` bytes); the maintainer can choose it with question 7. Whichever is chosen, every comparison is made in bytes.
+Sizes are decimal: `10 GB` is 10,000,000,000 bytes, and `--space 200G` is 200,000,000,000 bytes. The 4 MiB piece size stays binary. Binary units for budgets and the size cap (`1 GiB = 2^30` bytes) were the alternative. The accepted choice is decimal, and every comparison is made in bytes.
 
 ### Hard links (question 8)
 
