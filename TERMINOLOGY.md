@@ -12,7 +12,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Volunteer** | A person who runs the Trumpet client and donates disk space. |
 | **Follower** | A client that follows a given feed. |
 | **Holder** | A client that holds a given dataset in full. |
-| **Verified holder** | A holder that this client has audited itself in the last 7 days. Counted once per IPv4 /24 or IPv6 /32. |
+| **Verified holder** | Another holder that this client has audited itself in the last 7 days. Counted once per IPv4 /24 or IPv6 /32; this client's own group and non-public addresses do not count. |
 
 ## Keys and trust
 
@@ -67,9 +67,9 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Reserve** | Space the size of one dataset kept free, so a replacement downloads before anything is evicted. |
 | **Score** | A fixed number a client computes for each dataset from a hash of its own ID and the dataset ID, tilted by weight. |
 | **Fill** | Holding the best-scoring datasets that fit the budget. |
-| **Rescue** | Extra holders joining a dataset seen with fewer than 3 holders for a week, on a ramp of 1% of scores per day. |
-| **Audit** | A holder requesting one random 16 KiB block from another holder and comparing it with its own copy. |
-| **Eviction** | A client removing its worst-scoring dataset to make room, under the eviction rules. |
+| **Rescue** | A dataset whose holder estimate for this client has been below 3 for seven days, and the extra holders joining it on a ramp of 1% of scores per day. The rescue state is local to the client and ending it does not erase a copy already taken. |
+| **Audit** | A holder requesting one random block from another holder on a dedicated BitTorrent connection and comparing it with its own copy. The block is 16 KiB, or the exact shorter length of a final tail block. |
+| **Eviction** | A client removing its worst-scoring unwanted dataset to make room, under the eviction rules, after the verified replacement has been downloaded into the reserve. |
 | **Quarantine** | The 30 days between a signed delete, when seeding stops, and erasure. |
 | **Emergency erase** | A delete co-signed by the operator key and any 3 trustees. It skips the quarantine. |
 | **Local drop** | A volunteer erasing a dataset from their own disk with `trumpet drop`, at once and for good. |
