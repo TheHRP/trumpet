@@ -1,12 +1,10 @@
-// Command trumpet is the one binary. No command is implemented yet.
+// Command trumpet is the one binary.
 package main
 
 import (
 	"fmt"
 	"io"
 	"os"
-
-	"github.com/TheHRP/trumpet/internal/swarm/spike"
 )
 
 const usage = `usage: trumpet <command> [flags]
@@ -15,21 +13,22 @@ commands: follow, drop, publish, retrieve, survey, rebuild, keys
 `
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run returns the process exit code.
-func run(args []string, stderr io.Writer) int {
-	// TOOT-15 and TOOT-16: keep anacrolix/dht and anacrolix/torrent linked into
-	// the binary so make cross proves that both dependencies build and link
-	// for every target. Removed when internal/swarm gets its real interface.
-	if !spike.Linked() {
-		fmt.Fprintln(stderr, "trumpet: swarm libraries failed to link")
-		return 1
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
 	}
-	fmt.Fprint(stderr, usage)
-	if len(args) > 0 {
+
+	switch args[0] {
+	case "keys":
+		return runKeys(args[1:], stdout, stderr)
+	default:
+		fmt.Fprint(stderr, usage)
 		fmt.Fprintf(stderr, "\ntrumpet: %q is not implemented yet\n", args[0])
+		return 2
 	}
-	return 2
 }
