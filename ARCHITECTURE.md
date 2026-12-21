@@ -53,7 +53,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 ./trumpet follow <feed address> --space 200G
 ```
 
-- **Static build.** Pure Go with cgo off, so the binary needs no libc and no shared libraries. Targets are Linux (amd64, arm64, armv7), macOS, Windows and FreeBSD.
+- **Static build.** Pure Go with cgo off, so the binary needs no libc and no shared libraries. Targets are Linux (amd64, arm64, armv7), macOS (amd64, arm64), Windows (amd64, arm64) and FreeBSD (amd64).
 - **Everything compiled in.** BitTorrent, the DHT, signature checks and the placement logic are in the one file. There is no tracker, web server or database to install.
 - **No config file.** The feed address and a disk budget are the only inputs. Defaults cover the rest, and flags override them.
 - **State is a directory.** Datasets live in one folder beside a small state file. The state file is a cache: delete it and the client rebuilds it by rescanning the folder.
