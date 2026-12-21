@@ -1,4 +1,5 @@
-// Package dataset reads and writes the text files inside a dataset.
+// Package dataset packs directory trees into datasets and reads and writes
+// the text files inside one.
 //
 // Manifests and wholes files use the sha256sum line format. Paths are
 // restored only after they pass the target-independent safety rules, because
