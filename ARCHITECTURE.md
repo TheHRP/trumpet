@@ -1,0 +1,271 @@
+# Architecture
+
+This is the design of record for Trumpet. Nothing is built yet. Words in **bold** on first use are defined in [TERMINOLOGY.md](TERMINOLOGY.md).
+
+Trumpet is a redesign of [Elephant](https://github.com/skorokithakis/elephant/blob/main/DESIGN.md), which solves the same problem with a central coordinator.
+
+## Summary
+
+An archive publishes a signed feed of datasets into the BitTorrent DHT. A volunteer runs one command naming that feed and a disk budget. Each client then decides for itself what to hold, checks other holders itself, and keeps seeding whether or not the archive still exists.
+
+| | Elephant | Trumpet |
+| --- | --- | --- |
+| Who decides what a volunteer stores | The operator's server | Each client, from a hash and what it observes |
+| What a client trusts | An HTTPS hostname | Signing keys fixed in the feed address |
+| If the operator vanishes | Data is recoverable, but nothing is placed or repaired | Clients keep placing, repairing and seeding |
+| If the server or domain is hijacked | The attacker assigns anything | No server exists to hijack |
+| Operator's view of copies | Exact, from client polls | Estimated, from a crawl anyone can run |
+
+Kept from Elephant unchanged:
+
+- Datasets are fixed chunks of up to 10 GB, each an ordinary public torrent.
+- Files are stored under their SHA-256 hash, with a manifest of original names.
+- Nothing but a signed order removes data a client would otherwise keep.
+- Each client re-checks its stored data about once a month.
+- A stock BitTorrent client is enough to get the data back.
+
+## Goals and non-goals
+
+The single binary is the first goal, and every other choice gives way to it.
+
+1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root.
+2. **No operator after the first upload.** Publishing needs a key and a seed for a while. Nothing afterwards depends on a machine or domain the archive runs.
+3. **Nothing to hijack.** Every instruction a client acts on is signed by a key named in the feed address.
+4. **Rare data first, with no coordinator.** Copies spread evenly by default, and datasets with too few holders pull in more.
+5. **A volunteer's disk is safe.** A signed delete waits 30 days before erasing, and eviction is slow and checked.
+6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client is enough.
+
+Non-goals:
+
+- A web front end for end users. `retrieve` fetches files as an ordinary BitTorrent peer.
+- Anonymity for volunteers.
+- Erasure coding.
+- Proof that a volunteer really stores the data.
+- Access control or encryption. Every dataset is public.
+- An exact, authoritative count of copies.
+
+## One binary
+
+A volunteer's whole setup is two lines, on any box with nothing installed:
+
+```
+wget <release URL>/trumpet && chmod +x trumpet
+./trumpet follow <feed address> --space 200G
+```
+
+- **Static build.** Pure Go with cgo off, so the binary needs no libc and no shared libraries. Targets are Linux (amd64, arm64, armv7), macOS, Windows and FreeBSD.
+- **Everything compiled in.** BitTorrent, the DHT, signature checks and the placement logic are in the one file. There is no tracker, web server or database to install.
+- **No config file.** The feed address and a disk budget are the only inputs. Defaults cover the rest, and flags override them.
+- **State is a directory.** Datasets live in one folder beside a small state file. The state file is a cache: delete it and the client rebuilds it by rescanning the folder.
+- **Unprivileged.** It runs as a normal user, opens one port, asks the router for a port mapping, and writes only inside its own folder. It refuses a non-empty folder it did not create.
+- **No self-update.** The binary never replaces itself, so no update channel can wipe disks. Formats are versioned, clients ignore fields they don't know, and the protocol is kept small enough to freeze. Volunteers fetch a new release from GitHub when they choose.
+
+| Command | Who runs it | What it does |
+| --- | --- | --- |
+| `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
+| `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
+| `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
+| `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
+| `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
+| `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
+| `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
+
+`follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
+
+## Trust
+
+A client trusts keys, never a hostname. The feed address is the hash of a root statement that lists five trustee keys, the operator key, the feed's class and the hash of its written content policy. Everything else is verified back to that hash.
+
+```mermaid
+flowchart LR
+    T["Trustee keys<br/>five parties, offline"] -- "freeze at once,<br/>replace after 30 days" --> O["Operator key<br/>the archive, offline"]
+    O -- "can replace" --> F["Feed key<br/>ingest machine, online"]
+    F -- "signs" --> R["DHT record<br/>sequence number and<br/>index info hash"]
+    O -- "signs retire,<br/>delete, void" --> I["Index torrent<br/>append-only log"]
+    R -- "points to" --> I
+    I -- "lists" --> D["Datasets<br/>public torrents,<br/>up to 10 GB"]
+```
+
+| Key | Held by | Kept | Can do |
+| --- | --- | --- | --- |
+| Feed key | The archive's ingest machine | Online | Append datasets to the index |
+| Operator key | The archive | Offline | Retire or delete datasets, void entries, replace the feed key, veto a succession |
+| Trustee keys (5) | Five independent parties | Offline | Any 3 can freeze a key at once or replace the operator key after a delay. Any 4 can replace it at once |
+
+Each trustee holds an ordinary key of their own. Nothing is split or reassembled, and replacing a trustee is one more statement signed by three.
+
+**The feed.** The feed key publishes one small signed record in the DHT, a mutable item as defined in [BEP 44](https://www.bittorrent.org/beps/bep_0044.html). It holds a sequence number and the info hash of the current index torrent, the pattern of [BEP 46](https://bittorrent.org/beps/bep_0046.html). Clients fetch it on a timer and republish it, which needs no private key. Peers in the index swarm also pass the record to each other, so a client cut off from the DHT still hears of updates.
+
+**Key statements.** Statements that name a new feed key, operator key or trustee are published in the DHT under each signer's key and carried inside the index torrent.
+
+**Getting the address.** The feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
+
+**Class.** Each feed declares a class in its root statement, such as `open`. The address is a hash of that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
+
+**Succession.** If the operator is gone, three trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first sees the statement, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession runs its own full 30 days as well. Slow is the accepted price of caution.
+
+**A stolen feed key** can append junk datasets, which the operator key then voids. It cannot retire, delete or rewrite earlier entries.
+
+## Index and datasets
+
+The index is an append-only log, published as a torrent that every follower seeds.
+
+- **Segments.** The log is cut into segments. A new version adds a segment and never changes old ones, so an update is one small download.
+- **Signed entries.** Each entry is signed by the key allowed to make it: add (feed key), or retire, delete and void (operator key). Each entry also carries the hash of the one before it, so one hash pins the whole history up to that point.
+- **Weights.** An add entry carries the dataset's ID, name, size, collection and weight. The weight is the archive's only steering control: a collection at weight 2 gets about twice the copies. Nothing is ever dropped automatically; when capacity is short, copies thin out by weight.
+- **Self-proving.** The index torrent carries the root statement and every key statement since, so any copy of it proves its own authenticity.
+
+Datasets are as in Elephant: at most 10 GB and 10,000 files, a public BitTorrent v1 torrent with 4 MiB pieces, files stored under their SHA-256 hash, and a manifest mapping hashes to original paths. A dataset's ID is its torrent's info hash, and a file already in the index is not packed twice.
+
+**Later wins.** When two manifests name the same path, the dataset appended later wins on rebuild, so a changed file replaces its old version.
+
+**Split files.** A file over the size cap is cut at ingest into consecutive plain-byte parts of at most 10 GB. Each part is stored and listed like any file, under the original path plus a numbered suffix such as `.part0003of0020`. A `wholes` file in the same format as the manifest records the full file's SHA-256. Recovery needs no special tool: `cat` the parts in name order and check the hash. A split file is only as available as its rarest part, so `survey` reports availability per file as well as per dataset.
+
+**Catalog.** The manifests of each index segment's datasets are also published together as a catalog dataset in a reserved collection. A path can then be found without joining every dataset's swarm, and catalogs are placed, audited and rescued like any other dataset.
+
+## Placement
+
+Each client picks its own datasets with a private, repeatable dice roll, so copies spread evenly with no coordinator and no knowledge of other clients.
+
+1. **Score.** For each dataset the client computes a number from a hash of its own random ID and the dataset ID, tilted by the dataset's weight. The score never changes.
+2. **Fill.** The client holds the best-scoring datasets that fit its budget. Across all clients, each dataset gets copies in proportion to its weight.
+3. **New data on a full disk.** A new dataset displaces a held one only if it scores better than the client's worst. New content gets its fair share without a separate swap rule.
+4. **Rescue.** A dataset seen with fewer than 3 holders for a week becomes a rescue. On day one, clients whose score for it falls in the best 1% of possible scores take it. On day two it is the best 2%, and so on. The ramp prevents a stampede.
+5. **Audit.** A holder checks another holder by requesting one random 16 KiB block and comparing it with its own copy. It counts one verified holder per IPv4 /24 or IPv6 /32.
+6. **Eviction.** A client evicts its worst-scoring dataset only when it needs the space, only if it verified 5 other holders that week, and at most 5% of its budget per week. It downloads the replacement first, using a reserve the size of one dataset.
+
+Holder counts come from DHT peer lookups averaged over 7 days. DHT announcements lapse unless renewed, so a client online two hours a day counts as a fraction of a copy.
+
+Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
+
+### Proposed score function
+
+This is a proposal, not yet settled. Let `u` be a number in (0, 1] taken from SHA-256(client ID ‖ dataset ID). The score is `-ln(u) / weight`, and the lowest score is best. This is weighted rendezvous hashing: every client can compute it alone, and doubling a weight doubles a dataset's expected share. The rescue ramp applies to `u` directly: on day `n`, a client joins if `u < n / 100`.
+
+## Lifecycle
+
+The archive's work ends at step 2; everything after runs without it.
+
+1. **Publish.** The archive runs `trumpet publish` on a directory. It hashes the files, skips ones already in the index, packs the rest into datasets, appends signed entries and updates the DHT record.
+2. **Seed and leave.** The archive seeds each new dataset until `trumpet survey` shows 5 verified holders. After that it can go offline for good.
+3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
+4. **Measure.** Anyone can run `trumpet survey` to estimate copies per dataset. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
+5. **Take down.** The operator key signs a delete entry, and each client stops seeding the dataset when it next reads the feed and erases it 30 days later. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
+6. **Recover.** `trumpet rebuild` restores original names. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to its original path, join split parts with `cat`, and check each SHA-256.
+
+## Retrieving one file
+
+`trumpet retrieve <feed or dataset> <path regex> <dest folder>` fetches matching files without following the feed or storing anything else.
+
+1. **Find.** Given a dataset, it downloads only that dataset's manifest. Given a feed, it searches the catalog. Where a path appears in several datasets, the latest wins.
+2. **Fetch.** It downloads only the pieces that cover the matching files. For a split file it fetches every part, each from its own dataset.
+3. **Assemble.** It writes each file into the destination folder under its original name, joining parts in order.
+4. **Verify.** It checks every file's SHA-256, and the whole-file hash for split files.
+
+For example, `trumpet retrieve <address> 'xyz\.pdf$' ./out` pulls one PDF out of a feed. The requester is an ordinary peer, so its IP address is visible to the holders it downloads from.
+
+## Compromise and fork
+
+A stolen operator key can interrupt seeding but cannot destroy the archive: deletes are slow, trustees can freeze a key at once, and anyone can fork the feed without moving data.
+
+1. **Deletes quarantine first.** On a signed delete, a client stops seeding the dataset immediately and erases it 30 days later. The only faster paths are the emergency erase and the local drop described below. A fork or a later entry that lists the dataset again restores it from disk.
+2. **Freeze.** Any 3 trustees sign a notice that a key was compromised at entry N. Clients ignore that key's entries from N on. A freeze destroys nothing, so it takes effect at once and cannot be vetoed.
+3. **Replace.** Any 4 trustees can name a new operator key with no delay and no veto. With only 3, the 30-day succession applies, and a thief holding the old key can veto it.
+4. **Fork.** Anyone can publish a new feed with its own keys that adopts the old log up to entry N by quoting its hash. Volunteers re-run `follow` with the new address.
+
+A fork costs volunteers nothing:
+
+- Dataset IDs are content hashes, so the fork lists the same IDs and clients keep what is on disk.
+- Scores depend only on the client's ID and the dataset's ID, so placement does not move.
+- Followers of both feeds seed the same swarms, so each copy counts for both.
+- A client checks the fork's cutoff against the log it already holds and the time it first saw each entry. A thief cannot rewrite that history.
+
+A new client has no history to check, so it judges a fork by its cosigners and by where the address came from. Cosigners can be faked in bulk, which is why the channel matters more. Deletes issued legitimately after entry N must be issued again in the fork. Forking also works when the trustees themselves are lost or compromised.
+
+The rule behind all of this: **destructive actions are slow and can be vetoed; protective actions are immediate.**
+
+## Emergency erase and local drop
+
+Two paths erase a dataset at once, for content that no holder should keep for 30 days.
+
+- **Emergency erase.** A delete entry co-signed by the operator key and any 3 trustees skips the quarantine. Clients erase the dataset when they next read the feed. A thief holding one key cannot trigger it.
+- **Local drop.** `trumpet drop <dataset>` erases a dataset from the volunteer's own disk immediately and never fetches it again. It needs no one's permission.
+
+Volunteers store files under hash names and cannot easily see what they hold, so the archive's check at ingest is the only filter before publication. These two paths are the remedy when that check fails.
+
+## Threats and known weaknesses
+
+No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it.
+
+| Event | Result |
+| --- | --- |
+| The archive's domain or servers are seized or lapse | No effect; clients use neither |
+| The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days |
+| Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key |
+| Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days; trustees freeze the key, then four trustees or a fork replace it |
+| Content that breaks the feed's policy slips into a dataset | An emergency erase removes it at the next feed read, and any volunteer can drop it at once |
+| Three trustees collude | A false succession is vetoed within 30 days; a false freeze blocks takedowns but erases nothing |
+| Four trustees collude | They take the operator key, but ordinary deletes still wait 30 days, which leaves time to fork |
+| Up to two trustees lost | Freeze, succession and emergency erase are still possible |
+| Every key lost or compromised | Anyone can fork the feed, and volunteers keep their data |
+| Fake peers announced in the DHT | Rescues are delayed; placement and eviction are unaffected |
+| DHT lookups blocked for a client | Updates still arrive through the index swarm |
+
+Known weaknesses:
+
+- Volunteers seed from their own IP addresses, visible to every peer. Whoever follows a feed carries the legal exposure for everything it lists, and stays visible after the operator is gone.
+- A holder can pass an audit by fetching the block from another peer on demand, as in Elephant. Enough relays on distinct networks could talk clients into evicting a real copy.
+- A thief holding the operator key can stop seeding across all clients until trustees freeze the key.
+- A fork is announced outside the system. A false claim that a key was stolen is a way to take over a feed's future, though not to erase its past.
+- No one has an exact count of copies. Surveys estimate, and two surveys can disagree.
+- Takedowns are best effort and unconfirmed.
+- Volunteers behind home routers are hard to audit and may not reach each other.
+- Placement ignores geography and network diversity.
+- Reading the DHT record needs a tool that speaks BEP 44. Stock clients take over only from the index torrent onward.
+- The DHT record lapses unless followers keep republishing it.
+
+## Starting values
+
+Every number below is a first guess to be tuned against a real swarm.
+
+| Setting | Start |
+| --- | --- |
+| Dataset caps | 10 GB, 10,000 files |
+| Trustees | 5 |
+| Trustees needed to freeze a key | 3 |
+| Trustees needed to replace the operator key | 3 with a 30-day delay and veto, 4 at once |
+| Delete quarantine | 30 days |
+| Emergency erase | Operator key plus 3 trustees |
+| Feed check interval | 30 minutes |
+| Rescue floor | Fewer than 3 holders over 7 days |
+| Verified holders needed to evict | 5 |
+| Eviction limit | 5% of budget per week |
+| Audit block | 16 KiB |
+| Self-check cycle | 30 days |
+| Seed-and-leave threshold | 5 verified holders |
+
+## Not yet specified
+
+These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
+
+- The byte format of the root statement, key statements, index entries and segments.
+- How a feed address is written as text.
+- The exact score function. A proposal is above.
+- The DHT keys and salts under which the record and key statements are published.
+- The message peers in the index swarm use to pass the DHT record and stats to each other.
+- The layout of the state file.
+- How `survey` turns DHT lookups and audits into a count.
+
+## Open questions
+
+- To test: whether [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) handles BEP 44 items in a static build. If it falls short, Trumpet carries its own DHT client.
+- To test: how large the index can grow before a client must sample scores instead of computing all of them.
+- How does a volunteer verify a release? The GitHub account is the one remaining thing an attacker could hijack.
+
+## References
+
+- [Elephant design document](https://github.com/skorokithakis/elephant/blob/main/DESIGN.md): the design Trumpet starts from.
+- [BEP 44](https://www.bittorrent.org/beps/bep_0044.html): signed mutable items in the DHT.
+- [BEP 46](https://bittorrent.org/beps/bep_0046.html): a mutable item that points at the current torrent.
+- [BEP 49](https://bittorrent.org/beps/bep_0049.html): signed torrent feeds, prior art for the index.
+- [BEP 50](https://www.bittorrent.org/beps/bep_0050.html): prior art for passing updates between peers.
