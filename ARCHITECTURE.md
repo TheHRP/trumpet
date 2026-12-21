@@ -258,7 +258,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 ## Open questions
 
-- To test: whether [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) handles BEP 44 items in a static build. If it falls short, Trumpet carries its own DHT client.
+- Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - To test: how large the index can grow before a client must sample scores instead of computing all of them.
 - How does a volunteer verify a release? The GitHub account is the one remaining thing an attacker could hijack.
 
