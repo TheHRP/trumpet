@@ -188,14 +188,12 @@ func writeNewRootFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	// The archive chose this output path, so a failed write must not lead the
+	// client to delete it or any other path outside the data directory. The
+	// file is already exclusive and new; leave it for the archive to inspect.
 	if _, err := file.Write(data); err != nil {
 		file.Close()
-		os.Remove(path)
 		return err
 	}
-	if err := file.Close(); err != nil {
-		os.Remove(path)
-		return err
-	}
-	return nil
+	return file.Close()
 }
