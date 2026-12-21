@@ -67,7 +67,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Reserve** | Space inside a feed's budget that fill leaves free, so a replacement downloads before eviction. TOOT-43 proposes one dataset size cap. |
 | **Score** | A fixed number a client computes for each dataset from its client ID and the dataset ID, tilted by weight. Lowest is best; equal scores use the dataset ID tie-break. The exact arithmetic is under Placement. |
 | **Fill** | The wanted set: the best-scoring candidates that fit after the reserve and other budget charges. Fill is a pure plan; it never downloads, stops seeding or erases. |
-| **Rescue** | Extra holders joining a dataset seen with fewer than 3 holders for a week, on a ramp of 1% of scores per day. |
+| **Rescue** | Extra holders joining a dataset seen with fewer than 3 holders for a week, on a ramp that admits 1% more of the `u` range per day. |
 | **Audit** | A holder requesting one random 16 KiB block from another holder and comparing it with its own copy. |
 | **Eviction** | A client removing its worst-scoring dataset to make room, under the eviction rules. |
 | **Quarantine** | The 30 days between a signed delete, when seeding stops, and erasure. |
