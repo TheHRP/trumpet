@@ -177,7 +177,7 @@ Two details keep the loss rules safe:
 - A first-seen time in the future relative to the client's clock counts as "now" for elapsed-time calculations. Setting the clock back cannot shorten a wait.
 - The state cache may hold a deadline for display, but it never overrides a durable first-seen record. Losing a record can delay an erase, never bring one forward.
 
-Audit evidence, verified-holder counts, DHT sequence numbers, last feed-check times and self-check progress are also unrecoverable by a rescan, but they are not durable. They live in the state cache. Losing them means re-auditing, re-fetching or re-checking, which can delay a rescue or eviction but cannot trigger an erase.
+Audit evidence, verified-holder counts, holder samples, rescue epochs, DHT sequence numbers, last feed-check times and self-check progress are also unrecoverable by a rescan, but they are not durable. They live in the state cache. Losing them means re-auditing, re-fetching or re-checking, which can delay a rescue or eviction but cannot trigger an erase. Rescue epochs end when their samples are lost. An eviction-credit epoch also lives in the state cache; losing it starts the 7-day eviction block described under Placement rather than guessing an older epoch.
 
 ### State file layout (question 4)
 
@@ -860,13 +860,380 @@ Each client picks its own datasets with a private, repeatable dice roll, so copi
 1. **Score.** For each dataset the client computes a number from its own random client ID and the dataset ID, tilted by the dataset's weight. For fixed inputs, the score never changes. [Score function](#1-score-function) fixes the arithmetic and ordering.
 2. **Fill.** The client computes the wanted set: the best-scoring candidates that fit the budget after the reserve and other budget charges. Across all clients, this spreads copies in proportion to weight. Fill only plans; it never downloads, stops seeding or erases.
 3. **New data on a full disk.** New data changes the wanted set, with no separate swap rule. A new dataset can only displace a held dataset that ranks behind it. Removing the displaced dataset is eviction, not fill.
-4. **Rescue.** A dataset seen with fewer than 3 holders for a week becomes a rescue. The ramp uses `u` directly, not the weighted score: on day `d`, a client joins when `u <= d / 100`. The ramp prevents a stampede.
-5. **Audit.** A holder checks another holder by requesting one random 16 KiB block and comparing it with its own copy. It counts one verified holder per IPv4 /24 or IPv6 /32.
-6. **Eviction.** A client evicts its worst-scoring dataset only when it needs the space, only if it verified 5 other holders that week, and at most 5% of its budget per week. It downloads the replacement first, using the reserve defined below.
+4. **Rescue.** For each client and dataset, seven consecutive daily holder observations must have an arithmetic mean below 3. The rescue then has its own day one on that client. On day `n`, the client joins when `u <= n / 100`, up to day 100. A rescue ends on a valid seven-day mean of 3 or more; a missed observation also ends the epoch as unknown. A client that took the dataset keeps it under the ordinary rules. [Rescue timing](#4-rescue-timing-question-4--answered) gives the exact state machine.
+5. **Audit.** A holder checks another holder on a dedicated BitTorrent peer-protocol connection by requesting one random 16 KiB block, or the short final block when a dataset's tail is shorter than 16 KiB, and comparing it with its own copy. Only a passing audit run by this client creates a verified holder. The client counts one verified holder per IPv4 /24 or IPv6 /32 in the last 7 days. [The audit exchange](#6-the-audit-exchange-question-6) and [the audit schedule](#7-audit-schedule-question-7) give the wire exchange and the ledger.
+6. **Eviction.** A client evicts only to make room for a verified replacement that fill wants. It downloads and verifies the replacement into the reserve first, evicts the worst-scoring unwanted datasets that pass the audits, and only then returns the reserve to free headroom. Each victim needs 5 other verified holders, and every byte of the eviction batch passes the allowance rule. [Eviction allowance](#9-the-eviction-allowance-question-9--answered) and [order of an eviction](#10-order-of-an-eviction-question-10) give the exact gates.
 
-Holder counts come from DHT peer lookups averaged over 7 days. DHT announcements lapse unless renewed, so a client online two hours a day counts as a fraction of a copy.
+Holder counts come from DHT peer lookups. The DHT supplies addresses; a peer counts as a holder for rescue only when its piece set claims the complete dataset. These counts and those claims are rescue inputs only. Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
 
-Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
+### Holder counts, rescue, audits and eviction
+
+This is the TOOT-54 design proposal. The maintainer answered questions 1, 4, 5 and 9 in the ticket thread: use full-claim holder counting for accuracy; accept the recommended rescue epoch rule; let rescue use the reserve but never directly evict a fill dataset; and accept accumulated eviction credit with the large-batch exception. Those choices are applied below. The other questions have proposed answers. The section becomes settled when this pull request receives the maintainer's written approval and is merged.
+
+The proposal uses TOOT-43's settled `u` arithmetic and rescue boundary. It also uses TOOT-43's decided reserve `R = ceil(B / 10)` inside the budget, with a minimum budget of 10 GB. Candidate status depends on TOOT-25's listed/retired rules where noted. No rule here uses a holder estimate or a peer's claim as an eviction input.
+
+A peer is any BitTorrent peer. A holder has the full dataset. A verified holder is another holder that this client has audited successfully itself. Those are three different sets.
+
+#### 1. Holder versus peer (question 1 — answered)
+
+**Maintainer's answer: a DHT peer counts as a holder only after it claims every piece.** A bare DHT peer does not count. The maintainer chose accuracy over the cheaper DHT-only estimate because Trumpet is an archival system.
+
+For one holder sample, the client proceeds as follows.
+
+1. It performs one DHT `get_peers` lookup for the dataset ID. The lookup supplies `IP:port` addresses only.
+2. It removes its own peer ID and its own listening address. It uses an already connected BitTorrent peer's piece state when available; otherwise it opens a transient connection and performs the ordinary BitTorrent handshake and bitfield exchange. It does not need to become interested or unchoked to read a bitfield.
+3. A peer counts only if the handshake is for this dataset and the piece set assembled from its bitfield and any `have` messages in the observation window contains every piece. A peer that sends `HaveNone`, leaves the set incomplete, provides no usable set, or fails the connection does not count. This is still a claim, not an audit. The expected piece count is `ceil(size / 4 MiB)`, where `size` is the add entry's exact stored-torrent byte count; the fixed dataset layout uses 4 MiB pieces, so the sampler does not download the torrent metadata.
+4. Distinct addresses with the same IP count once, so two ports on one host are one holder. The client's own local complete, self-verified and currently seeding dataset adds one. A partial, quarantined or not-yet-verified local dataset adds zero.
+5. After local deduplication, at most 64 distinct addresses may remain. If more than 64 remain, the sample is unknown and occupies no slot; this can delay a rescue in a very large swarm, but it prevents a hostile response from forcing unbounded connections. Otherwise the client inspects every address, so the observation is exact within the full-claim model. A lookup with zero peers is a successful observation with the local contribution only.
+
+The 64-address bound limits a hostile DHT response's connection cost. It does not make a full piece set trustworthy. A peer may claim pieces and still not serve them; only an audit tests that.
+
+The two choices have these costs:
+
+| Choice | Cost | What it counts | Main error |
+| --- | --- | --- | --- |
+| Accept the DHT peer count (rejected) | One DHT lookup per sample; no per-peer connections | Every address returned, after only local deduplication | Downloaders and fake peers inflate the count and delay a rescue |
+| Connect and require a full claim (accepted) | One lookup plus up to 64 handshakes and piece-set reads per sample; a 10-second dial and a 10-second handshake/piece-set timeout per address | Peers whose current piece set claims every piece, plus this client when it is a holder | Still trusts a claim and costs much more traffic; it cannot justify an eviction |
+
+For 1,000 candidates with a typical small swarm, the accepted full-claim rule can mean tens of thousands of short connections per day. The sample schedule below is therefore part of the choice, not an afterthought.
+
+#### 2. Sampling schedule and expected lookups (question 2)
+
+Sample exactly the candidate set that fill can hold: listed datasets that pass `--only` and `--skip`, minus the local-drop list. Catalogs are included when they are candidates. The index itself is not sampled. TOOT-25 still owns the exact listed/retired transition; this proposal needs only a function `isCandidate(dataset)`.
+
+A slot is 24 hours. Every dataset's first successful sample starts slot zero for that dataset, so slots are elapsed-time slots, not UTC calendar days. A sample belongs to the slot in which its lookup starts. There are no holder-lookup retries: a lookup that has not completed within 60 seconds is a missed slot. A near-ramp dataset's next scheduled sample is the next day; a far-ramp dataset waits for its next weekly sample.
+
+The schedule is:
+
+- **Near-ramp datasets:** when `u <= 0.10`, sample once in every slot.
+- **Far-ramp datasets:** when `u > 0.10`, sample once every seven slots.
+- **Low observation:** if any far-dataset sample has a count below 3, start a new daily slot sequence at that sample. That sample is slot zero. The next six samples are due one per day; the old weekly samples do not fill the new window.
+- **Active rescue:** sample every slot, regardless of `u`, so the end of the rescue can be observed.
+- **A missed slot:** the next successful sample starts a new sequence. No sample is carried across the gap and no zero is written.
+
+The 10% near set is the set of clients that can join during days 1 through 10 of a rescue starting now. Sampling them daily lets them observe the seven-day floor and the first ten ramp steps. The far set still gets a weekly chance to discover a low swarm; once it does, it observes daily before making any rescue decision. Weight does not enter the schedule.
+
+For `N` candidates and a uniform `u`, the expected holder-lookup count per day, excluding audit-triggered lookups and the extra daily samples caused by low swarms, is:
+
+| Candidates | Near, sampled daily | Far, sampled weekly | Expected lookups/day |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 100 | 900 | `100 + 900/7 = 228.6` (about 229) |
+| 10,000 | 1,000 | 9,000 | `1,000 + 9,000/7 = 2,285.7` (about 2,286) |
+
+The exact expression is `N_near + (N - N_near) / 7`. If every far dataset observes a low swarm and is promoted, every candidate is sampled daily, giving an upper bound of 1,000 lookups/day for 1,000 candidates and 10,000/day for 10,000 candidates. These are lookups, not peer connections; the full-claim rule multiplies each lookup by the number of addresses inspected.
+
+#### 3. The seven-day average, missed samples and this client (question 3)
+
+**Proposed answer: use the arithmetic mean of seven consecutive successful daily observations, with no interpolation and no rescue before seven days of this client's own observations.**
+
+For slots 0 through 6, let `h_i` be the number of holders observed in slot `i`: other full-claiming peers after IP deduplication, plus one if this client was itself a complete, self-verified, seeding holder at the start of that slot. The seven-slot estimate is:
+
+```text
+H7 = (h0 + h1 + h2 + h3 + h4 + h5 + h6) / 7
+H7 < 3   exactly when   h0 + h1 + ... + h6 < 21
+```
+
+The integer sum is the test; implementations do not need a floating-point average. A holder seen in only two of the seven slots contributes 2 to the sum, or `2/7` of a copy over the week. That is how a client that is online for only part of the week counts as a fraction of a copy. The window is evaluated at the end of each slot using that slot and the previous six. Seven daily slots cover exactly seven days from the start of slot zero to the end of slot six.
+
+A missed slot means there is no estimate at all, not an `h = 0`, not the previous value and not an average over only the slots that happened. The next successful sample starts a new seven-slot sequence. This is stricter than dropping missing values from the denominator and prevents a part-time client from turning a few lucky observations into a rescue. A client that has run for less than seven days can conclude nothing about the floor and cannot rescue. The same rule applies after a restart: observations do not have to be durable, but seven new consecutive slots do.
+
+This client counts itself when, and only when, it is a full holder. Thus two other holders plus this client make `h = 3`; two other holders and a still-downloading local client make `h = 2`. A rescue join does not instantly end the low estimate: the new local copy contributes only from the first slot after it is complete and seeding, and old low slots leave the window one at a time.
+
+#### 4. Rescue timing (question 4 — answered)
+
+**Maintainer's answer: accept the recommended rule. Rescue state is local to one client and one dataset. A fresh seven-slot low estimate starts a new epoch; elapsed 24-hour periods advance the ramp; a valid mean of 3 or more, a missed slot, or loss of candidate status ends the epoch. Data already taken is kept.**
+
+The exact state machine is:
+
+1. **Start.** At the end of a seven-slot window with `sum(h) < 21`, the dataset becomes a rescue for this client. Let `R` be that instant. Day 1 is `[R, R + 24h)`.
+2. **Ramp.** At time `t >= R`, the day number is `n = floor((t - R) / 24h) + 1`, capped at 100. At day 1 and at each later day boundary, a client that does not hold the dataset joins if `u <= n / 100`. TOOT-43 settles the exact `u` arithmetic and the `<=` boundary; day 100 includes `u = 1`. The weighted score does not enter this test.
+3. **Join once.** A client that joins downloads the dataset to completion if it remains a candidate and fits under question 5. It makes no second join decision for the same epoch. If it already holds the dataset, it records the rescue state but downloads nothing.
+4. **Continue.** At the end of every later slot, compute the latest seven-slot estimate. While every slot is present and the sum stays below 21, the same epoch continues and `n` keeps advancing. There is no reset when another client joins or leaves.
+5. **Ordinary end.** If a complete seven-slot window has `sum(h) >= 21`, the rescue ends at the end of that slot. It may end on a day boundary before a client with a larger `u` would have joined.
+6. **Unknown end.** A missed slot ends the epoch immediately. The client cannot conclude that the dataset is still a rescue. A later low observation starts a new seven-slot sequence and, if it completes, a new epoch at day 1, not the old day number.
+7. **Other ends.** A local drop, delete/quarantine, or a filter/status change that makes the dataset cease to be a candidate ends the rescue state. Those mechanisms keep their own erase rules.
+8. **After the end.** There is no rescue release and no special delete. A dataset this client took remains an ordinary held dataset. If it is outside fill's wanted set, it stays on disk and seeding until the ordinary eviction rules allow removal. If it is still wanted, it is simply fill again. A later low epoch can start independently, but it does not undo an eviction or force another copy. Sampling returns to the ordinary near/far schedule; a new low observation can start a new seven-slot sequence.
+
+**Worked rescue timeline.** Client A has `u = 0.005` for dataset D and does not hold it initially. All observations below are A's own.
+
+| Time | Observation and state | Result |
+| --- | --- | --- |
+| Seven slots ending at `t = 0` | `h = 2` in each slot; sum 14 | Mean 2. D becomes a rescue for A at `t = 0`. `R = 0`; day 1 begins. |
+| Day 1, `0 <= t < 1 day` | A tests `0.005 <= 1/100` | A joins and starts downloading. It still contributes zero until complete and verified. |
+| Before the sample at `t = 1 day` | A's copy is complete and seeding | Samples from now on include A itself, so `h = 3`. |
+| Samples at `t = 1, 2, ..., 7 days` | Each has two other holders plus A | Each sample has `h = 3`; the window rolls forward one slot per day. |
+| `t = 6 days` | Last seven values are `2,3,3,3,3,3,3`; sum 20 | Mean is `20/7 < 3`. D is still a rescue on day 7. |
+| `t = 7 days` | Samples from `t = 1` through `t = 7` are all 3; sum 21 | Mean is 3. The rescue ends at the start of what would have been day 8. A keeps D as an ordinary held dataset. |
+
+If A had missed the day-6 lookup, the epoch would have ended on day 6 instead. A would have kept any completed copy, but a new rescue would require seven fresh daily observations and would restart at day 1.
+
+#### 5. Rescue and the budget (question 5 — answered)
+
+**Maintainer's answer: rescue bytes count in full against the feed budget. A rescue may use ordinary free space and then the reserve. It never directly evicts a fill dataset or starts an eviction merely because it joined.**
+
+Let `B` be the budget, `R` the reserve, and `X` every actual byte charged to the feed plus the reserved final sizes of other rescue downloads already planned. The two free-space quantities are:
+
+```text
+H = B - X        unallocated headroom after other rescue reservations, including the reserve
+F = B - R - X    ordinary free space outside the reserve; H - R
+```
+
+Before starting a rescue of logical size `s`, the client requires `s <= H`. It reserves the final `s` bytes before downloading, so two concurrent rescues cannot spend the same bytes. It uses ordinary free space first and reserve bytes only for `s - min(s, max(0, F))`. Reserving the bytes is accounting, not a second copy: as the partial download grows, it consumes the reservation already held for it. The dataset remains inside `B`.
+
+If later charges make the planned state exceed `B`, the client pauses the partial download. If necessary it removes only the incomplete partial files to restore the budget. A complete rescue is never removed by this budget rule; it remains an ordinary held dataset.
+
+A rescue that does not fit `H` is wanted but not downloaded. It keeps its rescue state and may fit later. It does not jump the eviction queue and does not make an eviction happen.
+
+**Reserve borrowing.** A rescue that uses reserve leaves `H < R` afterwards. That reserve is borrowed, not free. Ordinary eviction may still run, but only under all of its usual rules and only when its replacement fits the actual free headroom that remains. As [order of an eviction](#10-order-of-an-eviction-question-10) requires, the victim batch must free enough space both to place the replacement and to restore `H >= R`; otherwise the eviction plan is not complete. If no replacement fits the remaining headroom, no eviction starts. The reserve then stays depleted until a local drop, quarantine erase, budget increase or ordinary eviction frees space. This is the accepted cost of giving rescue access to the reserve.
+
+A rescue that is later unwanted can itself be a victim of ordinary eviction. Its removal is not a special rescue release and still needs five fresh verified groups, the allowance, and a replacement downloaded and verified first.
+
+The alternatives were:
+
+- **Allow rescue itself to displace a fill dataset.** Not accepted. The rescue never starts an eviction. Any later eviction is an ordinary fill-driven eviction with the rescue merely another held dataset.
+- **Allow use of the reserve.** Accepted under the borrowing rule above.
+- **Count rescue outside the budget.** Rejected: it breaks the volunteer's `--space` promise and TOOT-40's accepted accounting.
+
+Only actual evictions count toward the eviction allowance. Downloading a rescue, holding it, or deleting its incomplete partial files does not.
+
+#### 6. The audit exchange (question 6)
+
+**Proposed answer: use a standard BitTorrent block request on a dedicated connection, with one block asked and one block compared. Do not invent a Trumpet wire message.**
+
+Decision 0006 result 4 found that the library's high-level `PeerConn` has no block-request API. The public `peer_protocol` package can perform `Handshake`, send `Request{Index, Begin, Length}`, and decode the reply. An audit therefore opens a dedicated connection, even when a high-level connection to that peer already exists. It does not download the rest of the piece or use the data connection for anything else.
+
+An audit is possible only when the auditor has a complete, self-verified local copy. The peer must first show a full piece set for the same info hash, either in its bitfield or through `have` messages. A peer with an incomplete piece set is not a holder and is not audited. A full piece set selects a peer for an audit; it does not add a verified holder.
+
+The block is chosen as follows:
+
+1. Enumerate every block position in the torrent's pieces in piece order. A full 4 MiB piece has 256 positions of 16 KiB. A final short piece has its full 16 KiB positions and then, when its remaining length is not zero, one position for the short tail. The add entry's exact stored-torrent `size` determines the piece count and final piece length: `pieces = ceil(size / 4 MiB)` and the last piece has `size - (pieces - 1) * 4 MiB` bytes.
+2. Choose one position uniformly using the injected random source. Production uses a cryptographic random source; tests use a fixed source. For piece `p` and block number `b` within that piece, `Begin = b * 16384` and `Length = min(16384, piece_length(p) - Begin)`. The request is exactly `Index = p`, `Begin = Begin`, `Length = Length`.
+3. Compare exactly `Length` returned bytes with the same piece and byte range in the client's own verified copy.
+4. The normal and maximum block is 16 KiB. A short final block is the only exception, and it exists so that every byte of the dataset, including a tail shorter than 16 KiB, can be audited. Without it a peer could discard the tail and still pass every audit. A dataset smaller than 16 KiB is audited as one short block. This does not change the 16 KiB starting value; it is how that value applies to a piece that is itself shorter.
+
+The wire sequence and outcomes are exact:
+
+1. Dial for at most 10 seconds. Perform the standard handshake and wait at most 10 seconds for the handshake and bitfield. Check the info hash and that the piece set is full, counting any `have` messages received in that window.
+2. Send `interested` and wait at most 10 seconds for `unchoke`, ignoring unrelated messages. A choke or no unchoke in that window is no answer; do not send a block request.
+3. After `unchoke`, send the single `Request`. Read for at most 30 seconds from that request. Ignore unrelated `have`, `bitfield` and keep-alive messages. Stop at the first `piece` message for the requested index and begin.
+4. **Pass:** a matching piece message contains exactly the requested `Length` bytes and they equal the local bytes. Record the peer's network group as verified at that instant.
+5. **Fail:** a matching piece message contains different bytes, including a wrong length for that position. Remove that network group's earlier verified record at once. A failure is not retried.
+6. **No answer:** dial failure, timeout, wrong info hash, incomplete piece set, choke or no unchoke without a block, `reject`, disconnect or any other protocol error. It creates no verified record, but it does not count as wrong data and does not erase a still-valid earlier pass. Retry once after 60 seconds with a new connection and a new random block. After the second no-answer, stop until the scheduler's next ordinary round.
+
+Every Trumpet client that is seeding a dataset must optimistically unchoke each incoming peer connection long enough to answer its first valid block request with one `piece` message, even when it would otherwise choke that peer. It may close after that one response of at most 16 KiB. Thus anyone, including a non-Trumpet peer, can obtain at most one block through this exception. It does not answer for incomplete, quarantined, dropped or emergency-erased data. This tiny optimistic-unchoke exception is what makes Trumpet-to-Trumpet audits work; it is not a promise of unlimited upload.
+
+**Known weakness, next to the rule:** a peer can pass by relaying the requested block from another peer on demand. It never needs to hold the dataset. The random block and one-request limit make this less convenient but do not prevent it. Five verified groups mean five successful audits from five address groups, not proof of five independent stored copies. Enough relays can still talk clients into evicting a real copy. This weakness cannot be repaired by the schedule below.
+
+**Worked audit timeline.** Client C holds dataset D and wants to establish other holders for a possible future eviction.
+
+| Time | Event | Ledger result |
+| --- | --- | --- |
+| Day 0, 12:00 | Peer P at `45.33.22.11` claims every piece. On a dedicated connection C requests piece 3, begin 32768, length 16384. P returns C's exact bytes in 2 seconds. | Pass for `45.33.22.0/24`; one verified group. |
+| Day 0, 12:01 | Peer Q at `45.33.22.200` also passes. | Same /24, so the count is still one verified group; Q's pass refreshes that group's time. |
+| Day 0, 12:02 | Peer R at `151.101.1.69` chokes C and sends no block. | No answer, not a failure; R is not counted. C retries once after 60 seconds. |
+| Day 0, 12:03 | The retry reaches R and returns the correct block. | Pass for `151.101.1.0/24`; two verified groups. |
+| Day 0, 12:04 | Peer S at `8.8.8.8` returns a different 16 KiB block. | Failure. `8.8.8.0/24` is not counted and any earlier pass for it is removed. No retry. |
+| Day 6, 12:00 | The scheduler refreshes the oldest still-valid pass. | A pass now extends that group's validity to day 13. If it gives no answer twice, the old pass remains until day 7 and then expires. |
+
+#### 7. Audit schedule (question 7)
+
+**Proposed answer: maintain five-plus-one verified groups for the worst-scoring held datasets and for any dataset selected by a pending eviction. Audit other held datasets at a low round-robin rate.**
+
+The verified-holder ledger is per dataset and network group. It stores the last passing audit time; it does not store DHT estimates or claimed peers as evidence. A pass is valid while `now - pass_time < 7 days`, using the injected clock. At exactly seven days it expires. If the clock moves backwards across a pass time, that record is treated as expired until time catches up, so a clock change cannot lengthen eviction evidence.
+
+The schedule is:
+
+1. **Priority set.** Keep the eight worst-scoring held datasets that are eligible for eviction, worst first. Add every dataset selected as a victim for a pending replacement, even if that temporarily makes the set larger than eight. Quarantined datasets and the index are not in it.
+2. **Target six, require five.** For each priority dataset, try to keep six verified groups: the required five plus one spare. The sixth does not weaken the eviction gate; it gives one expiry or failure of headroom.
+3. **Top up.** While a priority dataset has fewer than six fresh groups, run an audit round immediately and then every 6 hours. A round starts with one fresh DHT lookup; if the lookup has not completed within 60 seconds, the round has no peers. Otherwise it tries at most 12 distinct not-yet-fresh network groups from that lookup and stops early at six. Peers are still required to show a full piece set before the block request.
+4. **Refresh.** Refresh each passing group when its pass is 6 days old. If the refresh gives no answer twice, start a top-up round at once; the old pass remains valid only until day 7.
+5. **Background.** For every other held dataset, audit one dataset per hour in round-robin order. Start with one fresh DHT lookup under the same timeout, try at most three full-claiming peers and stop after one group passes. A later promotion to the priority set uses the top-up rule to reach six. This keeps some evidence warm without auditing every holder of every dataset.
+
+With stable peers, eight priority datasets refreshing six groups per week need about seven block audits per day, plus at most 24 background dataset rounds per day. In a swarm with no usable peers, the ordinary eight-dataset priority set has a hard bound of 8 × 4 × 12 = 384 attempts per day; each pending eviction victim outside that set adds up to another 48. Background rounds add at most 24 × 3 = 72 attempts per day. These bounds are before retries. The normal case is far below them. Peer discovery needs at most 32 priority lookups and 24 background lookups per day for the ordinary set, plus 4 per pending victim outside it. These audit lookups are separate from the holder-sampling counts in question 2.
+
+The scheduler never treats a claimed full piece set as a pass. It also never counts a group twice. Five passing peers on one /24 give one verified holder, not five.
+
+#### 8. What “5 other holders” means (question 8)
+
+**Proposed answer: five fresh, successful audits of other peers, in five distinct public network groups that do not contain this client's own address.**
+
+For grouping:
+
+- IPv4 uses the first 24 bits (`/24`). IPv6 uses the first 32 bits (`/32`). An IPv4-mapped IPv6 address is normalized to IPv4 first.
+- A group has at most one entry in the verified-holder count, regardless of how many of its peers pass. A later pass in the same group only refreshes that entry.
+- This client never audits itself and never adds its own holder count to the five. Every address assigned to a local interface, and the client's observed public address when known, has its whole group excluded from the five. A second peer in the same group is therefore not “other” for this purpose.
+- Loopback, private, link-local, carrier-grade NAT, multicast, unspecified, documentation, benchmarking and reserved addresses are not written to the verified-holder ledger. A private address is not evidence of a distinct public holder. The special-purpose test is part of the pure placement function, with fixed test addresses.
+- A peer reached on a public address is grouped by the address actually used for the audit, not by a hostname, peer ID, DHT token or address it reports about itself.
+
+This is deliberately stricter than “five peer IDs”. Five ports on one host, five hosts behind one public /24, or five private addresses cannot satisfy the gate.
+
+#### 9. The eviction allowance (question 9 — answered)
+
+**Maintainer's answer: accept the recommended accumulation. Let unused allowance accrue as credit, capped at the larger of one week's allowance and 20 GB. Spend it for a batch larger than one week's allowance only when no eviction is already in the rolling window. Ordinary batches always obey the literal rolling 5% limit.**
+
+The three options considered were:
+
+- **Never allow a dataset larger than 5% of the budget.** A client below 200 GB could never evict a 10 GB dataset. Its disk would eventually freeze even though it can prove five holders.
+- **Allow one oversized dataset per rolling 7 days regardless of accrued credit.** This keeps the client moving but lets a 21 GB client evict 10 GB every week, far above 5%, and discards the long-run rate.
+- **Accumulate unused allowance (accepted).** A small-budget client waits long enough to preserve the 5% average. A cap prevents an idle client from banking an unbounded deletion right. The cost is delay, which is the safe direction.
+
+The accounting uses bytes, the injected clock and this feed's durable `evictions` ledger:
+
+```text
+T = 604,800 seconds                         one rolling week
+W = floor(B / 20)                            5% of the budget, in bytes
+K = max(W, 20,000,000,000)                  credit cap, in bytes
+U = sum of bytes in evictions with t - T < time <= t
+S = sum of logical sizes of all datasets in this eviction batch
+```
+
+`S` is the actual eviction cost. It is not the replacement's size and not the physical blocks a filesystem happens to free. All victims removed for one replacement are one batch, so the rule cannot be bypassed by writing several small ledger entries.
+
+For an ordinary batch, all three conditions must hold:
+
+```text
+S <= W
+U + S <= W
+S <= available credit
+```
+
+For one batch larger than a week's allowance, all three conditions must hold instead:
+
+```text
+S > W
+U = 0
+S <= available credit
+```
+
+The second rule is the accepted large-batch exception. It permits at most one such batch in a rolling window: after it, `U > W`, so no further batch of any size passes until the large entries leave `U`.
+
+Credit is a gate, not permission by itself. Replacement verification, space needed, worst-first victim selection and five fresh verified groups per victim are still required.
+
+**Exact credit replay.** Credit starts at zero when the feed's credit epoch starts. The initial epoch starts at the later of client-ID creation and the first time this client follows the feed. A new client ID starts a fresh epoch for every feed. It accrues at `B / (20 * T)` bytes per second, capped at `K`. To avoid a second mutable balance, the client derives it from the append-only eviction ledger:
+
+1. Set `c = 0` and `last = epoch`.
+2. For each ledger entry `(time, bytes)` after the epoch, in file order, first accrue `c = min(K, c + floor(B * (time - last) / (20 * T)))`, then subtract `bytes`, then set `last = time`. A negative balance means the state is not trustworthy: stop automatic eviction.
+3. At query time `t`, accrue once more to `t` with the same formula. The result is the available credit.
+
+The epoch is local state. Its logical state-cache record holds both the epoch start and the budget `B` used for accrual; its byte encoding is listed under [Not yet specified](#not-yet-specified). If the current budget differs, the client starts a new epoch at zero and blocks eviction for 7 days. Losing the state cache that holds the epoch has the same effect; the block is recorded with the eviction ledger's existing `blocked-until` mechanism. Losing the eviction ledger itself uses TOOT-40's existing 7-day block and then starts a fresh epoch at the block's start; no pre-loss eviction can still be in `U` after those 7 days. A new client ID uses the existing 30-day automatic-eviction block. These resets can only delay an eviction.
+
+The cap is two size caps, not one, because a replacement can be 10 GB and choosing indivisible victims can overshoot the required free space by almost another 10 GB. A smaller cap could make a legal replacement permanently unstageable. `K` is still finite, so a long-idle client cannot bank unlimited evictions.
+
+For scale, these are the waits from zero credit to a 10 GB eviction, with no earlier eviction:
+
+| Budget `B` | Weekly accrual `W` | Credit cap `K` | Time to 10 GB credit |
+| ---: | ---: | ---: | ---: |
+| 200 GB | 10 GB | 20 GB | 7 days |
+| 100 GB | 5 GB | 20 GB | 14 days |
+| 21 GB | 1.05 GB | 20 GB | `10 / 1.05` weeks = 66 days 16 hours |
+
+Only eviction counts toward `U`, `S` or the credit subtraction:
+
+| Operation | Counts toward the allowance? |
+| --- | --- |
+| Ordinary eviction after the replacement is verified | Yes, at the dataset's logical size |
+| Several victims for one replacement | Yes, all of them, as one batch |
+| Signed-delete quarantine erase after 30 days | No |
+| Emergency erase or local drop | No |
+| Retired data that TOOT-25 eventually allows to leave freely | No, if TOOT-25 approves that path; it must not become a hidden eviction bypass |
+| Replacement or rescue download, reserve staging, moving a dataset | No |
+| Deleting an incomplete partial download or old index data | No |
+
+TOOT-25 is not yet approved, so the retired-data row is a boundary, not permission to remove retired data freely.
+
+#### 10. Order of an eviction (question 10)
+
+**Proposed answer: plan the whole batch, stage and verify the replacement in the reserve, recheck every gate, evict worst first, and only then release the reserve. A larger replacement needs a larger victim batch; it never justifies skipping a gate.**
+
+Let `F = B - R - X`, where `X` is all non-reserve bytes currently charged to the feed, including held datasets and any rescue reservations from question 5. Let `H = B - X`, the unallocated headroom after rescue reservations, including whatever reserve remains. Let replacement D have logical size `s`. If `s <= F`, there is no eviction: fill downloads D into ordinary free space. If `s > F`, eviction needs to free at least `s - F` bytes. A negative `F` means rescue has borrowed the reserve; the batch must free enough to place D and restore `H >= R`, not merely enough for D.
+
+The sequence is:
+
+1. **Plan.** Choose held datasets that are absent from the current wanted set, worst score first, with equal scores ordered by the higher dataset ID first. Take enough that their logical sizes sum to at least `s - F`. If there are not enough unwanted held datasets, stop; do not evict a wanted dataset. Add every chosen victim to the priority audit set.
+2. **Precheck.** Every victim must already have five fresh verified groups, and the whole batch must pass the allowance rule. If not, wait for audits or credit. Do not download the replacement merely to discover that it cannot be placed.
+3. **Stage.** Require `s <= H`, then reserve D's final size before downloading so concurrent rescues and evictions cannot spend it. That reservation is visible to other operations but is not part of this section's `X` until D becomes held. Download D entirely into the free headroom as the reserve staging area. The reserve is inside `B`, so the temporary peak is `X + s <= B`, not `B + s`. If a rescue has borrowed the reserve, D may still fit in the remaining headroom, but the victim batch must restore `H >= R`. While D is partial it is not a holder and no victim is touched.
+4. **Verify.** Require every piece of D to be complete and piece-hash verified, and its logical size to match the add entry. `VerifyDataContext` alone is not enough: inspect every `PieceState`, as decision 0006 result 7 requires.
+5. **Recheck.** Recompute `F`, the wanted set and the victim order. D must still be wanted, and the same worst-first unwanted victims must still be needed. Recheck every victim's five groups and the allowance for the whole batch. If the plan changed, evict nothing and leave D in the reserve while a new plan is made.
+6. **Evict.** Recheck each victim immediately before its removal, then evict in the planned worst-first order. Stop at the first failed recheck. An already completed eviction is not undone; an unchecked dataset is never removed.
+7. **Release the reserve.** Once the evicted bytes cover `s - F`, account D as an ordinary held dataset outside the reserve. The reserve is free again. Any excess space remains ordinary free space.
+
+A replacement larger than its victim is normal. For example, if one 4 GB victim cannot cover an 8 GB replacement, the plan selects more worst-scoring unwanted victims until their sum covers the need, and their total counts as one allowance batch. If the replacement is smaller than the victim, the extra space is simply free after the eviction.
+
+If the process stops partway, D remains complete in the reserve and can seed, but the reserve is not free and no second replacement can be staged there. Later ordinary planning may finish making room. If D is no longer wanted, no victim is evicted; D stays under the ordinary held/eviction rules. It is never deleted just because the plan changed.
+
+**Worked eviction timeline.** Use `B = 200 GB`, `W = 10 GB`, reserve `R = 20 GB` (10% of the budget), and assume the client has 10 GB of available credit and no eviction in the last 7 days. Dataset N (8 GB) is wanted, the non-reserve area is full (`F = 0`), and V is the worst-scoring unwanted held dataset at 8 GB. V has five fresh verified groups.
+
+| Time | Action | Accounting and result |
+| --- | --- | --- |
+| Day 0, 10:00 | Plan N as replacement and V as the one victim. Prechecks pass. | Batch `S = 8 GB`, `U = 0`, credit 10 GB: ordinary batch passes. |
+| Day 0, 10:01 | Download N into the 20 GB reserve; no eviction yet. | Peak use stays inside the budget; V is untouched. |
+| Day 0, 10:11 | Every N piece verifies. Recheck wanted set, V's five groups and allowance. | All gates still pass. |
+| Day 0, 10:12 | Evict V and record 8 GB in the eviction ledger; account N as held. | `U = 8 GB`, credit 2 GB, reserve free. |
+| Day 0, 11:00 | Another 4 GB replacement needs space and a 4 GB victim is available. | Denied twice over: `U + S = 12 GB > W`, and credit is below 4 GB. No eviction. |
+| Day 7, 10:12:01 | The day-0 entry is now more than 7 days old; enough credit has accrued. | `U = 0` for a new batch. The new replacement can proceed only if its own audits and all other gates still pass. |
+
+For a larger replacement, change the example to `B = 100 GB`, `W = 5 GB`, reserve `R = 10 GB` (10% of the budget), an 8 GB replacement and two 4 GB victims. The batch is `S = 8 GB`, not two independent 4 GB evictions. From zero credit it must wait until credit reaches 8 GB (11 days 4 hours 48 minutes at 5 GB/week) and `U = 0`. It then fits the 8 GB replacement into the 10 GB reserve, verifies it, evicts both victims after their audits pass, and releases the reserve. The rolling 5 GB line is exceeded only through the large-batch exception in question 9.
+
+#### 11. Placement parameters and their starting values
+
+Every number used above is collected here. “Existing” means it was already in the design; a proposed new value is also added to [Starting values](#starting-values).
+
+| Setting | Starting value | Use |
+| --- | ---: | --- |
+| Dataset size cap | 10 GB (10,000,000,000 bytes) | Credit-cap scale; existing |
+| Dataset piece size | 4 MiB (4,194,304 bytes) | Piece count and audit block positions; existing |
+| Full audit blocks per 4 MiB piece | 256 | Derived: 4 MiB / 16 KiB; existing arithmetic |
+| Rescue floor | 3 holders | Rescue when the seven-slot mean is below 3; existing value made exact |
+| Rescue observation window | 7 days, seven consecutive daily slots | Holder average and rescue floor; existing value made exact |
+| Holder sample slot / near-ramp interval | 24 hours | Daily holder observation and near-ramp sampling; new |
+| Near-ramp threshold | `u <= 0.10` | Daily rather than weekly sampling; new |
+| Far-ramp sample interval | 7 days | Sampling when `u > 0.10`; new |
+| Holder lookup retries | 0 | A failed lookup is a missed slot; new |
+| Holder/audit DHT lookup timeout | 60 seconds | After that the lookup is failed; new |
+| Addresses inspected per holder sample | 64 | Connection bound; new |
+| Rescue ramp | 1% of `u` per day | Day `n` joins at `u <= n/100`; existing |
+| Last ramp day | 100 | All `u` values included by day 100; derived from the 1% ramp |
+| Audit block | 16 KiB (16,384 bytes), or the exact short final block | One random block compared with the local copy; existing, with tail coverage made exact |
+| Verified-holder audit validity | 7 days | A pass must satisfy `age < 7 days`; existing |
+| Verified holders needed to evict | 5 other network groups | Per victim; existing value made precise |
+| IPv4 verified-holder group | /24 | At most one verified holder per group; existing |
+| IPv6 verified-holder group | /32 | At most one verified holder per group; existing |
+| Priority audit set | 8 worst-scoring held datasets | Plus pending victims; new |
+| Priority verified-holder target | 6 groups | Five required plus one spare; new |
+| Priority audit top-up interval | 6 hours | While below target; new |
+| Priority audit attempts per round | 12 network groups | Bounds top-up work; new |
+| Audit refresh age | 6 days | Refresh before the 7-day expiry; new |
+| Background audit rate | 1 dataset/hour | Round-robin over other held datasets; new |
+| Background peers per dataset | 3 | Stop after one pass; new |
+| Background verified-holder target | 1 group | Enough to warm the ledger; new |
+| Audit dial timeout | 10 seconds | Per connection; new |
+| Audit handshake/piece-set timeout | 10 seconds | Per connection; new |
+| Audit unchoke timeout | 10 seconds | After `interested`; new |
+| Audit block response timeout | 30 seconds | From the request; new |
+| Audit retries | 1, after 60 seconds | Only for no answer; new |
+| Audit responses per connection | 1 | One block, then the connection may close; new |
+| Eviction allowance | 5% of budget per rolling 7 days | Ordinary batch limit and credit accrual rate; existing |
+| Eviction rolling window | 7 days | `U` uses entries newer than `now - 7 days`; existing |
+| Eviction credit cap | `max(5% weekly allowance, 20 GB)` | 20 GB is two size caps; new |
+| Reserve | 10% of the budget, rounded up to a whole byte | Replacement staging; decided by TOOT-43 |
+| Minimum budget | 10 GB (10,000,000,000 bytes) | Decided by TOOT-43 |
+| Automatic-eviction block after a new client ID | 30 days | Existing TOOT-40 safety rule |
+| Automatic-eviction block after eviction-ledger loss | 7 days | Existing TOOT-40 safety rule |
+| Automatic-eviction block after a credit-epoch reset | 7 days | Budget change or lost epoch; new |
+
+#### 12. The eviction safety invariant
+
+A DHT holder count, a DHT peer list, a peer's full piece set, a peer's choke state and a self-reported count may all help a client decide what to sample or whom to audit. None is an input to `mayEvict`.
+
+The eviction function receives only local facts: the wanted set, held dataset sizes and scores, a replacement whose bytes this client has verified, fresh passing audits this client ran, the local eviction ledger and credit, the budget and reserve. In particular:
+
+- a full piece set can nominate a peer for an audit, but cannot increment the verified-holder count;
+- a passing audit requires bytes compared with the auditor's own copy, not a claim;
+- a holder estimate below 3 can start a rescue, which downloads data, but can never select or authorize a victim;
+- rescue end never erases data;
+- no peer count can be substituted for the five verified groups when a client is offline or has not audited.
+
+Fake peers can therefore make a rescue happen later than it should, and fake low counts can cause extra rescue copies. They cannot change scores, the allowance, the five-group gate or any other eviction input. The relay weakness above remains the way audits themselves can be fooled.
 
 ### Score, fill and the reserve
 
@@ -1146,6 +1513,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Setting | Start |
 | --- | --- |
 | Dataset caps | 10 GB (10^10 bytes), 10,000 stored files |
+| Dataset piece size | 4 MiB (4,194,304 bytes); 256 full 16 KiB blocks per full piece |
 | Trustees | 5 |
 | Trustees needed to freeze a key | 3 |
 | Trustees needed to replace the operator key | 3 with a 30-day delay and veto, 4 at once |
@@ -1153,9 +1521,38 @@ Every number below is a first guess to be tuned against a real swarm.
 | Emergency erase | Operator key plus 3 trustees |
 | Feed check interval | 30 minutes |
 | Rescue floor | Fewer than 3 holders over 7 days |
-| Verified holders needed to evict | 5 |
-| Eviction limit | 5% of budget per week |
-| Audit block | 16 KiB |
+| Holder sample slot / near-ramp interval | 24 hours |
+| Near-ramp threshold | `u <= 0.10` |
+| Far-ramp sample interval | 7 days |
+| Holder lookup retries | 0 |
+| Holder/audit DHT lookup timeout | 60 seconds |
+| Addresses inspected per holder sample | 64 |
+| Rescue ramp | 1% of possible `u` values per day; all values by day 100 |
+| Verified holders needed to evict | 5 other verified holders in distinct network groups |
+| Verified-holder audit validity | 7 days |
+| Verified-holder grouping | One per IPv4 /24 or IPv6 /32 |
+| Eviction limit | 5% of budget per rolling 7 days |
+| Eviction credit cap | The larger of one week's 5% allowance and 20 GB (two size caps) |
+| Automatic-eviction block after a new client ID | 30 days |
+| Automatic-eviction block after eviction-ledger loss | 7 days |
+| Automatic-eviction block after a credit-epoch reset | 7 days |
+| Reserve | 10% of the budget, rounded up to a whole byte (decided by TOOT-43) |
+| Minimum budget | 10 GB (10,000,000,000 bytes) (decided by TOOT-43) |
+| Audit block | 16 KiB; a final block shorter than 16 KiB uses its exact length |
+| Priority audit set | 8 worst-scoring held datasets, plus pending eviction victims |
+| Priority verified-holder target | 6 groups (5 required plus 1 spare) |
+| Priority audit top-up interval | 6 hours |
+| Priority audit attempts per round | 12 network groups |
+| Audit refresh age | 6 days |
+| Background audit rate | 1 held dataset per hour |
+| Background peers per dataset | 3 |
+| Background verified-holder target | 1 group |
+| Audit dial timeout | 10 seconds |
+| Audit handshake/piece-set timeout | 10 seconds |
+| Audit unchoke timeout | 10 seconds |
+| Audit block response timeout | 30 seconds |
+| Audit retries | 1, after 60 seconds, only for no answer |
+| Audit responses per connection | 1 |
 | Self-check cycle | 30 days |
 | Seed-and-leave threshold | 5 verified holders |
 
@@ -1167,10 +1564,12 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The DHT keys and salts under which the record and key statements are published.
 - The message peers in the index swarm use to pass the DHT record and stats to each other.
 - How `survey` turns DHT lookups and audits into a count.
+- The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions
 
 - TOOT-30: the dataset and catalog layout and the `publish` inputs are proposed above. The maintainer must answer question 2 (the skip rule) and question 10 (the `publish` command line and hard-link behaviour) in writing on the pull request before those parts of the design are settled.
+- TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary follow TOOT-25. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
 - To test: how large the index can grow before a client must sample scores instead of computing all of them. TOOT-43 gives an order-of-magnitude estimate under question 10; TOOT-78 owns the measurements and the decision.
