@@ -75,14 +75,15 @@ Two caveats:
 ### Retention without re-put
 
 One item was put once, its node was closed, and fresh nodes looked it up
-without ever re-putting it. The check itself was run just after the named
-interval, once bootstrap completed.
+without ever re-putting it. The check itself ran just after the named
+interval, once bootstrap completed. This was one observation, not a
+guarantee: BEP 44 allows storage nodes to expire an item after two hours.
 
-| Elapsed since the put | Retrievable without re-put |
-| --- | --- |
-| 30 minutes | Measured below |
-| 1 hour | Measured below |
-| 2 hours | Measured below |
+| Elapsed since the put | Actual check | Retrievable without re-put |
+| --- | --- | --- |
+| 30 minutes | 30m 27s | Yes; get took 6.39 s |
+| 1 hour | 1h 0m 34s | Yes; get took 6.39 s |
+| 2 hours | 2h 0m 32s | Yes; get took 8.76 s |
 
 ## Alternatives considered
 
