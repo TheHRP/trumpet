@@ -1,2 +1,66 @@
-# trumpet
-Information craves Freedom. Humanity demands Collaboration. Tomorrow's beneficiaries are today's stewards. Join us.
+# Trumpet
+
+> Information craves Freedom. Humanity demands Collaboration. Tomorrow's beneficiaries are today's stewards. Join us.
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload.
+
+**Status: design stage. Nothing here runs yet.** This repository holds the design. The code comes next.
+
+## The idea
+
+Large archives hold more data than they can afford to keep safe, and plenty of people would donate a few hundred gigabytes of disk to help. Trumpet lets them do that with one command, and keeps working if the archive itself disappears.
+
+- An archive cuts its collections into datasets of up to 10 GB. Each one is an ordinary public torrent.
+- The archive publishes a signed feed of those datasets into the BitTorrent DHT.
+- A volunteer runs one command naming the feed and a disk budget.
+- Each client decides for itself what to hold, checks other holders itself, and keeps seeding whether or not the archive still exists.
+
+There is no server to run, seize or hijack. Every instruction a client acts on is signed by a key named in the feed address.
+
+## What using it will look like
+
+```
+wget <release URL>/trumpet && chmod +x trumpet
+./trumpet follow <feed address> --space 200G
+```
+
+| Command | Who runs it | What it does |
+| --- | --- | --- |
+| `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
+| `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
+| `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
+| `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names |
+| `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
+| `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
+| `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
+
+## Design goals
+
+1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root.
+2. **No operator after the first upload.**
+3. **Nothing to hijack.** Clients trust keys, never a hostname.
+4. **Rare data first, with no coordinator.**
+5. **A volunteer's disk is safe.** Deletes wait 30 days, and eviction is slow and checked.
+6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client, `cat` and `sha256sum` are enough.
+
+## What a volunteer should know
+
+- You seed from your own IP address, which every peer can see. Trumpet does not hide it.
+- You carry the responsibility for what the feeds you follow list. Each feed declares a class and a content policy, and `follow` shows both before it starts.
+- You can drop any dataset at once with `trumpet drop`, with no one's permission.
+
+## Documents
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): the full design.
+- [TERMINOLOGY.md](TERMINOLOGY.md): the words this project uses, and what each one means.
+- [CLAUDE.md](CLAUDE.md): rules for coding agents working in this repository.
+
+## Credit
+
+Trumpet starts from [Elephant](https://github.com/skorokithakis/elephant) by Stavros Korokithakis, which solves the same problem with a central coordinator. Trumpet keeps Elephant's datasets, manifests and deletion safeguards, and replaces the coordinator with a signed feed and clients that place data themselves.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), SPDX identifier `LicenseRef-MITNC-1.0`. This is a source-available license, not an OSI open source license. Third-party dependencies keep their own licenses and notices.

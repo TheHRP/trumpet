@@ -1,0 +1,88 @@
+# Terminology
+
+Use these words exactly, in code, comments, commit messages and documents. Where a term has a synonym people reach for, the last section says which word wins.
+
+## People and roles
+
+| Term | Meaning |
+| --- | --- |
+| **Archive** | The party that has files to preserve and publishes a feed. |
+| **Operator** | The archive in its role as holder of the operator key. |
+| **Trustee** | One of five independent parties, each holding an ordinary key of their own, who together can freeze or replace a key. |
+| **Volunteer** | A person who runs the Trumpet client and donates disk space. |
+| **Follower** | A client that follows a given feed. |
+| **Holder** | A client that holds a given dataset in full. |
+| **Verified holder** | A holder that this client has audited itself in the last 7 days. Counted once per IPv4 /24 or IPv6 /32. |
+
+## Keys and trust
+
+| Term | Meaning |
+| --- | --- |
+| **Feed** | One archive's signed stream of datasets. A client follows feeds. |
+| **Root statement** | The file that lists a feed's five trustee keys, its operator key, its class and the hash of its content policy. |
+| **Feed address** | The hash of the root statement. It is the only thing a volunteer must obtain, and all trust traces back to it. |
+| **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses any class other than `open` without `--accept-class`. |
+| **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
+| **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
+| **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession. |
+| **Trustee key** | One trustee's key. Thresholds are counted in trustee keys. |
+| **Key statement** | A signed statement that names a new feed key, operator key or trustee. |
+| **Succession** | Replacement of the operator key by 3 trustees. It takes effect 30 days after a client first sees it, unless vetoed. |
+| **Veto** | A statement signed by the current operator key that cancels a succession. |
+| **Freeze** | A notice signed by any 3 trustees that a key was compromised at entry N. Clients ignore that key's entries from N on. Immediate, and cannot be vetoed. |
+| **Fork** | A new feed, with its own keys, that adopts another feed's log up to a pinned entry. |
+| **Cutoff** | The entry N, quoted by its hash, up to which a freeze or fork accepts the old log. |
+
+## Data
+
+| Term | Meaning |
+| --- | --- |
+| **Collection** | A named set of files the archive wants preserved, which grows over time. |
+| **Dataset** | A fixed group of files from one collection, published as one torrent and never changed. The unit a client holds. |
+| **Dataset ID** | The info hash of the dataset's torrent. |
+| **Size cap** | The largest size a dataset can have: 10 GB. There is also a file cap of 10,000 files. |
+| **Manifest** | A text file inside each dataset, in `sha256sum` format, mapping each file's hash to its original path. |
+| **Part** | One plain-byte slice of a file larger than the size cap, listed under the original path plus a suffix such as `.part0003of0020`. |
+| **Wholes file** | A text file in manifest format that records the SHA-256 of each full file that was split into parts. |
+| **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
+| **Segment** | One file of the index. A new index version adds a segment and never changes old ones. |
+| **Entry** | One signed line of the index: add, retire, delete or void. Each entry carries the hash of the one before it. |
+| **Catalog** | A dataset in a reserved collection that holds the manifests of one index segment's datasets, so paths can be searched. |
+| **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
+| **Weight** | A number on an add entry. A collection at weight 2 gets about twice the copies. |
+
+## Client behaviour
+
+| Term | Meaning |
+| --- | --- |
+| **Budget** | The disk space a volunteer gives one feed with `--space`. Each followed feed has its own. |
+| **Reserve** | Space the size of one dataset kept free, so a replacement downloads before anything is evicted. |
+| **Score** | A fixed number a client computes for each dataset from a hash of its own ID and the dataset ID, tilted by weight. |
+| **Fill** | Holding the best-scoring datasets that fit the budget. |
+| **Rescue** | Extra holders joining a dataset seen with fewer than 3 holders for a week, on a ramp of 1% of scores per day. |
+| **Audit** | A holder requesting one random 16 KiB block from another holder and comparing it with its own copy. |
+| **Eviction** | A client removing its worst-scoring dataset to make room, under the eviction rules. |
+| **Quarantine** | The 30 days between a signed delete, when seeding stops, and erasure. |
+| **Emergency erase** | A delete co-signed by the operator key and any 3 trustees. It skips the quarantine. |
+| **Local drop** | A volunteer erasing a dataset from their own disk with `trumpet drop`, at once and for good. |
+| **Seed and leave** | The archive seeding a new dataset until 5 verified holders exist, then going offline. |
+| **Survey** | A crawl of the swarms that estimates copies per dataset and per file. Anyone can run one. |
+| **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
+| **Rebuild** | Restoring every file of a feed to its original name. |
+
+## Which word wins
+
+| Say | Not | Why |
+| --- | --- | --- |
+| volunteer | provider, node, peer (for a person) | "Provider" is Elephant's word. "Peer" means any BitTorrent peer. |
+| holder | seeder, replica | A holder has the full dataset and has been seen. "Seeder" is BitTorrent's looser sense. |
+| dataset | chunk, bundle, shard | One torrent, immutable. |
+| part | chunk, piece | "Piece" is BitTorrent's 4 MiB unit. A part is a slice of a split file. |
+| feed | channel, archive (for the stream) | The archive is the party. The feed is what it publishes. |
+| index | catalog (for the log) | The catalog holds manifests. The index holds entries. |
+| delete | remove, purge | A signed entry with a 30-day quarantine. |
+| emergency erase | hard delete, purge | Co-signed, immediate. |
+| local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |
+| eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
+| succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
+| freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
