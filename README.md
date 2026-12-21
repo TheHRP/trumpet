@@ -64,3 +64,5 @@ Trumpet starts from [Elephant](https://github.com/skorokithakis/elephant) by Sta
 ## License
 
 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), SPDX identifier `LicenseRef-MITNC-1.0`. This is a source-available license, not an OSI open source license. Third-party dependencies keep their own licenses and notices.
+
+[LICENSE-CLAUDE.md](LICENSE-CLAUDE.md) adds one narrow permission: a Claude model may work on this project in a paid session with training disabled, under [AGENTS.md](AGENTS.md).
