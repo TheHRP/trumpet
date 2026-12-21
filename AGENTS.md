@@ -2,7 +2,18 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository is at the design stage: there is no code yet.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a scaffold: the binary builds and prints its usage, and no command is implemented yet.
+
+## Stack
+
+Each line is a decision note in [docs/decisions/](docs/decisions/). Read the note before reopening the choice.
+
+- **Go 1.26, pure Go, one static binary.** Module `github.com/TheHRP/trumpet`, no framework, subcommands parsed with the standard `flag` package. ([0001](docs/decisions/0001-go-1-26-pure-go-one-static-binary.md))
+- **State is the data directory.** No database and no config file; the state file is a cache rebuilt from the folder. ([0002](docs/decisions/0002-state-is-the-data-directory-with-no-database.md))
+- **`go test`, `gofmt` and `go vet`.** No test or lint dependency. ([0003](docs/decisions/0003-tests-with-go-test-lint-with-gofmt-and-go-vet.md))
+- **GitHub Actions, eight targets, GitHub Releases.** CI runs `make check`; releases are built by hand for now. ([0004](docs/decisions/0004-github-actions-ci-eight-targets-binaries-on-github-releases.md))
+
+A new cross-cutting choice gets a new numbered note there, in the same change.
 
 ## Read first
 
@@ -24,23 +35,34 @@ Trumpet is one program that lets volunteers store an archive's data with no serv
 
 ## Build and test
 
-These commands are the target; they will work once the first code lands.
+```
+make check    # everything below, in this order; CI runs exactly this
+make lint     # gofmt -l and go vet ./...
+make test     # go test ./...
+make build    # CGO_ENABLED=0 go build -o trumpet ./cmd/trumpet
+make cross    # compile every target in ARCHITECTURE.md
+```
 
-```
-CGO_ENABLED=0 go build -o trumpet ./cmd/trumpet
-go vet ./...
-go test ./...
-```
+The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before calling a change done.
 
 - Placement, scoring, eviction and timer logic are pure functions of their inputs. Test them with fixed client IDs and dataset IDs.
 - Inject the clock. Thirty-day timers must be testable in milliseconds.
 - Unit tests touch no network. Tests that use the public DHT or real swarms sit behind a build tag and run only when asked.
-- Cross-compile for every target in ARCHITECTURE.md before calling a change done.
 
-## Proposed layout
+## Layout
+
+These exist today:
 
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
+docs/decisions/     one short note per cross-cutting choice
+.github/workflows/  CI
+Makefile            the build, test and lint commands
+```
+
+These are proposed, and each is created by the change that first needs it:
+
+```
 internal/keys/      keys, root statement, key statements, thresholds, timers
 internal/index/     entries, hash chain, segments, catalog
 internal/dataset/   packing, manifests, wholes files, split parts
@@ -69,6 +91,15 @@ Keep the BitTorrent library behind `internal/swarm` so it can be replaced.
 - Standard library first. Each new dependency needs a reason in the change that adds it.
 - Pure Go only.
 - Check the dependency's license before adding it, and keep its notices. This repository is under MITNC-1.0 (`LicenseRef-MITNC-1.0`); third-party code keeps its own license.
+
+## Tomrade conventions
+
+Work is tracked as Tomrade tickets with keys such as `TOOT-2`. The `tomrade` MCP server runs on the maintainer's machine. Codex reads it from `.codex/config.toml`; Claude Code reads it from `.mcp.json`, which Tomrade writes on each machine and keeps out of git.
+
+- One ticket per branch, named `<key>/<slug>` in lowercase, for example `toot-2/bootstrap-trumpet`. Never commit to `main`.
+- Every commit message names the key, for example `TOOT-2: add the CI workflow`.
+- The pull request title starts with the key. The agent that opened it merges it once every check is green, and never before.
+- Implement only the ticket's stated outcome. Work that belongs to another ticket is reported, not done.
 
 ## Working with other agents
 
