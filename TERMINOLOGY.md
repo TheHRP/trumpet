@@ -64,7 +64,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | Term | Meaning |
 | --- | --- |
 | **Budget** | The disk space a volunteer gives one feed with `--space`. Each followed feed has its own. |
-| **Reserve** | Space inside a feed's budget that fill leaves free, so a replacement downloads before eviction. TOOT-43 proposes one dataset size cap. |
+| **Reserve** | Space inside a feed's budget that fill leaves free, so a replacement downloads before eviction. TOOT-43 sets it to 10% of the budget, rounded up to a whole byte, with a 10 GB minimum budget. |
 | **Score** | A fixed number a client computes for each dataset from its client ID and the dataset ID, tilted by weight. Lowest is best; equal scores use the dataset ID tie-break. The exact arithmetic is under Placement. |
 | **Fill** | The wanted set: the best-scoring candidates that fit after the reserve and other budget charges. Fill is a pure plan; it never downloads, stops seeding or erases. |
 | **Rescue** | Extra holders joining a dataset seen with fewer than 3 holders for a week, on a ramp that admits 1% more of the `u` range per day. |

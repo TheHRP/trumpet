@@ -269,7 +269,7 @@ Alternatives considered:
 - **Everything above, but with the reserve on top of `--space`.** Stronger disk safety, but the client can write more than the volunteer allowed. Rejected for the same reason.
 - **The accepted rule, but shared datasets split between feeds.** Rejected: one feed could make another exceed its budget by listing the same data, and a fork would change both feeds' accounting.
 
-The smallest budget `follow` accepts is `reserve + one size cap + a metadata allowance`. With a 10 GB size cap and a reserve of one size cap, that is just over 20 GB. A smaller budget cannot hold one largest dataset and stage its replacement, so the client would have to erase before it could download. TOOT-43 settles the exact reserve and fill arithmetic; the minimum moves with the reserve and never disappears.
+The smallest budget `follow` accepts is 10,000,000,000 bytes. The reserve is 10% of the budget, rounded up to a whole byte, so it is 1,000,000,000 bytes at the minimum. A smaller budget is refused. This minimum does not promise room for a largest-size dataset or for staging its replacement: fill stops at the first candidate that does not fit, and TOOT-43 owns the exact reserve and fill arithmetic. Eviction still downloads the replacement first and never erases first to make room.
 
 Sizes are decimal: `10 GB` is 10,000,000,000 bytes, and `--space 200G` is 200,000,000,000 bytes. The 4 MiB piece size stays binary. Binary units for budgets and the size cap (`1 GiB = 2^30` bytes) were the alternative. The accepted choice is decimal, and every comparison is made in bytes.
 
@@ -870,7 +870,7 @@ Forged peer counts can delay a rescue. They cannot change scores and cannot trig
 
 ### Score, fill and the reserve
 
-This is the TOOT-43 design proposal. It becomes the settled placement rule when its pull request is approved and merged. The score arithmetic is exact. Questions 3, 4 and 6 need the maintainer's explicit written answer on the pull request; each recommendation below is used in the worked fill example, but is not a decision already taken. Question 5 restates the budget answer merged in TOOT-40. Question 6 depends on TOOT-25, which is not approved, so that part remains pending.
+This is the TOOT-43 design proposal. The maintainer answered questions 3, 4 and 6 in the Tomrade thread on 2026-12-21: stop at the first dataset that does not fit; a 10 GB minimum budget with a reserve of 10% of the budget; and the recommended candidate and catalog rule. Those decisions are recorded below and become settled when this pull request is approved and merged. Question 5 restates the budget accounting accepted in TOOT-40. TOOT-25 is not approved, so its weight encoding and range, and the exact status table behind question 6, remain pending.
 
 #### 1. Score function
 
@@ -947,9 +947,9 @@ The rescue ramp uses `u` without dividing by weight. For a whole-number day `d`:
 
 The boundary is `<=`, not the proposal's original `<`, so that the permitted value `u = 1` joins on day 100 and the ramp really does reach 100%. The difference is one point in the 53-bit `u` space.
 
-#### 3. Fill, exactly (maintainer decision required)
+#### 3. Fill, exactly (decided: stop)
 
-**The maintainer must choose stop or skip on the pull request. The recommendation is stop.**
+**Decided: stop at the first dataset that does not fit.**
 
 Fill is a pure function. Its inputs are the candidate set, the budget `B` in bytes, the reserve `R` in bytes, and `A`, every other byte charged to this feed under question 5. `A` includes the index, metadata, quarantine and held datasets outside the candidate set, with shared charges counted as question 5 says. It excludes bytes staged in the reserve: those are already covered by `R`, and subtracting them again would count them twice. It also excludes the candidate datasets themselves. The space available to the wanted set is:
 
@@ -959,7 +959,7 @@ S = max(0, B - R - A)
 
 A dataset's size is its add entry's `size` in bytes, the logical dataset size under the size cap. It is not the `.torrent` size or a filesystem allocation size.
 
-With the recommended stop rule, fill is these numbered steps:
+With the decided stop rule, fill is these numbered steps:
 
 1. Build the candidate set exactly as question 6 says. If it is empty, return an empty wanted set.
 2. Compute `u` and score for every candidate, then sort by score ascending, with equal scores ordered by lower raw dataset ID first. No holder count, popularity or other client's score is an input.
@@ -971,44 +971,42 @@ With the recommended stop rule, fill is these numbered steps:
 
 Stopping makes the selected candidates a prefix of the score order, cut off by the first dataset that does not fit. A later small dataset cannot buy its way in because an earlier, better-scoring dataset did not fit. This preserves the intended weight-based rendezvous choice as closely as a byte budget allows. The cost is unused space: after the first failure, later candidates are ignored even when one would fit.
 
-The alternative, **skip**, changes step 4's second branch to “skip this candidate and continue with the next one”, stopping only at the end of the list. Skip uses more of the budget, but it favours small datasets: a small dataset gains a chance whenever a larger, better-scoring dataset fails. Across clients that gives small datasets more copies than their weight alone would give, contrary to the purpose of weight. Stop is recommended for that reason, not because it wastes less space.
+The alternative, **skip**, was considered: it changes step 4's second branch to “skip this candidate and continue with the next one”, stopping only at the end of the list. Skip uses more of the budget, but it favours small datasets: a small dataset gains a chance whenever a larger, better-scoring dataset fails. Across clients that gives small datasets more copies than their weight alone would give, contrary to the purpose of weight. Stop was chosen for that reason, not because it wastes less space.
 
 ##### Worked fill example
 
-This example uses the recommended stop rule, a 40 GB budget, a 10 GB reserve and `A = 0`, so `S = 30 GB`. Six candidates are already in score order. Sizes are decimal GB.
+This example uses the decided stop rule. The budget is 30 GB, so the reserve is 3 GB, and `A = 0`, so `S = 27 GB`. Six candidates are already in score order. Sizes are decimal GB.
 
 | Order | Score | Size | Fill action | Remaining after action |
 | --- | ---: | ---: | --- | ---: |
-| d1 | 0.10 | 8 GB | take d1 | 22 GB |
-| d2 | 0.20 | 12 GB | take d2 | 10 GB |
-| d3 | 0.30 | 14 GB | does not fit: stop | 10 GB |
-| d4 | 0.40 | 4 GB | not considered | 10 GB |
-| d5 | 0.50 | 6 GB | not considered | 10 GB |
-| d6 | 0.60 | 2 GB | not considered | 10 GB |
+| d1 | 0.10 | 8 GB | take d1 | 19 GB |
+| d2 | 0.20 | 12 GB | take d2 | 7 GB |
+| d3 | 0.30 | 14 GB | does not fit: stop | 7 GB |
+| d4 | 0.40 | 4 GB | not considered | 7 GB |
+| d5 | 0.50 | 6 GB | not considered | 7 GB |
+| d6 | 0.60 | 2 GB | not considered | 7 GB |
 
-The wanted set is `{d1, d2}`, using 20 GB. The other 10 GB of fill space stays unused, and the 10 GB reserve remains untouched.
+The wanted set is `{d1, d2}`, using 20 GB. The other 7 GB of fill space stays unused, and the 3 GB reserve remains untouched.
 
-Under the skip alternative, fill would take d1 and d2, skip d3, take d4 and d5, and skip d6 because no space is left: `{d1, d2, d4, d5}`, using 30 GB. That fits more data, but d4 and d5 are held while the better-scoring d3 is not, which is the small-dataset bias described above.
+Under the rejected skip alternative, fill would take d1 and d2, skip d3, take d4, skip d5 because only 3 GB would remain, then take d6: `{d1, d2, d4, d6}`, using 26 GB. That fits more data, but d4 and d6 are held while the better-scoring d3 is not, which is the small-dataset bias described above.
 
-#### 4. The reserve (maintainer decision required)
+#### 4. The reserve (decided: 10 GB minimum budget, 10% reserve)
 
-**The maintainer must choose the reserve rule on the pull request. The recommendation is one size cap, inside the budget:** `R = 10,000,000,000 bytes`. Fill uses `B - R - A`, not `B - A`; the reserve is headroom within the budget, normally free but available to stage a replacement, not a charge added on top.
-
-A fixed size cap can stage any one dataset, because no dataset can exceed that cap. It does not depend on the current index or on which candidate comes next. The cost is that 10 GB is unavailable to fill even when every listed dataset is small.
-
-The alternatives are:
-
-- **Largest listed dataset.** This wastes less for a feed of small datasets, but a later, larger dataset can increase the reserve after the disk is full, leaving no room to stage that dataset. The transition rule would have to be specified.
-- **Next candidate.** This needs a fixed-point rule, because the reserve determines the wanted set and the wanted set determines the next candidate. It is also unstable as scores and filters change.
-- **Reserve on top of `--space`.** Fill could use the whole budget and the client could write `B + R`. That breaks the volunteer's disk allowance and is not recommended.
-
-With the recommended rule, the smallest accepted budget is:
+**Decided: the minimum budget is 10,000,000,000 bytes, and the reserve is 10% of the budget.** The reserve is computed in whole bytes, rounded up so it is never less than 10%:
 
 ```
-R + one size cap + M = 20,000,000,000 bytes + M
+B = budget in bytes, at least 10,000,000,000
+R = ceil(B / 10)
+S = max(0, B - R - A)
 ```
 
-`M` is TOOT-40's metadata allowance. If `--space` is below that value, `follow` refuses to add the feed and explains the minimum; it performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. The fixed minimum makes room for one largest possible dataset plus a reserve that can stage its replacement. TOOT-40 states the same `reserve + one size cap + metadata allowance` rule.
+At the minimum budget, `R = 1,000,000,000` bytes and fill has `9,000,000,000 - A` bytes. The reserve is headroom inside the budget, normally free but available to stage a replacement, not a charge added on top. It is not capped at the dataset size cap: a 200 GB budget has a 20 GB reserve.
+
+This replaces the earlier recommendation of a fixed size-cap reserve and a minimum just over 20 GB. A 10 GB budget can participate, but it cannot hold a 10 GB dataset: fill stops at the first candidate that does not fit, as question 3 decides. There is no requirement that every volunteer be able to hold a largest-size dataset.
+
+If `--space` is below 10,000,000,000 bytes, `follow` refuses to add the feed and explains the minimum. It performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. For an accepted feed, a dataset larger than `S` is simply not wanted; this is not an error.
+
+The reserve never permits erasing before the replacement is safe. If a replacement cannot be downloaded into the space available for it under the eviction rules, eviction waits. TOOT-54 owns the exact staging check, including the consequence that a replacement larger than the reserve and any other free space cannot be staged by a full client.
 
 #### 5. What the budget counts
 
@@ -1022,9 +1020,9 @@ TOOT-40's merged question 7 supplies the answer: **the budget caps everything th
 
 Question 5 therefore supplies `A` to fill: every charge above except the candidate dataset folders and bytes staged in the reserve. Those staged bytes consume the reserve itself, so subtracting them again would leave the volunteer's disk underused. If TOOT-40's answer changes, `A` changes but the numbered fill steps do not. The dataset-only alternative would leave index, metadata, quarantine and partial downloads outside the volunteer's `--space` promise, so it is not recommended.
 
-#### 6. Candidates and catalogs (maintainer decision required; TOOT-25 pending)
+#### 6. Candidates and catalogs (decided; TOOT-25 pending)
 
-**The maintainer must confirm the candidate rule and whether catalogs may be filtered. The recommendation is below.**
+**Decided: the recommended candidate and catalog rule.** TOOT-25's exact status table is still pending, so the first condition below takes effect through that table when it is approved.
 
 A dataset is a candidate only when all three conditions hold:
 
@@ -1032,7 +1030,7 @@ A dataset is a candidate only when all three conditions hold:
 2. Its dataset ID is not in the volunteer's durable local-drop list.
 3. Its collection passes `--only` and `--skip`. Apply `--only` first and `--skip` second, so a collection named by both is excluded. These flags filter collections, never popularity.
 
-Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. The recommendation therefore scores them, fills them and rescues them like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. `retrieve` can fetch catalogs from other peers, and `rebuild` continues to ignore them.
+Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. `retrieve` can fetch catalogs from other peers, and `rebuild` continues to ignore them.
 
 #### 7. The index is outside scoring
 
