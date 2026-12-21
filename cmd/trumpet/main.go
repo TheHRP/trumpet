@@ -20,11 +20,11 @@ func main() {
 
 // run returns the process exit code.
 func run(args []string, stderr io.Writer) int {
-	// TOOT-15: keep anacrolix/dht linked into the binary so make cross proves
-	// that the dependency builds and links for every target. Removed when
-	// internal/swarm gets its real interface.
+	// TOOT-15 and TOOT-16: keep anacrolix/dht and anacrolix/torrent linked into
+	// the binary so make cross proves that both dependencies build and link
+	// for every target. Removed when internal/swarm gets its real interface.
 	if !spike.Linked() {
-		fmt.Fprintln(stderr, "trumpet: DHT library failed to link")
+		fmt.Fprintln(stderr, "trumpet: swarm libraries failed to link")
 		return 1
 	}
 	fmt.Fprint(stderr, usage)
