@@ -57,6 +57,7 @@ These exist today:
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
 internal/dataset/   manifests, wholes files, split parts, and path-safe recovery
 internal/keys/      key pairs, private key files, signing and verification
+internal/store/     data directory creation, marker, lock, confined paths, delete, disk use
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
 Makefile            the build, test and lint commands
@@ -69,7 +70,6 @@ internal/index/     entries, hash chain, segments, catalog
 internal/feed/      DHT record: fetch, verify, republish
 internal/place/     score, fill, rescue, eviction
 internal/audit/     block audits, verified-holder counts
-internal/store/     data directory, state file, quarantine, drop
 internal/swarm/     the BitTorrent and DHT library behind one interface
 ```
 

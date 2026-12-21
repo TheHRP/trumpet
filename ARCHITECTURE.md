@@ -103,6 +103,8 @@ The exact opening rule is:
 
 The marker is deliberately trivial to restore. Its loss is still fail-closed: a non-empty data directory without it looks foreign, so the client writes nothing until the volunteer restores the two lines or moves the data aside.
 
+`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37.
+
 ### Layout (question 3)
 
 Datasets sit directly under the data directory as `<data directory>/<dataset ID>/`, as in Elephant. A dataset ID is the 40-character lowercase hex BitTorrent v1 info hash. `<feed address>` is one path-safe component; its exact text form belongs to TOOT-19, and the store rejects an address that is not a single confined component. `<hash[0:2]>` is the first two hex characters of a file's SHA-256, and `<file hash>` is the whole hash.
@@ -226,6 +228,8 @@ A dataset that fails its piece check is incomplete, not held. The client downloa
 
 There is one `follow` process per data directory. It takes an exclusive operating-system lock on `lock` for its lifetime. The lock is released by the kernel when the process exits or dies; the file remaining on disk does not mean the directory is in use. The lock holder is the only process that writes dataset state or deletes files. Short-lived commands have two narrow exceptions while it runs: they may append to `drops`, and they may write transient files in `control/`.
 
+The implementation uses `flock(2)` on Linux, macOS and FreeBSD and `LockFileEx` on Windows, with no cgo and no helper process. On Unix the lock belongs to the open file description; on Windows it is an exclusive byte-range lock tied to the file handle. Both forms fail at once when another client holds the lock, and the kernel releases the lock on `Close`, process exit or process death.
+
 `trumpet drop <dataset>` works in both cases:
 
 - **No running client.** It acquires the lock, appends the dataset ID to `drops`, flushes it, then erases the active dataset, any quarantine copy and any partial download through the store's single delete function, and releases the lock. If the dataset is not held, the ID is still recorded.
@@ -264,6 +268,8 @@ Counted against a feed's budget:
 - The reserve as unwritten headroom: fill may use at most `budget - reserve`. It is not an extra charge on top of the budget. TOOT-43 fixes the reserve's size.
 
 Unattributed files found in a marked data directory count as disk use too, because the volunteer's disk is what matters. They are charged in full to every feed and are never deleted just because they are unknown.
+
+At the storage layer, `internal/store` reports the logical bytes in each active dataset folder and the total across the data directory. It sums logical file sizes without following symbolic links: a link contributes only its own size, never its target's bytes. This is the raw measurement that the per-feed budget accounting above charges.
 
 Alternatives considered:
 
