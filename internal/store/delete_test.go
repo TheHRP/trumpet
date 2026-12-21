@@ -1,0 +1,113 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDeleteRemovesExactlyOneDatasetFolder(t *testing.T) {
+	s := openTestStore(t)
+	first := strings.Repeat("1", 40)
+	second := strings.Repeat("2", 40)
+	writeTestFile(t, filepath.Join(s.Root(), first, "sub", "file"), 10)
+	writeTestFile(t, filepath.Join(s.Root(), second, "file"), 20)
+	writeTestFile(t, filepath.Join(s.Root(), "unrelated"), 30)
+
+	if err := s.DeleteDataset(first); err != nil {
+		t.Fatalf("DeleteDataset: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), first)); !os.IsNotExist(err) {
+		t.Fatalf("deleted dataset still exists, stat error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), second, "file")); err != nil {
+		t.Fatalf("second dataset was touched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "unrelated")); err != nil {
+		t.Fatalf("unrelated file was touched: %v", err)
+	}
+	if err := s.DeleteDataset(first); err != nil {
+		t.Fatalf("deleting an absent dataset should be idempotent: %v", err)
+	}
+}
+
+func TestDeleteRefusesHostileIDs(t *testing.T) {
+	s := openTestStore(t)
+	held := strings.Repeat("2", 40)
+	writeTestFile(t, filepath.Join(s.Root(), held, "file"), 20)
+
+	absolute := filepath.Join(s.Root(), held)
+	for _, id := range []string{
+		"",
+		"../x",
+		absolute,
+		strings.Repeat("A", 40),
+		strings.Repeat("a", 20) + "/" + strings.Repeat("a", 19),
+	} {
+		if err := s.DeleteDataset(id); err == nil {
+			t.Errorf("DeleteDataset(%q) succeeded, want refusal", id)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), held, "file")); err != nil {
+		t.Fatalf("hostile delete touched a dataset: %v", err)
+	}
+}
+
+func TestDeleteDoesNotFollowLinksOutside(t *testing.T) {
+	s := openTestStore(t)
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "keep")
+	writeTestFile(t, outsideFile, 64)
+
+	linkedDataset := strings.Repeat("3", 40)
+	link := filepath.Join(s.Root(), linkedDataset)
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("cannot create symbolic links on this target: %v", err)
+	}
+	if err := s.DeleteDataset(linkedDataset); err == nil {
+		t.Fatal("DeleteDataset followed a symbolic-link dataset path")
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside target was touched: %v", err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("symbolic link itself should be left for the volunteer: %v", err)
+	}
+}
+
+func TestDeleteRemovesLinkInsideDatasetNotItsTarget(t *testing.T) {
+	s := openTestStore(t)
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "keep")
+	writeTestFile(t, outsideFile, 64)
+
+	id := strings.Repeat("4", 40)
+	dataset := filepath.Join(s.Root(), id)
+	if err := os.MkdirAll(dataset, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dataset, "linked-directory")); err != nil {
+		t.Skipf("cannot create symbolic links on this target: %v", err)
+	}
+	if err := s.DeleteDataset(id); err != nil {
+		t.Fatalf("DeleteDataset: %v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("delete followed a link inside the dataset: %v", err)
+	}
+}
+
+func writeTestFile(t *testing.T, path string, size int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	contents := make([]byte, size)
+	for i := range contents {
+		contents[i] = byte(i % 251)
+	}
+	if err := os.WriteFile(path, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

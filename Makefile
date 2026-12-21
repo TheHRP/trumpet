@@ -21,7 +21,7 @@ test:
 cross:
 	@for t in $(TARGETS); do \
 		echo "build $$t"; \
-		GOOS=$${t%/*} GOARCH=$${t#*/} GOARM=7 go build -o /dev/null ./cmd/trumpet || exit 1; \
+		GOOS=$${t%/*} GOARCH=$${t#*/} GOARM=7 go build ./... || exit 1; \
 	done
 
 # The network tests use the public DHT. They are not part of make check.
