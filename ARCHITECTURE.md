@@ -868,7 +868,7 @@ Forged peer counts can delay a rescue. They cannot change scores and cannot trig
 
 ### Score, fill and the reserve
 
-This is the TOOT-43 design proposal. It becomes the settled placement rule when its pull request is approved and merged. The score arithmetic is exact. Questions 3, 4 and 6 need the maintainer's explicit written answer on the pull request; each recommendation below is used in the worked fill example, but is not a decision already taken. Questions 5 and 6 also quote TOOT-40 and TOOT-25, which are not approved, so those two answers are pending as well.
+This is the TOOT-43 design proposal. It becomes the settled placement rule when its pull request is approved and merged. The score arithmetic is exact. Questions 3, 4 and 6 need the maintainer's explicit written answer on the pull request; each recommendation below is used in the worked fill example, but is not a decision already taken. Question 5 restates the budget answer merged in TOOT-40. Question 6 depends on TOOT-25, which is not approved, so that part remains pending.
 
 #### 1. Score function
 
@@ -1006,11 +1006,11 @@ With the recommended rule, the smallest accepted budget is:
 R + one size cap + M = 20,000,000,000 bytes + M
 ```
 
-`M` is TOOT-40's metadata allowance. If `--space` is below that value, `follow` refuses to add the feed and explains the minimum; it performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. The fixed minimum makes room for one largest possible dataset plus a reserve that can stage its replacement. TOOT-40 must supply `M` and approve the same minimum before this is settled.
+`M` is TOOT-40's metadata allowance. If `--space` is below that value, `follow` refuses to add the feed and explains the minimum; it performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. The fixed minimum makes room for one largest possible dataset plus a reserve that can stage its replacement. TOOT-40 states the same `reserve + one size cap + metadata allowance` rule.
 
-#### 5. What the budget counts (pending TOOT-40 approval)
+#### 5. What the budget counts
 
-TOOT-40 has not approved its question 7. TOOT-43 uses its recommended answer provisionally: **the budget caps everything the client writes for the feed, with the reserve inside that cap**, not datasets alone. In that answer, the charges are:
+TOOT-40's merged question 7 supplies the answer: **the budget caps everything the client writes for the feed, with the reserve inside that cap**, not datasets alone. The charges are:
 
 - held dataset folders at logical file size, including catalog datasets, whether listed or not; a dataset shared by several feeds counts in full against each feed; an unlisted held dataset stays charged to the feed that last listed it, or to every remaining feed if that feed is gone;
 - quarantined datasets and partial downloads, with the sharing rule above;
@@ -1018,7 +1018,7 @@ TOOT-40 has not approved its question 7. TOOT-43 uses its recommended answer pro
 - a full share of the client-level marker, client ID, logs, eviction ledger and control files, plus unknown files found in the data directory;
 - the reserve as headroom within `B`, not as an additional write.
 
-Question 5 therefore supplies `A` to fill: every charge above except the candidate dataset folders and bytes staged in the reserve. Those staged bytes consume the reserve itself, so subtracting them again would leave the volunteer's disk underused. If TOOT-40 approves a different answer, `A` changes but the numbered fill steps do not. The dataset-only alternative would leave index, metadata, quarantine and partial downloads outside the volunteer's `--space` promise, so it is not recommended.
+Question 5 therefore supplies `A` to fill: every charge above except the candidate dataset folders and bytes staged in the reserve. Those staged bytes consume the reserve itself, so subtracting them again would leave the volunteer's disk underused. If TOOT-40's answer changes, `A` changes but the numbered fill steps do not. The dataset-only alternative would leave index, metadata, quarantine and partial downloads outside the volunteer's `--space` promise, so it is not recommended.
 
 #### 6. Candidates and catalogs (maintainer decision required; TOOT-25 pending)
 
