@@ -64,9 +64,9 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | Term | Meaning |
 | --- | --- |
 | **Budget** | The disk space a volunteer gives one feed with `--space`. Each followed feed has its own. |
-| **Reserve** | Space the size of one dataset kept free, so a replacement downloads before anything is evicted. |
-| **Score** | A fixed number a client computes for each dataset from a hash of its own ID and the dataset ID, tilted by weight. |
-| **Fill** | Holding the best-scoring datasets that fit the budget. |
+| **Reserve** | Space inside a feed's budget that fill leaves free, so a replacement downloads before eviction. TOOT-43 sets it to 10% of the budget, rounded up to a whole byte, with a 10 GB minimum budget. |
+| **Score** | A fixed number a client computes for each dataset from its client ID and the dataset ID, tilted by weight. Lowest is best; equal scores use the dataset ID tie-break. The exact arithmetic is under Placement. |
+| **Fill** | The wanted set: the best-scoring candidates that fit after the reserve and other budget charges. Fill is a pure plan; it never downloads, stops seeding or erases. |
 | **Rescue** | A dataset whose holder estimate for this client has been below 3 for seven days, and the extra holders joining it on a ramp of 1% of scores per day. The rescue state is local to the client and ending it does not erase a copy already taken. |
 | **Audit** | A holder requesting one random block from another holder on a dedicated BitTorrent connection and comparing it with its own copy. The block is 16 KiB, or the exact shorter length of a final tail block. |
 | **Eviction** | A client removing its worst-scoring unwanted dataset to make room, under the eviction rules, after the verified replacement has been downloaded into the reserve. |
