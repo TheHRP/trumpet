@@ -115,13 +115,243 @@ The index is an append-only log, published as a torrent that every follower seed
 - **Weights.** An add entry carries the dataset's ID, name, size, collection and weight. The weight is the archive's only steering control: a collection at weight 2 gets about twice the copies. Nothing is ever dropped automatically; when capacity is short, copies thin out by weight.
 - **Self-proving.** The index torrent carries the root statement and every key statement since, so any copy of it proves its own authenticity.
 
-Datasets are as in Elephant: at most 10 GB and 10,000 files, a public BitTorrent v1 torrent with 4 MiB pieces, files stored under their SHA-256 hash, and a manifest mapping hashes to original paths. A dataset's ID is its torrent's info hash, and a file already in the index is not packed twice.
+Datasets are fixed groups of files from one collection, published as ordinary public BitTorrent v1 torrents with 4 MiB pieces. A dataset has at most 10 GB and 10,000 files, is never changed, and is the unit a client holds. Its ID is its torrent's info hash. Its files are stored under their SHA-256 hashes, and a manifest maps those hashes back to original paths. The exact layout, packing rule, catalog and `publish` inputs are below. Where this section differs from Elephant, this section wins.
 
-**Later wins.** When two manifests name the same path, the dataset appended later wins on rebuild, so a changed file replaces its old version.
+### Dataset layout (question 1)
 
-**Split files.** A file over the size cap is cut at ingest into consecutive plain-byte parts of at most 10 GB. Each part is stored and listed like any file, under the original path plus a numbered suffix such as `.part0003of0020`. A `wholes` file in the same format as the manifest records the full file's SHA-256. Recovery needs no special tool: `cat` the parts in name order and check the hash. A split file is only as available as its rarest part, so `survey` reports availability per file as well as per dataset.
+Trumpet keeps Elephant's layout:
 
-**Catalog.** The manifests of each index segment's datasets are also published together as a catalog dataset in a reserved collection. A path can then be found without joining every dataset's swarm, and catalogs are placed, audited and rescued like any other dataset.
+- A stored file lives at `<first two hex characters of its SHA-256>/<full SHA-256>`, with lower-case hex. The original name never appears in a torrent path.
+- A file named `manifest` at the torrent root maps hashes to original paths, relative to the **collection root**, in `sha256sum` format.
+- Two paths with the same content are two manifest lines and one stored file. This deduplication happens inside one dataset only. A new dataset always carries the bytes for every file its manifest names, so one dataset can be restored alone.
+- The **torrent name** is the collection name, a hyphen and a six-digit sequence number, such as `gutenberg-000042`. Sequence numbers start at 1 and increase by 1 per dataset in a collection, in the order datasets are sealed. They are never reused, including after a retire or delete. A collection name must be one safe path segment: non-empty, no `/`, `\`, NUL or control character, and not `.` or `..`, and not the reserved name `catalog`. The sequence is always the final `-NNNNNN`, so the collection is recoverable from a torrent name alone.
+
+The add entry's `name` is the torrent name. Its `collection` is the collection name and its `size` is the dataset size counted under the size cap below. A `manifest` and any `wholes` are the only files at the torrent root; every other file is under a hash directory. Original files called `manifest` or `wholes` are still stored under their hashes, so they cannot collide with the metadata.
+
+### Size caps and units (question 3)
+
+One GB is 10^9 bytes and one MB is 10^6 bytes. MiB keeps its binary meaning: the 4 MiB piece is 4,194,304 bytes. The size cap is 10,000,000,000 bytes. `--space 200G` is 200,000,000,000 bytes. The same decimal rule applies to every size in the design.
+
+The size cap counts the bytes stored in the torrent:
+
+- each distinct stored file once, even when several manifest lines name it;
+- the exact bytes of `manifest`;
+- the exact bytes of `wholes`, when present.
+
+It does not count the `.torrent` metainfo, the index, or anything outside the dataset. The **file cap** is 10,000 distinct stored data files, excluding `manifest` and `wholes`. Every dataset, including a part dataset and a catalog, obeys both caps.
+
+### Manifest format (questions 1 and 6)
+
+A manifest line is the file's SHA-256 as 64 lower-case hex characters, two spaces, the escaped path and one LF. There is no CR and no header. The two spaces are the `sha256sum` text-mode marker; readers accept the ` *` binary marker too, so `sha256sum -c manifest` works.
+
+Escaping is exactly GNU `sha256sum`'s. A path containing a backslash or a newline is written on a line that starts with `\`; inside the path, `\` becomes `\\` and a newline becomes `\n`. The escape is only a property of the line format; the stored path is the unescaped bytes. Paths always use `/` as the separator, on every platform. Publish on Windows converts native separators to `/` and encodes names as UTF-8; publish on Unix keeps the name bytes as the filesystem returns them.
+
+Paths are relative to the collection root and are not Unicode-normalized. A name does not have to be valid UTF-8. A reader writes the original bytes on a filesystem that can represent them and reports an error where it cannot, such as a non-UTF-8 name on Windows. Two names that differ only by case or normalization stay distinct in the manifest and may still collide on a host filesystem; that stops the rebuild with an error rather than overwriting.
+
+Publish never writes a path that a reader must refuse. A manifest reader refuses, and so does publish:
+
+- an absolute path: a leading `/`, a leading `\`, a Windows drive prefix such as `C:`, or a UNC path;
+- any segment `.` or `..`, checking both `/` and `\` so a path cannot become unsafe on another platform;
+- an empty segment, a trailing `/`, NUL or a truncated escape.
+
+A literal backslash is valid on Unix and is written escaped. A reader on a platform where `\` is a separator refuses such a path instead of writing a different one. A reader never overwrites a file it already wrote. It resolves all winning paths first, and if a destination already exists, including a case-insensitive collision, it stops with an error.
+
+Lines are sorted by the unescaped path bytes in ascending order, with the hash as a tie-break. A manifest names only files in its own dataset, never itself and never `wholes`.
+
+### Split files and the wholes file (questions 4 and 5)
+
+A file is split when its content plus its own manifest line would exceed the size cap. Let `L(path)` be the length of that file's manifest line including LF, `s` the file size, and `cap` the size cap. The file is split when `s + L(path) > cap`. The split is deterministic:
+
+1. Every part is stored in a dataset of its own, with no other data file beside it. The part dataset's `manifest` has one line, for the part, and its `wholes` file has one line, for the full file.
+2. The part path is the original path plus `.partNNNNofMMMM`, where `NNNN` is the part number from 1 and `MMMM` is the total number of parts, both zero-padded to four digits. The suffix is reserved: publish refuses an ordinary file whose path already ends in `.part` followed by four digits, `of`, and four digits.
+3. Let `P = cap - L(part path) - L(original path)`. The two line lengths include the manifest and wholes lines that the part dataset must carry. The four-digit fields make `L(part path)` the same for every part of a file. If `P <= 0`, the file cannot be represented under this cap and publish refuses it. The number of parts is `n = ceil(s / P)`. Publish refuses a file that needs more than 9999 parts, about 99.99 TB at the production cap.
+4. The part length is `q = ceil(s / n)`. The first `n - 1` parts are `q` bytes and the last is `s - (n - 1)q` bytes. Every part dataset therefore fits the cap.
+
+The `wholes` file is at the torrent root and uses the manifest line format. Its line is the SHA-256 of the full file, two spaces and the original path, not the part path. Every dataset holding a part carries the wholes line for that part's file, so each part dataset explains the file it belongs to. A dataset that holds no part has no `wholes` file. `cat` in part-number order rebuilds the file, and the wholes line checks it; fixed-width numbers make part-number order and name order the same.
+
+### What publish packs (question 7)
+
+`publish` walks the collection root recursively and reads regular files only. Empty files are files and are packed. Symbolic links, sockets, FIFOs and device nodes are skipped with a warning; a link is never followed, so publish cannot leave the collection root or loop. Empty directories are not represented. Permissions, ownership, modification times, extended attributes and hard-link relationships are not kept. This is a known limit: rebuild restores names, bytes and collection paths only. The archive should put anything that needs metadata into a container before ingest, as Elephant recommends for small files.
+
+### Packing order, skipping and determinism (questions 2 and 8)
+
+**Question 2 needs the maintainer's explicit answer. This proposal recommends option A and uses it below.**
+
+- **Option A (Elephant, recommended):** skip a file only when the same collection, path and hash are already recorded in an active dataset. A new path is packed with its bytes even when an older dataset holds the same content. A manifest therefore names only files in its own dataset, and one dataset restores alone.
+- **Option B:** skip any hash already in the index. This saves bytes across datasets but leaves a renamed or copied path recorded nowhere unless the index gains a separate path record and datasets become dependent on one another. It contradicts the self-contained dataset layout.
+
+The present wording "a file already in the index is not packed twice" is ambiguous and is replaced by option A unless the maintainer chooses otherwise. With option A, a changed file at an existing path is packed under that path and wins by the later-wins rule; a retired or deleted path is no longer active and is packed again if it reappears.
+
+Packing is a deterministic greedy pass. Paths are compared as unescaped bytes, shortest first when one is a prefix of another.
+
+1. Hash every regular file, form its path relative to the collection root, and drop the files skipped by the rule above.
+2. Sort the remaining files by path.
+3. Keep one current dataset. For each file in order:
+   - If it must be split, seal any non-empty current dataset, emit the part datasets in part order, and start a fresh current dataset.
+   - Otherwise compute what adding it would cost: its bytes plus its manifest line if its hash is not already in the current dataset, or only its manifest line if it is. If the current dataset is non-empty and the file would push it past either cap, seal it and start a fresh one. Then add the file.
+4. Seal the last current dataset if it is non-empty, even when it is small.
+
+Sealing assigns the next sequence number. The final, partly filled dataset is a dataset like any other: it is published and never changed. The next `publish` run starts a new dataset and never appends to the old one, so a run that adds one small file creates one small dataset. This is the price of immutable, self-contained datasets; an archive that publishes often should batch changes. A run with no new files creates no dataset and no segment.
+
+The same file tree, collection name and starting sequence give the same datasets and the same dataset IDs on every machine. Torrent creation is deterministic too: v1 only, 4 MiB pieces, files listed by stored path in byte order, a fixed info dictionary, and no creation date, comment, `created by` or other host-dependent field in the `.torrent`.
+
+### Catalog (question 9)
+
+The collection name `catalog` is reserved. Publish refuses it for ordinary data. In this section, an "ordinary" add entry is one outside the `catalog` collection.
+
+A catalog is a dataset in the `catalog` collection. For each index segment that contains ordinary add entries, the catalog holds a copy of every added dataset's `manifest` and, when it has one, its `wholes`. Inside the catalog, these copies have the logical paths:
+
+```
+<segment number>/<torrent name>/manifest
+<segment number>/<torrent name>/wholes
+```
+
+The segment number is the segment's position in the index, counting from 1, written in decimal without leading zeros. The torrent name identifies the dataset within that segment, and the add entry maps it to the dataset ID. The copies are stored under their own hashes like any other file, and the catalog's own manifest maps those hashes to the logical paths above. Two identical `wholes` copies share one stored file and keep two manifest lines. A catalog is self-contained, has no `wholes` unless it holds a split part, and obeys the same caps and packing rule as any other dataset.
+
+A catalog cannot contain its own manifest, so it is never listed in the segment it covers. Each `publish` run appends at most one data segment and then at most one catalog segment. The catalog segment lists the catalogs for the data segment immediately before it; a segment with no ordinary add entries needs no catalog. The catalog add entry is therefore in the following segment, and a catalog never needs to name itself.
+
+A catalog's weight is the largest weight among the datasets it covers, so path lookup is at least as available as the data it describes. Catalogs are placed, audited, rescued and evicted like any other dataset. `rebuild` and ordinary path restoration ignore the reserved `catalog` collection.
+
+If one segment's copies do not fit one catalog dataset, they are packed into several catalog datasets by the same deterministic rule, and all are listed in the following segment. If a copied manifest would need to be split to fit a catalog, publish refuses with an error. At the production cap this cannot happen for a dataset within the file cap on a supported filesystem.
+
+### Publish inputs and the archive's working directory (question 10)
+
+**Question 10 needs the maintainer's explicit answer. This proposal recommends the command line and hard-link behaviour below.**
+
+The proposed command is:
+
+```
+trumpet publish <dir> [--collection <name>] [--weight <n>]
+                      [--work-dir <path>] [--feed-key <file>]
+                      [--root <file>] [--key-statement <file>]...
+                      [--copy]
+```
+
+- `<dir>` is the collection root. `--collection` defaults to the base name of `<dir>`. `--weight` defaults to 1.
+- `--work-dir` defaults to `./trumpet-work` in the current directory. Publish refuses a work directory inside `<dir>`, so the next run cannot ingest its own output.
+- `--feed-key` is required and names the online feed key that signs the add entries and the DHT record. The key is never copied into the work directory.
+- `--root` names the root statement. It is required on the first publish and optional afterwards, because publish keeps it in the index. Every index version carries the root statement and all key statements so far.
+- `--key-statement` is repeatable and names pre-signed key statements to add to the index. Statements already carried by the index are kept.
+- `--copy` chooses copying instead of hard links, as described below.
+
+The work directory is the archive's equivalent of a volunteer's data directory. It is created with a marker and publish refuses a non-empty directory it did not create. Publish writes only inside it:
+
+```
+<work-dir>/
+  TRUMPET-WORK                 marker file
+  index/                       index segments and index torrents
+  torrents/<dataset ID>.torrent
+  datasets/<dataset ID>/       the dataset's torrent root, seeded in place
+  state                        cache, rebuilt by scanning index/ and datasets/
+```
+
+The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
+
+By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
+
+`publish` appends the new segment or segments, signs the add entries and the DHT record, builds the new index torrent, and seeds each new dataset. The archive keeps seeding until `trumpet survey` shows 5 verified holders, as Lifecycle step 2 says.
+
+### Rebuild layout and later wins (question 11)
+
+`trumpet rebuild <address> <dir>` writes `<dir>/<collection>/<path>`. The collection comes from the add entry. When recovering one dataset without an index, the collection is the torrent name with its final `-NNNNNN` removed. Collection names are validated with the same rules as publish before anything is written.
+
+Only add entries still active in the index are rebuilt; retired, deleted and voided entries are skipped. "Later wins" applies within one collection only: when two active add entries name the same collection and path, the one later in the index wins. The same path in two collections is two different files, under two collection directories. Rebuild resolves the winner for every collection and path first, then writes each file once; it never overwrites a file it already wrote, and an existing destination stops it with an error.
+
+### Worked example: five files at a 1,200-byte cap
+
+This is the test vector for the packing code. The cap is a parameter: 1,200 bytes here, 10,000,000,000 in production. The collection is `demo`, the index is empty and the first sequence number is 1. Create the collection root:
+
+```
+mkdir -p demo/e
+printf 'A%.0s' {1..800} > demo/a.txt
+{ printf 'B%.0s' {1..650}; printf 'C%.0s' {1..650}; } > demo/b.txt
+: > demo/c.txt
+printf 'D%.0s' {1..1000} > demo/d.txt
+printf 'E%.0s' {1..30} > demo/e/f.txt
+```
+
+The sorted paths are `a.txt`, `b.txt`, `c.txt`, `d.txt`, `e/f.txt`. `b.txt` is 1,300 bytes and its manifest line is 72 bytes, so it splits. A part path such as `b.txt.part0001of0002` has an 87-byte manifest line and the full path has a 72-byte wholes line, leaving `P = 1200 - 87 - 72 = 1041` bytes per part. That gives two 650-byte parts. No other split is needed: `d.txt` is 1,000 bytes and its 72-byte line fits.
+
+The five datasets are below. Sizes include stored bytes once per hash plus `manifest` and any `wholes`.
+
+| Dataset | Stored files | Size |
+| --- | --- | --- |
+| `demo-000001` | `08/0816ce95452b2213a15648a462086688f8929c9dd7c6ce9044f6b3ee411ed91d` (`a.txt`, 800 bytes) | 872 |
+| `demo-000002` | `eb/eb010007096d572acd642c62614447bcc60e931712d53b47b0adaeb3d7ae6129` (first 650 bytes of `b.txt`) | 809 |
+| `demo-000003` | `96/96bce4c0f15131cedaa30ca4ee11614ef8fda4cd7757d7bb188be9561550eabd` (last 650 bytes of `b.txt`) | 809 |
+| `demo-000004` | `e3/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` (`c.txt`, empty) and `c7/c76cd26ee5fe20a8f0bbf376a1cf15fb1f87f203d7e64ca5b650b253af3edafc` (`d.txt`, 1,000 bytes) | 1,144 |
+| `demo-000005` | `4e/4e63a63be541fc6370919f51c9f83b80fa4ec1f04a761cf358d80118080b3655` (`e/f.txt`, 30 bytes) | 104 |
+
+`demo-000001/manifest` is:
+
+```
+0816ce95452b2213a15648a462086688f8929c9dd7c6ce9044f6b3ee411ed91d  a.txt
+```
+
+`demo-000002/manifest` is:
+
+```
+eb010007096d572acd642c62614447bcc60e931712d53b47b0adaeb3d7ae6129  b.txt.part0001of0002
+```
+
+`demo-000003/manifest` is:
+
+```
+96bce4c0f15131cedaa30ca4ee11614ef8fda4cd7757d7bb188be9561550eabd  b.txt.part0002of0002
+```
+
+`demo-000002/wholes` and `demo-000003/wholes` are identical:
+
+```
+038d28386422d08087105f7cdd10bc62eb5b479b49875e9143eec033e559f116  b.txt
+```
+
+`demo-000004/manifest` is:
+
+```
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  c.txt
+c76cd26ee5fe20a8f0bbf376a1cf15fb1f87f203d7e64ca5b650b253af3edafc  d.txt
+```
+
+`demo-000005/manifest` is:
+
+```
+4e63a63be541fc6370919f51c9f83b80fa4ec1f04a761cf358d80118080b3655  e/f.txt
+```
+
+At the same cap, the catalog for segment 1 is one dataset. It holds seven logical files: `1/demo-000001/manifest` through `1/demo-000005/manifest`, and `1/demo-000002/wholes` and `1/demo-000003/wholes`. The two `wholes` copies are identical, so the catalog stores those bytes once and keeps two manifest lines. Its manifest is:
+
+```
+243200be297a2f5e9075b58b7e064a90b3088ce826b543fc879b7fabffba9555  1/demo-000001/manifest
+3d974745392df852b1396c04e79a3708ac6250afc9f4ce80ba61ecb7ae5604d2  1/demo-000002/manifest
+ab5dda8a55ee9ee6911509d9fd8ccd5cc553b16fa8d33120ef0ad4b2f4b0ff1a  1/demo-000002/wholes
+1877bbd8440f95a4971975c400eaa65921cd8b112a7b19e67b57a586e43d8b7e  1/demo-000003/manifest
+ab5dda8a55ee9ee6911509d9fd8ccd5cc553b16fa8d33120ef0ad4b2f4b0ff1a  1/demo-000003/wholes
+81e52035b825057f524781410e0ee65480a79b06dcfcff130e591e09b60f0c2c  1/demo-000004/manifest
+b62d7de8cdbdc5621add33eecb9cee7d5320cc03171c290ab7e493504bd1a41f  1/demo-000005/manifest
+```
+
+It has 536 stored bytes and a 619-byte manifest, so its size is 1,155 bytes, under the 1,200-byte cap. Its add entry, `catalog-000001` in collection `catalog`, is in segment 2.
+
+The example can be recovered with stock tools. The shell loop handles these simple names; names with spaces or escapes need `trumpet rebuild` or a real `sha256sum`-format parser. Run this in a directory holding the five downloaded dataset directories:
+
+```
+rm -rf restored all.manifest wholes
+mkdir restored
+for d in demo-*; do
+  while read -r hash path; do
+    mkdir -p "restored/demo/$(dirname "$path")"
+    cp "$d/${hash:0:2}/$hash" "restored/demo/$path"
+  done < "$d/manifest"
+done
+cat demo-*/manifest > all.manifest
+(cd restored/demo && sha256sum -c ../../all.manifest)
+cat restored/demo/b.txt.part0001of0002 restored/demo/b.txt.part0002of0002 > restored/demo/b.txt
+cp demo-000002/wholes .
+(cd restored/demo && sha256sum -c ../../wholes)
+```
+
+The first check prints `OK` for the four whole-file paths and the two parts. The second prints `b.txt: OK`. No Trumpet code is involved.
 
 ## Placement
 
@@ -146,20 +376,20 @@ This is a proposal, not yet settled. Let `u` be a number in (0, 1] taken from SH
 
 The archive's work ends at step 2; everything after runs without it.
 
-1. **Publish.** The archive runs `trumpet publish` on a directory. It hashes the files, skips ones already in the index, packs the rest into datasets, appends signed entries and updates the DHT record.
+1. **Publish.** The archive runs `trumpet publish` on a directory. It hashes the files, skips those whose collection, path and hash are already in an active dataset, packs the rest into datasets, appends signed entries and updates the DHT record.
 2. **Seed and leave.** The archive seeds each new dataset until `trumpet survey` shows 5 verified holders. After that it can go offline for good.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
 4. **Measure.** Anyone can run `trumpet survey` to estimate copies per dataset. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
 5. **Take down.** The operator key signs a delete entry, and each client stops seeding the dataset when it next reads the feed and erases it 30 days later. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
-6. **Recover.** `trumpet rebuild` restores original names. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to its original path, join split parts with `cat`, and check each SHA-256.
+6. **Recover.** `trumpet rebuild` restores original names under `<dir>/<collection>/<path>`. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to `<collection>/<path>`, join split parts with `cat`, and check each SHA-256. "Later wins" applies within one collection only. The reserved `catalog` collection is metadata and is not restored.
 
 ## Retrieving one file
 
 `trumpet retrieve <feed or dataset> <path regex> <dest folder>` fetches matching files without following the feed or storing anything else.
 
-1. **Find.** Given a dataset, it downloads only that dataset's manifest. Given a feed, it searches the catalog. Where a path appears in several datasets, the latest wins.
+1. **Find.** Given a dataset, it downloads only that dataset's manifest. Given a feed, it searches the catalog. A feed path is `<collection>/<path>`; where the same collection and path appear in several datasets, the latest wins. The regex is matched against that full path.
 2. **Fetch.** It downloads only the pieces that cover the matching files. For a split file it fetches every part, each from its own dataset.
-3. **Assemble.** It writes each file into the destination folder under its original name, joining parts in order.
+3. **Assemble.** It writes each file into `<dest folder>/<collection>/<path>`, joining parts in order. For a single dataset, the collection comes from the torrent name.
 4. **Verify.** It checks every file's SHA-256, and the whole-file hash for split files.
 
 For example, `trumpet retrieve <address> 'xyz\.pdf$' ./out` pulls one PDF out of a feed. The requester is an ordinary peer, so its IP address is visible to the holders it downloads from.
@@ -230,7 +460,7 @@ Every number below is a first guess to be tuned against a real swarm.
 
 | Setting | Start |
 | --- | --- |
-| Dataset caps | 10 GB, 10,000 files |
+| Dataset caps | 10 GB (10^10 bytes), 10,000 stored files |
 | Trustees | 5 |
 | Trustees needed to freeze a key | 3 |
 | Trustees needed to replace the operator key | 3 with a 30-day delay and veto, 4 at once |
@@ -258,6 +488,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 ## Open questions
 
+- TOOT-30: the dataset and catalog layout and the `publish` inputs are proposed above. The maintainer must answer question 2 (the skip rule) and question 10 (the `publish` command line and hard-link behaviour) in writing on the pull request before those parts of the design are settled.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
 - To test: how large the index can grow before a client must sample scores instead of computing all of them.
