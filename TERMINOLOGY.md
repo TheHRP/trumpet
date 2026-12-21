@@ -53,11 +53,13 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Wholes file** | The file named `wholes` in manifest format that records the SHA-256 of the full file behind a part, against the original path. Every dataset holding a part carries it. |
 | **Hard link** | A second directory entry for the same inode. `publish` uses hard links in the archive's work directory so dataset directories share bytes with the originals instead of copying them. |
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
-| **Segment** | One file of the index. A new index version adds a segment and never changes old ones. |
-| **Entry** | One signed line of the index: add, retire, delete or void. Each entry carries the hash of the one before it. |
+| **Segment** | One file of the index, numbered from 1. A new index version adds a segment and never changes old ones. |
+| **Entry** | One signed body line of the index: add, retire, delete or void. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
+| **Retire** | An operator entry that makes a dataset unwanted while holders keep seeding it. It is not a delete and gives no shortcut around the eviction rules. |
+| **Void** | An operator entry that cancels an earlier add, retire or delete by entry hash. Voiding the operative add makes the dataset voided and starts an ordinary quarantine; voiding a retire or delete restores the state that entry replaced. |
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
 | **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
-| **Weight** | A number on an add entry. A collection at weight 2 gets about twice the copies. |
+| **Weight** | A decimal integer from 1 through 1,000,000 on an add entry. A collection at weight 2 gets about twice the copies. |
 
 ## Client behaviour
 
@@ -92,6 +94,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | feed | channel, archive (for the stream) | The archive is the party. The feed is what it publishes. |
 | index | catalog (for the log) | The catalog holds manifests. The index holds entries. |
 | delete | remove, purge | A signed entry with a 30-day quarantine. |
+| retire | delete | A signed entry that stops wanting new copies but keeps existing copies seeding. Use delete for a takedown. |
 | emergency erase | hard delete, purge | Co-signed, immediate. |
 | local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
