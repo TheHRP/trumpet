@@ -42,16 +42,20 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | Term | Meaning |
 | --- | --- |
 | **Collection** | A named set of files the archive wants preserved, which grows over time. |
-| **Dataset** | A fixed group of files from one collection, published as one torrent and never changed. The unit a client holds. |
+| **Collection root** | The directory a collection's paths are relative to: the `<dir>` argument to `publish`. |
+| **Dataset** | A fixed, self-contained group of files from one collection, published as one torrent and never changed. The unit a client holds. |
 | **Dataset ID** | The info hash of the dataset's torrent. |
-| **Size cap** | The largest size a dataset can have: 10 GB. There is also a file cap of 10,000 files. |
-| **Manifest** | A text file inside each dataset, in `sha256sum` format, mapping each file's hash to its original path. |
-| **Part** | One plain-byte slice of a file larger than the size cap, listed under the original path plus a suffix such as `.part0003of0020`. |
-| **Wholes file** | A text file in manifest format that records the SHA-256 of each full file that was split into parts. |
+| **Torrent name** | The dataset's torrent name and its add entry's `name`: the collection name, a hyphen and a six-digit sequence number, such as `gutenberg-000042`. |
+| **Size cap** | The largest size a dataset can have: 10,000,000,000 bytes (10 GB), counting stored files once per hash plus `manifest` and `wholes`. |
+| **File cap** | The largest number of distinct stored data files in a dataset: 10,000, excluding `manifest` and `wholes`. |
+| **Manifest** | A text file inside each dataset, in `sha256sum` format, mapping each file's hash to its original path relative to the collection root. It names only files in its own dataset. |
+| **Part** | One plain-byte slice of a file larger than the size cap, stored in a dataset of its own under the original path plus `.partNNNNofMMMM`, numbered from 1. |
+| **Wholes file** | The file named `wholes` in manifest format that records the SHA-256 of the full file behind a part, against the original path. Every dataset holding a part carries it. |
+| **Hard link** | A second directory entry for the same inode. `publish` uses hard links in the archive's work directory so dataset directories share bytes with the originals instead of copying them. |
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
 | **Segment** | One file of the index. A new index version adds a segment and never changes old ones. |
 | **Entry** | One signed line of the index: add, retire, delete or void. Each entry carries the hash of the one before it. |
-| **Catalog** | A dataset in a reserved collection that holds the manifests of one index segment's datasets, so paths can be searched. |
+| **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
 | **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
 | **Weight** | A number on an add entry. A collection at weight 2 gets about twice the copies. |
 
@@ -72,7 +76,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Seed and leave** | The archive seeding a new dataset until 5 verified holders exist, then going offline. |
 | **Survey** | A crawl of the swarms that estimates copies per dataset and per file. Anyone can run one. |
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
-| **Rebuild** | Restoring every file of a feed to its original name. |
+| **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
 
 ## Which word wins
 
