@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	archivefs "github.com/TheHRP/trumpet/internal/archive/fs"
 )
 
 const (
@@ -34,6 +36,10 @@ func cleanTemporary(destination string, protected ...string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("read destination: %w", err)
+	}
+	dir, err := archivefs.Open(destination)
+	if err != nil {
+		return fmt.Errorf("open destination for cleanup: %w", err)
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -64,15 +70,16 @@ func cleanTemporary(destination string, protected ...string) error {
 			// chose a destination that contains it.
 			continue
 		}
+		tempName := name[:len(name)-len(ownerSuffix)]
 		info, err := os.Lstat(temp)
 		if err == nil && info.IsDir() {
-			if err := os.RemoveAll(temp); err != nil {
+			if err := dir.RemoveAll(tempName); err != nil {
 				return fmt.Errorf("remove interrupted packing directory %s: %w", temp, err)
 			}
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("inspect interrupted packing directory %s: %w", temp, err)
 		}
-		if err := os.Remove(ownerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := dir.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove packing marker %s: %w", ownerPath, err)
 		}
 	}
@@ -83,11 +90,15 @@ func writeDatasetPlans(destination string, plans []*datasetPlan, copyMode bool, 
 	if err := os.MkdirAll(destination, 0o755); err != nil {
 		return fmt.Errorf("create destination: %w", err)
 	}
+	dir, err := archivefs.Open(destination)
+	if err != nil {
+		return fmt.Errorf("open destination for writing: %w", err)
+	}
 	if err := cleanTemporary(destination, protected...); err != nil {
 		return err
 	}
 	for _, plan := range plans {
-		if err := writeDatasetPlan(destination, plan, copyMode); err != nil {
+		if err := writeDatasetPlan(dir, destination, plan, copyMode); err != nil {
 			_ = cleanTemporary(destination, protected...)
 			return err
 		}
@@ -95,7 +106,7 @@ func writeDatasetPlans(destination string, plans []*datasetPlan, copyMode bool, 
 	return nil
 }
 
-func writeDatasetPlan(destination string, plan *datasetPlan, copyMode bool) error {
+func writeDatasetPlan(dir *archivefs.Dir, destination string, plan *datasetPlan, copyMode bool) error {
 	final := filepath.Join(destination, plan.name)
 	temp := filepath.Join(destination, tempName(plan.name))
 	owner := filepath.Join(destination, ownerName(plan.name))
@@ -108,9 +119,9 @@ func writeDatasetPlan(destination string, plan *datasetPlan, copyMode bool) erro
 	defer func() {
 		if !keep {
 			if createdTemp {
-				_ = os.RemoveAll(temp)
+				_ = dir.RemoveAll(tempName(plan.name))
 			}
-			_ = os.Remove(owner)
+			_ = dir.Remove(ownerName(plan.name))
 		}
 	}()
 
@@ -174,18 +185,18 @@ func writeDatasetPlan(destination string, plan *datasetPlan, copyMode bool) erro
 		if !same {
 			return fmt.Errorf("%w: %s", ErrDatasetExists, final)
 		}
-		if err := os.RemoveAll(temp); err != nil {
+		if err := dir.RemoveAll(tempName(plan.name)); err != nil {
 			return fmt.Errorf("remove duplicate staging directory: %w", err)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		if err := os.Rename(temp, final); err != nil {
+		if err := dir.Rename(tempName(plan.name), plan.name); err != nil {
 			return fmt.Errorf("rename dataset directory: %w", err)
 		}
 	default:
 		return fmt.Errorf("inspect destination dataset: %w", err)
 	}
 
-	if err := os.Remove(owner); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := dir.Remove(ownerName(plan.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove packing marker: %w", err)
 	}
 	keep = true

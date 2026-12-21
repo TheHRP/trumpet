@@ -103,6 +103,8 @@ The exact opening rule is:
 
 The marker is deliberately trivial to restore. Its loss is still fail-closed: a non-empty data directory without it looks foreign, so the client writes nothing until the volunteer restores the two lines or moves the data aside.
 
+`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37.
+
 ### Layout (question 3)
 
 Datasets sit directly under the data directory as `<data directory>/<dataset ID>/`, as in Elephant. A dataset ID is the 40-character lowercase hex BitTorrent v1 info hash. `<feed address>` is one path-safe component; its exact text form belongs to TOOT-19, and the store rejects an address that is not a single confined component. `<hash[0:2]>` is the first two hex characters of a file's SHA-256, and `<file hash>` is the whole hash.
@@ -140,9 +142,9 @@ Datasets sit directly under the data directory as `<data directory>/<dataset ID>
         ├── state.tmp                    R  exists only during an atomic state write
         ├── index.torrent                R  cached index metadata
         ├── index/                       R  index torrent payload
-        ├── dht-record                   R  last verified DHT record
+        ├── dht-record                   R  last verified DHT record item, ready to re-put
         └── key-statements/              R
-            └── <statement hash>         R  verified key statements
+            └── <statement hash>         R  verified key statements and their transport items
 ```
 
 The inside of `index/` is the index torrent's payload, including its root statement, segments and key statements. Its internal names are specified with those formats in TOOT-19 and TOOT-25. A dataset folder holds every file its torrent lists and no private staging files. Partial downloads never sit inside a complete dataset folder.
@@ -193,8 +195,10 @@ Each following line is one record: a record type, an optional key, then tab-sepa
 | --- | --- | --- | --- |
 | root `state` | `dataset <dataset ID>` | `bytes=<n>`, `complete=yes` or `no`, `last-check=<unix seconds>` | Presence and size of an active dataset, and when its pieces last passed a full check. `bytes` is logical file size, which is physical size while hard links are out of scope |
 | per-feed `state` | `index <index info hash>` | `sequence=<n>`, `checked=<unix seconds>` | Last verified index and when it was checked |
-| per-feed `state` | `record` | `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record |
+| per-feed `state` | `record` | `key=<feed key>`, `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record for that feed key |
 | per-feed `state` | `quarantine <dataset ID>` | `entry=<entry hash>` | Which delete entry explains a quarantined dataset for this feed; rebuilt from the index where possible |
+
+The `key` in a `record` is the feed public key in the common base32 encoding. It makes the cached sequence specific to one feed key. A verified feed-key change leaves the old key's record in the cache but makes its sequence inapplicable to the new key.
 
 Unknown record types and unknown fields are ignored on read and preserved verbatim when the file is rewritten. This is how audit records and later additions can arrive without a format break. A record needed for safety belongs in a durable file, not here.
 
@@ -223,6 +227,8 @@ A dataset that fails its piece check is incomplete, not held. The client downloa
 ### One process, the lock, and `drop` (question 5)
 
 There is one `follow` process per data directory. It takes an exclusive operating-system lock on `lock` for its lifetime. The lock is released by the kernel when the process exits or dies; the file remaining on disk does not mean the directory is in use. The lock holder is the only process that writes dataset state or deletes files. Short-lived commands have two narrow exceptions while it runs: they may append to `drops`, and they may write transient files in `control/`.
+
+The implementation uses `flock(2)` on Linux, macOS and FreeBSD and `LockFileEx` on Windows, with no cgo and no helper process. On Unix the lock belongs to the open file description; on Windows it is an exclusive byte-range lock tied to the file handle. Both forms fail at once when another client holds the lock, and the kernel releases the lock on `Close`, process exit or process death.
 
 `trumpet drop <dataset>` works in both cases:
 
@@ -262,6 +268,8 @@ Counted against a feed's budget:
 - The reserve as unwritten headroom: fill may use at most `budget - reserve`. It is not an extra charge on top of the budget. TOOT-43 fixes the reserve's size.
 
 Unattributed files found in a marked data directory count as disk use too, because the volunteer's disk is what matters. They are charged in full to every feed and are never deleted just because they are unknown.
+
+At the storage layer, `internal/store` reports the logical bytes in each active dataset folder and the total across the data directory. It sums logical file sizes without following symbolic links: a link contributes only its own size, never its target's bytes. This is the raw measurement that the per-feed budget accounting above charges.
 
 Alternatives considered:
 
@@ -421,7 +429,7 @@ Two different valid statements with the same sequence and parent are a fork in k
 
 A key statement is published under each signer's DHT key as a BEP 44 mutable item. The item's bencoded `v` is one byte string containing the complete statement file, including the signature lines available to that publisher. The BEP 44 signature is a transport check made by that signer's key. The signatures inside the file are the lasting, offline authorization checked again when the statement travels in the index. Neither replaces the other.
 
-The BEP 44 sequence number is independent of the key statement's `sequence`; TOOT-35 specifies the DHT keys and salts. A statement's file bytes, not a re-encoding, are what goes into `v`.
+The BEP 44 sequence number is independent of the key statement's `sequence`; TOOT-35 specifies the DHT keys, salts and transport sequence numbers. A statement's file bytes, not a re-encoding, are what goes into `v`.
 
 BEP 44 allows at most 1000 bytes in bencoded `v`, not in the raw file. A statement of 100 to 996 bytes therefore has a four-byte bencode prefix (`NNN:`). Every statement intended for the DHT is limited to 996 raw bytes. The largest version-1 kind, with a 20-digit sequence, is:
 
@@ -457,6 +465,8 @@ The complete address is 120 characters and matches:
 ^trumpet1-[0-9a-hjkmnp-tv-z]{103}-[0-9a-hjkmnp-tv-z]{7}$
 ```
 
+`trumpet keys root` builds a root statement and its address offline. It takes five `--trustee <public key>` flags, `--operator <public key>`, `--class <class>`, `--policy <file>` and `--out <file>`, plus the required `--feed-key <public key>` that supplies the address's feed key hint; the root statement itself deliberately does not name that key. The command hashes the policy file's exact bytes, writes the root file without overwriting an existing one, and prints the address, class and policy hash. The same keys, class and policy bytes always produce a byte-identical root file and the same address.
+
 A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
 
 Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
@@ -488,6 +498,233 @@ The three alternatives considered for question 4 were:
 The chosen hint is the feed key because that key already publishes the DHT record that points to the index. This adds one lookup and no new object.
 
 **Known limit: a stale hint.** If the feed key is frozen and replaced, address strings already handed out still contain the old hint. Existing followers are not affected: they hold the root, follow key statements and learn the new feed key. A new volunteer using an old string may fail to find a record; in the stale-history case above it may see only the old history. New volunteers need the reissued string, which has the same hash and a new hint. This limit cannot be repaired by trusting the hint more.
+
+### DHT keys, records and lookups (TOOT-35)
+
+This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
+
+The ten questions in TOOT-35 have these answers.
+
+| Question | Answer |
+| --- | --- |
+| 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
+| 2. Record salt | A 50-byte, domain-separated salt derived from the root Statement ID. It is not empty. A BEP 46 tool that accepts BEP 44 salts can still follow the value. |
+| 3. Root statement | It is not a DHT item. It is `root.txt` in every index torrent and is republished by seeding that torrent. There is no root-item key, salt, signer or re-put timer. |
+| 4. Key statements | The salt is 54 bytes: a domain prefix, the root Statement ID and a one-byte kind code. There is one item per signer and kind, holding the newest statement of that kind signed by that signer. A three-signer statement appears under the three signer keys and a four-signer statement under four. The full history stays in the index. |
+| 5. Offline item and sequence | `trumpet keys` writes a `trumpet-dht-item 1` file with every field needed for a keyless put. A record sequence is the index-version counter in the previous record item. A key-statement transport sequence is independent of key history: it is chosen offline as `max(previous transport sequence + 1, Unix seconds)` for that signer, feed and kind. |
+| 6. Lookups | A new client makes one BEP 44 record lookup, then fetches the index; the root and key history come from that index. A steady-state feed check makes 12 BEP 44 lookups: one record, one operator item and ten trustee items. The six signer keys therefore cost eleven lookups, not six. The proposed cost is 576 logical lookups per feed per day, plus index peer lookups and holder sampling. |
+| 7. Republishing | The archive and every follower re-put the current record about once an hour. A signer's online putter and followers that hold the complete transport item re-put current key-statement items about once an hour. Superseded items and records under an old feed key are not re-put. The root has no DHT timer. |
+| 8. Acceptance | Sequence numbers are per BEP 44 target. A lower sequence is ignored; an equal sequence with the same value refreshes the item; an equal sequence with a different value is a conflict and never replaces a verified item by arrival order. A record under a key that key history no longer calls current is not used or re-put. Every record still has to pass the index, root and key-history checks. |
+| 9. Index-swarm message | BEP 10 name `tr_dht_record`, version 1 by that name. The payload is the complete signed BEP 44 item, including `k`, `salt`, `seq`, `sig` and `v`. It is sent on connect and after a newer record is adopted, at most once per peer address per 30 seconds. `tr_stats` is reserved; its payload belongs to TOOT-68. |
+| 10. DHT unreachable | A new client with no verified index waits and retries, or imports an out-of-band index and performs the same checks. A returning follower uses its cached verified index and key history and keeps seeding. Later, a client keeps the last verified state, accepts verified records from the index swarm, and retries the DHT; it never falls back to a host or an unsigned record. |
+
+#### Item keys, salts and values
+
+A BEP 44 mutable target is `SHA-1(k || salt)`, where `k` is the signer's raw 32-byte Ed25519 public key and `salt` is at most 64 bytes. All salts below are binary, not their base32 text. `root` means the raw 32-byte root Statement ID carried in the feed address, not its 52-character encoding.
+
+| Salt | Exact bytes | Length |
+| --- | --- | ---: |
+| Record | `"trumpet-record-v1\x00" || root` | 18 + 32 = 50 bytes |
+| Key statement | `"trumpet-statement-v1\x00" || root || kind-code` | 21 + 32 + 1 = 54 bytes |
+
+The prefixes include the final NUL. The kind codes are part of format version 1:
+
+| Kind code | Statement kind | Which keys can sign the item |
+| --- | --- | --- |
+| `0x01` | `new-feed-key` | The operator key in force before the statement |
+| `0x02` | `new-trustee` | Each of the three signing trustee keys |
+| `0x03` | `new-operator-key` | Each of the three or four signing trustee keys |
+
+A later statement kind needs a new code and a row here before it is put in the DHT. The root hash in the salt separates two feeds even if they reuse a key, and the prefixes separate a record from a statement signed by the same key.
+
+**DHT record value.** The bencoded `v` is exactly the BEP 46 dictionary:
+
+```text
+d2:ih20:<20-byte index torrent info hash>e
+```
+
+It is 29 bytes. Version-1 writers add no Trumpet field. Readers require exactly one `ih` byte string of 20 bytes and ignore unknown dictionary fields under rule 9; a missing, duplicate or wrongly typed `ih` is invalid. A generic BEP 46 consumer can therefore follow the value when it is given the key and salt, including BEP 46's `s` magnet parameter. Such a consumer does not perform Trumpet's root or key-history checks and is not a trusted bootstrap path.
+
+The BEP 44 sequence number counts index versions published under that feed key. The first record under a key has sequence 1. A record naming a different index info hash has exactly the previous sequence plus one, whether the publish added one segment or two. A re-put of the same info hash uses the same sequence, value and signature. It is not a clock, a put counter or a segment count. A replacement feed key has its own target and starts again at 1; sequence numbers are never compared across keys.
+
+**Key-statement value.** `v` is one bencoded byte string containing the complete statement file, including its required signature lines. It is not a dictionary and the file is not re-encoded. For a three-signer statement, the three signers put the same canonical statement bytes under their own keys; for a four-signer statement, four do. A non-signer cannot make a valid item under its key.
+
+For the DHT only, signature lines in the value are sorted by raw signer public key in ascending order. Signature lines may arrive in any other order in the index, and the Statement ID does not depend on their order. The canonical order makes copies with the same signer set byte-identical, so equal transport sequence numbers cannot produce different values merely because signers assembled the lines in a different order. Different valid signer sets can still produce different values for one Statement ID; a signer packs one complete file and does not switch it at the same transport sequence.
+
+The item under one signer's key and one kind salt is the valid statement with the greatest key-history `sequence` that this signer signed. It is not necessarily the newest statement of that kind in the feed: another signer set may have made a newer one. Each item holds only the newest statement for that signer and kind, because several statements do not fit in 1000 bytes. The complete gapless history remains in the index torrent.
+
+**Root statement.** The approved TOOT-19 bootstrap does not use a BEP 44 immutable root item. The root is only `root.txt` at the root of the index torrent, with the exact bytes fixed in [Root statement](#root-statement). Possessing a file with the address's hash is its proof. Every follower seeds the current index, so the root needs no separate DHT publication or timer. The index-swarm record message does not carry it.
+
+| Item kind | DHT key and salt | Value layout | Signer | Who re-puts it | Size (defined fields; ceilings below) |
+| --- | --- | --- | --- | --- | --- |
+| DHT record | Current feed key; record salt | BEP 46 `d2:ih20:<ih>e` | Feed key | Archive and every follower, about hourly | `v` 29 B; complete item 229 B |
+| `new-feed-key` | Operator key that signs it; statement salt with code `0x01` | Bencoded byte string containing the complete statement file | The same operator key, both inside the file and on the BEP 44 item | The operator's online putter and followers holding the item, about hourly | File 417 B; `v` 421 B; complete item 625 B |
+| `new-trustee` | Each of the three signing trustee keys; code `0x02` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 811 B; `v` 815 B; complete item 1,019 B |
+| `new-operator-key`, delayed or immediate | Each of the three or four signing trustee keys; code `0x03` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 943 B; `v` 947 B; complete item 1,151 B |
+| Root statement | None: `root.txt` in the index torrent | The root file itself, not a BEP 44 value | None; the address hash authenticates it | Every follower seeds the index | 481 B with defined fields; more with unknown fields |
+
+The complete-item sizes include the outer bencoded dictionary with `k`, `salt`, `seq`, `sig` and `v`, a 19-digit sequence and the full salt. They are the payload sizes before any BEP 10 framing; only the record uses that framing. The `v` sizes are the ones that must fit BEP 44's 1000-byte limit. Statement-file sizes are the maxima from [Publishing statements in BEP 44](#publishing-statements-in-bep-44); unknown fields count against the same limit. With unknown fields, a DHT-publishable statement file is at most 996 bytes, so `v` is at most 1000 bytes and a complete item at most 1,204 bytes for any statement kind. A record value with unknown fields has the same 1000-byte `v` ceiling and a 1,200-byte complete-item ceiling. The root has no DHT ceiling: it is 481 bytes with the defined fields, and unknown fields add their bytes.
+
+#### Offline ready-to-put items
+
+A BEP 44 signature covers the salt, transport sequence and exact bencoded value, so a statement's offline authorization signatures are not enough to put it. A machine with no private key must receive a complete transport item, not just a statement file. `trumpet keys` writes that item without network access.
+
+A version-1 item file has two LF-terminated lines and no blank line:
+
+```text
+trumpet-dht-item 1
+target=<40 lower-case hex> key=<52 base32> salt=<base32> sequence=<decimal> value=<base32> signature=<103 base32>
+```
+
+- `target` is `SHA-1(key || salt)`, checked before use.
+- `key` and `signature` use the common unpadded lower-case base32. `salt` is the raw salt and `value` is the exact bencoded `v`, both base32-encoded only for this text file.
+- `sequence` is the BEP 44 transport sequence, from 1 through 9223372036854775807, with no leading zero.
+- The decoded `value` is already bencoded. A putter must not marshal it a second time. For a statement it begins with the bencode byte-string length; for a record it begins with `d2:ih`.
+- The file is public. It contains no private key and can be copied to an online machine, which puts and re-puts it without being able to change it.
+
+The key-statement file name is `<Statement ID>-<signer public key>-<transport sequence>.dht-item`. The record file is `dht-record.item`; `publish` keeps the current one in its work directory and replaces it atomically. An offline command refuses to overwrite an existing item file. A newer item gets a new name; the record is the deliberate exception because it is the archive's current-state cache.
+
+Transport sequence rules are independent of the statement's key-history `sequence`:
+
+- **Record.** The sequence is the index-version counter above. `publish` reads the previous record item and adds one for a new index info hash. If that item is lost, it obtains the last sequence from the DHT or a saved copy before signing; it never guesses. The same info hash reuses the previous item unchanged.
+- **Key statement.** For each signer key, feed and kind, the next sequence is `max(previous + 1, now)`, where `previous` is the greatest sequence this signer has already emitted for that target, or 0 for the first, and `now` is the current Unix time in seconds, clamped to at least 1. A result above 9223372036854775807 is refused. The offline machine keeps the emitted item files and finds `previous` there. If that history is lost, it obtains the current sequence from its online putter before signing rather than risking a collision. The rule needs no network while the history is present and is strictly increasing even for two items in one second.
+- For one signer and kind, key-history order and transport order must not be reversed. A signer must not publish a statement with a lower key-history `sequence` after a higher one under the same salt. A conflicting statement at the same key-history sequence is a fork, not an automatic replacement; publishing it needs the fork rules, not a higher transport sequence.
+
+#### Lookup order
+
+Trust is checked from the address to the root, then to key history, the current feed key, the record and finally the index. The wire lookups must run partly in the other direction: the hint's record is what locates the index that carries the root.
+
+A new client performs these steps:
+
+1. **Parse the feed address.** Decode the root hash and feed key hint and check the version, length and checksum. On failure, stop; no lookup is made and no key is guessed.
+2. **Fetch the hinted record.** Derive the record salt from the root hash, derive the target from the hint key and salt, and perform one BEP 44 `get`. Verify that the returned key hashes to the target and that the BEP 44 signature verifies under the hint key. If the DHT is unreachable, there is no item, or the item is invalid, there is no trusted root yet. Retry with backoff capped at the 30-minute feed-check interval. The volunteer may ask for a reissued address or an out-of-band index; there is no fallback to a host, an introducer or a different root.
+3. **Fetch the index torrent.** Read `ih` and fetch the index metadata and payload from BitTorrent peers, using a DHT `get_peers` for the index info hash when peers are not already known. If `ih` is malformed, the torrent cannot be fetched, or it does not match the info hash, keep the record unverified and retry. Nothing in the torrent is trusted yet.
+4. **Check the root.** Read `root.txt` and require SHA-256 of its exact bytes to equal the root hash in the address. If it is missing or different, discard the index and stop. A valid record signature does not rescue a wrong root.
+5. **Rebuild key history.** Read `key-statements/`, verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply the succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed: stop bootstrap with no current feed key.
+6. **Check the hint.** Require the current feed key from that history to equal the hint key. If it does not, reject the record and stop. This is the stale-hint case: the volunteer needs the reissued address with the same root hash and the new hint. A valid BEP 44 signature under an old key is not enough.
+7. **Check the policy.** Read `policy.txt` and require its exact bytes to hash to the root's `policy` field. Show the class and policy. On failure, reject the index before using its entries.
+8. **Use the index.** Only now adopt its entries and cache the verified record, root, key statements and index. Cache the complete transport items so they can be re-put.
+
+An existing follower's 30-minute feed check is:
+
+1. **Fetch the current record and the key-statement targets.** Derive the current feed key's record target and perform one `get`. Also query the operator key under the `new-feed-key` salt and each of the five trustee keys under both trustee-kind salts. A missing or invalid item leaves the last verified state in place and is retried at the next check; it is not evidence of a delete, freeze or key change.
+2. **Apply verified statements.** A valid statement extends key history and starts its timers. If it changes the current feed key, derive the new record target and fetch that record. If the new record is unavailable, keep seeding the last verified index and retry; the old feed key's record is no longer accepted for updates.
+3. **Fetch a changed index.** If the verified record names a new info hash, fetch it and repeat steps 4 through 7 above, including the requirement that the record's key is the current feed key. If any check fails, keep the previous index and the previous verified record sequence and retry. A signed record is not adopted merely because its sequence is high.
+4. **Refresh and re-put.** Record the fetch time, schedule the hourly re-puts, and continue with the ordinary feed checks. A record and a swarm copy with the same item cause one index download, not two.
+
+The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup. The proposal accepts this cost for the first version because it is bounded, parallelizable and buys prompt delivery of a freeze or key replacement; a follower with many feeds pays it per feed.
+
+#### What a client accepts
+
+All items first pass the BEP 44 checks: target, public key, salt, sequence, bencoded value and signature. A key-statement item then passes the statement checks and the key-history checks. The BEP 44 signature is only the transport check; the signatures inside the statement are the offline authorization.
+
+The per-target sequence rules are:
+
+- **Lower sequence.** Ignore it and keep the verified item. It may be an old copy or a replay.
+- **Equal sequence, identical value.** Accept it as a refresh of fetch and re-put state. For the same key and value the Ed25519 signature is deterministic, so a different signature is invalid.
+- **Equal sequence, different value.** Do not replace a verified item by arrival order, hash order or peer preference. Keep the verified item and report a conflict. For a record with no verified value yet, wait for a consistent answer or for an index that resolves the conflict; for a key statement, a same-sequence conflict in key history is a fork and follows TOOT-72 rather than a DHT race.
+- **Higher sequence.** Verify it fully. For a record, update the last verified sequence only after the index it names passes the root, policy and key-history checks. For a key statement, the statement's own `sequence` and `previous` fields, not the transport sequence, decide its place in key history.
+
+A record under a feed key that is no longer current is not used for updates and is not re-put, even if its sequence is higher. During bootstrap the stale-hint rule at step 6 rejects it. After a verified key change, the client keeps its old index for continuity but accepts new records only under the new current key. Sequence state is per key, so a later return to a key does not revive an old record without the normal verification.
+
+A follower also treats the index as the authority for statement history. A DHT item can be missing, expired or stale without erasing a statement already verified in an index. Conversely, a DHT item that is signed correctly but does not fit the verified chain does not change key state.
+
+#### Republishing
+
+BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry.
+
+- **Record.** The archive and every follower re-put the current verified record under the current feed key. The re-put uses only `k`, `salt`, `seq`, `v` and `sig`; it needs no feed private key.
+- **Key statements.** The online machine that received a ready-to-put file re-puts it about hourly for as long as that signer's statement is current or its succession or protective timer is still live. Followers that hold the complete transport item do the same. A follower re-put uses the same keyless fields. A statement file in the index alone is not enough to reconstruct the transport signature.
+- **Superseded or unauthorized items.** Do not re-put a record under an old feed key, a statement replaced by a newer statement under the same signer and kind, or a statement that is not part of the verified key history or a pending succession or protective action. Let those expire.
+- **Root.** There is no DHT re-put. Keep the current index torrent seeded.
+
+A follower may apply BEP 44's load-reduction rule: skip a re-put when the lookup found more than eight copies and all eight closest eligible storage nodes have the current sequence. Otherwise it re-puts. This keeps a large follower set from multiplying every item by every follower while preserving the hourly floor when copies are scarce.
+
+The per-feed cache stores the complete transport item, not only the statement text. `dht-record` holds the record's five transport fields; the key-statement cache holds the same fields beside each verified statement, one per signer that published it. Losing this rebuildable cache costs a refetch, not a key or a timer.
+
+#### Index-swarm record message
+
+The record message is BEP 10 extension version 1 named `tr_dht_record`. The name is the version: an incompatible later payload gets a new name. Unknown BEP 10 extension names are ignored. BEP 50's publish/subscribe overlay is prior art for pushing updates, but Trumpet does not join a second DHT overlay: the index torrent already has a swarm, and rule 2 permits only BitTorrent peers and DHT nodes.
+
+After the ordinary BitTorrent handshake and BEP 10 handshake, a client that supports the message advertises it in `m`, for example:
+
+```text
+d1:md13:tr_dht_recordi1eee
+```
+
+The integer is the extended-message ID the advertising peer wants to receive, as BEP 10 requires; it is local to that peer. The example uses 1.
+
+The payload is the complete signed BEP 44 item as one canonical bencoded dictionary. There is no additional wrapper. The keys appear in bencode order:
+
+```text
+d
+  1:k    32:<raw Ed25519 public key>
+  4:salt <bencoded salt byte string>
+  3:seq  i<transport sequence>e
+  3:sig  64:<raw Ed25519 signature>
+  1:v    <bencoded record value>
+ e
+```
+
+The spaces and line breaks above are notation only. `salt` is explicit, unlike a BEP 44 `get` response, so the receiver can check the target without another channel. `v` is the 29-byte BEP 46 value. The five keys are required; unknown outer fields are ignored and are not covered by the BEP 44 signature. The receiver checks canonical bencoding, the size limit, the derived record salt and target, the signature, and then runs exactly the same acceptance rules as for a record from the DHT. A peer message is never a weaker path. A valid message grants no extra trust, and a valid but old, equal or no-longer-current record is ignored silently.
+
+Sending rules:
+
+- After the extension handshakes, send the current verified record once to the new peer, if this client has one.
+- When this client adopts a newer record, send it to every connected peer of that index swarm. Do not send an unchanged record on every feed check.
+- Coalesce to the newest record and send at most one message per peer address per 30 seconds. If an update arrives inside that interval, send the newest at the next permitted instant.
+- Send only on the index torrent swarm. The message carries no key statement, root statement, stats payload or dataset list.
+
+Receiving limits:
+
+| Condition | Action |
+| --- | --- |
+| Payload over 1,280 bytes | Drop before parsing and count as invalid |
+| More than one message from one peer address less than 30 seconds after the previous one | Drop the excess; after three rate drops from that address in 10 minutes, ignore its extension messages for 10 minutes |
+| Three malformed, oversized or wrongly signed messages from one peer address in 10 minutes | Ignore that address's extension messages for 1 hour |
+| Valid but stale, equal, conflicting or old-key record | Apply the normal acceptance rules; do not count it as malformed |
+
+Ignoring the extension does not disconnect the BitTorrent peer. The limits bound parsing and traffic only; they never feed placement, rescue, audit or eviction.
+
+**Reserved stats name.** `tr_stats` is reserved for TOOT-68's self-reported stats. Its payload is not specified here. Until TOOT-68 is approved and implemented, clients do not advertise it and ignore it if received. Stats must never be read by a placement, rescue, audit or eviction decision.
+
+**Byte example.** This uses the public TOOT-19 test material, never a real feed. The root Statement ID is `l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq`; the feed key is test feed key 2, `klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq`. The record has transport sequence 1 and the deliberately simple 20-byte index info hash `00 01 02 ... 13`.
+
+```text
+root (hex)  5f7133124bf9cf1c825be1e860ec5f2104a6e18500e68eb4d8aafe79aed7796f
+salt (hex)  7472756d7065742d7265636f72642d763100
+            5f7133124bf9cf1c825be1e860ec5f2104a6e18500e68eb4d8aafe79aed7796f
+target      e9437fb67a9a7273f944f8839c17fd3957b3f12f
+v (29 bytes, hex)
+            64323a696832303a000102030405060708090a0b0c0d0e0f1011121365
+```
+
+The feed key signs the BEP 44 buffer for that salt, sequence and `v`. The resulting ready-to-put item file is:
+
+```text
+trumpet-dht-item 1
+target=e9437fb67a9a7273f944f8839c17fd3957b3f12f key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq salt=orzhk3lqmv2c24tfmnxxezbnoyyqax3rgmjex6opdsbfxypimdwf6iieu3qykahgr22nrkx6pgxno6lp sequence=1 value=mqzdu2ligiyduaabaibqibiga4eascqlbqgq4dyqcejbgzi signature=ngfmilebsj6vnvia4yqg6e4kfhi3fw2i54kcfohudjtm6ld4h7nlw34nzeiulggob4hfpnu6ntbvtvds5fwzxkqw3janjdi7wdvpgca
+```
+
+The BEP 10 payload is the bencoded form of that item's five fields, 211 bytes:
+
+```text
+64313a6b33323a52d93056c19b48a0ea0a4cd26f9eeffe8d7b51e5fa5810ecbe766f1d28faccf3343a73616c7435303a7472756d7065742d7265636f72642d7631005f7133124bf9cf1c825be1e860ec5f2104a6e18500e68eb4d8aafe79aed7796f333a736571693165333a73696736343a698ac42c81927d56d500e6206f138a29d1b2db48ef1422b8f41a66cf2c7c3fdabb6f8dc9114598ce0f0e57b69e6cc359d472e96d9baa16da40d48d1fb0eaf308313a7664323a696832303a000102030405060708090a0b0c0d0e0f101112136565
+```
+
+If the receiver advertised extended-message ID 1, the complete wire message is the four-byte big-endian length `000000d5` (213 = 1 byte BEP 10 message ID + 1 byte extended ID + 211 bytes payload), then `14`, then `01`, then the payload:
+
+```text
+000000d5140164313a6b33323a52d93056c19b48a0ea0a4cd26f9eeffe8d7b51e5fa5810ecbe766f1d28faccf3343a73616c7435303a7472756d7065742d7265636f72642d7631005f7133124bf9cf1c825be1e860ec5f2104a6e18500e68eb4d8aafe79aed7796f333a736571693165333a73696736343a698ac42c81927d56d500e6206f138a29d1b2db48ef1422b8f41a66cf2c7c3fdabb6f8dc9114598ce0f0e57b69e6cc359d472e96d9baa16da40d48d1fb0eaf308313a7664323a696832303a000102030405060708090a0b0c0d0e0f101112136565
+```
+
+The receiver decodes the same `k`, salt, sequence, signature and `v`, checks them against the feed, and only then treats the record as it would a DHT result.
+
+#### When the DHT is unreachable
+
+- **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the record lookup with backoff capped at the normal 30-minute feed-check interval and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 4 through 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
+- **At start, with a cached verified index.** A returning follower loads that index, root and key history, keeps seeding, and joins the index swarm at once. It can receive a newer record from a peer even with no DHT. It retries the DHT in the background.
+- **After running.** Keep the last verified index, key state, seeding and ordinary local behaviour. Do not interpret silence as a delete, freeze, key replacement or permission to erase. Keep the last verified record for re-put attempts, accept records received through the index swarm under the same checks, and retry the DHT at the next feed check. A later successful check resumes the normal sequence and conflict rules; it never rolls back a verified higher sequence.
 
 ### Content policy
 
@@ -739,6 +976,7 @@ The work directory is the archive's equivalent of a volunteer's data directory. 
 <work-dir>/
   TRUMPET-WORK                 marker file
   index/                       index segments and index torrents
+  dht-record.item              current signed record item, ready to put
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
@@ -1519,6 +1757,13 @@ Every number below is a first guess to be tuned against a real swarm.
 | Delete quarantine | 30 days |
 | Emergency erase | Operator key plus 3 trustees |
 | Feed check interval | 30 minutes |
+| DHT item re-put interval | 1 hour |
+| Index-record message send interval | 30 seconds per peer address, newest record coalesced |
+| Index-record message maximum payload | 1,280 bytes |
+| Index-record invalid messages before peer ignore | 3 in 10 minutes |
+| Index-record peer ignore after invalid messages | 1 hour |
+| Index-record rate drops before peer ignore | 3 in 10 minutes |
+| Index-record peer ignore after rate drops | 10 minutes |
 | Rescue floor | Fewer than 3 holders over 7 days |
 | Holder sample slot / near-ramp interval | 24 hours |
 | Near-ramp threshold | `u <= 0.10` |
@@ -1560,13 +1805,13 @@ Every number below is a first guess to be tuned against a real swarm.
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
 - The byte format of index entries and segments.
-- The DHT keys and salts under which the record and key statements are published.
-- The message peers in the index swarm use to pass the DHT record and stats to each other.
+- The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
 - How `survey` turns DHT lookups and audits into a count.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions
 
+- TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary follow TOOT-25. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
@@ -1576,6 +1821,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 ## References
 
 - [Elephant design document](https://github.com/skorokithakis/elephant/blob/main/DESIGN.md): the design Trumpet starts from.
+- [BEP 10](https://www.bittorrent.org/beps/bep_0010.html): the extension protocol used to pass the record between index-swarm peers.
 - [BEP 44](https://www.bittorrent.org/beps/bep_0044.html): signed mutable items in the DHT.
 - [BEP 46](https://bittorrent.org/beps/bep_0046.html): a mutable item that points at the current torrent.
 - [BEP 49](https://bittorrent.org/beps/bep_0049.html): signed torrent feeds, prior art for the index.
