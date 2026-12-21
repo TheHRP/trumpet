@@ -269,7 +269,7 @@ Alternatives considered:
 - **Everything above, but with the reserve on top of `--space`.** Stronger disk safety, but the client can write more than the volunteer allowed. Rejected for the same reason.
 - **The accepted rule, but shared datasets split between feeds.** Rejected: one feed could make another exceed its budget by listing the same data, and a fork would change both feeds' accounting.
 
-The smallest budget `follow` accepts is `reserve + one size cap + a metadata allowance`. With a 10 GB size cap and a reserve of one size cap, that is just over 20 GB. A smaller budget cannot hold one largest dataset and stage its replacement, so the client would have to erase before it could download. TOOT-43 settles the exact reserve and fill arithmetic; the minimum moves with the reserve and never disappears.
+The smallest budget `follow` accepts is 10,000,000,000 bytes. The reserve is 10% of the budget, rounded up to a whole byte, so it is 1,000,000,000 bytes at the minimum. A smaller budget is refused. This minimum does not promise room for a largest-size dataset or for staging its replacement: fill stops at the first candidate that does not fit, and TOOT-43 owns the exact reserve and fill arithmetic. Eviction still downloads the replacement first and never erases first to make room.
 
 Sizes are decimal: `10 GB` is 10,000,000,000 bytes, and `--space 200G` is 200,000,000,000 bytes. The 4 MiB piece size stays binary. Binary units for budgets and the size cap (`1 GiB = 2^30` bytes) were the alternative. The accepted choice is decimal, and every comparison is made in bytes.
 
@@ -857,20 +857,204 @@ The first check prints `OK` for the four whole-file paths and the two parts. The
 
 Each client picks its own datasets with a private, repeatable dice roll, so copies spread evenly with no coordinator and no knowledge of other clients.
 
-1. **Score.** For each dataset the client computes a number from a hash of its own random ID and the dataset ID, tilted by the dataset's weight. The score never changes.
-2. **Fill.** The client holds the best-scoring datasets that fit its budget. Across all clients, each dataset gets copies in proportion to its weight.
-3. **New data on a full disk.** A new dataset displaces a held one only if it scores better than the client's worst. New content gets its fair share without a separate swap rule.
-4. **Rescue.** A dataset seen with fewer than 3 holders for a week becomes a rescue. On day one, clients whose score for it falls in the best 1% of possible scores take it. On day two it is the best 2%, and so on. The ramp prevents a stampede.
+1. **Score.** For each dataset the client computes a number from its own random client ID and the dataset ID, tilted by the dataset's weight. For fixed inputs, the score never changes. [Score function](#1-score-function) fixes the arithmetic and ordering.
+2. **Fill.** The client computes the wanted set: the best-scoring candidates that fit the budget after the reserve and other budget charges. Across all clients, this spreads copies in proportion to weight. Fill only plans; it never downloads, stops seeding or erases.
+3. **New data on a full disk.** New data changes the wanted set, with no separate swap rule. A new dataset can only displace a held dataset that ranks behind it. Removing the displaced dataset is eviction, not fill.
+4. **Rescue.** A dataset seen with fewer than 3 holders for a week becomes a rescue. The ramp uses `u` directly, not the weighted score: on day `d`, a client joins when `u <= d / 100`. The ramp prevents a stampede.
 5. **Audit.** A holder checks another holder by requesting one random 16 KiB block and comparing it with its own copy. It counts one verified holder per IPv4 /24 or IPv6 /32.
-6. **Eviction.** A client evicts its worst-scoring dataset only when it needs the space, only if it verified 5 other holders that week, and at most 5% of its budget per week. It downloads the replacement first, using a reserve the size of one dataset.
+6. **Eviction.** A client evicts its worst-scoring dataset only when it needs the space, only if it verified 5 other holders that week, and at most 5% of its budget per week. It downloads the replacement first, using the reserve defined below.
 
 Holder counts come from DHT peer lookups averaged over 7 days. DHT announcements lapse unless renewed, so a client online two hours a day counts as a fraction of a copy.
 
 Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
 
-### Proposed score function
+### Score, fill and the reserve
 
-This is a proposal, not yet settled. Let `u` be a number in (0, 1] taken from SHA-256(client ID ‖ dataset ID). The score is `-ln(u) / weight`, and the lowest score is best. This is weighted rendezvous hashing: every client can compute it alone, and doubling a weight doubles a dataset's expected share. The rescue ramp applies to `u` directly: on day `n`, a client joins if `u < n / 100`.
+This is the TOOT-43 design proposal. The maintainer answered questions 3, 4 and 6 in the Tomrade thread on 2026-12-21: stop at the first dataset that does not fit; a 10 GB minimum budget with a reserve of 10% of the budget; and the recommended candidate and catalog rule. Those decisions are recorded below and become settled when this pull request is approved and merged. Question 5 restates the budget accounting accepted in TOOT-40. TOOT-25 is not approved, so its weight encoding and range, and the exact status table behind question 6, remain pending.
+
+#### 1. Score function
+
+Every client generates its **client ID** once as 32 bytes from a cryptographically secure random source and keeps it in its data directory. The score uses those raw 32 bytes, not a hexadecimal or base32 rendering. TOOT-40 owns the durable storage.
+
+For a dataset, let `I` be its dataset ID as the raw 20-byte BitTorrent v1 info hash, not its 40-character hexadecimal text. Concatenation has no separator or length prefix:
+
+```
+H = SHA-256(client ID || I)          32 + 20 = 52 input bytes
+x = unsigned big-endian 64-bit integer H[0:8]
+k = (x >> 11) + 1                    integer in [1, 2^53]
+u = k / 2^53                         exact rational in (0, 1]
+score = -ln(u) / weight              natural logarithm; lowest is best
+```
+
+`x >> 11` keeps the top 53 bits of `x`; the other 11 bits of those eight bytes, and all later hash bytes, are unused. Adding one before the division makes `u` strictly positive. An all-zero hash prefix gives the minimum `u = 2^-53`; an all-ones prefix gives `u = 1`. Scores are weighted rendezvous hashing: a client computes them alone, and doubling a weight doubles the dataset's expected share.
+
+The weight is the numeric weight on the dataset's add entry. TOOT-25 has not approved its encoding or allowed range, so that part is pending. The arithmetic requires a positive, finite weight; TOOT-44 must use TOOT-25's eventual type and range and reject a value outside it, never clamp it or silently substitute a default. The worked examples use integer weights 1 and 2.
+
+To order two datasets, compare their scores as computed in IEEE 754 binary64 and put the lower score first. If the two scores are equal, compare the raw 20-byte dataset IDs lexicographically from the first byte and put the lower ID first; do not use an epsilon. For fixed-width lower-case hexadecimal IDs, this is also the lower hexadecimal string first. The same dataset ID occurs once in a candidate set.
+
+#### 2. What tests compare
+
+Scores are private to one client: a client only compares its own scores, and there is no network requirement that scores match across machines. Tests nevertheless use fixed client IDs and dataset IDs, as AGENTS.md requires.
+
+- Compare `u` exactly from the integer formula, or bit-for-bit when the same binary64 value is intended. A decimal printed below is a readable approximation, not the definition.
+- Compare a score with `-ln(u) / weight` using a tolerance on the logarithm, for example absolute difference at most `1e-12 * max(1, abs(expected))`. Do not require bit-for-bit equality of the logarithm.
+- Check the resulting order, the dataset-ID tie-break, and the worked examples on every target. Also test the all-zero and all-ones hash-prefix cases so `u` cannot become 0 or exceed 1.
+- Test rescue from `u`, not from the score or its logarithm.
+
+The three examples below use this client ID:
+
+```text
+client ID = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+```
+
+Example 1, weight 1:
+
+```text
+dataset ID = 0000000000000000000000000000000000000001
+SHA-256(client ID || dataset ID) = 3446ed99c2c9996705aefa228088a58f4604ff60ab562f538f2d52fcf07bce8c
+k = 1839335636228404
+u = 1839335636228404 / 9007199254740992 ≈ 0.20420727733543353
+score = -ln(u) ≈ 1.5886197356131744
+```
+
+Example 2, weight 1:
+
+```text
+dataset ID = 0000000000000000000000000000000000000002
+SHA-256(client ID || dataset ID) = c9086f641e9db1abab58d8c6c7caa16b65c8edb1115c4f8f80c576963c8b760f
+k = 7073218104120247
+u = 7073218104120247 / 9007199254740992 ≈ 0.7852849597389796
+score = -ln(u) ≈ 0.24170862103356283
+```
+
+Example 3, weight 2:
+
+```text
+dataset ID = 0000000000000000000000000000000000000003
+SHA-256(client ID || dataset ID) = 162c378c7791bf3c6336f85fd7f79e68c595356b1e053c8d16b077c711e3a6cf
+k = 780133322388024
+u = 780133322388024 / 9007199254740992 ≈ 0.08661219767925044
+score = -ln(u) / 2 ≈ 1.2231573112663157
+```
+
+The order is example 2, then example 3, then example 1. Example 3 has the smallest `u`, but weight 2 halves its score and moves it ahead of example 1; without that weight it would sort after example 1.
+
+The rescue ramp uses `u` without dividing by weight. For a whole-number day `d`:
+
+- `d <= 0`: do not join;
+- `1 <= d <= 99`: join when `u <= d / 100`;
+- `d >= 100`: join.
+
+The boundary is `<=`, not the proposal's original `<`, so that the permitted value `u = 1` joins on day 100 and the ramp really does reach 100%. The difference is one point in the 53-bit `u` space.
+
+#### 3. Fill, exactly (decided: stop)
+
+**Decided: stop at the first dataset that does not fit.**
+
+Fill is a pure function. Its inputs are the candidate set, the budget `B` in bytes, the reserve `R` in bytes, and `A`, every other byte charged to this feed under question 5. `A` includes the index, metadata, quarantine and held datasets outside the candidate set, with shared charges counted as question 5 says. It excludes bytes staged in the reserve: those are already covered by `R`, and subtracting them again would count them twice. It also excludes the candidate datasets themselves. The space available to the wanted set is:
+
+```
+S = max(0, B - R - A)
+```
+
+A dataset's size is its add entry's `size` in bytes, the logical dataset size under the size cap. It is not the `.torrent` size or a filesystem allocation size.
+
+With the decided stop rule, fill is these numbered steps:
+
+1. Build the candidate set exactly as question 6 says. If it is empty, return an empty wanted set.
+2. Compute `u` and score for every candidate, then sort by score ascending, with equal scores ordered by lower raw dataset ID first. No holder count, popularity or other client's score is an input.
+3. Compute `S` as above and set `remaining = S`. The wanted set starts empty.
+4. Visit candidates in that sorted order, once each:
+   - if the candidate's size is at most `remaining`, add it to the wanted set and subtract its size from `remaining`;
+   - otherwise stop immediately and do not consider any later candidate.
+5. Return the wanted set. Any unused part of `S` stays unused. Fill writes nothing, removes nothing and changes no seeding state.
+
+Stopping makes the selected candidates a prefix of the score order, cut off by the first dataset that does not fit. A later small dataset cannot buy its way in because an earlier, better-scoring dataset did not fit. This preserves the intended weight-based rendezvous choice as closely as a byte budget allows. The cost is unused space: after the first failure, later candidates are ignored even when one would fit.
+
+The alternative, **skip**, was considered: it changes step 4's second branch to “skip this candidate and continue with the next one”, stopping only at the end of the list. Skip uses more of the budget, but it favours small datasets: a small dataset gains a chance whenever a larger, better-scoring dataset fails. Across clients that gives small datasets more copies than their weight alone would give, contrary to the purpose of weight. Stop was chosen for that reason, not because it wastes less space.
+
+##### Worked fill example
+
+This example uses the decided stop rule. The budget is 30 GB, so the reserve is 3 GB, and `A = 0`, so `S = 27 GB`. Six candidates are already in score order. Sizes are decimal GB.
+
+| Order | Score | Size | Fill action | Remaining after action |
+| --- | ---: | ---: | --- | ---: |
+| d1 | 0.10 | 8 GB | take d1 | 19 GB |
+| d2 | 0.20 | 12 GB | take d2 | 7 GB |
+| d3 | 0.30 | 14 GB | does not fit: stop | 7 GB |
+| d4 | 0.40 | 4 GB | not considered | 7 GB |
+| d5 | 0.50 | 6 GB | not considered | 7 GB |
+| d6 | 0.60 | 2 GB | not considered | 7 GB |
+
+The wanted set is `{d1, d2}`, using 20 GB. The other 7 GB of fill space stays unused, and the 3 GB reserve remains untouched.
+
+Under the rejected skip alternative, fill would take d1 and d2, skip d3, take d4, skip d5 because only 3 GB would remain, then take d6: `{d1, d2, d4, d6}`, using 26 GB. That fits more data, but d4 and d6 are held while the better-scoring d3 is not, which is the small-dataset bias described above.
+
+#### 4. The reserve (decided: 10 GB minimum budget, 10% reserve)
+
+**Decided: the minimum budget is 10,000,000,000 bytes, and the reserve is 10% of the budget.** The reserve is computed in whole bytes, rounded up so it is never less than 10%:
+
+```
+B = budget in bytes, at least 10,000,000,000
+R = ceil(B / 10)
+S = max(0, B - R - A)
+```
+
+At the minimum budget, `R = 1,000,000,000` bytes and fill has `9,000,000,000 - A` bytes. The reserve is headroom inside the budget, normally free but available to stage a replacement, not a charge added on top. It is not capped at the dataset size cap: a 200 GB budget has a 20 GB reserve.
+
+This replaces the earlier recommendation of a fixed size-cap reserve and a minimum just over 20 GB. A 10 GB budget can participate, but it cannot hold a 10 GB dataset: fill stops at the first candidate that does not fit, as question 3 decides. There is no requirement that every volunteer be able to hold a largest-size dataset.
+
+If `--space` is below 10,000,000,000 bytes, `follow` refuses to add the feed and explains the minimum. It performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. For an accepted feed, a dataset larger than `S` is simply not wanted; this is not an error.
+
+The reserve never permits erasing before the replacement is safe. If a replacement cannot be downloaded into the space available for it under the eviction rules, eviction waits. TOOT-54 owns the exact staging check, including the consequence that a replacement larger than the reserve and any other free space cannot be staged by a full client.
+
+#### 5. What the budget counts
+
+TOOT-40's merged question 7 supplies the answer: **the budget caps everything the client writes for the feed, with the reserve inside that cap**, not datasets alone. The charges are:
+
+- held dataset folders at logical file size, including catalog datasets, whether listed or not; a dataset shared by several feeds counts in full against each feed; an unlisted held dataset stays charged to the feed that last listed it, or to every remaining feed if that feed is gone;
+- quarantined datasets and partial downloads, with the sharing rule above;
+- the index, torrent metadata, DHT record, key statements and per-feed state;
+- a full share of the client-level marker, client ID, logs, eviction ledger and control files, plus unknown files found in the data directory;
+- the reserve as headroom within `B`, not as an additional write.
+
+Question 5 therefore supplies `A` to fill: every charge above except the candidate dataset folders and bytes staged in the reserve. Those staged bytes consume the reserve itself, so subtracting them again would leave the volunteer's disk underused. If TOOT-40's answer changes, `A` changes but the numbered fill steps do not. The dataset-only alternative would leave index, metadata, quarantine and partial downloads outside the volunteer's `--space` promise, so it is not recommended.
+
+#### 6. Candidates and catalogs (decided; TOOT-25 pending)
+
+**Decided: the recommended candidate and catalog rule.** TOOT-25's exact status table is still pending, so the first condition below takes effect through that table when it is approved.
+
+A dataset is a candidate only when all three conditions hold:
+
+1. Its status in the log state is **listed**. TOOT-25 owns the exact meaning of listed, retired, deleted and voided; that status table is not approved, so this condition is pending.
+2. Its dataset ID is not in the volunteer's durable local-drop list.
+3. Its collection passes `--only` and `--skip`. Apply `--only` first and `--skip` second, so a collection named by both is excluded. These flags filter collections, never popularity.
+
+Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. `retrieve` can fetch catalogs from other peers, and `rebuild` continues to ignore them.
+
+#### 7. The index is outside scoring
+
+Every follower fetches, holds and seeds the current index torrent, including its segments, root statement, key statements and `policy.txt`, regardless of score, `--only`, `--skip` or fill. It has no add-entry weight and is never a candidate. Its bytes are part of `A` under question 5, so a larger index leaves less room for scored candidates. The index is not evicted by the dataset rules.
+
+#### 8. New data on a full disk
+
+Fill always computes a complete new wanted set from the current inputs; it does not perform an incremental swap. Compare the old and new wanted sets. A held dataset absent from the new set is only a candidate for eviction.
+
+With every other input unchanged, a newly added dataset can make a held dataset leave the wanted set only when the new dataset ranks ahead of it: a lower score, or an equal score and a lower dataset ID. This is the precise meaning of Placement item 3. There is no separate score test in code; the set difference is authoritative.
+
+Fill does not download the new dataset, stop the old one or erase it. Downloading and removal are governed by rescue and by the eviction rules in TOOT-11's epic: space is needed, 5 other holders were verified that week, at most 5% of the budget is evicted per week, and the replacement is downloaded first into the reserve. Which dataset is actually evicted, and when, is TOOT-11's decision, not fill's.
+
+#### 9. Held but no longer wanted
+
+A held dataset that leaves the wanted set because new data changed its rank, or because `--only` or `--skip` changed, stays on disk until eviction allows its removal. Fill neither erases it nor stops seeding it. Its seeding follows the index status and lifecycle rules, and its bytes stay charged to the budget until it is actually gone. Signed deletes, emergency erase and local drop keep their own rules and are not replaced by fill.
+
+#### 10. Index size and when to sample
+
+One full scoring pass performs exactly one SHA-256 over 52 bytes per candidate. Sorting then costs `O(C log C)` comparisons for `C` candidates; there is no sampling approximation in this design. Scores never change for fixed inputs, so a later implementation may cache them.
+
+There is no measurement yet and no chosen latency target. As a planning estimate only, suppose a small ARM-class core sustains 1,000,000 such hashes per second: hashing alone would take about 0.1 seconds at 100,000 datasets, 1 second at 1,000,000, and 10 seconds at 10,000,000. Sorting, parsing and memory may dominate before then, particularly on ARMv7. On that estimate, 1,000,000 datasets is not obviously a hashing problem, while 10,000,000 is the first size at which computing every score is plausibly too slow for an interactive `follow`.
+
+This is not a benchmark result or a sampling threshold. TOOT-78 in TOOT-14's epic measures verification, log folding, scoring and fill at 10,000 through 10,000,000 datasets, on named hardware and with memory figures, and replaces this estimate with the decision whether and when to sample or work incrementally. Until then every candidate is scored; no silent sampling is allowed.
 
 ## Lifecycle
 
@@ -980,7 +1164,6 @@ Every number below is a first guess to be tuned against a real swarm.
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
 - The byte format of index entries and segments.
-- The exact score function. A proposal is above.
 - The DHT keys and salts under which the record and key statements are published.
 - The message peers in the index swarm use to pass the DHT record and stats to each other.
 - How `survey` turns DHT lookups and audits into a count.
@@ -990,7 +1173,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - TOOT-30: the dataset and catalog layout and the `publish` inputs are proposed above. The maintainer must answer question 2 (the skip rule) and question 10 (the `publish` command line and hard-link behaviour) in writing on the pull request before those parts of the design are settled.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
-- To test: how large the index can grow before a client must sample scores instead of computing all of them.
+- To test: how large the index can grow before a client must sample scores instead of computing all of them. TOOT-43 gives an order-of-magnitude estimate under question 10; TOOT-78 owns the measurements and the decision.
 - How does a volunteer verify a release? The GitHub account is the one remaining thing an attacker could hijack.
 
 ## References
