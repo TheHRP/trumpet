@@ -14,6 +14,7 @@ const (
 	toot22FeedID    = "l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq"
 	toot22FeedKey1  = "ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq"
 	toot22FeedKey2  = "klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq"
+	toot22After     = "i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q"
 	toot22Operator1 = "3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q"
 	toot22Operator2 = "vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla"
 	toot22Trustee6  = "3pqtejylr4ji3qubgeq2uuk3ikobvvbmjqujh5y4mqqglk2czdaq"
@@ -39,9 +40,9 @@ const (
 	toot22Seq3ID = "yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa"
 
 	toot22Seq4 = "trumpet-statement 1\n" +
-		"feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq\n" +
-		"signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla lsdsszfxvj56e3lh42t5qeynbwmhdd57faubcddumncnqxphuyaua24bgxgqysd5n4ozmqpbszxud4lkorfwihcbyi6mzpgkifqtkci\n"
-	toot22Seq4ID = "72y4ahcmibsebydlhkep5ogjv6jyofxvjzhitmzsgldphwpfjoqa"
+		"feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q\n" +
+		"signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla gngq5ezpwxw3vtrbigvxe5ktbmeb5jfsbhgqcxe2kehghkob5yj6jjt4tvijadvil4vpsnk4dv4mwa3n3smacedsyjnu3kxcmbguiaq\n"
+	toot22Seq4ID = "kg6pkouk6ujjagduia5tf57mirtm4ulzuvyg5edcpsg2x4uxxy3q"
 )
 
 var toot22SeedHex = map[string]string{
@@ -124,11 +125,12 @@ func TestTOOT22WorkedExamples(t *testing.T) {
 		signers   int
 		trustees  int
 		threshold string
+		after     string
 	}{
 		{name: "new feed key", file: toot22Seq1, id: toot22Seq1ID, length: 398, kind: keys.KindNewFeedKey, signers: 1},
 		{name: "new trustee", file: toot22Seq2, id: toot22Seq2ID, length: 792, kind: keys.KindNewTrustee, signers: 3, trustees: 3},
 		{name: "new operator key", file: toot22Seq3, id: toot22Seq3ID, length: 924, kind: keys.KindNewOperatorKey, signers: 4, trustees: 4, threshold: keys.TrusteeThresholdImmediate},
-		{name: "replacement feed key", file: toot22Seq4, id: toot22Seq4ID, length: 398, kind: keys.KindNewFeedKey, signers: 1},
+		{name: "replacement feed key", file: toot22Seq4, id: toot22Seq4ID, length: 457, kind: keys.KindNewFeedKey, signers: 1, after: toot22After},
 	}
 	trustees := toot22Trustees(t)
 	for _, test := range tests {
@@ -154,6 +156,9 @@ func TestTOOT22WorkedExamples(t *testing.T) {
 			}
 			if statement.Kind != test.kind {
 				t.Fatalf("Kind = %q, want %q", statement.Kind, test.kind)
+			}
+			if statement.After != test.after {
+				t.Fatalf("After = %q, want %q", statement.After, test.after)
 			}
 			if got := len(statement.Signatures); got != test.signers {
 				t.Fatalf("signature lines = %d, want %d", got, test.signers)
@@ -228,7 +233,7 @@ func TestTOOT22RoundTripBuiltStatements(t *testing.T) {
 		{
 			name: "replacement feed key",
 			statement: func() keys.Statement {
-				s, err := keys.NewFeedKeyStatement(toot22FeedID, 4, toot22Seq3ID, toot22Public(t, "feedkey2"))
+				s, err := keys.NewFeedKeyStatement(toot22FeedID, 4, toot22Seq3ID, toot22Public(t, "feedkey2"), toot22After)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -580,6 +585,7 @@ func TestTOOT22MalformedStatements(t *testing.T) {
 		"missing kind field":    "trumpet-statement 1\nfeed=" + toot22FeedID + " sequence=1 previous=" + toot22FeedID + " kind=new-feed-key\n",
 		"duplicate field":       "trumpet-statement 1\n" + validBody + " feed-key=" + toot22FeedKey1 + "\n",
 		"bad activation":        "trumpet-statement 1\nfeed=" + toot22FeedID + " sequence=3 previous=" + toot22Seq2ID + " kind=new-operator-key operator=" + toot22Operator2 + " activation=soon\n",
+		"anchor on sequence 1":  "trumpet-statement 1\nfeed=" + toot22FeedID + " sequence=1 previous=" + toot22FeedID + " kind=new-feed-key feed-key=" + toot22FeedKey1 + " after=" + toot22After + "\n",
 		"bad signature line":    toot22Seq1 + "signature " + toot22Operator1 + "\n",
 	}
 	for name, file := range tests {

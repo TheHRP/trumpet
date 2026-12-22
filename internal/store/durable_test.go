@@ -1,0 +1,451 @@
+package store
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestClientIDStableAcrossReopenAndLossStartsSafetyWindow(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	now := time.Unix(1_700_000_000, 0)
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.LoadClientID(now)
+	if err != nil {
+		t.Fatalf("LoadClientID: %v", err)
+	}
+	if first.ID == (ClientID{}) {
+		t.Fatal("client ID is all zero")
+	}
+	if first.Replaced {
+		t.Fatal("first client ID was reported as a replacement")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	second, err := s.LoadClientID(now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("LoadClientID after reopen: %v", err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("client ID changed across reopen: %s != %s", second.ID, first.ID)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "client-id")); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(48 * time.Hour)
+	third, err := s.LoadClientID(later)
+	if err != nil {
+		t.Fatalf("LoadClientID after loss: %v", err)
+	}
+	if third.ID == first.ID {
+		t.Fatal("lost client ID was reused")
+	}
+	if !third.Replaced {
+		t.Fatal("replacement client ID was not marked as replaced")
+	}
+	if !third.CreatedAt.Equal(later) {
+		t.Fatalf("replacement creation time = %v, want %v", third.CreatedAt, later)
+	}
+	if !third.AutomaticEvictionBlocked(later) {
+		t.Fatal("new client ID did not block automatic eviction")
+	}
+	if warning, ok := third.Warning(later); !ok || !strings.Contains(warning, "new client ID") {
+		t.Fatalf("replacement warning = %q, %v", warning, ok)
+	}
+}
+
+func TestFirstSeenWriteOnceTornTailAndLoss(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	entry := strings.Repeat("a", 64)
+	statement := strings.Repeat("b", 52)
+
+	first := now.Add(-time.Hour)
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, entry, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, entry, now); err != nil {
+		t.Fatal(err)
+	}
+	seen, ok, err := s.FirstSeen(FirstSeenEntry, entry)
+	if err != nil || !ok || !seen.Equal(first) {
+		t.Fatalf("first-seen changed after duplicate: %v, %v, %v", seen, ok, err)
+	}
+	if _, err := s.RecordFirstSeen(FirstSeenStatement, statement, now); err != nil {
+		t.Fatal(err)
+	}
+
+	path, _ := s.FirstSeenPath()
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("seen=1700000999\tentry=" + strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	records, status, err := s.LoadFirstSeen(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Valid || !status.Torn {
+		t.Fatalf("torn first-seen status = %+v", status)
+	}
+	if len(records) != 2 {
+		t.Fatalf("torn tail was not ignored: %d records", len(records))
+	}
+
+	newEntry := strings.Repeat("d", 64)
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, newEntry, now); err != nil {
+		t.Fatal(err)
+	}
+	records, status, err = s.LoadFirstSeen(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Torn || !status.Valid {
+		t.Fatalf("repaired first-seen status = %+v", status)
+	}
+	if _, ok := records[FirstSeenKey{Kind: FirstSeenEntry, Hash: newEntry}]; !ok {
+		t.Fatal("record appended after a torn tail was lost")
+	}
+	if _, ok := records[FirstSeenKey{Kind: FirstSeenEntry, Hash: strings.Repeat("c", 64)}]; ok {
+		t.Fatal("torn tail became a record")
+	}
+
+	// Any non-final invalid line invalidates the whole log.
+	if err := os.WriteFile(path, []byte(firstSeenHeader+"\nnot-a-record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	records, status, err = s.LoadFirstSeen(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Valid || !status.Lost || len(records) != 0 {
+		t.Fatalf("corrupt first-seen was partially trusted: %+v, %d records", status, len(records))
+	}
+	replacement := strings.Repeat("e", 64)
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, replacement, now); err != nil {
+		t.Fatal(err)
+	}
+	records, status, err = s.LoadFirstSeen(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Valid || len(records) != 1 {
+		t.Fatalf("first-seen did not recover as a fresh log: %+v, %d records", status, len(records))
+	}
+}
+
+func TestDropListSurvivesStateDeletionAndLossFailsClosed(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	first := strings.Repeat("1", 40)
+	second := strings.Repeat("2", 40)
+	if err := s.RecordDrop(first, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordDrop(second, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveState(NewState()); err != nil {
+		t.Fatal(err)
+	}
+	statePath, _ := s.StatePath()
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+
+	dropped, status, err := s.LoadDrops(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Valid || status.Blocked || len(dropped) != 2 {
+		t.Fatalf("drop list after state deletion = %v, %+v", dropped, status)
+	}
+	if ok, err := s.Dropped(first, now); err != nil || !ok {
+		t.Fatalf("Dropped(%s) = %v, %v", first, ok, err)
+	}
+
+	dropsPath, _ := s.DropsPath()
+	if err := os.Remove(dropsPath); err != nil {
+		t.Fatal(err)
+	}
+	dropped, status, err = s.LoadDrops(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Valid || !status.Lost || !status.Blocked || !status.Latch {
+		t.Fatalf("lost drop list status = %+v", status)
+	}
+	if len(dropped) != 0 {
+		t.Fatalf("lost drop list was trusted: %v", dropped)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "drops.blocked")); err != nil {
+		t.Fatalf("drops.blocked was not created: %v", err)
+	}
+
+	third := strings.Repeat("3", 40)
+	if err := s.RecordDrop(third, now); err != nil {
+		t.Fatal(err)
+	}
+	dropped, status, err = s.LoadDrops(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Valid || !status.Blocked || !status.Latch {
+		t.Fatalf("drop list with latch status = %+v", status)
+	}
+	if _, ok := dropped[third]; !ok {
+		t.Fatal("explicit local drop was not recorded while blocked")
+	}
+}
+
+func TestEvictionLedgerRollingWindowAndLoss(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	feed := "feed-one"
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	dataset := strings.Repeat("4", 40)
+
+	for _, item := range []struct {
+		at    time.Time
+		bytes int64
+	}{
+		{now.Add(-8 * 24 * time.Hour), 1000},
+		{now.Add(-6 * 24 * time.Hour), 100},
+		{now.Add(-time.Hour), 200},
+		{now.Add(time.Hour), 400},
+	} {
+		if err := s.RecordEviction(feed, dataset, item.bytes, item.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total, err := s.EvictedBytesLast7Days(feed, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 700 {
+		t.Fatalf("seven-day eviction total = %d, want 700", total)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	total, err = s.EvictedBytesLast7Days(feed, now)
+	if err != nil || total != 700 {
+		t.Fatalf("total after reopen = %d, %v; want 700", total, err)
+	}
+
+	evictionsPath, _ := s.EvictionsPath()
+	if err := os.Remove(evictionsPath); err != nil {
+		t.Fatal(err)
+	}
+	_, status, err := s.LoadEvictions(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Lost || status.Valid {
+		t.Fatalf("lost eviction status = %+v", status)
+	}
+	wantBlockedUntil := now.Add(7 * 24 * time.Hour)
+	if !status.BlockedUntil.Equal(wantBlockedUntil) {
+		t.Fatalf("blocked until = %v, want %v", status.BlockedUntil, wantBlockedUntil)
+	}
+	blocked, until, err := s.EvictionBlocked(now.Add(7*24*time.Hour - time.Second))
+	if err != nil || !blocked || !until.Equal(wantBlockedUntil) {
+		t.Fatalf("EvictionBlocked before expiry = %v, %v, %v", blocked, until, err)
+	}
+	blocked, _, err = s.EvictionBlocked(wantBlockedUntil)
+	if err != nil || blocked {
+		t.Fatalf("EvictionBlocked at expiry = %v, %v", blocked, err)
+	}
+}
+
+func TestDeletingOnlyStateLosesNoDurableFact(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	status, err := s.LoadDurable(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := status.ClientID
+	entry := strings.Repeat("a", 64)
+	statement := strings.Repeat("b", 52)
+	drop := strings.Repeat("5", 40)
+	evicted := strings.Repeat("6", 40)
+	feed := "feed-one"
+
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, entry, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordFirstSeen(FirstSeenStatement, statement, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordDrop(drop, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordEviction(feed, evicted, 321, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveState(NewState()); err != nil {
+		t.Fatal(err)
+	}
+	statePath, _ := s.StatePath()
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := s.LoadDurable(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ClientID.ID != identity.ID || !after.ClientID.CreatedAt.Equal(identity.CreatedAt) {
+		t.Fatalf("client ID changed after state deletion: %+v != %+v", after.ClientID, identity)
+	}
+	if seen, ok, err := s.FirstSeenAt(FirstSeenEntry, entry, now); err != nil || !ok || !seen.Equal(now.Add(-time.Hour)) {
+		t.Fatalf("entry first-seen after state deletion = %v, %v, %v", seen, ok, err)
+	}
+	if seen, ok, err := s.FirstSeenAt(FirstSeenStatement, statement, now); err != nil || !ok || !seen.Equal(now.Add(-2*time.Hour)) {
+		t.Fatalf("statement first-seen after state deletion = %v, %v, %v", seen, ok, err)
+	}
+	if _, ok := after.Drops[drop]; !ok || after.DropsBlocked {
+		t.Fatalf("drop list after state deletion = %v, blocked %v", after.Drops, after.DropsBlocked)
+	}
+	total, err := s.EvictedBytesLast7Days(feed, now)
+	if err != nil || total != 321 {
+		t.Fatalf("evictions after state deletion = %d, %v", total, err)
+	}
+}
+
+func TestClockBackwardsDoesNotShortenFirstSeenWait(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	future := now.Add(time.Hour)
+	entry := strings.Repeat("7", 64)
+	if _, err := s.RecordFirstSeen(FirstSeenEntry, entry, future); err != nil {
+		t.Fatal(err)
+	}
+
+	seen, ok, err := s.FirstSeenAt(FirstSeenEntry, entry, now)
+	if err != nil || !ok {
+		t.Fatalf("FirstSeenAt = %v, %v, %v", seen, ok, err)
+	}
+	if !seen.Equal(now) {
+		t.Fatalf("future first-seen was not clamped to now: %v", seen)
+	}
+	if elapsed := ElapsedSince(future, now); elapsed != 0 {
+		t.Fatalf("elapsed with clock set back = %v, want 0", elapsed)
+	}
+	later := future.Add(30 * 24 * time.Hour)
+	if elapsed := ElapsedSince(future, later); elapsed != 30*24*time.Hour {
+		t.Fatalf("elapsed after time passed = %v, want 30 days", elapsed)
+	}
+}
+
+func TestDurableFilesUseVersionedHeaders(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	for name, header := range map[string]string{
+		"client-id":  clientIDHeader,
+		"first-seen": firstSeenHeader,
+		"drops":      dropsHeader,
+		"evictions":  evictionsHeader,
+	} {
+		contents, err := os.ReadFile(filepath.Join(s.Root(), name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(contents, []byte(header+"\n")) {
+			t.Errorf("%s header = %q, want %q", name, contents, header)
+		}
+	}
+}
+
+func TestCorruptClientIDIsReplacedAndStable(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	first, err := s.LoadClientID(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := s.ClientIDPath()
+	if err := os.WriteFile(path, []byte("not a client-id\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := s.LoadClientID(now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("LoadClientID with corrupt file: %v", err)
+	}
+	if replacement.ID == first.ID {
+		t.Fatal("corrupt client ID was reused")
+	}
+	if !replacement.Replaced {
+		t.Fatal("corrupt client ID was not marked replaced")
+	}
+	again, err := s.LoadClientID(now.Add(2 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != replacement.ID {
+		t.Fatal("replacement client ID was not stable")
+	}
+}
+
+func TestEvictionLossNeverShortensExistingBlock(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	longer := now.Add(30 * 24 * time.Hour)
+	contents := evictionsHeader + "\nblocked-until=" + fmt.Sprintf("%d", longer.Unix()) + "\nnot-valid\n"
+	if err := os.WriteFile(filepath.Join(s.Root(), "evictions"), []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, status, err := s.LoadEvictions(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.BlockedUntil.Equal(longer) {
+		t.Fatalf("blocked until = %v, want existing longer block %v", status.BlockedUntil, longer)
+	}
+}

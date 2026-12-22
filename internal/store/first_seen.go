@@ -1,0 +1,279 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+	"time"
+)
+
+// FirstSeenKind distinguishes an index entry from a key statement.
+type FirstSeenKind string
+
+const (
+	FirstSeenEntry        FirstSeenKind = "entry"
+	FirstSeenStatement    FirstSeenKind = "statement"
+	FirstSeenKeyStatement               = FirstSeenStatement
+)
+
+// FirstSeenKey identifies one hash in the first-seen log.
+type FirstSeenKey struct {
+	Kind FirstSeenKind
+	Hash string
+}
+
+// FirstSeenStatus reports the state of the append-only log. Torn means a
+// final partial line was ignored. Lost means no record in the file is trusted.
+type FirstSeenStatus struct {
+	Valid      bool
+	Torn       bool
+	Lost       bool
+	ValidBytes int64
+}
+
+func validFirstSeenKind(kind FirstSeenKind) bool {
+	return kind == FirstSeenEntry || kind == FirstSeenStatement
+}
+
+func validLogHash(hash string) bool {
+	if hash == "" {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		c := hash[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// LoadFirstSeen reads the durable entry and key-statement first-seen times.
+// A torn final line is ignored; any other invalid line invalidates the whole
+// log, so no old timer can be trusted.
+func (s *Store) LoadFirstSeen(now time.Time) (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	return s.loadFirstSeenLocked()
+}
+
+func (s *Store) loadFirstSeenLocked() (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
+	records := make(map[FirstSeenKey]time.Time)
+	path, err := resolvePath(s.root, "first-seen")
+	if err != nil {
+		return records, FirstSeenStatus{}, err
+	}
+	contents, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return records, FirstSeenStatus{Lost: true}, nil
+	}
+	if err != nil {
+		// An unreadable log is lost too. It is not partially trusted; the
+		// next record starts a fresh log with the injected clock.
+		return records, FirstSeenStatus{Lost: true}, nil
+	}
+
+	status := FirstSeenStatus{Valid: true}
+	if !strings.HasSuffix(string(contents), "\n") {
+		// A torn final line is the only damage this append-only file can
+		// tolerate. A file with no terminated header line is not usable.
+		if !strings.Contains(string(contents), "\n") {
+			return records, FirstSeenStatus{Lost: true}, nil
+		}
+		status.Torn = true
+	}
+	lines := strings.Split(string(contents), "\n")
+	if lines[0] != firstSeenHeader {
+		return records, FirstSeenStatus{Lost: true}, nil
+	}
+	terminated := strings.HasSuffix(string(contents), "\n")
+	validBytes := int64(len(contents))
+	if !terminated {
+		validBytes = int64(strings.LastIndex(string(contents), "\n") + 1)
+	}
+	status.ValidBytes = validBytes
+
+	limit := len(lines) - 1
+	for index := 1; index < limit; index++ {
+		line := lines[index]
+		if line == "" {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		fields, err := parseFields(line)
+		if err != nil {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		seenText, ok := fieldValue(fields, "seen")
+		if !ok {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		seen, err := parseDecimal(seenText)
+		if err != nil || seen < 0 {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		entryHash, hasEntry := fieldValue(fields, "entry")
+		statementHash, hasStatement := fieldValue(fields, "statement")
+		if hasEntry == hasStatement {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		key := FirstSeenKey{Kind: FirstSeenEntry, Hash: entryHash}
+		if hasStatement {
+			key = FirstSeenKey{Kind: FirstSeenStatement, Hash: statementHash}
+		}
+		if !validLogHash(key.Hash) {
+			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
+		}
+		if _, exists := records[key]; !exists {
+			// The log is write-once. If a damaged or externally edited
+			// file repeats a key, the first valid record wins.
+			records[key] = time.Unix(seen, 0)
+		}
+	}
+	return records, status, nil
+}
+
+// RecordFirstSeen records the injected clock's time the first time hash is
+// seen. Recording the same entry or key statement again never changes it.
+func (s *Store) RecordFirstSeen(kind FirstSeenKind, hash string, now time.Time) (time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return time.Time{}, err
+	}
+	if !validFirstSeenKind(kind) {
+		return time.Time{}, fmt.Errorf("store: unknown first-seen kind %q", kind)
+	}
+	if !validLogHash(hash) {
+		return time.Time{}, errors.New("store: invalid first-seen hash")
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return time.Time{}, err
+	}
+	records, status, err := s.loadFirstSeenLocked()
+	if err != nil {
+		return time.Time{}, err
+	}
+	key := FirstSeenKey{Kind: kind, Hash: hash}
+	if seen, ok := records[key]; ok {
+		return seen, nil
+	}
+	seen := time.Unix(now.Unix(), 0)
+	line := "seen=" + fmt.Sprintf("%d", seen.Unix()) + "\t" + string(kind) + "=" + hash
+	if status.Lost {
+		contents := firstSeenHeader + "\n" + line + "\n"
+		if err := s.writeFileDirectLocked("first-seen", []byte(contents), false); err != nil {
+			return time.Time{}, err
+		}
+		return seen, nil
+	}
+	if status.Torn {
+		if err := s.truncateFileLocked("first-seen", status.ValidBytes); err != nil {
+			return time.Time{}, err
+		}
+	}
+	if err := s.appendLineLocked("first-seen", line); err != nil {
+		return time.Time{}, err
+	}
+	return seen, nil
+}
+
+// RecordFirstSeenKey is the FirstSeenKey form of RecordFirstSeen.
+func (s *Store) RecordFirstSeenKey(key FirstSeenKey, now time.Time) (time.Time, error) {
+	return s.RecordFirstSeen(key.Kind, key.Hash, now)
+}
+
+func (s *Store) RecordEntryFirstSeen(hash string, now time.Time) (time.Time, error) {
+	return s.RecordFirstSeen(FirstSeenEntry, hash, now)
+}
+
+func (s *Store) RecordKeyStatementFirstSeen(hash string, now time.Time) (time.Time, error) {
+	return s.RecordFirstSeen(FirstSeenStatement, hash, now)
+}
+
+// FirstSeen returns the raw stored time, or the time clamped to now when an
+// injected clock reading is supplied. The bool is false when the hash has no
+// record. Use ObserveFirstSeen to record a missing time.
+func (s *Store) FirstSeen(kind FirstSeenKind, hash string, now ...time.Time) (time.Time, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return time.Time{}, false, err
+	}
+	records, _, err := s.loadFirstSeenLocked()
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	seen, ok := records[FirstSeenKey{Kind: kind, Hash: hash}]
+	if !ok {
+		return time.Time{}, false, nil
+	}
+	if len(now) != 0 {
+		seen = ClampFirstSeen(seen, now[0])
+	}
+	return seen, true, nil
+}
+
+// FirstSeenAt returns the timer-effective first-seen time at now. A future
+// record is clamped to now, so turning the clock back cannot shorten a wait.
+func (s *Store) FirstSeenAt(kind FirstSeenKind, hash string, now time.Time) (time.Time, bool, error) {
+	return s.FirstSeen(kind, hash, now)
+}
+
+// ObserveFirstSeen returns the timer-effective time for an item being
+// processed. If it has no record, now is appended and becomes its first-seen
+// time. The bool reports whether a record already existed.
+func (s *Store) ObserveFirstSeen(kind FirstSeenKind, hash string, now time.Time) (time.Time, bool, error) {
+	if seen, ok, err := s.FirstSeen(kind, hash); err != nil {
+		return time.Time{}, false, err
+	} else if ok {
+		return ClampFirstSeen(seen, now), true, nil
+	}
+	seen, err := s.RecordFirstSeen(kind, hash, now)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return ClampFirstSeen(seen, now), false, nil
+}
+
+// RestoreFirstSeen records now for every supplied key that has no durable
+// time. Startup passes pending timers here after a first-seen loss; an
+// existing record is never changed.
+func (s *Store) RestoreFirstSeen(keys []FirstSeenKey, now time.Time) error {
+	for _, key := range keys {
+		if _, err := s.RecordFirstSeen(key.Kind, key.Hash, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FirstSeenTime is an alias for FirstSeenAt.
+func (s *Store) FirstSeenTime(kind FirstSeenKind, hash string, now time.Time) (time.Time, bool, error) {
+	return s.FirstSeenAt(kind, hash, now)
+}
+
+// RecordFirstSeenEntry is an alias for RecordEntryFirstSeen.
+func (s *Store) RecordFirstSeenEntry(hash string, now time.Time) (time.Time, error) {
+	return s.RecordEntryFirstSeen(hash, now)
+}
+
+// RecordFirstSeenStatement is an alias for RecordKeyStatementFirstSeen.
+func (s *Store) RecordFirstSeenStatement(hash string, now time.Time) (time.Time, error) {
+	return s.RecordKeyStatementFirstSeen(hash, now)
+}
+
+// EnsureFirstSeen is an alias for ObserveFirstSeen.
+func (s *Store) EnsureFirstSeen(kind FirstSeenKind, hash string, now time.Time) (time.Time, bool, error) {
+	return s.ObserveFirstSeen(kind, hash, now)
+}

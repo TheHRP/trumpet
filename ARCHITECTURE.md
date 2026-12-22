@@ -65,10 +65,12 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
+| `trumpet publish --append <entry file>…` | Archive | Appends offline-signed retire, delete and void entries after checking the head |
+| `trumpet publish --export-head <file>` | Archive | Exports the head and targets for offline signing |
 | `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
-| `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
+| `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
-| `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
+| `trumpet keys` | Archive, trustees | Creates keys and signs statements and operator entries offline (`keys entry`) |
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
 
@@ -174,10 +176,11 @@ The durable facts are:
 | Which datasets are in quarantine, and their bytes | `quarantine/<dataset ID>/` | If the folder is gone, the data is gone. If the reason is unavailable, the client cannot safely time the erase | Never move a quarantined dataset back to active just because state is missing. Re-read the feed indexes and the first-seen log; a lost first-seen time restarts 30 days. If no delete entry can be verified, leave it in quarantine, unseeded, with no erase timer. A later entry that lists it again restores it from disk while it is still there; after erasure it is fetched normally |
 | Which feeds have history on disk | `feeds/<feed address>/` | That feed's index, key statements and quarantine reasons disappear; the client cannot rebuild them locally | Leave every shared `<dataset ID>/` folder untouched. Re-run `follow` to follow the feed again. A feed is never followed just because its folder exists, and budgets are command-line inputs that are never guessed after a restart |
 
-Two details keep the loss rules safe:
+Three details keep the loss rules safe:
 
 - A first-seen time in the future relative to the client's clock counts as "now" for elapsed-time calculations. Setting the clock back cannot shorten a wait.
 - The state cache may hold a deadline for display, but it never overrides a durable first-seen record. Losing a record can delay an erase, never bring one forward.
+- A future-dated eviction-ledger entry counts as "now" in the rolling seven-day window, and a future `blocked-until` stays blocked. Setting the clock back cannot restore eviction allowance or clear a block. Rebuilding a damaged ledger preserves a longer `blocked-until` found in it; a loss can only extend the block.
 
 Audit evidence, verified-holder counts, holder samples, rescue epochs, DHT sequence numbers, last feed-check times and self-check progress are also unrecoverable by a rescan, but they are not durable. They live in the state cache. Losing them means re-auditing, re-fetching or re-checking, which can delay a rescue or eviction but cannot trigger an erase. Rescue epochs end when their samples are lost. An eviction-credit epoch also lives in the state cache; losing it starts the 7-day eviction block described under Placement rather than guessing an older epoch.
 
@@ -407,11 +410,13 @@ The version-1 kinds are:
 
 | Kind | Kind-specific fields | Required signatures | Effect |
 | --- | --- | --- | --- |
-| `new-feed-key` | `feed-key=<public key>` | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history. The new key must differ from the old one. |
+| `new-feed-key` | `feed-key=<public key>`, plus `after=<entry hash>` for sequence 2 and later | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history and the entry after which it signs index entries. The new key must differ from the old one. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition; a later anchor must be an entry in the log. |
 | `new-trustee` | `trustee=<new key> replaces=<old key>` | At least three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
 | `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Three distinct current trustee keys for the delayed level, or four or more for the immediate level | Starts a 30-day succession with the old operator's veto at the three-trustee level, or replaces the operator key at once at the four-or-more-trustee level. The new key must differ from the old operator key. |
 
 The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. The authorization library reports the trustee level that actually signed: three trustee signatures are `3 trustees`, and four or more are `4 or more trustees`. It does not apply the statement or start a timer. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
+
+`after` is the entry-hash anchor defined in [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent). It is required for sequence 2 and later; sequence 1 omits it and is anchored at the root Statement ID by definition. The anchor does not change key-history ordering: the statement is still authorized by the operator key in force immediately before it. It decides which index entries the new feed key may sign, so old-key entries at or before the anchor stay valid. The anchor was added to this version-1 kind by TOOT-25 before any implementation.
 
 The common body and signature lines also carry later kinds. Freeze, veto and fork add their own kind-specific fields and signer rules; an emergency erase can put its operator and trustee co-signatures on the delete entry body using the same signature-line encoding. Carrying an unknown kind is not permission to guess its meaning: an unknown kind that could change key state makes the later key history unverifiable and bootstrap fails closed.
 
@@ -422,6 +427,8 @@ The root is sequence 0 of the feed's **Key history**. Sequence 1 must be `new-fe
 Every later statement must have the next sequence number and the preceding valid statement's ID. A client verifies the complete gapless chain before it uses a current key. A statement that skips a sequence, points at another parent, names another feed, has an unauthorized signer, or has the wrong signature count is not part of the valid history.
 
 For each valid statement, the client applies the statement to the key state produced by the statements before it. The current feed key is the key named by the last valid `new-feed-key` statement whose signer was the operator in force at that point, subject to the compromise rules defined by TOOT-72. Replaying an old feed-key statement therefore has no effect: its sequence is already occupied and it cannot extend the head of the history.
+
+The `after` anchor is checked against the index log when key history is used to authorize entries. Sequence 1 is anchored at the root Statement ID by definition. For sequence 2 and later, an anchor that is missing or is before the previous statement's anchor makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log; it does not fall back to the old key. The signature and sequence chain can be valid on its own while the index is still unusable for entry authorization.
 
 Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. Bootstrap stops because it cannot establish a unique current feed key; TOOT-72 defines how a live follower handles such a conflict. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
 
@@ -435,7 +442,7 @@ BEP 44 allows at most 1000 bytes in bencoded `v`, not in the raw file. A stateme
 
 | Kind and signature count | Raw statement file | Bencoded `v` |
 | --- | ---: | ---: |
-| `new-feed-key`, one operator signature | 417 bytes | 421 bytes |
+| `new-feed-key`, one operator signature | 476 bytes | 480 bytes |
 | `new-trustee`, three trustee signatures | 811 bytes | 815 bytes |
 | `new-operator-key`, four trustee signatures | 943 bytes | 947 bytes |
 
@@ -833,24 +840,406 @@ signature qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta o2pqof234p5zgt6i7
 
 #### Sequence 4: replace feed key 1 with feed key 2
 
-Statement ID: `72y4ahcmibsebydlhkep5ogjv6jyofxvjzhitmzsgldphwpfjoqa`
+Statement ID: `kg6pkouk6ujjagduia5tf57mirtm4ulzuvyg5edcpsg2x4uxxy3q`
 
-File bytes: 398
+File bytes: 457
 
 ```text
 trumpet-statement 1
-feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq
-signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla lsdsszfxvj56e3lh42t5qeynbwmhdd57faubcddumncnqxphuyaua24bgxgqysd5n4ozmqpbszxud4lkorfwihcbyi6mzpgkifqtkci
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yukjvkjk446swxvwazf4kdiil46ztyii7fpdqr3oezassbqo4osa kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q
+signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla gngq5ezpwxw3vtrbigvxe5ktbmeb5jfsbhgqcxe2kehghkob5yj6jjt4tvijadvil4vpsnk4dv4mwa3n3smacedsyjnu3kxcmbguiaq
 ```
+
+The sequence-4 anchor is entry 6 of the index vector below. This statement-only vector does not carry an index, so the anchor is an opaque hash here; the index vector gives its meaning.
 
 ## Index and datasets
 
 The index is an append-only log, published as a torrent that every follower seeds.
 
-- **Segments.** The log is cut into segments. A new version adds a segment and never changes old ones, so an update is one small download.
-- **Signed entries.** Each entry is signed by the key allowed to make it: add (feed key), or retire, delete and void (operator key). Each entry also carries the hash of the one before it, so one hash pins the whole history up to that point.
-- **Weights.** An add entry carries the dataset's ID, name, size, collection and weight. The weight is the archive's only steering control: a collection at weight 2 gets about twice the copies. Nothing is ever dropped automatically; when capacity is short, copies thin out by weight.
+- **Segments.** The log is cut into segments. A new version appends a segment and never changes old ones, so an update is one small download. [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent) fixes the segment and index-torrent bytes.
+- **Signed entries.** Each entry is signed by the key allowed to make it: add (feed key), or retire, delete and void (operator key). Each entry also carries the hash of the one before it, so one hash pins the whole history up to that point. [What the entry kinds do](#what-the-entry-kinds-do-questions-3-and-4) fixes their effect.
+- **Weights.** An add entry carries the dataset's ID, name, size, collection and weight. The weight is an integer from 1 through 1,000,000. It is the archive's only steering control: a collection at weight 2 gets about twice the copies. Nothing is ever dropped automatically; when capacity is short, copies thin out by weight.
 - **Self-proving.** The index torrent carries the root statement and every key statement since, so any copy of it proves its own authenticity.
+
+### Index entries, the hash chain, segments and the index torrent
+
+This is the TOOT-25 design proposal. It becomes settled when this pull request is approved and merged. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit answer on the pull request; the recommendations are written below as exact rules. Questions 1, 2, 5, 6, 7, 8 and 11 are proposals in the same review.
+
+The eleven questions have these answers. The later subsections give the byte rules and the reasons.
+
+| Question | Answer |
+| --- | --- |
+| 1. Entry bytes | An entry has one `trumpet-entry 1` magic line, one `name=value` body line and signature lines, reusing TOOT-19's grammar. The signature covers the magic line and body line, including both LFs. The entry hash is SHA-256 over those same body bytes, without signature lines. The entry number is implied by position. The first entry's `previous` is the root Statement ID: the feed identity carried by the address, not the address text with its replaceable hint. |
+| 2. Time | None. Every timer uses the client's first-seen clock. |
+| 3. Retire | **Recommended, needs the maintainer's answer:** a retired dataset leaves every wanted set. A held copy keeps seeding and stays charged to the budget. It can leave only by the ordinary eviction rules, with a verified replacement, 5 other verified holders and the 5% weekly allowance; by delete; or by local drop. Retire is not a fast removal path. |
+| 4. Void | **Recommended, needs the maintainer's answer:** a void names its target by entry hash and may target an add, retire or delete, not another void. A voided operative add makes the dataset **voided**, which is treated as an ordinary delete with quarantine, never as an emergency erase. Voiding a retire or delete cancels it and restores the state that entry replaced; if that state was listed, seeding resumes from disk when the data is still there. |
+| 5. Weight and collection | Weight is a decimal integer from 1 through 1,000,000 on each add entry. "A collection at weight 2" means the adds made for that collection carry 2; there is no separate collection-wide weight. A collection is a safe path segment of 1 to 248 printable ASCII bytes other than space, `=`, `/` and `\`, not `.` or `..`; ordinary data may not use the reserved `catalog`, which is exactly the collection of a catalog dataset. |
+| 6. Segments | A segment is one publish or append batch, split at 10,000 entries. Files are `segments/000001` through `segments/999999`. The chain crosses a segment boundary exactly as it crosses an entry boundary: the first entry of the next segment names the last entry hash of the previous one. Empty segments are not written. |
+| 7. Index torrent | Version 1, 16 KiB pieces, torrent name `trumpet-index-<root Statement ID>`. Files are appended in per-version blocks at the end of the file list, with a zero-filled padding file at the end of each block. The block starts and ends on a piece boundary, so adding a segment or key statement changes no earlier piece. `root.txt`, `policy.txt` and `key-statements/<sequence>-<Statement ID>.txt` keep the paths fixed by TOOT-19. |
+| 8. Key positions | `new-feed-key` gains `after=<entry hash>` for sequence 2 and later. The new feed key signs entries strictly after that anchor; the old key remains valid for entries up to and including it. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition. The anchor must be the head when the statement is first published, before any further add. |
+| 9. Offline operator entries | **Recommended, needs the maintainer's answer:** `trumpet publish --export-head <file>` writes the head and targets; `trumpet keys entry retire|delete|void` signs offline; `trumpet publish --append <entry file>…` appends. If the head moved, the append is refused and nothing is written. |
+| 10. A new index version | **Recommended, needs the maintainer's answer:** accept only a candidate whose entry bytes and key history extend the held ones. On a valid but divergent or truncated candidate, keep the held log, warn, and keep seeding the held index and datasets. |
+| 11. Limits | A body line is at most 4096 bytes including LF; an entry has at most four signature lines; a segment has 1 to 10,000 entries. A dataset ID may be added again after it is no longer listed, but not while it is already listed. |
+
+#### Choices that need the maintainer's answer
+
+The four behaviour-changing choices are listed here with their options. The recommendation is the exact rule used in the rest of this section; the alternative is not the rule unless the maintainer selects it.
+
+- **Question 3, retired data.** Option A (recommended): keep seeding, keep charging the budget, and allow removal only through the ordinary eviction gates. Option B: let retired data leave without the 5-holder and 5% checks, either at once or when space is needed. Option B is rejected because it would be a new one-signature erase path, contrary to rule 5, and because a retired dataset may still have no other holders.
+- **Question 4, voided adds.** Option A (recommended): treat the operative voided add as an ordinary delete with a 30-day quarantine. Option B: treat it as retired. Option B is rejected because junk from a stolen feed key would keep seeding and could never meet the 5-holder eviction gate. Voiding a delete restores the prior state in either option.
+- **Question 9, operator commands and head race.** Option A (recommended): `publish --export-head`, `keys entry`, and `publish --append`, with append refusing a moved head and writing nothing. Option B: use a separate top-level `trumpet index` command family for the same three operations; the head rule and offline keys stay the same. TOOT-39 uses the names chosen here.
+- **Question 10, a valid candidate that does not extend the held log.** Option A (recommended): keep the held log, warn, and keep seeding the held index and datasets. Option B: adopt the candidate because it is internally valid. Option B is rejected because it lets a thief rewrite the history this client already verified.
+
+#### Entry encoding: one signed line (questions 1, 2 and 11)
+
+An entry reuses the common statement grammar from [Keys, statements and feed addresses](#keys-statements-and-feed-addresses). The file is printable ASCII with LF endings. There is no CR, tab, trailing space, blank line or final line without LF. Fields are `name=value`, separated by one space; a value has no space or `=`. Known fields appear in the order below. Unknown fields may only be appended after them, are signed and hashed like every other byte, and have no version-1 meaning. A repeated field name makes the entry invalid.
+
+An entry has one magic line and one body line, then one or more signature lines:
+
+```text
+trumpet-entry 1
+previous=<entry hash> kind=add dataset=<dataset ID> name=<torrent name> size=<bytes> collection=<collection> weight=<weight>
+signature <signer public key> <signature>
+```
+
+The **entry body** is the exact bytes from the start of `trumpet-entry 1` through the LF ending the body line. It is what each signature covers and what SHA-256 hashes. The **entry hash** is that SHA-256, written as 52 lower-case, unpadded base32 characters. Signature lines are not in the entry hash, so a co-signature does not change an entry's identity. They are nevertheless part of the entry's bytes for the append-only check: once an entry is in the log, a co-signature cannot be added later. Co-signatures are therefore gathered before the entry is appended.
+
+A signature line is exactly TOOT-19's:
+
+```text
+signature <52-character signer public key> <103-character signature>
+```
+
+An entry has at most four signature lines. Only distinct, valid signatures count as signers. A line with malformed key or signature encoding, a repeated signer key, or a bad signature is preserved in the entry bytes but does not count; it does not make the entry or the log malformed. This keeps junk from stopping the chain. Add, retire and void need exactly one valid signer. Delete needs exactly one valid operator signature, or exactly four valid signers for an emergency erase: the operator and three distinct trustees. A signer set that does not match its kind is well-formed but unauthorized and is ignored, not treated as a broken chain. An add signed by the operator, or a delete signed by the feed key, is unauthorized and has no effect.
+
+Syntax and validity are separate. An entry with a parseable magic line and `name=value` field syntax is signature-checked even when a known field is missing, repeated, out of order, or outside its range. Such an entry is invalid, is carried and is ignored, and later entries still verify through it. An unknown kind is treated the same way. A line with bad field syntax or an unsupported magic/version is unparseable and stops verification from that point, as TOOT-27 specifies. Every entry, valid or invalid, must carry a `previous` that matches the preceding entry hash; a missing or different `previous` is a broken chain and also stops verification.
+
+The common body fields are `previous` then `kind`. The kind-specific fields are:
+
+| Kind | Body fields after `kind=` | Signer |
+| --- | --- | --- |
+| `add` | `dataset=<dataset ID> name=<torrent name> size=<bytes> collection=<collection> weight=<weight>` | The feed key in force at that position |
+| `retire` | `dataset=<dataset ID>` | The operator key in force at that position |
+| `delete` | `dataset=<dataset ID>` | The operator key in force; emergency erase also needs any three trustee keys in force |
+| `void` | `entry=<entry hash>` | The operator key in force |
+
+Field values have these exact forms:
+
+- `previous` and `entry` are 52-character entry hashes. `previous` is the immediately preceding entry's hash. For the first entry of the log it is the root Statement ID, which is the hash half of the feed address. Using the root Statement ID rather than the 120-character address keeps the same log valid when only the feed key hint is reissued.
+- `dataset` is the 40-character lower-case hexadecimal dataset ID.
+- `name` is the dataset's torrent name: the collection, one hyphen and a six-digit sequence from `000001` through `999999`. It must equal `collection` plus that final `-NNNNNN`.
+- `size` is the dataset's stored-torrent size in bytes, the sum of every file length in the torrent, including `manifest` and `wholes`. It is a decimal integer from 1 through 10,000,000,000 with no leading zero. This is the size used by the size cap, budget accounting and the `ceil(size / 4 MiB)` piece count.
+- `collection` is the collection name, under the rule below. Ordinary data may not use the reserved `catalog`; only a catalog dataset may.
+- `weight` is a decimal integer from 1 through 1,000,000 with no leading zero.
+- `kind` is `add`, `retire`, `delete` or `void`. An unknown kind parses as "unknown kind" and is carried and ignored; it never changes state.
+
+There is no sequence number and no signer time. The entry number is implied: entry 1 is the first entry of segment 1, and every later number is the count of entry bodies before it. A written number would be a second ordering field that could disagree with the chain and would not add a check. References use the entry hash, which already pins the entry and all history before it.
+
+A body line is at most 4096 bytes including its LF. This leaves room for every version-1 field and for future appended fields while bounding parsers. A segment has at most 10,000 entries. A dataset ID may be added again only after its status has stopped being listed, as [What the entry kinds do](#what-the-entry-kinds-do-questions-3-and-4) defines.
+
+#### Collection names and weight (question 5)
+
+TOOT-30's collection name must also fit one entry field. The exact rule is:
+
+- 1 to 248 bytes, so the torrent name is at most 255 bytes;
+- every byte is printable ASCII from `!` (0x21) through `~` (0x7e), except `=` (0x3d), `/` (0x2f) and `\` (0x5c);
+- not `.`, not `..`, and, for ordinary data, not the reserved name `catalog`;
+- a safe path segment on the publishing system, and checked again before a reader writes it, under TOOT-30's path rules.
+
+A catalog dataset is the one exception to the reserved-name exclusion: its collection is exactly `catalog` and its torrent name is `catalog-NNNNNN`, as TOOT-30 defines.
+
+Space is excluded because one field cannot contain it. Non-ASCII names are excluded because version-1 statement values are printable ASCII. Publish refuses a name it cannot use in an entry; rebuild refuses one it cannot safely write. The final `-NNNNNN` of the torrent name is always the dataset sequence, so a collection may itself end in digits or hyphens.
+
+Weight is per add entry. `publish --weight <n>` gives the same weight to every add in that run, which is what "a collection at weight 2" means in practice. It is not a separate setting that reaches backwards: existing datasets keep the weight on their add entries. A later add after a retire, delete or void may carry a different weight. A catalog's weight remains the largest weight among the datasets it covers, as TOOT-30 says. Integer weights are exact in binary64 and avoid NaN, infinity and decimal-rounding disagreements; 1,000,000 is far beyond any useful steering range. An archive that wants a collection to have relatively less weight raises the others instead of using a fraction.
+
+#### Segments (question 6)
+
+A segment file starts with this line and then contains one or more complete entry blocks:
+
+```text
+trumpet-segment 1
+```
+
+There is no blank line between blocks, and no empty segment. An empty log is zero segment files, not an empty file. The segment header is a format marker; the entry bodies carry the signatures and chain. The segment number is the file name's decimal number, counting from 1. Entry numbers are not written in the header.
+
+Segment file names are `segments/000001` through `segments/999999`, six digits, so lexical order and numeric order agree. Catalog paths use the number in decimal without leading zeros, as TOOT-30 requires: segment file `segments/000001` is catalog path `1`.
+
+A segment is cut at a publish or append batch:
+
+- `publish <dir>` writes the run's add entries into data segments, at most 10,000 entries each, in packing order. If a run needs several, they are consecutive. It then writes the run's catalog add entries into one or more following segments, under the same limit. Every catalog segment follows every data segment of that run, so a catalog never names itself.
+- `publish --append <entry file>…` writes the supplied operator entries into one segment, or several consecutive segments if there are more than 10,000, in the order given.
+- A run with no entries writes no segment. A key-statement-only publish changes the index torrent but adds no segment.
+
+The chain crosses segments without a second mechanism. The first entry of segment `n + 1` has the last entry hash of segment `n` as its `previous`. A missing, reordered or altered segment therefore breaks the same check as a missing, reordered or altered entry. Segment boundaries themselves are not entry bytes: the append-only comparison is entry for entry, so a candidate with the same entries may choose different segment boundaries. The accepted index torrent's info hash and file layout fix the boundaries used by catalog paths.
+
+TOOT-30's catalog section is read with this cutting rule: a run can have several data segments and several following catalog segments, rather than the earlier "at most one of each". The logical paths `<segment number>/<torrent name>/manifest` and `wholes` are unchanged, and a catalog still covers exactly the ordinary add entries of the named segment.
+
+#### The index torrent layout (question 7)
+
+The index torrent is BitTorrent v1 only, with a piece length of 16,384 bytes (16 KiB). Dataset pieces stay 4 MiB. The smaller index piece keeps a publish update small: a version block is padded to a whole number of 16 KiB pieces, so the padding costs at most 16 KiB per version and an update needs no old piece. The piece-hash overhead is 20 bytes per 16 KiB, about 0.13% of the index.
+
+The torrent name is:
+
+```text
+trumpet-index-<root Statement ID>
+```
+
+The root Statement ID is the 52-character base32 hash in the feed address. The name is the same for every version of one feed; the info hash, not the name, distinguishes versions. The metainfo has no tracker, creation date, comment, `created by` or other host-dependent field. Its file order is the historical append order below, not a global lexical sort.
+
+The payload paths are:
+
+```text
+root.txt
+policy.txt
+segments/000001
+segments/000002
+...
+key-statements/<sequence>-<Statement ID>.txt
+...
+padding/<S>-<K>
+...
+```
+
+`root.txt` and `policy.txt` are the exact files TOOT-19 defines. `key-statements/` contains every key statement since the root, with the exact names TOOT-19 defines. `<sequence>` in a key statement name and `<S>` and `<K>` in a padding name are decimal without leading zeros. `S` is the number of segment files and `K` the number of key statement files after that version.
+
+Files are appended in **version blocks**. A version is one new index torrent: one `publish`, one `publish --append`, or one publish carrying new key statements. A version block contains, in this order:
+
+1. On the first version only, `root.txt` and `policy.txt`.
+2. Every segment and key statement file new in this version, sorted by path bytes.
+3. One padding file, `padding/<S>-<K>`, where `<S>` and `<K>` are the totals after this version.
+
+The padding file is zero-filled and has length:
+
+```text
+P = 16,384
+pad = P - (L mod P)                 1 <= pad <= P
+L = total bytes of the other files in this version block
+```
+
+Thus `pad` is `P` when the other files already fill whole pieces; the file always exists and always has at least one byte. The block is a whole number of pieces. The torrent's file list is the concatenation of the version blocks, oldest first. A publisher must preserve every earlier block byte for byte and append the new block. It must not sort the whole list, rename an old file, or rebuild an old segment.
+
+This is BEP 49's append-at-the-end and pad-to-a-piece-boundary construction, adapted to Trumpet's files. It gives the property the update needs:
+
+- A version block starts at a piece boundary, because the previous block ended at one, and ends at one because of its padding file.
+- Adding a segment or key statement appends a complete new block. Every earlier byte, piece hash and piece index stays unchanged. A follower downloads only the new block, including its padding. In the worked example below, each new version is exactly one 16 KiB piece.
+- Adding a key statement does not touch a segment, and adding a segment does not touch a key statement, because both are new files at the end. There is no insertion before an old file.
+- If a client already has the old files at their old paths, the library's path-and-length reuse from result 8 of [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) keeps them. The 16 KiB piece choice does not alter that evidence; it makes the unchanged-piece guarantee stronger because old piece indices also stay fixed.
+
+The padding files are ordinary files, not BEP 47 pad-attribute files. Every stock client therefore downloads and verifies the same bytes without special support. They are part of the index, seeded and counted like the rest of it, and ignored by recovery. They are the price of never re-downloading an old piece: on average half a piece, 8 KiB, per version.
+
+Readers locate files by their paths, not by position in the file list. A candidate with a different historical file order is still readable, but a publisher must use this order so followers get the reuse guarantee. The entry and key-history checks below decide whether the candidate is accepted.
+
+#### Key statements and positions in the log (question 8)
+
+`new-feed-key` gains one field for sequence 2 and later, after `feed-key`:
+
+```text
+feed=<root Statement ID> sequence=<n> previous=<Statement ID> kind=new-feed-key feed-key=<public key> after=<entry hash>
+```
+
+Sequence 1 omits `after`; its anchor is the root Statement ID by definition. This is a coordinated amendment to TOOT-19's version-1 statement, made before any implementation. TOOT-19's table and worked vector carry it. `after` is the entry after which the new feed key signs. It is an entry hash. A statement after sequence 1 must name an entry that exists in the log.
+
+For new-feed-key statements `S1` through `Sn` in key-history order, let `A1` through `An` be their anchors. `A1` is the root and the anchors must be non-decreasing in log order. The feed key named by `Si` signs entries at positions strictly after `Ai` and up to and including `A(i+1)`; the last key signs every entry after `An`. Therefore:
+
+- Entries by the old key at or before the anchor stay valid. An add by the old key after the anchor is unauthorized and ignored.
+- A statement whose anchor is missing from the log, or whose anchor is before the previous statement's anchor, makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log and key history; it does not fall back to the old key and does not guess a position. The publisher must leave the bad statement out and produce a valid history, or the feed needs a fork.
+- The current feed key for the DHT record remains the last valid `new-feed-key` in key history, as TOOT-19 says. The anchor only decides which entries a key may sign, and it is part of verifying a candidate index.
+
+The operator procedure is the same head discipline as question 9. For sequence 2 and later, export the head, sign the `new-feed-key` statement with `after` equal to that head, and carry it in the next index version before any new add entry. `publish` refuses to carry a `new-feed-key` statement whose `after` is not the head it is extending; sequence 1 is checked against the root Statement ID instead. If the head moved, the operator signs again with the new head. This prevents an accidental old anchor from stranding entries signed by the old key.
+
+Operator and trustee replacements need the same care. TOOT-24 currently reports `new-operator-key` and `new-trustee` as "not applied yet", so this section does not change them. TOOT-72 must give their activation a log position, or explicitly keep the root operator and trustee set for entry authorization, before those statements are applied. Until then, entry authorization uses the root operator and trustee set, with the emergency-erase threshold that section defines.
+
+#### What the entry kinds do (questions 3 and 4)
+
+A dataset has one status in the log state: `listed`, `retired`, `deleted` or `voided`. `deleted` carries the delete entry's position and whether the delete is co-signed; `voided` carries the void entry's position.
+
+**Retire (question 3).** The recommended rule is:
+
+- A retired dataset is not wanted, so fill does not download it.
+- A holder keeps seeding it. Retire is an archive's statement that it will not ask for new copies, not a takedown.
+- The bytes stay on disk and stay charged to the budget exactly like any other held but unwanted dataset.
+- It may be removed only by the ordinary eviction path: a verified replacement first, five other verified holders, and the weekly allowance. It may also be deleted or locally dropped. There is no retired-data exemption from any eviction gate. This is the boundary TOOT-54's allowance table reserves.
+
+Retire therefore cannot become a one-signature mass erase, and it does not leave the junk from a stolen feed key seeding forever: that is what voiding an add is for.
+
+**Delete.** An ordinary delete is the takedown path. On first seeing it, a client stops seeding the dataset, moves it to quarantine, and erases it 30 days later on that client's clock. A delete co-signed by the operator and three trustees is an emergency erase: it skips the wait and erases at the next feed read. A later delete of an already deleted dataset replaces the delete position and restarts the 30-day wait, which can only delay erasure.
+
+**Void (question 4).** A void names its target by entry hash. Only an add, retire or delete can be a target; a void naming another void, an unknown kind or an entry that is not earlier in the log is well-formed but has no effect. Repeated voids of one target are idempotent.
+
+- Voiding the add that currently lists a dataset makes the dataset **voided**. This is treated as an ordinary delete with quarantine: seeding stops at once, the data moves to quarantine, and the 30 days start when the client first sees the void entry. It is never an emergency erase, even if a void somehow carries trustee signatures. This is what makes a void of junk effective without adding a fast erase.
+- Voiding a retire that is currently in force cancels it and restores the state the retire replaced, normally `listed`.
+- Voiding a delete that is currently in force cancels it and restores the state the delete replaced. If the restored state is `listed` or `retired`, seeding resumes from disk when the data is still in quarantine, after verification; after erasure it is fetched normally if wanted.
+- Voiding an entry that is not currently in force does not change the current status. It still cancels the target for any later restoration. If a later void reveals a state supplied by a voided add, the dataset is `voided` rather than listed.
+
+A later add after the dataset has stopped being listed restores `listed`, whatever the earlier state, because a re-list is the explicit "lists the dataset again" action. If the data is still in quarantine it returns to active and seeds after verification. If it was erased, it is downloaded normally when wanted. This is the same restoration rule as a fork or a later add in Compromise and fork.
+
+The fold rules are exact:
+
+1. A voided add, retire or delete is cancelled for every later state calculation. Void entries themselves are never voided.
+2. An add for a dataset that is already `listed` is ignored. It cannot change the weight, collection or name of a listed dataset; retire it and add it again to change weight. An add for a dataset that is `retired`, `deleted`, `voided`, or not yet known is effective and makes it `listed`. A re-add must repeat the same `name`, `size` and `collection` as the last effective add of that dataset; only `weight` may differ.
+3. A retire applies only to a dataset that has a prior add. If the dataset is `listed`, it becomes `retired`. If it is already `deleted` or `voided`, the retire does not undo the takedown. If it is already `retired`, it only replaces the retire entry.
+4. A delete applies only to a dataset that has a prior add and makes it `deleted`. A delete never needs to be preceded by a retire.
+5. Voiding the current retire or delete restores the state before that entry, skipping cancelled entries. Voiding a non-current retire or delete leaves the current state alone. A later add overrides every earlier state.
+6. An add, retire or delete naming an unknown dataset, and a void naming an unknown target, has no effect and is reported.
+
+The resulting effects are:
+
+| Entry or status | Wanted? | Seeding | Disk | Budget |
+| --- | --- | --- | --- | --- |
+| Effective add: `listed` | Yes, subject to `--only`/`--skip`, score and fit | Seeds while held; may be downloaded when wanted | Held or downloading; may be evicted only when unwanted under the ordinary rules | Counts in full while held, partial, or staged; no special exemption |
+| Retire: `retired` | No | Keeps seeding while held; no new download | Kept until ordinary eviction, delete or local drop; no retired-data shortcut | Counts in full until gone |
+| Ordinary delete: `deleted` | No | Stops at the next feed read | Moves to quarantine at once; erased 30 days after first-seen | Counts in full while in quarantine, then no longer |
+| Emergency delete: `deleted`, co-signed | No | Stops at the next feed read | Erased at that feed read, with no 30-day wait | Counts until erased |
+| Void of the operative add: `voided` | No | Stops at the next feed read | Treated as an ordinary delete: quarantine, then erasure 30 days after first-seen of the void | Counts in full while in quarantine, then no longer |
+| Void of a retire | Returns to the prior state, normally `listed` | Continues, or resumes if it had stopped, when the restored state seeds | Unchanged | Unchanged |
+| Void of a delete | Returns to the prior state | Resumes from disk after verification when the restored state seeds; an erased dataset is fetched normally only if wanted | Quarantine copy returns to active if still present; an erased copy does not return | Counts as the restored state requires |
+
+A later add after `retired`, `deleted` or `voided` makes the dataset `listed` again, with the same disk and seeding behaviour as a void of a delete.
+
+#### Signing operator entries offline (question 9)
+
+**Recommended procedure, needing the maintainer's answer.** The operator key never reaches the ingest machine.
+
+1. On the ingest machine, `trumpet publish --export-head <file>` reads the work directory and writes a versioned text handoff. It needs no network and no private key.
+2. Carry that file to the offline machine. Sign with `trumpet keys entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <entry file>`, or `trumpet keys entry void --entry <entry hash> ...`. The command prints the feed, the head, and the dataset name and ID, or the target entry's kind and dataset, before it writes. It refuses an unknown target and a key that is not the operator key named in the handoff.
+3. For several entries in one batch, give `--previous <entry file>` for each entry after the first. The first uses the exported head; each later one chains from the previous output. The entries must be appended in that order.
+4. Carry the entry files to the ingest machine. `trumpet publish --append <entry file>…` checks the current head, the chain, the operator signature, the target and the entry count, writes the new segment or segments and the new index torrent, and puts the DHT record unless `--no-seed` is given. It never reads the operator private key.
+5. If the head moved, if a target is unknown, or if any entry is not signed by the current operator key, the append is refused and nothing is written. Export the head and sign again. This is the only safe answer to the race between an offline signature and a moving head.
+
+Emergency-erase co-signatures follow the same head procedure: every signer signs the identical delete body before append, and the signature lines are gathered into one entry. The exact trustee command belongs to TOOT-72. Once appended, an entry's signature lines cannot be changed, because the append-only rule compares entry bytes.
+
+The head handoff has this format, so an offline machine can show what it is signing without the ingest machine's private state:
+
+```text
+trumpet-head 1
+feed=<root Statement ID> head=<entry hash or root Statement ID> entries=<n> next-segment=<n> operator=<public key>
+dataset <dataset ID> <torrent name> <listed|retired|deleted|voided>
+entry <position> <entry hash> <kind> <dataset ID, target entry hash, or ->
+```
+
+`head` is the root Statement ID when the log is empty. `entries` is the number of entries and `next-segment` is the next free segment number. `operator` is the operator key the ingest machine believes is current; it is a cross-check for the offline command, not authority. Dataset rows are sorted by dataset ID. Entry rows are sorted by position, which starts at 1; for add, retire and delete the last field is the dataset ID, for void it is the target entry hash, and for an unknown kind it is `-`. The handoff is not signed and grants no authority: the append checks every entry against the log and key history it actually holds.
+
+#### Accepting a new index version (question 10)
+
+**Recommended rule, needing the maintainer's answer.** A client accepts a candidate only after it verifies the root, policy, key history, every segment, the entry chain from the root Statement ID, and the authorization of each entry and key statement. Then it applies the append-only test:
+
+1. The held entry bytes must be a prefix of the candidate entry bytes, entry for entry, including signature lines. A candidate may append entries; it may not alter, drop, reorder or re-sign a held entry. Segment boundaries do not matter to this comparison.
+2. The held key statements must remain in the same order with the same Statement IDs, so the candidate's key history extends the held one. A candidate may append key statements. Signature lines for a held Statement ID may be unioned between the held copy and the candidate; the candidate need not carry every signature the client holds, but it must carry enough valid signatures for every statement. A different statement body at the same sequence is a key-history fork, not an extension.
+3. The candidate must be a valid index in its own right. A broken chain, malformed line, unsupported version, missing required file or invalid root or policy is rejected.
+
+A candidate can be internally valid and still fail the append-only test: a thief with an old feed key can sign a different history. On that failure the client keeps the held index, keeps seeding it and its datasets, changes no wanted status and erases nothing. It warns with the last common entry and the first differing entry, so a human can investigate or follow a deliberate fork under TOOT-72. A truncated candidate fails the same test. A candidate with the same entry bytes but a different segment grouping or historical file order is acceptable, because the entry history is intact and the DHT record's info hash commits the layout.
+
+A new client has no held log to compare. It accepts the valid candidate identified by the verified DHT record and root, subject to the bootstrap checks and TOOT-72's fork rules. An empty log is valid: root, policy, key statements and no segment.
+
+#### Worked test vector
+
+This vector uses the real Ed25519 test keys from TOOT-19. The private seeds are public test material and must never be used for a feed. It reuses the same root statement and `policy.txt`; the root Statement ID is `l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq` and the policy hash is `5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga`. Each code block is a complete file and ends with LF; the long body and signature lines are one physical line each.
+
+The index uses a two-statement key history for that root so that the root operator key remains the operator throughout:
+
+- Sequence 1 is TOOT-19's sequence 1, `new-feed-key` for feed key 1, anchored at the root Statement ID by definition. Its Statement ID is `x4i32lllmqpogmz2pbrwmr732dhxjlfikhn74qbojplu5pdl5e6a`.
+- Sequence 2 names feed key 2, signed by operator 1, with `after` equal to entry 6 below. Its Statement ID is `pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za`.
+
+The complete key statement files are:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=1 previous=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq kind=new-feed-key feed-key=ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q 3gnvfev3hqhzlfey6z4tv6g3gkcaktmkxpnyf76hfk2sainaia7o54b5v46y3rih76kqq3lhxubxweytig3uo6ngfk7cjgw5r7llqdq
+```
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=2 previous=x4i32lllmqpogmz2pbrwmr732dhxjlfikhn74qbojplu5pdl5e6a kind=new-feed-key feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q fl5dlm4jzlwyk6rdgxb7x6xppgpahx4bu6m7iqp4q2ixdbz627gisucszt3p2uuuw3qisncjcyxdorvoyehtnkrb3fxgznlrndxjsda
+```
+
+The datasets are:
+
+| Dataset | Dataset ID | Name | Size | Collection | Weight |
+| --- | --- | --- | ---: | --- | ---: |
+| A | `0000000000000000000000000000000000000001` | `demo-000001` | 1,048,576 | `demo` | 1 |
+| B | `0000000000000000000000000000000000000002` | `demo-000002` | 2,097,152 | `demo` | 2 |
+| C | `0000000000000000000000000000000000000003` | `demo-000003` | 4,096 | `demo` | 1 |
+
+The nine entries are below, with their entry hashes. Entries 1 and 2 are signed by feed key 1. Entry 7 is signed by feed key 2, after the anchor at entry 6; a variant of entry 7 signed by feed key 1 is unauthorized and is ignored. Entries 3 through 6, 8 and 9 are signed by operator 1. Entry 9 is an emergency erase, co-signed by trustees 1, 2 and 3.
+
+| Entry | Kind | Meaning | Entry hash |
+| ---: | --- | --- | --- |
+| 1 | add | List A | `y5bxb25w53vldhcjllitmcu7jowow4jtt2xdlxaksbdbdzqj3wnq` |
+| 2 | add | List B | `ibj62x4w74ab223j55bwp3lzdbixgkp7jp2yru25nuki7o64m2ka` |
+| 3 | retire | Retire A | `m6cvyvoqomgvdsrvebrrzlspotqpoozwvvuisujvayfdij6kb3la` |
+| 4 | void | Cancel entry 3, restoring A | `gl2qqsx7wptxfk6fc5qd4yplg6eystspwuevhv3f77erwwz7w7ua` |
+| 5 | delete | Delete B | `cijfoe7td6quant7fe4qmc3sl52zllgb523bvmlg4krtcy5bqcsa` |
+| 6 | void | Cancel entry 5, restoring B | `i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q` |
+| 7 | add | List C with feed key 2 | `egjsoogi4mxfyopbbwth6nfsyh4cvn2aki3qmxluvwagtxh3tfeq` |
+| 8 | void | Cancel entry 7, making C voided | `swilgycsn7sqrj5q4rxs2mnt6htyft3amqxisjo4mhnkfzxml4da` |
+| 9 | delete | Emergency-erase A | `ooxxzzkt4gi4mbba2kyp52bij7aydmabrmu3eutfbtne2efiuopa` |
+
+`segments/000001` has 734 bytes:
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq kind=add dataset=0000000000000000000000000000000000000001 name=demo-000001 size=1048576 collection=demo weight=1
+signature ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq 5lrmr3vxkhphtlb33lajoqvbrdl6yk7wizof7ar3n2627kiylasjojks3cnmwn6ckyukuhughaqseavi7ln225wtc2kbu7ajremvgcq
+trumpet-entry 1
+previous=y5bxb25w53vldhcjllitmcu7jowow4jtt2xdlxaksbdbdzqj3wnq kind=add dataset=0000000000000000000000000000000000000002 name=demo-000002 size=2097152 collection=demo weight=2
+signature ovwev5dnlx2npgq7q6ndmx46m4qcy3ayanryxrdcyg74i3mfgsmq ngki75mhuvi3yhlwc3lrh5o3n5vwfxkvtukfvbgdz77wzplbl45xc2upiloe5chg7vzcrnv6k7m4zsabi7eknriutixueoikpwxnwaa
+```
+
+`segments/000002` has 1,258 bytes:
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=ibj62x4w74ab223j55bwp3lzdbixgkp7jp2yru25nuki7o64m2ka kind=retire dataset=0000000000000000000000000000000000000001
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q julzq3vqikv3gebhwamo3ud3oelqao3zai74cbkigcxag6avrpy5mj3pif4k5zseexka3sk26gk57yq6zjjvaettev4ie67ad5h7gaa
+trumpet-entry 1
+previous=m6cvyvoqomgvdsrvebrrzlspotqpoozwvvuisujvayfdij6kb3la kind=void entry=m6cvyvoqomgvdsrvebrrzlspotqpoozwvvuisujvayfdij6kb3la
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q qp66rmpbksrq3vyosm6uty6qd35c7tk2ne4dcywnuur3iwlqlrwdt5vbhl5b73ttbxmurwcgszkgjfhtb5ehq7bxesme2emtycioycy
+trumpet-entry 1
+previous=gl2qqsx7wptxfk6fc5qd4yplg6eystspwuevhv3f77erwwz7w7ua kind=delete dataset=0000000000000000000000000000000000000002
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q yf4drxzmkim56iihgwdiru7knbzgtxcceszw6fc7rb2rnx6ytn7hnt74xpqkjevcucunm6hqfv25u5syabw3bqiivdln7udzvxnkgcq
+trumpet-entry 1
+previous=cijfoe7td6quant7fe4qmc3sl52zllgb523bvmlg4krtcy5bqcsa kind=void entry=cijfoe7td6quant7fe4qmc3sl52zllgb523bvmlg4krtcy5bqcsa
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q ljixoipsq2jl4g6jhjvt35ahlwzo4ehlwn7cp2nhqu7fuufwqbzpz5xt34eh2boqtvsijf5d6x6i5urshrjhoksjy5qnlefqv4hzadq
+```
+
+`segments/000003` has 373 bytes:
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q kind=add dataset=0000000000000000000000000000000000000003 name=demo-000003 size=4096 collection=demo weight=1
+signature klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq 6plmbepnrkiyf6zpsfzrukshncg5plti4htxtrhcvx22ohdtn4p4466l2hnrlb6y3hh5r2mxyycalqk64iam2gjyf5omzzi4g3mvaca
+```
+
+`segments/000004` has 1,139 bytes:
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=egjsoogi4mxfyopbbwth6nfsyh4cvn2aki3qmxluvwagtxh3tfeq kind=void entry=egjsoogi4mxfyopbbwth6nfsyh4cvn2aki3qmxluvwagtxh3tfeq
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q 7ibzowqdkgozqefy5tmyt2x5gkvnqh4kzhpmfrp2rumd4ao4gsabw2sfpvrotdsciucap4woeq3nw6lhoex6n274mmr3ladutp66ebi
+trumpet-entry 1
+previous=swilgycsn7sqrj5q4rxs2mnt6htyft3amqxisjo4mhnkfzxml4da kind=delete dataset=0000000000000000000000000000000000000001
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q x67knlsb7qb5qagt5agfj6egn3rlfxbaoyfzrxj63mbjepe3myn7kfnidr6asm52lp7pd2523ck7foliij6e3qcckb2bbsbxd33h4bi
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka vvwrn5r4234mwtywa2obig56theyk5affdejksi6uyqs6ugd2leoapxt76mcpkdxt7ibj776tygobb74ztqhwjlq4txjvufcoyqticy
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a k6vc2bpe5h35ppd4irpg23cpgnfi7sp7xisgm7sxzj4hfxmajqc7hfeedbhj2qus5ywwso5xw7u4p6rk7ndethtgy3e47un5jfl36ca
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa a7sjnglrozrxn7d5y4gyezk6w6dmnsv2lxe3drw4gg3kmlkcooizd4xuc3zr3xg6dwput6zu4nilj3ukcroe3npns5s23eqzxvxh6dy
+```
+
+The four index versions have these blocks. Every block is exactly one 16 KiB piece, so the complete index is 65,536 bytes in four pieces. Version 1 starts at byte 0; version 2 starts at byte 16,384; version 3 at 32,768; version 4 at 49,152. Adding a version downloads exactly one new piece and leaves every old piece alone.
+
+| Version | Files in order (offset, length) | Padding |
+| ---: | --- | --- |
+| 1 | `root.txt` (0, 453), `policy.txt` (453, 52), `key-statements/1-x4i32lllmqpogmz2pbrwmr732dhxjlfikhn74qbojplu5pdl5e6a.txt` (505, 398), `segments/000001` (903, 734) | `padding/1-1`, 14,747 bytes |
+| 2 | `segments/000002` (16,384, 1,258) | `padding/2-1`, 15,126 bytes |
+| 3 | `key-statements/2-pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za.txt` (32,768, 457), `segments/000003` (33,225, 373) | `padding/3-2`, 15,554 bytes |
+| 4 | `segments/000004` (49,152, 1,139) | `padding/4-2`, 15,245 bytes |
+
+At the end of the log, A is `deleted` with the co-signed flag, B is `listed` because entry 6 voided its delete, and C is `voided` because entry 8 voided its add. B's seeding resumes from disk if it was not already erased; C stops seeding and enters an ordinary 30-day quarantine. Catalog entries are deliberately omitted from this entry vector; TOOT-30's worked example covers catalog packing, and catalogs do not change the chain or status fold.
 
 Datasets are fixed groups of files from one collection, published as ordinary public BitTorrent v1 torrents with 4 MiB pieces. A dataset has at most 10 GB and 10,000 files, is never changed, and is the unit a client holds. Its ID is its torrent's info hash. Its files are stored under their SHA-256 hashes, and a manifest maps those hashes back to original paths. The exact layout, packing rule, catalog and `publish` inputs are below. Where this section differs from Elephant, this section wins.
 
@@ -861,7 +1250,7 @@ Trumpet keeps Elephant's layout:
 - A stored file lives at `<first two hex characters of its SHA-256>/<full SHA-256>`, with lower-case hex. The original name never appears in a torrent path.
 - A file named `manifest` at the torrent root maps hashes to original paths, relative to the **collection root**, in `sha256sum` format.
 - Two paths with the same content are two manifest lines and one stored file. This deduplication happens inside one dataset only. A new dataset always carries the bytes for every file its manifest names, so one dataset can be restored alone.
-- The **torrent name** is the collection name, a hyphen and a six-digit sequence number, such as `gutenberg-000042`. Sequence numbers start at 1 and increase by 1 per dataset in a collection, in the order datasets are sealed. They are never reused, including after a retire or delete. A collection name must be one safe path segment: non-empty, no `/`, `\`, NUL or control character, and not `.` or `..`, and not the reserved name `catalog`. The sequence is always the final `-NNNNNN`, so the collection is recoverable from a torrent name alone.
+- The **torrent name** is the collection name, a hyphen and a six-digit sequence number, such as `gutenberg-000042`. Sequence numbers start at 1 and increase by 1 per dataset in a collection, in the order datasets are sealed. They are never reused, including after a retire or delete. A collection name must satisfy the exact rule under [Collection names and weight](#collection-names-and-weight-question-5): a safe path segment, never `.` or `..`, with the reserved name `catalog` used only by catalog datasets, and restricted to printable ASCII without space, `=` and the path separators so it fits an index entry. The sequence is always the final `-NNNNNN`, so the collection is recoverable from a torrent name alone.
 
 The add entry's `name` is the torrent name. Its `collection` is the collection name and its `size` is the dataset size counted under the size cap below. A `manifest` and any `wholes` are the only files at the torrent root; every other file is under a hash directory. Original files called `manifest` or `wholes` are still stored under their hashes, so they cannot collide with the metadata.
 
@@ -913,12 +1302,12 @@ The `wholes` file is at the torrent root and uses the manifest line format. Its 
 
 ### Packing order, skipping and determinism (questions 2 and 8)
 
-**Question 2 needs the maintainer's explicit answer. This proposal recommends option A and uses it below.**
+The approved skip rule is option A.
 
-- **Option A (Elephant, recommended):** skip a file only when the same collection, path and hash are already recorded in an active dataset. A new path is packed with its bytes even when an older dataset holds the same content. A manifest therefore names only files in its own dataset, and one dataset restores alone.
+- **Option A (Elephant):** skip a file only when the same collection, path and hash are already recorded in an active dataset. A new path is packed with its bytes even when an older dataset holds the same content. A manifest therefore names only files in its own dataset, and one dataset restores alone.
 - **Option B:** skip any hash already in the index. This saves bytes across datasets but leaves a renamed or copied path recorded nowhere unless the index gains a separate path record and datasets become dependent on one another. It contradicts the self-contained dataset layout.
 
-The present wording "a file already in the index is not packed twice" is ambiguous and is replaced by option A unless the maintainer chooses otherwise. With option A, a changed file at an existing path is packed under that path and wins by the later-wins rule; a retired or deleted path is no longer active and is packed again if it reappears.
+The earlier wording "a file already in the index is not packed twice" was ambiguous and is replaced by option A. With option A, a changed file at an existing path is packed under that path and wins by the later-wins rule; a retired or deleted path is no longer active and is packed again if it reappears.
 
 Packing is a deterministic greedy pass. Paths are compared as unescaped bytes, shortest first when one is a prefix of another.
 
@@ -946,17 +1335,15 @@ A catalog is a dataset in the `catalog` collection. For each index segment that 
 
 The segment number is the segment's position in the index, counting from 1, written in decimal without leading zeros. The torrent name identifies the dataset within that segment, and the add entry maps it to the dataset ID. The copies are stored under their own hashes like any other file, and the catalog's own manifest maps those hashes to the logical paths above. Two identical `wholes` copies share one stored file and keep two manifest lines. A catalog is self-contained, has no `wholes` unless it holds a split part, and obeys the same caps and packing rule as any other dataset.
 
-A catalog cannot contain its own manifest, so it is never listed in the segment it covers. Each `publish` run appends at most one data segment and then at most one catalog segment. The catalog segment lists the catalogs for the data segment immediately before it; a segment with no ordinary add entries needs no catalog. The catalog add entry is therefore in the following segment, and a catalog never needs to name itself.
+A catalog cannot contain its own manifest, so it is never listed in the segment it covers. Each `publish` run appends its data segments first and then its catalog segments, each with at most 10,000 entries, as [Segments](#segments-question-6) specifies. Every catalog segment follows every data segment of the run, so the catalog add entries for a data segment are always later in the log and a catalog never names itself. A run with no ordinary add entries needs no catalog.
 
 A catalog's weight is the largest weight among the datasets it covers, so path lookup is at least as available as the data it describes. Catalogs are placed, audited, rescued and evicted like any other dataset. `rebuild` and ordinary path restoration ignore the reserved `catalog` collection.
 
-If one segment's copies do not fit one catalog dataset, they are packed into several catalog datasets by the same deterministic rule, and all are listed in the following segment. If a copied manifest would need to be split to fit a catalog, publish refuses with an error. At the production cap this cannot happen for a dataset within the file cap on a supported filesystem.
+If one segment's copies do not fit one catalog dataset, they are packed into several catalog datasets by the same deterministic rule, and all are listed in the following catalog segment or segments. If a copied manifest would need to be split to fit a catalog, publish refuses with an error. At the production cap this cannot happen for a dataset within the file cap on a supported filesystem.
 
 ### Publish inputs and the archive's working directory (question 10)
 
-**Question 10 needs the maintainer's explicit answer. This proposal recommends the command line and hard-link behaviour below.**
-
-The proposed command is:
+The command is:
 
 ```
 trumpet publish <dir> [--collection <name>] [--weight <n>]
@@ -965,12 +1352,14 @@ trumpet publish <dir> [--collection <name>] [--weight <n>]
                       [--copy]
 ```
 
-- `<dir>` is the collection root. `--collection` defaults to the base name of `<dir>`. `--weight` defaults to 1.
+- `<dir>` is the collection root. `--collection` defaults to the base name of `<dir>`. `--weight` defaults to 1 and must be in TOOT-25's range of 1 through 1,000,000.
 - `--work-dir` defaults to `./trumpet-work` in the current directory. Publish refuses a work directory inside `<dir>`, so the next run cannot ingest its own output.
 - `--feed-key` is required and names the online feed key that signs the add entries and the DHT record. The key is never copied into the work directory.
 - `--root` names the root statement. It is required on the first publish and optional afterwards, because publish keeps it in the index. Every index version carries the root statement and all key statements so far.
-- `--key-statement` is repeatable and names pre-signed key statements to add to the index. Statements already carried by the index are kept.
+- `--key-statement` is repeatable and names pre-signed key statements to add to the index. Statements already carried by the index are kept. A new `new-feed-key` statement must have `after` equal to the head being extended, or publish refuses it and leaves the index unchanged.
 - `--copy` chooses copying instead of hard links, as described below.
+
+Two other modes share the same work directory. `trumpet publish --export-head <file>` writes the offline handoff defined in [Signing operator entries offline](#signing-operator-entries-offline-question-9), and `trumpet publish --append <entry file>…` appends the entries signed from that handoff. Both modes, and a normal publish, accept `--work-dir <path>` and `--no-seed`; `--no-seed` stops before any network operation.
 
 The work directory is the archive's equivalent of a volunteer's data directory. It is created with a marker and publish refuses a non-empty directory it did not create. Publish writes only inside it:
 
@@ -986,9 +1375,9 @@ The work directory is the archive's equivalent of a volunteer's data directory. 
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 
-By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
+By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. A split file's parts are always copied, because a part is a byte range rather than an existing file and cannot be hard-linked. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
 
-`publish` appends the new segment or segments, signs the add entries and the DHT record, builds the new index torrent, and seeds each new dataset. The archive keeps seeding until `trumpet survey` shows 5 verified holders, as Lifecycle step 2 says.
+`publish` appends the new segment or segments, signs the add entries and the DHT record, builds the new index torrent, and seeds each new dataset. The archive keeps seeding until its seed-and-leave report shows 5 verified holders, as Lifecycle step 2 says.
 
 ### Rebuild layout and later wins (question 11)
 
@@ -1109,7 +1498,7 @@ Holder counts come from DHT peer lookups. The DHT supplies addresses; a peer cou
 
 This is the TOOT-54 design proposal. The maintainer answered questions 1, 4, 5 and 9 in the ticket thread: use full-claim holder counting for accuracy; accept the recommended rescue epoch rule; let rescue use the reserve but never directly evict a fill dataset; and accept accumulated eviction credit with the large-batch exception. Those choices are applied below. The other questions have proposed answers. The section becomes settled when this pull request receives the maintainer's written approval and is merged.
 
-The proposal uses TOOT-43's settled `u` arithmetic and rescue boundary. It also uses TOOT-43's decided reserve `R = ceil(B / 10)` inside the budget, with a minimum budget of 10 GB. Candidate status depends on TOOT-25's listed/retired rules where noted. No rule here uses a holder estimate or a peer's claim as an eviction input.
+The proposal uses TOOT-43's settled `u` arithmetic and rescue boundary. It also uses TOOT-43's decided reserve `R = ceil(B / 10)` inside the budget, with a minimum budget of 10 GB. Candidate status uses the `listed`, `retired`, `deleted` and `voided` rules in [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent). No rule here uses a holder estimate or a peer's claim as an eviction input.
 
 A peer is any BitTorrent peer. A holder has the full dataset. A verified holder is another holder that this client has audited successfully itself. Those are three different sets.
 
@@ -1138,7 +1527,7 @@ For 1,000 candidates with a typical small swarm, the accepted full-claim rule ca
 
 #### 2. Sampling schedule and expected lookups (question 2)
 
-Sample exactly the candidate set that fill can hold: listed datasets that pass `--only` and `--skip`, minus the local-drop list. Catalogs are included when they are candidates. The index itself is not sampled. TOOT-25 still owns the exact listed/retired transition; this proposal needs only a function `isCandidate(dataset)`.
+Sample exactly the candidate set that fill can hold: listed datasets that pass `--only` and `--skip`, minus the local-drop list. Catalogs are included when they are candidates. The index itself is not sampled. TOOT-25 defines listed as the status produced by an effective add; a retired, deleted or voided dataset is not a candidate. This proposal needs only a function `isCandidate(dataset)`.
 
 A slot is 24 hours. Every dataset's first successful sample starts slot zero for that dataset, so slots are elapsed-time slots, not UTC calendar days. A sample belongs to the slot in which its lookup starts. There are no holder-lookup retries: a lookup that has not completed within 60 seconds is a missed slot. A near-ramp dataset's next scheduled sample is the next day; a far-ramp dataset waits for its next weekly sample.
 
@@ -1374,11 +1763,11 @@ Only eviction counts toward `U`, `S` or the credit subtraction:
 | Several victims for one replacement | Yes, all of them, as one batch |
 | Signed-delete quarantine erase after 30 days | No |
 | Emergency erase or local drop | No |
-| Retired data that TOOT-25 eventually allows to leave freely | No, if TOOT-25 approves that path; it must not become a hidden eviction bypass |
+| Retired data | No. TOOT-25 gives retired data no free-removal path: it leaves only by ordinary eviction, which counts here, or by delete or local drop |
 | Replacement or rescue download, reserve staging, moving a dataset | No |
 | Deleting an incomplete partial download or old index data | No |
 
-TOOT-25 is not yet approved, so the retired-data row is a boundary, not permission to remove retired data freely.
+TOOT-25's retired rule keeps retired data on the ordinary eviction path, so the table has no special retired-data allowance.
 
 #### 10. Order of an eviction (question 10)
 
@@ -1476,7 +1865,7 @@ Fake peers can therefore make a rescue happen later than it should, and fake low
 
 ### Score, fill and the reserve
 
-This is the TOOT-43 design proposal. The maintainer answered questions 3, 4 and 6 in the Tomrade thread on 2026-12-21: stop at the first dataset that does not fit; a 10 GB minimum budget with a reserve of 10% of the budget; and the recommended candidate and catalog rule. Those decisions are recorded below and become settled when this pull request is approved and merged. Question 5 restates the budget accounting accepted in TOOT-40. TOOT-25 is not approved, so its weight encoding and range, and the exact status table behind question 6, remain pending.
+This is the TOOT-43 design proposal. The maintainer answered questions 3, 4 and 6 in the Tomrade thread on 2026-12-21: stop at the first dataset that does not fit; a 10 GB minimum budget with a reserve of 10% of the budget; and the recommended candidate and catalog rule. Those decisions are recorded below and become settled when this pull request is approved and merged. Question 5 restates the budget accounting accepted in TOOT-40. TOOT-25 supplies the weight encoding and range, and the exact status table behind question 6.
 
 #### 1. Score function
 
@@ -1494,7 +1883,7 @@ score = -ln(u) / weight              natural logarithm; lowest is best
 
 `x >> 11` keeps the top 53 bits of `x`; the other 11 bits of those eight bytes, and all later hash bytes, are unused. Adding one before the division makes `u` strictly positive. An all-zero hash prefix gives the minimum `u = 2^-53`; an all-ones prefix gives `u = 1`. Scores are weighted rendezvous hashing: a client computes them alone, and doubling a weight doubles the dataset's expected share.
 
-The weight is the numeric weight on the dataset's add entry. TOOT-25 has not approved its encoding or allowed range, so that part is pending. The arithmetic requires a positive, finite weight; TOOT-44 must use TOOT-25's eventual type and range and reject a value outside it, never clamp it or silently substitute a default. The worked examples use integer weights 1 and 2.
+The weight is the numeric weight on the dataset's add entry. TOOT-25 fixes it as a decimal integer from 1 through 1,000,000, parsed exactly into binary64. TOOT-44 must reject a value outside that range, never clamp it or silently substitute a default. The worked examples use integer weights 1 and 2.
 
 To order two datasets, compare their scores as computed in IEEE 754 binary64 and put the lower score first. If the two scores are equal, compare the raw 20-byte dataset IDs lexicographically from the first byte and put the lower ID first; do not use an epsilon. For fixed-width lower-case hexadecimal IDs, this is also the lower hexadecimal string first. The same dataset ID occurs once in a candidate set.
 
@@ -1626,13 +2015,13 @@ TOOT-40's merged question 7 supplies the answer: **the budget caps everything th
 
 Question 5 therefore supplies `A` to fill: every charge above except the candidate dataset folders and bytes staged in the reserve. Those staged bytes consume the reserve itself, so subtracting them again would leave the volunteer's disk underused. If TOOT-40's answer changes, `A` changes but the numbered fill steps do not. The dataset-only alternative would leave index, metadata, quarantine and partial downloads outside the volunteer's `--space` promise, so it is not recommended.
 
-#### 6. Candidates and catalogs (decided; TOOT-25 pending)
+#### 6. Candidates and catalogs (decided)
 
-**Decided: the recommended candidate and catalog rule.** TOOT-25's exact status table is still pending, so the first condition below takes effect through that table when it is approved.
+**Decided: the recommended candidate and catalog rule.** TOOT-25's status table supplies the first condition below.
 
 A dataset is a candidate only when all three conditions hold:
 
-1. Its status in the log state is **listed**. TOOT-25 owns the exact meaning of listed, retired, deleted and voided; that status table is not approved, so this condition is pending.
+1. Its status in the log state is **listed**, as defined by [What the entry kinds do](#what-the-entry-kinds-do-questions-3-and-4). Retired, deleted and voided datasets are not candidates.
 2. Its dataset ID is not in the volunteer's durable local-drop list.
 3. Its collection passes `--only` and `--skip`. Apply `--only` first and `--skip` second, so a collection named by both is excluded. These flags filter collections, never popularity.
 
@@ -1667,10 +2056,10 @@ This is not a benchmark result or a sampling threshold. TOOT-78 in TOOT-14's epi
 The archive's work ends at step 2; everything after runs without it.
 
 1. **Publish.** The archive runs `trumpet publish` on a directory. It hashes the files, skips those whose collection, path and hash are already in an active dataset, packs the rest into datasets, appends signed entries and updates the DHT record.
-2. **Seed and leave.** The archive seeds each new dataset until `trumpet survey` shows 5 verified holders. After that it can go offline for good.
+2. **Seed and leave.** The archive seeds each new dataset. The running `trumpet publish` (or `publish --seed-only`) audits other holders and prints the seed-and-leave report: the verified-holder count per dataset and the summary. `publish --seed-only --status` prints the current report once from the ledger. When every listed dataset it seeds has at least 5 verified holders from the archive's own audits in the last 7 days, it prints that the archive can stop seeding. The process keeps seeding until the operator stops it. A read-only `trumpet survey --data-dir <work-dir>` can display the same ledger counts, but it is not the seed-and-leave report. After that report, the archive can go offline for good.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
-4. **Measure.** Anyone can run `trumpet survey` to estimate copies per dataset. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
-5. **Take down.** The operator key signs a delete entry, and each client stops seeding the dataset when it next reads the feed and erases it 30 days later. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
+4. **Measure.** Anyone can run `trumpet survey` to estimate availability per dataset and per split file from DHT peers, full piece claims and optional piece checks. With `--data-dir`, it also shows verified holders from that machine's audit ledger. A survey is a snapshot, not the seven-day rescue estimate, and none of its numbers makes a placement, rescue or eviction decision. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
+5. **Take down.** The operator exports the head with `trumpet publish --export-head`, signs a delete entry offline with `trumpet keys entry delete`, and appends it with `trumpet publish --append`. Each client stops seeding the dataset when it next reads the feed and erases it 30 days later. The append is refused if the head moved between export and signing. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
 6. **Recover.** `trumpet rebuild` restores original names under `<dir>/<collection>/<path>`. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to `<collection>/<path>`, join split parts with `cat`, and check each SHA-256. "Later wins" applies within one collection only. The reserved `catalog` collection is metadata and is not restored.
 
 ## Retrieving one file
@@ -1683,6 +2072,230 @@ The archive's work ends at step 2; everything after runs without it.
 4. **Verify.** It checks every file's SHA-256, and the whole-file hash for split files.
 
 For example, `trumpet retrieve <address> 'xyz\.pdf$' ./out` pulls one PDF out of a feed. The requester is an ordinary peer, so its IP address is visible to the holders it downloads from.
+
+## Survey
+
+This is the TOOT-66 design proposal. It is not settled until this pull request is approved and merged. Questions 1 and 2 need the maintainer's explicit written answer; the recommended answers are used below so that the whole report can be reviewed. The other questions have proposed answers.
+
+`trumpet survey <address>` is a read-only availability report for one feed. It verifies the feed address, DHT record and index exactly as the other one-shot commands do. It then inspects the dataset swarms and prints the evidence it actually obtained. It does not follow the feed, store a dataset as a holder, announce a dataset, refresh an audit ledger, or make a placement, rescue, eviction or seed-and-leave decision. Transient metadata and optional piece-check pieces go into a temporary folder and are removed afterwards. The report is on stdout; progress and warnings are on stderr.
+
+### What each number means
+
+A survey prints four evidence levels for each dataset. It never adds them together and never presents them as one number called "copies".
+
+| Output name | How it is obtained | What it proves | What it does not prove |
+| --- | --- | --- | --- |
+| `peers` | Distinct IP addresses in a successful DHT peer lookup for the dataset ID. Ports do not add to the count. | Those addresses were returned by the DHT. | That any address is online, holds a piece, or holds the dataset. |
+| `peer_groups` | Distinct network groups among `peers`, using question 3's grouping. | How many networks the returned addresses span. | That any network holds data. |
+| `full` | Peers from the lookup that handshake for this info hash and show a complete piece set within the observation window. | The peer claimed every piece to this surveyor. | That the peer has the bytes or will serve them. A bitfield is a claim. |
+| `full_groups` | Distinct network groups among `full`. This is the primary snapshot availability estimate. | The full claim was seen in that many networks. | That they are holders or independent stored copies, or that the seven-day rescue floor is met. |
+| `piece_checked` | `full` peers from which the surveyor downloaded one whole piece and verified it against the piece hash in verified torrent metadata. | The peer served one correct piece. | That it served or stores the rest of the dataset. It may have relayed or cached that piece. |
+| `piece_checked_groups` | Distinct network groups among `piece_checked`. | One correct piece was obtained in each such network. | Full copies, independent storage, or a holder count. |
+| `verified_holders` | Fresh groups in the local audit ledger supplied with `--data-dir`. A pass is fresh for less than 7 days and uses TOOT-54's audit rules. | This machine recorded a passing block audit against its own verified copy for each group. | All copies, the current swarm size, or independence from relaying. It is ledger history, not a result of this crawl. |
+
+Unknown is not zero. A failed or timed-out lookup makes the peer and claim fields unknown. A successful lookup that returns no addresses makes them zero. More than 64 addresses makes the claim and piece-check fields unknown, as question 1 explains. An empty field in TSV means that no number is available; text uses `?` for unknown and `-` for not measured or not covered by a ledger. Zero is printed only when the measurement ran and found nothing.
+
+### 1. What a surveyor without the data can verify (question 1 — maintainer decision required)
+
+**Recommendation: use (b) by default, and (c) with `--piece-check`.** A raw DHT peer count is always shown as `peers`, but it is not an availability estimate.
+
+**Default: connect and read the full piece claim.** For one dataset, the surveyor performs one DHT lookup and then, for each distinct address up to the limit, opens one BitTorrent connection, checks the info hash, and reads the piece set assembled from the bitfield and any `have` messages in the observation window. A peer counts in `full` only if that set contains every piece. The expected piece count is `ceil(size / 4 MiB)` from the add entry's exact stored-torrent byte count, so this step needs no torrent metadata. A dial timeout, a handshake timeout, an incomplete set, a wrong info hash or a protocol error does not count. The 10-second dial and 10-second handshake/piece-set limits are starting values below.
+
+The surveyor inspects at most 64 distinct peer IPs per dataset, ignoring extra ports. If the lookup returns more than 64, it reports `peers` and `peer_groups` but leaves `full`, `full_groups` and the piece-check fields unknown rather than presenting a partial count as complete. This is the same bound as a holder sample. A lookup with no peers is a complete observation of zero, not an unknown.
+
+**Optional: Elephant's copy test with `--piece-check`.** This step needs no local copy, but it needs the dataset's torrent metadata. The surveyor fetches the metadata once per dataset from any usable peer, verifies its info hash against the dataset ID, and uses its piece hashes. For each full-claim peer it then chooses one piece uniformly with the injected random source, downloads the whole piece from that peer on a dedicated connection, and checks it against the metadata. The final piece may be shorter than 4 MiB. A peer that returns the correct piece joins `piece_checked`; a wrong piece, a timeout or no answer does not. A metadata failure makes the piece-check fields unknown rather than zero. The verified metadata, not the peer's claim, supplies the expected piece hashes.
+
+A piece check tests one piece per full-claim peer, so it costs about 4 MiB per peer per dataset, plus metadata. That is why it is off by default. It is stronger than a claim but weaker than a local audit: it does not compare with the surveyor's own copy, and a peer can pass by relaying or caching the one piece. It is never called a verified holder or an audit.
+
+The rejected cheap alternative is (a), using only the DHT peer count. It cannot distinguish a holder from a downloader or a fake announcement. Option (c) is rejected as the default because a feed-wide survey would download gigabytes or terabytes from volunteers. Both remain visible as separate columns rather than being blended into an unexplained score.
+
+### 2. What a local audit ledger adds (question 2 — maintainer decision required)
+
+**Recommendation: `--data-dir <dir>` adds a read-only `verified_holders` column from the audit ledger already in that directory.** The directory may be the archive's work directory or a volunteer's data directory. The surveyor queries the ledger's existing logical state; it does not run a new block audit, re-check the local copy, refresh a pass, create a ledger record, take the follow lock or write any file. It reads a consistent snapshot. If the ledger cannot be read consistently, the column is unknown and survey says so.
+
+The number is exactly the ledger's fresh verified-holder count for that dataset: one per IPv4 /24 or IPv6 /32, passes younger than 7 days, this machine's own group excluded, and non-public addresses excluded as in [What “5 other holders” means](#8-what-5-other-holders-means-question-8). It adds no holder for the local copy itself. The ledger query also says whether it covers the dataset. A covered dataset with no fresh groups prints `0`. A dataset the ledger does not cover prints `-` or an empty TSV field, not zero. A volunteer whose state cache has been lost has no ledger coverage until it audits again, not a verified count of zero. The column is omitted entirely when `--data-dir` is not given.
+
+This is the same kind of number the archive uses for seed and leave, but `survey` is not the seed-and-leave report. The archive reads that report in the running `publish` process; `publish --seed-only --status` prints the current ledger once, as [Lifecycle](#lifecycle) step 2 says. A survey of the archive's work directory can display the ledger while `publish` keeps it current; it cannot start, stop or replace that report.
+
+A verified-holder number is never added to, averaged with, maximized with or substituted for `full_groups` or `piece_checked_groups`. Different columns are allowed to disagree. In particular, a fresh ledger pass to a peer absent from today's DHT lookup still counts as ledger history, while a peer seen today with no fresh pass does not become verified.
+
+### 3. Raw peers and network groups (question 3)
+
+**Proposal: print both.** `peers`, `full` and `piece_checked` count distinct IP addresses; `peer_groups`, `full_groups` and `piece_checked_groups` count distinct network groups. `verified_holders` is a group count only, because that is what the audit ledger stores.
+
+An IPv4-mapped IPv6 address is normalized to IPv4 first. IPv4 uses the first 24 bits (`/24`) and IPv6 the first 32 bits (`/32`). Several ports on one IP are one peer. Grouping is by the address the surveyor actually uses, never by peer ID, hostname or an address the peer reports for itself.
+
+Unlike the verified-holder ledger, the survey's peer, full-claim and piece-check group counts include loopback, private and other non-public groups when the surveyor can reach them. That is what makes a private or loopback swarm measurable. It also means those grouped counts are not eviction evidence. `verified_holders` always keeps TOOT-54's public-only rule. A peer's presence in two columns is not additive: `full` is a subset of the reachable peers and `piece_checked` is a subset of `full`.
+
+### 4. One crawl is a snapshot (question 4)
+
+**Proposal: `survey` takes one snapshot and has no `--for` option in this version.** A later repeated-sampling mode could use a new versioned output, but it is not needed for TOOT-67. A `--for 24h` flag would not reproduce a rescue decision, so the first version does not pretend to offer one.
+
+A crawl has a start and a finish. A checkpointed crawl resumed after an interruption covers the interval between them, not one instant; the metadata records that interval. Each dataset is measured once.
+
+The rescue floor belongs to a following client, not to survey. A rescue needs that client's own seven consecutive successful daily holder observations with an integer sum below 21, plus its candidate state and ramp rules from [Holder counts, rescue, audits and eviction](#holder-counts-rescue-audits-and-eviction). A survey's `full_groups < 3` does not mean "rescue", and `full_groups >= 3` does not mean "no rescue" or end one. Survey output is not read by `follow`, rescue or eviction. Two surveys can legitimately disagree because they see different DHT answers and peers at different times.
+
+### 5. Per-file availability for split files (question 5)
+
+**Proposal: list every split file and compute each evidence column independently as the minimum over the datasets holding its parts.**
+
+The surveyor reads the active catalogs from the same verified index to learn each file's original path, whole-file SHA-256, part paths and part datasets. It downloads and verifies only the catalog pieces needed for those `manifest` and `wholes` files, into temporary storage. It does not download whole catalog datasets unless they are small enough to be the cheapest route. Catalog datasets themselves are still ordinary rows in the dataset table. If a needed catalog cannot be fetched or verified, the affected file rows are unknown rather than omitted.
+
+For the current winning version of a split path under the later-wins rule, let `D` be the set of active listed datasets holding its parts. Parts are grouped by the whole-file SHA-256 in `wholes`, so a later version is never mixed with an older one; `file_sha256` identifies the version in the report. If any part has no active listed dataset, every availability number for the file is zero: the complete file cannot be fetched from the active feed. Otherwise, for each column independently:
+
+```text
+file peers            = min over D of dataset peers
+file peer_groups      = min over D of dataset peer_groups
+file full             = min over D of dataset full
+file full_groups      = min over D of dataset full_groups
+file piece_checked    = min over D of dataset piece_checked       (when measured)
+file piece_checked_groups = min over D of dataset piece_checked_groups
+file verified_holders = min over D of dataset verified_holders    (when measured)
+```
+
+If any input to a minimum is unknown, that file column is unknown. A file's verified-holder minimum uses only the verified-holder column, never a mixture with full claims. Different parts may be available from different peers; the minimum identifies the limiting part and does not claim that one swarm holds the whole file.
+
+Every split file is listed, including healthy files. A threshold-only default would hide a part that is about to become the limit. `--collection` is the filter. Non-split files do not need separate rows: their availability is the availability of their dataset. The split-file summary uses `full_groups` and reports total files, below 3, below 5 and unknown.
+
+### 6. Cost, politeness and resumability (question 6)
+
+**Proposal: one rate-limited crawl, no automatic sampling, and an explicit checkpoint for long runs.** The defaults are starting values, all in [Starting values](#starting-values).
+
+| Work | Rule and limit | Consequence for 10,000 datasets |
+| --- | --- | --- |
+| DHT lookups | One per dataset in scope, plus catalogs needed for split-file mapping when they are not already in scope. At most 2 lookups per second; 60-second timeout; no retries. | At least 5,000 seconds (83 min 20 s), plus catalog lookups outside a filtered scope. |
+| Full-claim checks | At most 64 addresses per dataset. At most 32 peer connections at once across the whole crawl; one connection per peer IP at a time; 10-second dial and 10-second handshake/piece-set limits. No retries. | With five peers per dataset, about 50,000 connections; at 0.5 s each with 32 at once, about 13 min. |
+| Piece checks | Off by default. One whole piece, normally 4 MiB, per full-claim peer, with a 120-second response limit. One metadata fetch per dataset. | With 50,000 full-claim peers, about 210 GB of piece data plus metadata, and additional connection time. |
+| Catalog metadata | Only pieces covering needed catalog `manifest` and `wholes` files. Counted against the same connection limits and stored only in temporary storage. | Depends on the number and size of catalogs; never a reason to seed them. |
+
+Thus a default 10,000-dataset crawl with five peers per dataset takes roughly 1 hour 40 minutes before catalog overhead when connections are prompt. If every dataset offers 64 unresponsive addresses, the two 10-second limits give about 4.6 days of connection work, which is why the bound and the checkpoint both matter. A piece-checked crawl of 50,000 peers downloads about 210 GB before timeouts and retransmissions; its duration is bandwidth-bound. Survey prints an estimate of remaining work on stderr, but it does not silently reduce the dataset set.
+
+`--collection <name>`, repeatable, bounds the work and the summary scope. There is no hidden random sample. Work order is deterministic: collection and torrent name, with catalog work ordered by index position. Connections are made only to addresses returned for those datasets; survey does no network scanning, sends no DHT announcements, and uploads nothing.
+
+`--checkpoint <path>` writes a checkpoint atomically after every completed dataset. `--resume <path>` continues one. The checkpoint records the feed address, verified index info hash, scope and relevant options, completed rows, the random source state needed for piece checks, and the start time. Resume requires every one of those to match and appends new rows to the same snapshot; a mismatch is an error, never a mixed report. Without a checkpoint, an interrupted crawl has no final table. On completion the checkpoint is kept as a record but is not needed by the report.
+
+Exit status is 0 when a crawl completes, whatever the numbers are. A non-zero status means the feed could not be verified, the class gate refused the crawl, the checkpoint could not be used, or the crawl could not run or finish. Datasets with unknown measurements do not make a completed crawl fail.
+
+### 7. Output format and summaries (question 7)
+
+**Proposal: a plain text table by default and a versioned, tab-separated form with `--format tsv`.**
+
+```text
+trumpet survey <address> [--format text|tsv] [--collection <name>]...
+                         [--piece-check] [--data-dir <dir>] [--accept-class <class>]
+                         [--all] [--lookups-per-second <n>] [--connections <n>]
+                         [--checkpoint <path> | --resume <path>]
+```
+
+The text form has one section per collection and these columns:
+
+```text
+DATASET  PEERS  PEER_GRP  FULL  FULL_GRP  [CHECKED  CHECKED_GRP]  [VERIFIED]
+```
+
+`CHECKED` and `CHECKED_GRP` appear only with `--piece-check`; `VERIFIED` appears only with `--data-dir`. The legend above each table names the columns in words. Split files have their own section with `FILE`, `PARTS`, the same evidence columns, and the minimum rule from question 5. All split files are listed.
+
+Every collection summary and the feed summary uses `full_groups`, the default claim-based evidence, and prints:
+
+```text
+collection <name>: total <n>, below 3: <n>, below 5: <n>, unknown: <n>
+feed: total <n>, below 3: <n>, below 5: <n>, unknown: <n>
+```
+
+`unknown` counts datasets whose `full_groups` is unknown; they are not counted as below a threshold. The split-file section has the same four counts. When `--piece-check` is present, separate `piece-checked` summary lines use `piece_checked_groups`; when `--data-dir` is present, separate `verified-holder` lines use `verified_holders` over ledger-covered datasets only. For those verified-holder summaries, `total` and the below counts cover ledger-covered datasets, and `unknown` counts active datasets with no coverage or an unreadable ledger. Those optional summaries are never substituted for the primary ones. A filtered run's `feed` summary covers only the selected collections and says so in the header.
+
+The TSV form starts with `trumpet-survey` and a tab, then the format number `1`. Metadata lines are `meta`, a tab, a key, a tab and a value: `feed`, `index`, `class`, `scope`, `started`, `finished`, `complete`, `piece_check`, `local_ledger` and `collections`. Times are Unix seconds from the injected clock. The column header follows, then one tab-separated line per record. The columns are:
+
+```text
+record  collection  dataset  dataset_id  status  path  file_sha256  parts
+peers  peer_groups  full  full_groups  piece_checked  piece_checked_groups
+verified_holders  below_3  below_5  total  unknown
+```
+
+`dataset` records fill the dataset fields and evidence fields; `file` records fill `path`, `file_sha256`, `parts` and the same evidence fields as minima; `inactive` records carry retired or deleted rows under `--all`. Empty fields are unknown or not applicable and must never be read as zero. A row may stop after its last non-empty field; missing trailing fields are empty. `collection`, `feed`, `collection_files` and `feed_files` records fill the four summary fields. Optional `collection_checked`, `feed_checked`, `collection_verified` and `feed_verified` records fill the same fields from their own evidence only. Records are sorted by collection, then dataset name or unescaped path bytes, with summaries last. A reader rejects a different format number, reads columns by name and ignores unknown columns appended on the right. With the same injected clock, random source and unchanged swarm, two runs produce identical bytes; production timestamps and fresh piece choices may differ.
+
+### 8. Which datasets are surveyed (question 8)
+
+**Proposal: active listed datasets only by default; retired and deleted datasets only in separate sections under `--all`.**
+
+The default active set comes from the current verified index under its listed/retired/delete/void rules, one row per active dataset. It includes the reserved `catalog` collection, because a catalog is a real listed dataset and its loss makes path lookup less available. The feed total includes catalogs unless a collection filter excludes them.
+
+Retired and deleted datasets are not crawled, shown or counted by default. `--all` crawls them and prints them after the active report in separate `RETIRED` and `DELETED` sections, or as `inactive` TSV records with that status. They never enter an active summary. The exact meaning of retire and void belongs to TOOT-25; survey adds no status semantics of its own. If the index cannot supply a status, the dataset is left out of the active set and the uncertainty is reported rather than guessed.
+
+`--collection` selects the active collections to crawl and summarize. Catalogs needed to map split files are still fetched as metadata even when not selected for the report. With a filter, the `feed` summary is explicitly the summary of the selected collections, not of the whole feed.
+
+### 9. Feed class (question 9)
+
+**Proposal: yes, use the same `--accept-class` gate as `follow`.** A survey under either question 1 option joins dataset swarms as a peer, so it must not do so unknowingly for a non-open feed.
+
+Bootstrap verifies the class and content policy first and displays them; in TSV mode those displays go to stderr so the report on stdout stays parseable. If the class is not `open`, survey stops unless `--accept-class` carries exactly that class. A different value also stops. The gate passes before any dataset DHT lookup, peer connection, piece check or catalog data fetch; only the verified bootstrap and index work happens before it. Acceptance is per invocation and is not stored. An `open` feed needs no flag.
+
+### 10. Self-reported stats (question 10)
+
+**Proposal: the first `survey` does not show self-reported stats at all.** The index-swarm stats name `tr_stats` is reserved for TOOT-68 and its payload is still unspecified; TOOT-67 leaves it out, so there is nothing trustworthy to parse. A crawler must not invent fields or turn a peer's message into a dataset row.
+
+If such stats are added later, they appear only in a separate `UNVERIFIED SELF-REPORTS` section, keyed by the peer that sent them, and in separate `self_report` TSV records with their own field names. They never enter `peers`, `full`, `piece_checked`, `verified_holders`, a file minimum, a summary, a rescue, an eviction or the seed-and-leave report. They are claims from peers, not measurements. [Lifecycle](#lifecycle) step 4's rule stands: they feed dashboards and never decisions.
+
+### Sample output
+
+This is a small feed with five `demo` datasets and one catalog. `demo-000002` and `demo-000003` hold the two parts of `b.txt`; the catalog holds the manifests that make that mapping readable. The command enables both optional evidence columns.
+
+```text
+$ trumpet survey <address> --piece-check --data-dir ./trumpet-work
+feed: <address>
+class: open
+index: 0123456789abcdef0123456789abcdef01234567
+scope: active listed datasets
+local ledger: ./trumpet-work (read-only)
+
+COLLECTION demo
+DATASET       PEERS  PEER_GRP  FULL  FULL_GRP  CHECKED  CHECKED_GRP  VERIFIED
+demo-000001       8         5     6         4        5            4         3
+demo-000002       5         3     3         2        2            2         1
+demo-000003       4         3     3         3        3            3         2
+demo-000004       0         0     0         0        0            0         0
+demo-000005       7         6     6         6        6            5         4
+
+SPLIT FILES (availability is the minimum over the part datasets)
+FILE    PARTS  PEERS  PEER_GRP  FULL  FULL_GRP  CHECKED  CHECKED_GRP  VERIFIED
+b.txt       2      4         3     3         2        2            2         1
+
+COLLECTION catalog
+DATASET          PEERS  PEER_GRP  FULL  FULL_GRP  CHECKED  CHECKED_GRP  VERIFIED
+catalog-000001       9         6     8         6        8            6         5
+
+SUMMARY (full-claim network groups)
+collection demo: total 5, below 3: 2, below 5: 4, unknown: 0
+collection catalog: total 1, below 3: 0, below 5: 0, unknown: 0
+feed: total 6, below 3: 2, below 5: 4, unknown: 0
+split files: total 1, below 3: 1, below 5: 1, unknown: 0
+piece-checked: feed total 6, below 3: 2, below 5: 4, unknown: 0
+verified holders: total 6 (ledger-covered), below 3: 3, below 5: 5, unknown: 0
+```
+
+Here `demo-000002` is the limiting part for `b.txt`: the file has `full_groups = min(2, 3) = 2`. The file's `verified_holders` is `min(1, 2) = 1`, not a mixture with full claims. The primary summaries use `FULL_GRP`; the last two lines are separate optional summaries and never change them.
+
+A TSV excerpt for the same feed has a header and records like these (with real tab characters):
+
+```text
+trumpet-survey	1
+meta	feed	<address>
+meta	index	0123456789abcdef0123456789abcdef01234567
+meta	class	open
+meta	scope	active listed datasets
+meta	started	1797890000
+meta	finished	1797890060
+meta	complete	yes
+meta	piece_check	yes
+meta	local_ledger	./trumpet-work
+meta	collections	demo,catalog
+record	collection	dataset	dataset_id	status	path	file_sha256	parts	peers	peer_groups	full	full_groups	piece_checked	piece_checked_groups	verified_holders	below_3	below_5	total	unknown
+dataset	demo	demo-000001	1111111111111111111111111111111111111111	active				8	5	6	4	5	4	3
+file	demo			active	b.txt	2222222222222222222222222222222222222222222222222222222222222222	2	4	3	3	2	2	2	1
+collection	demo			active											2	4	5	0
+feed				active											2	4	6	0
+feed_files				active											1	1	1	0
+```
 
 ## Compromise and fork
 
@@ -1737,7 +2350,7 @@ Known weaknesses:
 - A holder can pass an audit by fetching the block from another peer on demand, as in Elephant. Enough relays on distinct networks could talk clients into evicting a real copy.
 - A thief holding the operator key can stop seeding across all clients until trustees freeze the key.
 - A fork is announced outside the system. A false claim that a key was stolen is a way to take over a feed's future, though not to erase its past.
-- No one has an exact count of copies. Surveys estimate, and two surveys can disagree.
+- No one has an exact count of copies. Surveys estimate, and two surveys can disagree. A full-claim peer can lie about its piece set, and a peer can pass a piece check by relaying or caching one piece. A survey's evidence columns are never proof of independent copies.
 - Takedowns are best effort and unconfirmed.
 - Volunteers behind home routers are hard to audit and may not reach each other.
 - Placement ignores geography and network diversity.
@@ -1753,6 +2366,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | --- | --- |
 | Dataset caps | 10 GB (10^10 bytes), 10,000 stored files |
 | Dataset piece size | 4 MiB (4,194,304 bytes); 256 full 16 KiB blocks per full piece |
+| Index piece size | 16 KiB (16,384 bytes); version blocks end on a piece boundary |
 | Trustees | 5 |
 | Trustees needed to freeze a key | 3 |
 | Trustees needed to replace the operator key | 3 with a 30-day delay and veto, 4 at once |
@@ -1771,8 +2385,8 @@ Every number below is a first guess to be tuned against a real swarm.
 | Near-ramp threshold | `u <= 0.10` |
 | Far-ramp sample interval | 7 days |
 | Holder lookup retries | 0 |
-| Holder/audit DHT lookup timeout | 60 seconds |
-| Addresses inspected per holder sample | 64 |
+| Holder/audit/survey DHT lookup timeout | 60 seconds |
+| Addresses inspected per holder sample or survey dataset | 64 |
 | Rescue ramp | 1% of possible `u` values per day; all values by day 100 |
 | Verified holders needed to evict | 5 other verified holders in distinct network groups |
 | Verified-holder audit validity | 7 days |
@@ -1801,21 +2415,28 @@ Every number below is a first guess to be tuned against a real swarm.
 | Audit responses per connection | 1 |
 | Self-check cycle | 30 days |
 | Seed-and-leave threshold | 5 verified holders |
+| Survey DHT lookup rate | 2 lookups per second |
+| Survey DHT lookup retries | 0 |
+| Survey peer connections at once | 32, with at most one per peer IP |
+| Survey peer dial / handshake / piece-set timeout | 10 seconds each |
+| Survey metadata timeout | 30 seconds |
+| Survey whole-piece response timeout | 120 seconds |
+| Survey piece checks | Off by default; one whole piece per full-claim peer per dataset with `--piece-check` |
+| Survey checkpoint | After every completed dataset when `--checkpoint` or `--resume` is used |
 
 ## Not yet specified
 
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
-- The byte format of index entries and segments.
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
-- How `survey` turns DHT lookups and audits into a count.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions
 
-- TOOT-30: the dataset and catalog layout and the `publish` inputs are proposed above. The maintainer must answer question 2 (the skip rule) and question 10 (the `publish` command line and hard-link behaviour) in writing on the pull request before those parts of the design are settled.
+- TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
-- TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary follow TOOT-25. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
+- TOOT-66: the `survey` evidence levels, output, snapshot rule and cost limits are proposed above. Questions 1 and 2 (full-claim and piece-check evidence for a non-holder, and the local verified-holder column) need the maintainer's explicit written answer on the pull request. The other questions have proposed answers. No survey number is a rescue, eviction or seed-and-leave input.
+- TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary are defined by TOOT-25 and take effect when that proposal is approved. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
 - To test: how large the index can grow before a client must sample scores instead of computing all of them. TOOT-43 gives an order-of-magnitude estimate under question 10; TOOT-78 owns the measurements and the decision.

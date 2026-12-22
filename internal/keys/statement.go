@@ -52,6 +52,9 @@ var (
 	// ErrStatementActivation means a new-operator-key statement does not say
 	// activation=delayed or activation=immediate.
 	ErrStatementActivation = errors.New("keys: invalid activation in new-operator-key statement")
+	// ErrStatementAfter means a new-feed-key statement's after field is not a
+	// canonical entry hash.
+	ErrStatementAfter = errors.New("keys: invalid after entry hash in key statement")
 	// ErrStatementSignature means a signature line is malformed.
 	ErrStatementSignature = errors.New("keys: invalid signature line in key statement")
 	// ErrUnknownStatementKind means the statement kind has no version-1
@@ -183,6 +186,7 @@ type Statement struct {
 
 	// Kind-specific fields. Only the fields for Kind have a meaning.
 	FeedKey    ed25519.PublicKey
+	After      string
 	Trustee    ed25519.PublicKey
 	Replaces   ed25519.PublicKey
 	Operator   ed25519.PublicKey
@@ -303,13 +307,21 @@ func NewKeyStatement(kind StatementKind, feed string, sequence uint64, previous 
 	return NewStatement(kind, feed, sequence, previous)
 }
 
-// NewFeedKeyStatement builds an unsigned new-feed-key statement.
-func NewFeedKeyStatement(feed string, sequence uint64, previous string, feedKey ed25519.PublicKey) (Statement, error) {
+// NewFeedKeyStatement builds an unsigned new-feed-key statement. The optional
+// after argument is the entry-hash anchor defined by TOOT-25; sequence 1 has
+// no anchor.
+func NewFeedKeyStatement(feed string, sequence uint64, previous string, feedKey ed25519.PublicKey, after ...string) (Statement, error) {
+	if len(after) > 1 {
+		return Statement{}, errors.New("keys: NewFeedKeyStatement accepts at most one after anchor")
+	}
 	statement, err := NewStatement(KindNewFeedKey, feed, sequence, previous)
 	if err != nil {
 		return Statement{}, err
 	}
 	statement.FeedKey = append(ed25519.PublicKey(nil), feedKey...)
+	if len(after) == 1 {
+		statement.After = after[0]
+	}
 	if err := validateStatementKindFields(statement); err != nil {
 		return Statement{}, err
 	}
@@ -936,6 +948,22 @@ func (s *Statement) parseKindFields(fields []StatementField) (int, error) {
 			return 0, fmt.Errorf("%w: new-feed-key feed-key: %v", ErrStatementFieldOrder, err)
 		}
 		s.FeedKey = feedKey
+		if len(fields) >= 2 && fields[1].Name == "after" {
+			after, err := parseStatementIDField(fields[1].Value)
+			if err != nil {
+				return 0, fmt.Errorf("%w: %v", ErrStatementAfter, err)
+			}
+			if s.Sequence == 1 {
+				return 0, fmt.Errorf("%w: sequence 1 must not have an after anchor", ErrStatementFieldOrder)
+			}
+			s.After = after
+			return 2, nil
+		}
+		for _, field := range fields[1:] {
+			if field.Name == "after" {
+				return 0, fmt.Errorf("%w: new-feed-key after must follow feed-key", ErrStatementFieldOrder)
+			}
+		}
 		return 1, nil
 
 	case KindNewTrustee:
@@ -1064,6 +1092,10 @@ func (s Statement) bodyBytes() ([]byte, error) {
 	case KindNewFeedKey:
 		body.WriteString(" feed-key=")
 		body.WriteString(EncodePublicKey(s.FeedKey))
+		if s.After != "" {
+			body.WriteString(" after=")
+			body.WriteString(s.After)
+		}
 	case KindNewTrustee:
 		body.WriteString(" trustee=")
 		body.WriteString(EncodePublicKey(s.Trustee))
@@ -1127,6 +1159,14 @@ func validateStatementKindFields(statement Statement) error {
 		if len(statement.FeedKey) != PublicKeySize {
 			return fmt.Errorf("%w: new-feed-key feed-key must be %d bytes, got %d", ErrStatementFieldOrder, PublicKeySize, len(statement.FeedKey))
 		}
+		if statement.After != "" {
+			if _, err := parseStatementIDField(statement.After); err != nil {
+				return fmt.Errorf("%w: %v", ErrStatementAfter, err)
+			}
+			if statement.Sequence == 1 {
+				return fmt.Errorf("%w: sequence 1 must not have an after anchor", ErrStatementFieldOrder)
+			}
+		}
 	case KindNewTrustee:
 		if len(statement.Trustee) != PublicKeySize {
 			return fmt.Errorf("%w: new-trustee trustee must be %d bytes, got %d", ErrStatementFieldOrder, PublicKeySize, len(statement.Trustee))
@@ -1155,6 +1195,7 @@ func validateStatementExtraFields(statement Statement) error {
 	switch statement.Kind {
 	case KindNewFeedKey:
 		known["feed-key"] = true
+		known["after"] = true
 	case KindNewTrustee:
 		known["trustee"] = true
 		known["replaces"] = true
