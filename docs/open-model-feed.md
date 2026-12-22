@@ -30,7 +30,8 @@ It carries a model only when all of these are true:
 
 It never carries:
 - pickle files, or any other model format that can run code when loaded;
-- models that need custom code from the model's publisher to load;
+- models that load only with custom code shipped for that model, even if
+  the code is packed as the engine;
 - built programs, installers or container images;
 - customer material, private data about people, other private data or
   secrets, or a model made from any of these. Names that the publisher made
@@ -83,7 +84,7 @@ The check is an allowlist. A file that is not on it is not published.
 
 This excludes pickle in every form, including `.bin`, `.pt`, `.pth`, `.ckpt` and `.pkl`.
 
-**No custom remote code.** This rule covers everything outside `engine/`. Refuse a model that ships Python files or other loader code, whose configuration has an `auto_map` entry, or whose instructions ask for `trust_remote_code`. It must load with the engine source in its own folder and nothing else. Do not strip an `auto_map` entry to make a model pass; that publishes a modified model that may not work.
+**No custom remote code.** This rule covers everything outside `engine/`. Refuse a model that ships Python files or other loader code, whose configuration has an `auto_map` entry, or whose instructions ask for `trust_remote_code`. It must load with the engine source in its own folder and nothing else. The engine is a program in its own right that supports this kind of model; a model's custom loader files packed into a tarball are not an engine. Do not strip an `auto_map` entry to make a model pass; that publishes a modified model that may not work.
 
 **What these formats do not promise.** Safetensors and GGUF hold data and do not run code by design. A bug in the program that reads them can still be exploited. A chat template, including the one embedded in a GGUF file, is a small program that the engine interprets, so a person reads it before publication.
 
@@ -117,7 +118,8 @@ The engine tarball holds source only: no built programs and no pickle files. It 
 - Never reuse a path for different bytes. Inside a collection the later file wins, so a reused path would hide the old one.
 - A change to a model, tokenizer, configuration or engine file is a new folder: `r2` beside `r1`. If `r1` should no longer attract copies, the operator retires its datasets.
 - A new folder costs its full size again. `publish` skips a file only when both its path and hash are already listed, so an unchanged 25 GB model file under `r2/` is another 25 GB on volunteers' disks, times the number of copies.
-- A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds the corrected documents, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are.
+- A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds the corrected documents, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are. Before using `r1`, list the collection's paths and read the highest-numbered `r1-docs` folder, if there is one.
+- Take a retired or deleted folder out of the staging tree before the next `publish`. `publish` skips only files that are still listed, so a deleted version left in staging is packed and listed again.
 - Hash the engine tarball that is published, and keep that file. GitHub does not promise that a tarball it generates will have the same bytes later. Prefer a tarball the engine's project uploaded to its release.
 - If the archive must make the tarball, export it from the pinned commit into a clean folder, without `.git` or untracked files, and set the owner and group to neutral values. An ordinary `tar` of a checkout records the local user name and can carry an access token from `.git/config`. List the contents, owners included, before staging it.
 
@@ -173,6 +175,8 @@ Writing this policy is separate from publishing under it. This document can be a
 | TOOT-38, `publish` online half | Trumpet cannot seed a feed, and nobody can find one by its address, without it. `publish` works only with `--no-seed` today | Not started |
 | TOOT-62, `retrieve` from a dataset | Fetching and checking files from one dataset | Merged |
 | TOOT-63, `retrieve` from a feed | Finding a model folder by feed address and joining parts across datasets | Not started |
+| TOOT-39, signing and appending retire, delete and void entries (proposed addition) | Without it the archive cannot ask anyone to delete a mistake, which the policy promises to do | In progress |
+| TOOT-51 and TOOT-73, clients obeying a delete and an emergency erase (proposed addition) | Without them the request has no effect on volunteers' disks | Not started |
 | The maintainer's written approval of the exact `policy.txt` | Its hash is permanent | Not given |
 | Keys: one operator key, one feed key and five independent trustees | The root statement names the operator and trustees | Not arranged |
 | The maintainer's written go-ahead for the first model | Publication cannot be undone | Not given |
@@ -189,6 +193,7 @@ The example is invented: `example-12b`, Apache-2.0, with one 25,000,000,000-byte
 
 **2. Stage.** Build `staging/example-12b/r1/` from real files.
 
+- Remove any version that has been retired or deleted.
 - Copy only the files on the allowlist. `publish` packs every regular file it finds, including hidden files left by download tools.
 - Do not use symbolic links. `publish` skips them with a warning, so a model file linked from a download cache would be missing.
 
@@ -224,7 +229,7 @@ Expect these datasets, because files are packed in path order and each part stan
 
 **8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT.
 
-**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/`, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
+**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/` and any `r1-docs` folder, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
 
 **10. Keep seeding** until the seed-and-leave report shows 5 verified holders for every dataset.
 
@@ -258,3 +263,4 @@ The same mechanism could carry signed Trumpet releases. TOOT-76 decides how a vo
 2. **Is the short license list right for the first feed?** It leaves out several widely used models. Recommendation: yes. Every volunteer carries the exposure for what the feed lists.
 3. **Should the engine source be in every model folder?** The alternative is one collection for engines, which is smaller but lets a volunteer hold a model feed that no longer includes a way to run it. Recommendation: every folder.
 4. **Is the draft `policy.txt` acceptable as permanent text?** It cannot be edited after the root statement is made.
+5. **Should publication also wait for takedowns to work?** TOOT-38 leaves them out, so TOOT-39, TOOT-51 and TOOT-73 are proposed prerequisites above. Recommendation: yes.
