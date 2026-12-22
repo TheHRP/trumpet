@@ -42,13 +42,6 @@ func (r *Real) Close() {
 	r.server.Close()
 }
 
-// Linked reports whether the DHT library is linked into the binary. The
-// cmd/trumpet anchor calls it so make cross proves the static build carries
-// the dependency.
-func Linked() bool {
-	return newDHTServer != nil && putBEP44 != nil && getBEP44 != nil
-}
-
 // PutMutable stores a mutable item. The caller has signed
 // SigningBytes(salt, seq, value) with the private half of publicKey.
 func (r *Real) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, seq int64, value []byte, signature [64]byte) error {
