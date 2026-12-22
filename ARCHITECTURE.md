@@ -527,7 +527,7 @@ The ten questions in TOOT-35 have these answers.
 
 | Question | Answer |
 | --- | --- |
-| 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
+| 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key and the feed's root-derived record salt: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
 | 2. Record salt | A 50-byte, domain-separated salt derived from the root Statement ID. It is not empty. A BEP 46 tool that accepts BEP 44 salts can still follow the value. |
 | 3. Root statement | A BEP 44 mutable root item under the feed key hint and the 48-byte root salt holds the exact root file. The address hash authenticates it. It is also `root.txt` in every index torrent and is republished by seeding that torrent. The archive and followers re-put the root item about hourly. |
 | 4. Key statements | The salt is 54 bytes: a domain prefix, the root Statement ID and a one-byte kind code. There is one item per signer and kind, holding the newest statement of that kind signed by that signer. A three-signer statement appears under the three signer keys and a four-signer statement under four. The full history stays in the index. |
@@ -566,7 +566,7 @@ d2:ih20:<20-byte index torrent info hash>e
 
 It is 29 bytes. Version-1 writers add no Trumpet field. Readers require exactly one `ih` byte string of 20 bytes and ignore unknown dictionary fields under rule 9; a missing, duplicate or wrongly typed `ih` is invalid. A generic BEP 46 consumer can therefore follow the value when it is given the key and salt, including BEP 46's `s` magnet parameter. Such a consumer does not perform Trumpet's root or key-history checks and is not a trusted bootstrap path.
 
-The BEP 44 sequence number counts index versions published under that feed key. The first record under a key has sequence 1. A record naming a different index info hash has exactly the previous sequence plus one, whether the publish added one segment or two. A re-put of the same info hash uses the same sequence, value and signature. It is not a clock, a put counter or a segment count. A replacement feed key has its own target and starts again at 1; sequence numbers are never compared across keys.
+The BEP 44 sequence number counts index versions published under that feed key and the feed's root-derived record salt. The first record under a key and salt has sequence 1. A record naming a different index info hash has exactly the previous sequence plus one, whether the publish added one segment or two. A re-put of the same info hash uses the same sequence, value and signature. It is not a clock, a put counter or a segment count. A replacement feed key has its own target and starts again at 1; another root under the same key has a different salt and therefore a different target. Sequence numbers are never compared across BEP 44 targets.
 
 **Key-statement value.** `v` is one bencoded byte string containing the complete statement file, including its required signature lines. It is not a dictionary and the file is not re-encoded. For a three-signer statement, the three signers put the same canonical statement bytes under their own keys; for a four-signer statement, four do. A non-signer cannot make a valid item under its key.
 
@@ -1440,7 +1440,7 @@ index=<40 lower-case hex index info hash>
 next-record-sequence=<n>
 ```
 
-`next-record-sequence` is the sequence the online half must put next under the named feed key. It starts at 1 for each feed key, and is one above the sequence in `dht-record.item` when that file was signed by the same key; a lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. The signed record itself belongs to the online half.
+`next-record-sequence` is the sequence the online half must put next under the named feed key and this feed's root-derived record salt. It starts at 1, and is one above the sequence in `dht-record.item` only when that file was signed by the same key under this feed's record salt; a record under another root's salt is another feed's item and is ignored. A lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. A record at the largest BEP 44 sequence has no valid next sequence, so publish refuses to advance instead of overflowing. The signed record itself belongs to the online half.
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 
