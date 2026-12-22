@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1052,9 +1053,18 @@ func (r *publishRun) computeNextRecordSequence() error {
 		if err != nil {
 			return fmt.Errorf("publish: read existing dht record: %w", err)
 		}
-		// A replacement feed key starts its own record sequence at 1.
-		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) && record.Sequence() >= next {
-			next = record.Sequence() + 1
+		// A replacement feed key starts its own record sequence at 1. A
+		// record under another root's salt is another feed's record even when
+		// the same feed key signed it, so only this feed's own salt advances
+		// the sequence.
+		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) &&
+			bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+			if record.Sequence() == math.MaxInt64 {
+				return fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+			}
+			if record.Sequence() >= next {
+				next = record.Sequence() + 1
+			}
 		}
 	}
 	r.nextRecord = next
