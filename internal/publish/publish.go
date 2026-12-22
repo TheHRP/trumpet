@@ -1,0 +1,1175 @@
+package publish
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/catalog"
+	"github.com/TheHRP/trumpet/internal/dataset"
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+const (
+	defaultWeight = int64(1)
+)
+
+// Options are the inputs of one offline publish run. File paths are read
+// exactly as the command-line flags name them.
+type Options struct {
+	SourceDir         string
+	Collection        string
+	Weight            int64
+	WorkDir           string
+	FeedKeyPath       string
+	RootPath          string
+	PolicyPath        string
+	KeyStatementPaths []string
+	Copy              bool
+	NoSeed            bool
+
+	// SizeCap and FileCap are test seams. Zero selects the design's
+	// production caps.
+	SizeCap int64
+	FileCap int
+
+	// Client makes dataset and index torrents. Nil uses a network-free
+	// offline client.
+	Client swarm.Client
+	// Now supplies first-seen times and is the only clock reading.
+	Now time.Time
+
+	Stdout io.Writer
+	Stderr io.Writer
+
+	// AfterStep is called after each numbered step in the ticket (1..6).
+	// It lets tests interrupt a run without a subprocess.
+	AfterStep func(step int) error
+	// CommitHook, when non-nil, is called at the named points of the final
+	// index replacement: "datasets-renamed", "index-swapped",
+	// "torrent-replaced", "state-written".
+	CommitHook func(point string) error
+}
+
+// DatasetResult describes one dataset added by a run.
+type DatasetResult struct {
+	ID         string
+	Name       string
+	Collection string
+	Size       int64
+}
+
+// Result is the outcome of one offline publish run.
+type Result struct {
+	FirstRun       bool
+	NothingNew     bool
+	Address        keys.FeedAddress
+	IndexDir       string
+	IndexTorrent   string
+	IndexInfoHash  [20]byte
+	IndexInfoText  string
+	NextRecordSeq  int64
+	Datasets       []DatasetResult
+	Skipped        []dataset.Entry
+	SplitFiles     []string
+	Warnings       []dataset.Warning
+	NewStatements  int
+	SegmentsAdded  int
+	CatalogAdded   int
+	KeyStatements  []keys.Statement
+	Policy         []byte
+	FeedKey        keys.Key
+	WorkDirPath    string
+	HeadEntryHash  string
+	SegmentNumbers []int
+}
+
+type plannedDataset struct {
+	description dataset.DatasetDescription
+	id          string
+	torrent     swarm.Torrent
+	add         index.Entry
+	weight      int64
+}
+
+type publishRun struct {
+	ctx     context.Context
+	options Options
+	work    *WorkDir
+	client  swarm.Client
+	now     time.Time
+	stderr  io.Writer
+
+	first     bool
+	root      keys.RootStatement
+	rootBytes []byte
+	policy    []byte
+	address   keys.FeedAddress
+	feedKey   keys.Key
+
+	existing     *index.DirectoryVerification
+	existingSegs [][]index.Entry
+	oldHead      string
+	oldSegments  int
+	supplied     []keys.Statement
+	statements   []keys.Statement
+	newStmts     []keys.Statement
+	nextSeq      map[string]int
+	nextRecord   int64
+
+	dataPlans    []plannedDataset
+	catalogPlans []plannedDataset
+	dataEntries  []index.Entry
+	catalogAdds  []index.Entry
+	newDataSegs  [][]index.Entry
+	newCatSegs   [][]index.Entry
+	skipped      []dataset.Entry
+	warnings     []dataset.Warning
+	splitFiles   []string
+
+	indexTorrent     swarm.Torrent
+	indexTorrentTemp string
+	indexInfoText    string
+	stagingDatasets  string
+	stagingIndex     string
+}
+
+// Run performs the offline half of `trumpet publish`. It never opens a
+// network connection.
+func Run(ctx context.Context, options Options) (Result, error) {
+	run := &publishRun{
+		ctx:     ctx,
+		options: options,
+		now:     options.Now,
+		stderr:  options.Stderr,
+	}
+	if run.now.IsZero() {
+		run.now = time.Now().UTC()
+	}
+	if run.stderr == nil {
+		run.stderr = io.Discard
+	}
+	if options.Weight == 0 {
+		options.Weight = defaultWeight
+	}
+	if options.Weight < index.MinWeight || options.Weight > index.MaxWeight {
+		return Result{}, fmt.Errorf("publish: weight %d is outside %d..%d", options.Weight, index.MinWeight, index.MaxWeight)
+	}
+	run.options = options
+	if options.Client != nil {
+		run.client = options.Client
+	} else {
+		run.client = swarm.NewOfflineClient()
+	}
+
+	if err := run.prepare(); err != nil {
+		return Result{}, err
+	}
+	if err := run.loadIdentity(); err != nil {
+		return Result{}, err
+	}
+	if err := run.verifyExisting(); err != nil {
+		return Result{}, err
+	}
+	if err := run.after(1); err != nil {
+		return Result{}, err
+	}
+	if err := run.collectPublished(); err != nil {
+		return Result{}, err
+	}
+	if err := run.after(2); err != nil {
+		return Result{}, err
+	}
+	defer func() {
+		if run.stagingDatasets != "" {
+			_ = os.RemoveAll(run.stagingDatasets)
+		}
+	}()
+	if err := run.packNew(); err != nil {
+		return Result{}, err
+	}
+	if err := run.after(3); err != nil {
+		return Result{}, err
+	}
+	if err := run.appendDataEntries(); err != nil {
+		return Result{}, err
+	}
+	if err := run.after(4); err != nil {
+		return Result{}, err
+	}
+	if err := run.appendCatalogEntries(); err != nil {
+		return Result{}, err
+	}
+	if err := run.after(5); err != nil {
+		return Result{}, err
+	}
+	result, err := run.finish()
+	if err != nil {
+		return Result{}, err
+	}
+	if err := run.after(6); err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+func (r *publishRun) after(step int) error {
+	if r.options.AfterStep == nil {
+		return nil
+	}
+	if err := r.options.AfterStep(step); err != nil {
+		return fmt.Errorf("publish: interrupted after step %d: %w", step, err)
+	}
+	return nil
+}
+
+func (r *publishRun) prepare() error {
+	if r.options.SourceDir == "" {
+		return errors.New("publish: a collection directory is required")
+	}
+	if r.options.WorkDir == "" {
+		return errors.New("publish: --work-dir is required")
+	}
+	if r.options.Collection == "" {
+		return errors.New("publish: --collection is required")
+	}
+	if err := dataset.ValidateCollection(r.options.Collection); err != nil {
+		return fmt.Errorf("publish: invalid collection: %w", err)
+	}
+	if r.options.FeedKeyPath == "" {
+		return errors.New("publish: --feed-key is required")
+	}
+
+	source, err := filepath.Abs(r.options.SourceDir)
+	if err != nil {
+		return fmt.Errorf("publish: resolve collection root: %w", err)
+	}
+	source, err = filepath.EvalSymlinks(source)
+	if err != nil {
+		return fmt.Errorf("publish: collection root: %w", err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return fmt.Errorf("publish: collection root: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("publish: collection root %s is not a directory", r.options.SourceDir)
+	}
+	r.options.SourceDir = source
+
+	workPath, err := filepath.Abs(r.options.WorkDir)
+	if err != nil {
+		return fmt.Errorf("publish: resolve work directory: %w", err)
+	}
+	workInfo, err := os.Lstat(workPath)
+	switch {
+	case err == nil && !workInfo.IsDir():
+		return fmt.Errorf("publish: work directory %s is not a directory", r.options.WorkDir)
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("publish: inspect work directory: %w", err)
+	}
+	workPath = resolvePathAllowMissing(workPath)
+	if pathInside(source, workPath) {
+		return fmt.Errorf("publish: work directory %s is inside collection root %s", workPath, source)
+	}
+	if pathInside(workPath, source) {
+		return fmt.Errorf("publish: collection root %s is inside work directory %s", source, workPath)
+	}
+
+	first, err := workDirIsFirst(workPath)
+	if err != nil {
+		return err
+	}
+	r.first = first
+	if first {
+		if r.options.RootPath == "" {
+			return errors.New("publish: --root is required on the first publish")
+		}
+		if r.options.PolicyPath == "" {
+			return errors.New("publish: --policy is required on the first publish")
+		}
+		if len(r.options.KeyStatementPaths) == 0 {
+			return errors.New("publish: --key-statement is required on the first publish")
+		}
+	}
+	return nil
+}
+
+func resolvePathAllowMissing(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolvePathAllowMissing(parent), filepath.Base(path))
+}
+
+func workDirIsFirst(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("publish: work directory %s is not a directory", path)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+	if len(entries) == 0 {
+		return true, nil
+	}
+	if err := checkMarker(path); err != nil {
+		return false, err
+	}
+	indexPath := filepath.Join(path, IndexDirectory)
+	indexEntries := 0
+	if indexInfo, err := os.Lstat(indexPath); err == nil {
+		if !indexInfo.IsDir() || indexInfo.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("publish: %s is not a real directory", indexPath)
+		}
+		entries, err := os.ReadDir(indexPath)
+		if err != nil {
+			return false, err
+		}
+		indexEntries = len(entries)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if indexEntries == 0 {
+		// A publish-state or signed record names a feed whose index must
+		// exist. Refuse to replace that history with a fresh first run.
+		if fileExists(filepath.Join(path, PublishStateFile)) || fileExists(filepath.Join(path, "dht-record.item")) {
+			return false, fmt.Errorf("publish: work directory has publish state but no index directory")
+		}
+		return true, nil
+	}
+	rootPath := filepath.Join(indexPath, index.IndexRootFile)
+	rootInfo, err := os.Lstat(rootPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("publish: index directory is not empty but has no %s", index.IndexRootFile)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !rootInfo.Mode().IsRegular() {
+		return false, fmt.Errorf("publish: %s is not a regular file", rootPath)
+	}
+	return false, nil
+}
+
+func (r *publishRun) loadIdentity() error {
+	feedKey, err := keys.Load(r.options.FeedKeyPath)
+	if err != nil {
+		return fmt.Errorf("publish: read feed key: %w", err)
+	}
+	r.feedKey = feedKey
+
+	work, err := OpenWorkDir(r.options.WorkDir, true)
+	if err != nil {
+		return err
+	}
+	r.work = work
+
+	var supplied []keys.Statement
+	seenStatements := make(map[string]bool)
+	for _, path := range r.options.KeyStatementPaths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("publish: read key statement %q: %w", path, err)
+		}
+		statement, err := keys.ParseStatement(data)
+		if err != nil {
+			return fmt.Errorf("publish: parse key statement %q: %w", path, err)
+		}
+		id := statement.StatementID()
+		if id == "" {
+			return fmt.Errorf("publish: key statement %q is invalid", path)
+		}
+		name := index.KeyStatementFileName(statement.Sequence, id)
+		if seenStatements[name] {
+			continue
+		}
+		seenStatements[name] = true
+		supplied = append(supplied, statement)
+	}
+
+	if r.first {
+		rootBytes, err := readFileIfRegular(r.options.RootPath)
+		if err != nil {
+			return fmt.Errorf("publish: read root statement: %w", err)
+		}
+		root, err := keys.ParseRootStatement(rootBytes)
+		if err != nil {
+			return fmt.Errorf("publish: parse root statement: %w", err)
+		}
+		policy, err := os.ReadFile(r.options.PolicyPath)
+		if err != nil {
+			return fmt.Errorf("publish: read content policy: %w", err)
+		}
+		if err := checkPolicy(root, policy); err != nil {
+			return err
+		}
+		r.root = root
+		r.rootBytes = append([]byte(nil), rootBytes...)
+		r.policy = append([]byte(nil), policy...)
+		r.supplied = supplied
+		address, err := keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
+		if err != nil {
+			return fmt.Errorf("publish: build feed address: %w", err)
+		}
+		r.address = address
+		return nil
+	}
+
+	// Later runs take the root and policy from the verified index. The
+	// flags may repeat them, but must not change them.
+	state, haveState, err := readPublishState(r.work)
+	if err != nil {
+		return err
+	}
+	address := keys.FeedAddress{}
+	if haveState {
+		address, err = keys.ParseFeedAddress(state.Address)
+		if err != nil {
+			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
+		}
+	} else {
+		rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+		if err != nil {
+			return fmt.Errorf("publish: read existing root statement: %w", err)
+		}
+		if _, err := keys.ParseRootStatement(rootBytes); err != nil {
+			return fmt.Errorf("publish: parse existing root statement: %w", err)
+		}
+		address, err = keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
+		if err != nil {
+			return fmt.Errorf("publish: build feed address: %w", err)
+		}
+	}
+	r.address = address
+	r.supplied = supplied
+	return nil
+}
+
+func checkPolicy(root keys.RootStatement, policy []byte) error {
+	hash := sha256.Sum256(policy)
+	if !bytes.Equal(hash[:], root.PolicyHash) {
+		return fmt.Errorf("publish: content policy does not hash to the root statement's policy field")
+	}
+	return nil
+}
+
+func (r *publishRun) verifyExisting() error {
+	if r.first {
+		r.oldHead = r.root.StatementID()
+		r.nextSeq = map[string]int{r.options.Collection: 1, catalog.Collection: 1}
+		return r.resolveKeys(nil)
+	}
+
+	indexInfo, err := os.Lstat(r.work.IndexDir())
+	if err != nil {
+		return fmt.Errorf("publish: inspect existing index: %w", err)
+	}
+	if !indexInfo.IsDir() || indexInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("publish: %s is not a real directory", r.work.IndexDir())
+	}
+	verified, err := index.VerifyDirectory(r.address, r.work.IndexDir(), r.now)
+	if err != nil {
+		return fmt.Errorf("publish: existing index directory does not verify: %w", err)
+	}
+	r.existing = &verified
+	r.root = verified.Root
+	r.rootBytes, err = readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read existing root statement: %w", err)
+	}
+	if !bytes.Equal(r.rootBytes, verified.Root.Bytes()) {
+		return errors.New("publish: existing root statement does not match its parsed form")
+	}
+	r.policy = append([]byte(nil), verified.Policy...)
+
+	if r.options.RootPath != "" {
+		provided, err := readFileIfRegular(r.options.RootPath)
+		if err != nil {
+			return fmt.Errorf("publish: read root statement: %w", err)
+		}
+		if !bytes.Equal(provided, r.rootBytes) {
+			return errors.New("publish: --root does not match the work directory's root statement")
+		}
+	}
+	if r.options.PolicyPath != "" {
+		provided, err := os.ReadFile(r.options.PolicyPath)
+		if err != nil {
+			return fmt.Errorf("publish: read content policy: %w", err)
+		}
+		if !bytes.Equal(provided, r.policy) {
+			return errors.New("publish: --policy does not match the work directory's content policy")
+		}
+	}
+
+	r.oldHead = verified.Log.Head
+	r.oldSegments = len(verified.Log.Segments)
+	r.existingSegs = make([][]index.Entry, len(verified.Log.Segments))
+	for i, segment := range verified.Log.Segments {
+		r.existingSegs[i] = append([]index.Entry(nil), segment.Entries...)
+	}
+	r.nextSeq = map[string]int{
+		r.options.Collection: nextSequence(verified.Log.Entries, r.options.Collection),
+		catalog.Collection:   nextSequence(verified.Log.Entries, catalog.Collection),
+	}
+	return r.resolveKeys(verified.KeyStatements)
+}
+
+func (r *publishRun) resolveKeys(existing []keys.Statement) error {
+	existingNames := make(map[string]bool, len(existing))
+	for _, statement := range existing {
+		name := index.KeyStatementFileName(statement.Sequence, statement.StatementID())
+		existingNames[name] = true
+	}
+	r.statements = append([]keys.Statement(nil), existing...)
+	for _, statement := range r.suppliedStatements() {
+		name := index.KeyStatementFileName(statement.Sequence, statement.StatementID())
+		if existingNames[name] {
+			continue
+		}
+		existingNames[name] = true
+		r.statements = append(r.statements, statement)
+		r.newStmts = append(r.newStmts, statement)
+	}
+
+	observed := make([]keys.ObservedStatement, 0, len(r.statements))
+	for _, statement := range r.statements {
+		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: r.now})
+	}
+	set := keys.ResolveKeySet(r.root, observed, r.now)
+	if set.Err != nil {
+		return fmt.Errorf("publish: resolve key history: %w", set.Err)
+	}
+	if !set.HasFeedKey() {
+		return errors.New("publish: key statements do not name a current feed key")
+	}
+	if !bytes.Equal(set.FeedKey, r.feedKey.PublicKey()) {
+		return fmt.Errorf("publish: key statements name %s as the current feed key, not the --feed-key %s", keys.EncodePublicKey(set.FeedKey), r.feedKey.PublicKeyText())
+	}
+	for _, statement := range r.newStmts {
+		if statement.Kind != keys.KindNewFeedKey {
+			continue
+		}
+		switch {
+		case statement.Sequence == 1:
+			if statement.After != "" {
+				return errors.New("publish: a sequence 1 new-feed-key statement must not have an after anchor")
+			}
+		case statement.After != r.oldHead:
+			return fmt.Errorf("publish: new-feed-key statement sequence %d has after=%s, want the head being extended %s", statement.Sequence, statement.After, r.oldHead)
+		}
+	}
+	return nil
+}
+
+func (r *publishRun) suppliedStatements() []keys.Statement {
+	return r.supplied
+}
+
+func nextSequence(entries []index.Entry, collection string) int {
+	max := 0
+	for _, entry := range entries {
+		if entry.Kind != index.KindAdd {
+			continue
+		}
+		entryCollection, sequence, err := catalog.SplitTorrentName(entry.Name)
+		if err != nil || entryCollection != collection {
+			continue
+		}
+		if sequence > max {
+			max = sequence
+		}
+	}
+	return max + 1
+}
+func (r *publishRun) collectPublished() error {
+	if r.first {
+		return nil
+	}
+	state := r.existing.Log.State()
+	for _, row := range state.Listed() {
+		if row.Collection != r.options.Collection {
+			continue
+		}
+		if _, err := dataset.ParseDatasetID(row.DatasetID); err != nil {
+			return fmt.Errorf("publish: log lists invalid dataset ID %q: %w", row.DatasetID, err)
+		}
+		manifestPath := filepath.Join(r.work.DatasetsDir(), row.DatasetID, "manifest")
+		data, err := readFileIfRegular(manifestPath)
+		if err != nil {
+			return fmt.Errorf("publish: read manifest for dataset %s: %w", row.DatasetID, err)
+		}
+		entries, err := dataset.ReadManifest(bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("publish: parse manifest for dataset %s: %w", row.DatasetID, err)
+		}
+		r.skipped = append(r.skipped, entries...)
+
+		// A split file's original path and whole-file hash are recorded in
+		// wholes, not in the manifest (which names only the part). The
+		// already-published rule needs both, so a later run can skip the
+		// whole file without re-splitting it.
+		wholesPath := filepath.Join(r.work.DatasetsDir(), row.DatasetID, "wholes")
+		wholes, err := readFileIfRegular(wholesPath)
+		if err == nil {
+			wholeEntries, err := dataset.ReadWholes(bytes.NewReader(wholes))
+			if err != nil {
+				return fmt.Errorf("publish: parse wholes for dataset %s: %w", row.DatasetID, err)
+			}
+			r.skipped = append(r.skipped, wholeEntries...)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("publish: read wholes for dataset %s: %w", row.DatasetID, err)
+		}
+	}
+	return nil
+}
+
+func (r *publishRun) packNew() error {
+	staging, err := os.MkdirTemp(r.work.Root, ".publish-datasets-*")
+	if err != nil {
+		return fmt.Errorf("publish: create packing directory: %w", err)
+	}
+	r.stagingDatasets = staging
+
+	sizeCap := r.options.SizeCap
+	if sizeCap == 0 {
+		sizeCap = dataset.DefaultSizeCap
+	}
+	fileCap := r.options.FileCap
+	if fileCap == 0 {
+		fileCap = dataset.DefaultFileCap
+	}
+	packed, err := dataset.Pack(r.options.SourceDir, staging, dataset.PackOptions{
+		Collection:       r.options.Collection,
+		StartSequence:    r.nextSeq[r.options.Collection],
+		SizeCap:          sizeCap,
+		FileCap:          fileCap,
+		Copy:             r.options.Copy,
+		AlreadyPublished: r.skipped,
+		Warnings:         r.stderr,
+	})
+	if err != nil {
+		return fmt.Errorf("publish: pack: %w", err)
+	}
+	r.warnings = append(r.warnings, packed.Warnings...)
+	r.skipped = append([]dataset.Entry(nil), packed.Skipped...)
+
+	for _, description := range packed.Datasets {
+		torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+		if err != nil {
+			return fmt.Errorf("publish: create torrent for %s: %w", description.Name, err)
+		}
+		id := dataset.FormatDatasetID(torrent.InfoHash)
+		r.dataPlans = append(r.dataPlans, plannedDataset{
+			description: description,
+			id:          id,
+			torrent:     torrent,
+			weight:      r.options.Weight,
+		})
+	}
+	seenSplit := make(map[string]bool)
+	for _, plan := range r.dataPlans {
+		for _, whole := range plan.description.Wholes {
+			if !seenSplit[whole.Path] {
+				seenSplit[whole.Path] = true
+				r.splitFiles = append(r.splitFiles, whole.Path)
+			}
+		}
+	}
+	sort.Strings(r.splitFiles)
+	return nil
+}
+
+func (r *publishRun) appendDataEntries() error {
+	previous := r.oldHead
+	for i := range r.dataPlans {
+		plan := &r.dataPlans[i]
+		entry, err := index.NewAdd(previous, plan.id, plan.description.Name, plan.description.Size, plan.description.Collection, plan.weight, r.feedKey)
+		if err != nil {
+			return fmt.Errorf("publish: add entry for %s: %w", plan.description.Name, err)
+		}
+		plan.add = entry
+		r.dataEntries = append(r.dataEntries, entry)
+		previous = entry.Hash()
+	}
+	r.newDataSegs = chunkEntries(r.dataEntries)
+	return nil
+}
+
+func (r *publishRun) appendCatalogEntries() error {
+	if len(r.dataEntries) == 0 {
+		return nil
+	}
+	sizeCap := r.options.SizeCap
+	if sizeCap == 0 {
+		sizeCap = dataset.DefaultSizeCap
+	}
+	fileCap := r.options.FileCap
+	if fileCap == 0 {
+		fileCap = dataset.DefaultFileCap
+	}
+
+	catalogSequence := r.nextSeq[catalog.Collection]
+	for chunkIndex, chunk := range r.newDataSegs {
+		segmentNumber := r.oldSegments + chunkIndex + 1
+		sources := make([]catalog.Dataset, 0, len(chunk))
+		chunkWeight := int64(0)
+		for _, entry := range chunk {
+			plan := r.planByName(entry.Name)
+			if plan == nil {
+				return fmt.Errorf("publish: internal: no packed dataset for %s", entry.Name)
+			}
+			sources = append(sources, catalog.Dataset{
+				DatasetID:  plan.id,
+				Name:       plan.description.Name,
+				Collection: plan.description.Collection,
+				Manifest:   plan.description.Manifest,
+				Wholes:     plan.description.Wholes,
+			})
+			if entry.Weight > chunkWeight {
+				chunkWeight = entry.Weight
+			}
+		}
+		built, err := catalog.Build(r.stagingDatasets, segmentNumber, sources, catalog.BuildOptions{
+			SizeCap:       sizeCap,
+			FileCap:       fileCap,
+			StartSequence: catalogSequence,
+			Segment:       segmentNumber,
+		})
+		if err != nil {
+			return fmt.Errorf("publish: build catalog for segment %d: %w", segmentNumber, err)
+		}
+		catalogSequence += len(built.Datasets)
+		for _, description := range built.Datasets {
+			torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+			if err != nil {
+				return fmt.Errorf("publish: create catalog torrent for %s: %w", description.Name, err)
+			}
+			plan := plannedDataset{
+				description: description,
+				id:          dataset.FormatDatasetID(torrent.InfoHash),
+				torrent:     torrent,
+				weight:      chunkWeight,
+			}
+			r.catalogPlans = append(r.catalogPlans, plan)
+		}
+	}
+
+	previous := r.oldHead
+	if len(r.dataEntries) > 0 {
+		previous = r.dataEntries[len(r.dataEntries)-1].Hash()
+	}
+	for i := range r.catalogPlans {
+		plan := &r.catalogPlans[i]
+		entry, err := index.NewAdd(previous, plan.id, plan.description.Name, plan.description.Size, catalog.Collection, plan.weight, r.feedKey)
+		if err != nil {
+			return fmt.Errorf("publish: catalog add entry for %s: %w", plan.description.Name, err)
+		}
+		plan.add = entry
+		r.catalogAdds = append(r.catalogAdds, entry)
+		previous = entry.Hash()
+	}
+	r.newCatSegs = chunkEntries(r.catalogAdds)
+	return nil
+}
+
+func (r *publishRun) planByName(name string) *plannedDataset {
+	for i := range r.dataPlans {
+		if r.dataPlans[i].description.Name == name {
+			return &r.dataPlans[i]
+		}
+	}
+	return nil
+}
+
+func chunkEntries(entries []index.Entry) [][]index.Entry {
+	if len(entries) == 0 {
+		return nil
+	}
+	var chunks [][]index.Entry
+	for start := 0; start < len(entries); start += index.MaxSegmentEntries {
+		end := start + index.MaxSegmentEntries
+		if end > len(entries) {
+			end = len(entries)
+		}
+		chunks = append(chunks, append([]index.Entry(nil), entries[start:end]...))
+	}
+	return chunks
+}
+
+func (r *publishRun) finish() (Result, error) {
+	var result Result
+	result.FirstRun = r.first
+	result.Address = r.address
+	result.FeedKey = r.feedKey
+	result.Policy = append([]byte(nil), r.policy...)
+	result.KeyStatements = append([]keys.Statement(nil), r.statements...)
+	result.Warnings = append([]dataset.Warning(nil), r.warnings...)
+	result.Skipped = append([]dataset.Entry(nil), r.skipped...)
+	result.SplitFiles = append([]string(nil), r.splitFiles...)
+	result.WorkDirPath = r.work.Root
+	result.IndexDir = r.work.IndexDir()
+	result.IndexTorrent = r.work.IndexTorrentPath()
+
+	newVersion := len(r.dataEntries) > 0 || len(r.newStmts) > 0
+	if !newVersion {
+		result.NothingNew = true
+		result.IndexInfoHash, result.IndexInfoText = r.currentIndexInfo()
+		result.HeadEntryHash = r.oldHead
+		_ = r.computeNextRecordSequence()
+		result.NextRecordSeq = r.nextRecord
+		return result, nil
+	}
+
+	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
+	allSegments = append(allSegments, r.existingSegs...)
+	allSegments = append(allSegments, r.newDataSegs...)
+	allSegments = append(allSegments, r.newCatSegs...)
+
+	stage, err := os.MkdirTemp(r.work.Root, ".index-tmp-*")
+	if err != nil {
+		return result, fmt.Errorf("publish: create index staging directory: %w", err)
+	}
+	r.stagingIndex = stage
+	defer os.RemoveAll(stage)
+	if !r.first {
+		if err := copyTree(r.work.IndexDir(), stage); err != nil {
+			return result, fmt.Errorf("publish: stage existing index: %w", err)
+		}
+	}
+
+	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.statements, r.policy, allSegments)
+	if err != nil {
+		return result, fmt.Errorf("publish: write new index directory: %w", err)
+	}
+	if len(written.VersionFiles) == 0 {
+		result.NothingNew = true
+		result.IndexInfoHash, result.IndexInfoText = r.currentIndexInfo()
+		result.HeadEntryHash = r.oldHead
+		_ = r.computeNextRecordSequence()
+		result.NextRecordSeq = r.nextRecord
+		return result, nil
+	}
+
+	staged, err := index.VerifyDirectory(r.address, stage, r.now)
+	if err != nil {
+		return result, fmt.Errorf("publish: new index directory does not verify: %w", err)
+	}
+	if !r.first {
+		if err := index.CheckAppendOnly(r.existing.Log, staged.Log); err != nil {
+			return result, fmt.Errorf("publish: new index is not an append-only extension: %w", err)
+		}
+	}
+
+	indexName := "trumpet-index-" + r.root.StatementID()
+	// The index torrent's file order is the historical version-block
+	// order the directory writer reports, not a lexical sort of the
+	// staging directory. Dataset torrents use the ordinary sorted order.
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	if err != nil {
+		return result, fmt.Errorf("publish: create index torrent: %w", err)
+	}
+	if err := swarm.VerifyMetadata(indexTorrent.Metadata, indexTorrent.InfoHash); err != nil {
+		return result, fmt.Errorf("publish: index torrent metadata: %w", err)
+	}
+	r.indexTorrent = indexTorrent
+	r.indexInfoText = dataset.FormatDatasetID(indexTorrent.InfoHash)
+
+	torrentTemp, err := writeTempInWork(r.work, indexTorrent.Metadata, 0o644)
+	if err != nil {
+		return result, fmt.Errorf("publish: stage index torrent: %w", err)
+	}
+	r.indexTorrentTemp = torrentTemp
+
+	if err := r.computeNextRecordSequence(); err != nil {
+		return result, err
+	}
+
+	if err := r.commit(); err != nil {
+		return result, err
+	}
+	if err := r.commitHook("state-written"); err != nil {
+		return result, err
+	}
+
+	result.NothingNew = false
+	result.IndexInfoHash = indexTorrent.InfoHash
+	result.IndexInfoText = r.indexInfoText
+	result.NextRecordSeq = r.nextRecord
+	result.NewStatements = len(r.newStmts)
+	result.SegmentsAdded = len(r.newDataSegs) + len(r.newCatSegs)
+	result.CatalogAdded = len(r.catalogPlans)
+	result.HeadEntryHash = staged.Log.Head
+	result.Datasets = make([]DatasetResult, 0, len(r.dataPlans)+len(r.catalogPlans))
+	for _, plan := range r.dataPlans {
+		result.Datasets = append(result.Datasets, DatasetResult{
+			ID:         plan.id,
+			Name:       plan.description.Name,
+			Collection: plan.description.Collection,
+			Size:       plan.description.Size,
+		})
+		result.SegmentNumbers = append(result.SegmentNumbers, r.oldSegments+segmentForEntry(r.newDataSegs, plan.add))
+	}
+	for _, plan := range r.catalogPlans {
+		result.Datasets = append(result.Datasets, DatasetResult{
+			ID:         plan.id,
+			Name:       plan.description.Name,
+			Collection: catalog.Collection,
+			Size:       plan.description.Size,
+		})
+		result.SegmentNumbers = append(result.SegmentNumbers, r.oldSegments+len(r.newDataSegs)+segmentForEntry(r.newCatSegs, plan.add))
+	}
+	return result, nil
+}
+
+func (r *publishRun) currentIndexInfo() ([20]byte, string) {
+	var zero [20]byte
+	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	if err != nil {
+		return zero, ""
+	}
+	hash, err := swarm.MetadataInfoHash(data)
+	if err != nil {
+		return zero, ""
+	}
+	return hash, dataset.FormatDatasetID(hash)
+}
+
+func (r *publishRun) computeNextRecordSequence() error {
+	next := int64(1)
+	state, ok, err := readPublishState(r.work)
+	if err != nil {
+		return err
+	}
+	currentKey := r.feedKey.PublicKeyText()
+	if ok && state.FeedKey == currentKey && state.NextRecordSequence >= 1 {
+		next = state.NextRecordSequence
+	}
+	recordPath := r.work.Path("dht-record.item")
+	if fileExists(recordPath) {
+		record, err := feed.LoadRecord(recordPath)
+		if err != nil {
+			return fmt.Errorf("publish: read existing dht record: %w", err)
+		}
+		// A replacement feed key starts its own record sequence at 1.
+		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) && record.Sequence() >= next {
+			next = record.Sequence() + 1
+		}
+	}
+	r.nextRecord = next
+	return nil
+}
+
+func (r *publishRun) commitHook(point string) error {
+	if r.options.CommitHook == nil {
+		return nil
+	}
+	if err := r.options.CommitHook(point); err != nil {
+		return fmt.Errorf("publish: interrupted at %s: %w", point, err)
+	}
+	return nil
+}
+
+func (r *publishRun) commit() error {
+	// Dataset directories first. They are content-addressed, so a crash
+	// after this point leaves extra files, never a different old index.
+	if err := os.MkdirAll(r.work.DatasetsDir(), 0o755); err != nil {
+		return fmt.Errorf("publish: create datasets directory: %w", err)
+	}
+	committed := make([]string, 0, len(r.dataPlans)+len(r.catalogPlans))
+	rollback := func() {
+		for i := len(committed) - 1; i >= 0; i-- {
+			_ = os.RemoveAll(committed[i])
+		}
+	}
+	success := false
+	defer func() {
+		if !success {
+			rollback()
+		}
+	}()
+	for _, plan := range append(append([]plannedDataset(nil), r.dataPlans...), r.catalogPlans...) {
+		final := filepath.Join(r.work.DatasetsDir(), plan.id)
+		same, err := commitDatasetDirectory(plan.description.Directory, final)
+		if err != nil {
+			rollback()
+			return err
+		}
+		if !same {
+			committed = append(committed, final)
+		}
+	}
+	if err := r.commitHook("datasets-renamed"); err != nil {
+		rollback()
+		return err
+	}
+
+	oldIndexExists := false
+	if info, err := os.Lstat(r.work.IndexDir()); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			rollback()
+			return fmt.Errorf("publish: %s exists and is not a real directory", r.work.IndexDir())
+		}
+		oldIndexExists = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		rollback()
+		return fmt.Errorf("publish: inspect old index: %w", err)
+	}
+
+	backup, err := reserveTempPath(r.work, ".index-old-*")
+	if err != nil {
+		rollback()
+		return fmt.Errorf("publish: reserve index backup name: %w", err)
+	}
+	if oldIndexExists {
+		if err := os.Rename(r.work.IndexDir(), backup); err != nil {
+			rollback()
+			return fmt.Errorf("publish: set old index aside: %w", err)
+		}
+	}
+	indexCommitted := false
+	defer func() {
+		if !indexCommitted {
+			_ = os.RemoveAll(r.work.IndexDir())
+			if oldIndexExists {
+				_ = os.Rename(backup, r.work.IndexDir())
+			}
+		}
+	}()
+	if err := os.Rename(r.stagingIndex, r.work.IndexDir()); err != nil {
+		return fmt.Errorf("publish: install new index: %w", err)
+	}
+	if err := r.commitHook("index-swapped"); err != nil {
+		return err
+	}
+
+	oldTorrentBackup := ""
+	if _, err := os.Lstat(r.work.IndexTorrentPath()); err == nil {
+		oldTorrentBackup, err = reserveTempPath(r.work, ".index-torrent-old-*")
+		if err != nil {
+			return fmt.Errorf("publish: reserve index torrent backup name: %w", err)
+		}
+		if err := os.Rename(r.work.IndexTorrentPath(), oldTorrentBackup); err != nil {
+			return fmt.Errorf("publish: set old index torrent aside: %w", err)
+		}
+		defer func() {
+			if !indexCommitted {
+				_ = os.RemoveAll(r.work.IndexTorrentPath())
+				_ = os.Rename(oldTorrentBackup, r.work.IndexTorrentPath())
+			}
+		}()
+	}
+	if err := os.Rename(r.indexTorrentTemp, r.work.IndexTorrentPath()); err != nil {
+		return fmt.Errorf("publish: install index torrent: %w", err)
+	}
+	if err := r.commitHook("torrent-replaced"); err != nil {
+		return err
+	}
+
+	addressText, err := r.address.Text()
+	if err != nil {
+		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	if err := writePublishState(r.work, publishState{
+		Address:            addressText,
+		FeedKey:            r.feedKey.PublicKeyText(),
+		IndexInfoHash:      r.indexInfoText,
+		NextRecordSequence: r.nextRecord,
+	}); err != nil {
+		return fmt.Errorf("publish: write publish state: %w", err)
+	}
+	success = true
+	indexCommitted = true
+	if oldIndexExists {
+		_ = os.RemoveAll(backup)
+	}
+	if oldTorrentBackup != "" {
+		_ = os.RemoveAll(oldTorrentBackup)
+	}
+	_ = os.RemoveAll(r.stagingDatasets)
+	return nil
+}
+
+func segmentForEntry(segments [][]index.Entry, wanted index.Entry) int {
+	for i, segment := range segments {
+		for _, entry := range segment {
+			if entry.Hash() == wanted.Hash() {
+				return i + 1
+			}
+		}
+	}
+	return 0
+}
+
+func reserveTempPath(work *WorkDir, pattern string) (string, error) {
+	file, err := os.CreateTemp(work.Root, pattern)
+	if err != nil {
+		return "", err
+	}
+	name := file.Name()
+	if err := file.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := os.Remove(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+func writeTempInWork(work *WorkDir, data []byte, mode os.FileMode) (string, error) {
+	file, err := os.CreateTemp(work.Root, ".publish-torrent-*")
+	if err != nil {
+		return "", err
+	}
+	name := file.Name()
+	ok := false
+	defer func() {
+		_ = file.Close()
+		if !ok {
+			_ = os.Remove(name)
+		}
+	}()
+	if err := file.Chmod(mode); err != nil {
+		return "", err
+	}
+	if err := writeAll(file, data); err != nil {
+		return "", err
+	}
+	if err := file.Sync(); err != nil {
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return name, nil
+}
+
+func (r *publishRun) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "publish %s -> %s", r.options.SourceDir, r.work.Root)
+	return b.String()
+}

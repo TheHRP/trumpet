@@ -26,6 +26,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "keys":
 		return runKeys(args[1:], stdout, stderr)
+	case "publish":
+		return runPublish(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usage)
 		fmt.Fprintf(stderr, "\ntrumpet: %q is not implemented yet\n", args[0])

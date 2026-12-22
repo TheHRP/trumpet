@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -106,19 +108,30 @@ func TestKeysNewRefusesToOverwrite(t *testing.T) {
 	}
 }
 
-// TestKeysPathDoesNotImportSwarm guards the offline promise: the binary must
-// not carry the BitTorrent/DHT stack into the keys command.
-func TestKeysPathDoesNotImportSwarm(t *testing.T) {
-	command := exec.Command("go", "list", "-deps", ".")
-	output, err := command.CombinedOutput()
+// TestKeysFilesDoNotImportPublishOrSwarm guards the offline promise: the
+// keys command's own source must not reach the publish pipeline or the
+// BitTorrent/DHT stack. The binary as a whole now carries them because
+// `publish` builds torrents, but no keys path calls them.
+func TestKeysFilesDoNotImportPublishOrSwarm(t *testing.T) {
+	files, err := filepath.Glob("keys*.go")
 	if err != nil {
-		t.Fatalf("go list -deps: %v\n%s", err, output)
+		t.Fatal(err)
 	}
-	for _, imported := range strings.Split(string(output), "\n") {
-		imported = strings.TrimSpace(imported)
-		if imported == "github.com/TheHRP/trumpet/internal/swarm" ||
-			strings.HasPrefix(imported, "github.com/TheHRP/trumpet/internal/swarm/") {
-			t.Fatalf("cmd/trumpet imports %s; the keys command must not touch the swarm", imported)
+	for _, path := range files {
+		parsed, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, imported := range parsed.Imports {
+			name, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "github.com/TheHRP/trumpet/internal/publish" ||
+				name == "github.com/TheHRP/trumpet/internal/swarm" ||
+				strings.HasPrefix(name, "github.com/TheHRP/trumpet/internal/swarm/") {
+				t.Fatalf("%s imports %s; the keys command must not touch publish or the swarm", path, name)
+			}
 		}
 	}
 }
