@@ -1,0 +1,425 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"time"
+)
+
+// DatasetState is the root state-cache record for one active dataset.
+type DatasetState struct {
+	ID        string
+	Bytes     int64
+	Complete  bool
+	LastCheck time.Time
+}
+
+// IndexState is the per-feed state-cache record for the current index.
+type IndexState struct {
+	InfoHash string
+	Sequence uint64
+	Checked  time.Time
+}
+
+// RecordState is the per-feed state-cache record for a verified DHT record.
+type RecordState struct {
+	Key      string
+	Sequence uint64
+	Fetched  time.Time
+}
+
+// QuarantineState is the per-feed state-cache record that explains why a
+// dataset is in quarantine.
+type QuarantineState struct {
+	DatasetID string
+	EntryHash string
+}
+
+func (s *State) SetDataset(dataset DatasetState) error {
+	if !ValidDatasetID(dataset.ID) {
+		return invalidDatasetIDError(dataset.ID)
+	}
+	if dataset.Bytes < 0 {
+		return errors.New("store: dataset bytes cannot be negative")
+	}
+	complete := "no"
+	if dataset.Complete {
+		complete = "yes"
+	}
+	known := []StateField{
+		{Name: "bytes", Value: strconv.FormatInt(dataset.Bytes, 10)},
+		{Name: "complete", Value: complete},
+		{Name: "last-check", Value: formatUnix(dataset.LastCheck)},
+	}
+	return s.putKnown("dataset", dataset.ID, known)
+}
+
+func (s *State) putKnown(typeName, key string, known []StateField) error {
+	if s == nil {
+		return errors.New("store: nil state")
+	}
+	s.init()
+	if existing, ok := s.records[recordIdentity{typeName: typeName, key: key}]; ok {
+		known = replaceKnownFields(existing.Fields, known)
+		existing.Fields = known
+		return s.PutRecord(existing)
+	}
+	return s.PutRecord(StateRecord{Type: typeName, Key: key, Fields: known})
+}
+
+// Dataset returns the state record for id.
+func (s *State) Dataset(id string) (DatasetState, bool) {
+	record, ok := s.Record("dataset", id)
+	if !ok {
+		return DatasetState{}, false
+	}
+	dataset, err := parseDatasetRecord(record)
+	if err != nil {
+		return DatasetState{}, false
+	}
+	return dataset, true
+}
+
+// Datasets returns all active-dataset records sorted by dataset ID.
+func (s *State) Datasets() []DatasetState {
+	if s == nil {
+		return nil
+	}
+	ids := make([]string, 0)
+	for id := range s.records {
+		if id.typeName == "dataset" {
+			ids = append(ids, id.key)
+		}
+	}
+	sort.Strings(ids)
+	datasets := make([]DatasetState, 0, len(ids))
+	for _, id := range ids {
+		if dataset, ok := s.Dataset(id); ok {
+			datasets = append(datasets, dataset)
+		}
+	}
+	return datasets
+}
+
+// SetDatasets replaces every dataset record while preserving all other
+// records and every unknown field.
+func (s *State) SetDatasets(datasets []DatasetState) error {
+	if s == nil {
+		return errors.New("store: nil state")
+	}
+	seen := make(map[string]bool, len(datasets))
+	for _, dataset := range datasets {
+		if seen[dataset.ID] {
+			return fmt.Errorf("store: duplicate dataset %s", dataset.ID)
+		}
+		seen[dataset.ID] = true
+		if !ValidDatasetID(dataset.ID) {
+			return invalidDatasetIDError(dataset.ID)
+		}
+		if dataset.Bytes < 0 {
+			return errors.New("store: dataset bytes cannot be negative")
+		}
+	}
+	next := s.Clone()
+	for _, id := range next.datasetIDs() {
+		next.RemoveRecord("dataset", id)
+	}
+	for _, dataset := range datasets {
+		if err := next.SetDataset(dataset); err != nil {
+			return err
+		}
+	}
+	s.records = next.records
+	return nil
+}
+
+func (s *State) datasetIDs() []string {
+	if s == nil {
+		return nil
+	}
+	ids := make([]string, 0)
+	for id := range s.records {
+		if id.typeName == "dataset" {
+			ids = append(ids, id.key)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (s *State) SetIndex(index IndexState) error {
+	if !isLowerHashToken(index.InfoHash) {
+		return errors.New("store: invalid index info hash")
+	}
+	known := []StateField{
+		{Name: "sequence", Value: strconv.FormatUint(index.Sequence, 10)},
+		{Name: "checked", Value: formatUnix(index.Checked)},
+	}
+	return s.putKnown("index", index.InfoHash, known)
+}
+
+func (s *State) Index(infoHash string) (IndexState, bool) {
+	record, ok := s.Record("index", infoHash)
+	if !ok {
+		return IndexState{}, false
+	}
+	index, err := parseIndexRecord(record)
+	if err != nil {
+		return IndexState{}, false
+	}
+	return index, true
+}
+
+func (s *State) Indexes() []IndexState {
+	if s == nil {
+		return nil
+	}
+	ids := make([]string, 0)
+	for id := range s.records {
+		if id.typeName == "index" {
+			ids = append(ids, id.key)
+		}
+	}
+	sort.Strings(ids)
+	out := make([]IndexState, 0, len(ids))
+	for _, id := range ids {
+		if index, ok := s.Index(id); ok {
+			out = append(out, index)
+		}
+	}
+	return out
+}
+
+func (s *State) SetRecord(record RecordState) error {
+	if !isLowerHashToken(record.Key) {
+		return errors.New("store: invalid feed key")
+	}
+	known := []StateField{
+		{Name: "key", Value: record.Key},
+		{Name: "sequence", Value: strconv.FormatUint(record.Sequence, 10)},
+		{Name: "fetched", Value: formatUnix(record.Fetched)},
+	}
+	return s.putKnown("record", record.Key, known)
+}
+
+func (s *State) FeedRecord(key string) (RecordState, bool) {
+	record, ok := s.Record("record", key)
+	if !ok {
+		return RecordState{}, false
+	}
+	parsed, err := parseRecordState(record)
+	if err != nil {
+		return RecordState{}, false
+	}
+	return parsed, true
+}
+
+func (s *State) FeedRecords() []RecordState {
+	if s == nil {
+		return nil
+	}
+	keys := make([]string, 0)
+	for id := range s.records {
+		if id.typeName == "record" {
+			keys = append(keys, id.key)
+		}
+	}
+	sort.Strings(keys)
+	out := make([]RecordState, 0, len(keys))
+	for _, key := range keys {
+		if record, ok := s.FeedRecord(key); ok {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+func (s *State) SetQuarantine(quarantine QuarantineState) error {
+	if !ValidDatasetID(quarantine.DatasetID) {
+		return invalidDatasetIDError(quarantine.DatasetID)
+	}
+	if !isLowerHashToken(quarantine.EntryHash) {
+		return errors.New("store: invalid entry hash")
+	}
+	known := []StateField{{Name: "entry", Value: quarantine.EntryHash}}
+	return s.putKnown("quarantine", quarantine.DatasetID, known)
+}
+
+func (s *State) Quarantine(datasetID string) (QuarantineState, bool) {
+	record, ok := s.Record("quarantine", datasetID)
+	if !ok {
+		return QuarantineState{}, false
+	}
+	quarantine, err := parseQuarantineRecord(record)
+	if err != nil {
+		return QuarantineState{}, false
+	}
+	return quarantine, true
+}
+
+func (s *State) Quarantines() []QuarantineState {
+	if s == nil {
+		return nil
+	}
+	ids := make([]string, 0)
+	for id := range s.records {
+		if id.typeName == "quarantine" {
+			ids = append(ids, id.key)
+		}
+	}
+	sort.Strings(ids)
+	out := make([]QuarantineState, 0, len(ids))
+	for _, id := range ids {
+		if quarantine, ok := s.Quarantine(id); ok {
+			out = append(out, quarantine)
+		}
+	}
+	return out
+}
+
+func validateKnownRecord(record StateRecord) error {
+	switch record.Type {
+	case "dataset":
+		_, err := parseDatasetRecord(record)
+		return err
+	case "index":
+		_, err := parseIndexRecord(record)
+		return err
+	case "record":
+		_, err := parseRecordState(record)
+		return err
+	case "quarantine":
+		_, err := parseQuarantineRecord(record)
+		return err
+	default:
+		return nil
+	}
+}
+
+func parseDatasetRecord(record StateRecord) (DatasetState, error) {
+	if !ValidDatasetID(record.Key) {
+		return DatasetState{}, fmt.Errorf("invalid dataset ID %q", record.Key)
+	}
+	bytesText, ok := fieldValue(record.Fields, "bytes")
+	if !ok {
+		return DatasetState{}, errors.New("dataset record lacks bytes")
+	}
+	bytes, err := parseDecimal(bytesText)
+	if err != nil || bytes < 0 {
+		return DatasetState{}, fmt.Errorf("invalid dataset bytes %q", bytesText)
+	}
+	completeText, ok := fieldValue(record.Fields, "complete")
+	if !ok || (completeText != "yes" && completeText != "no") {
+		return DatasetState{}, fmt.Errorf("invalid complete value %q", completeText)
+	}
+	lastCheckText, ok := fieldValue(record.Fields, "last-check")
+	if !ok {
+		return DatasetState{}, errors.New("dataset record lacks last-check")
+	}
+	lastCheck, err := parseDecimal(lastCheckText)
+	if err != nil || lastCheck < 0 {
+		return DatasetState{}, fmt.Errorf("invalid last-check %q", lastCheckText)
+	}
+	return DatasetState{
+		ID:        record.Key,
+		Bytes:     bytes,
+		Complete:  completeText == "yes",
+		LastCheck: timeFromUnix(lastCheck),
+	}, nil
+}
+
+func parseIndexRecord(record StateRecord) (IndexState, error) {
+	if !isLowerHashToken(record.Key) {
+		return IndexState{}, fmt.Errorf("invalid index info hash %q", record.Key)
+	}
+	sequenceText, ok := fieldValue(record.Fields, "sequence")
+	if !ok {
+		return IndexState{}, errors.New("index record lacks sequence")
+	}
+	sequence, err := strconvParseUint(sequenceText)
+	if err != nil {
+		return IndexState{}, fmt.Errorf("invalid index sequence %q", sequenceText)
+	}
+	checkedText, ok := fieldValue(record.Fields, "checked")
+	if !ok {
+		return IndexState{}, errors.New("index record lacks checked")
+	}
+	checked, err := parseDecimal(checkedText)
+	if err != nil || checked < 0 {
+		return IndexState{}, fmt.Errorf("invalid checked time %q", checkedText)
+	}
+	return IndexState{InfoHash: record.Key, Sequence: sequence, Checked: timeFromUnix(checked)}, nil
+}
+
+func parseRecordState(record StateRecord) (RecordState, error) {
+	keyText, keyField := fieldValue(record.Fields, "key")
+	if !keyField {
+		return RecordState{}, errors.New("record lacks key")
+	}
+	if !isLowerHashToken(keyText) {
+		return RecordState{}, fmt.Errorf("invalid feed key %q", keyText)
+	}
+	if record.Key != "" && record.Key != keyText {
+		return RecordState{}, errors.New("record key and key field disagree")
+	}
+	sequenceText, ok := fieldValue(record.Fields, "sequence")
+	if !ok {
+		return RecordState{}, errors.New("record lacks sequence")
+	}
+	sequence, err := strconvParseUint(sequenceText)
+	if err != nil {
+		return RecordState{}, fmt.Errorf("invalid record sequence %q", sequenceText)
+	}
+	fetchedText, ok := fieldValue(record.Fields, "fetched")
+	if !ok {
+		return RecordState{}, errors.New("record lacks fetched")
+	}
+	fetched, err := parseDecimal(fetchedText)
+	if err != nil || fetched < 0 {
+		return RecordState{}, fmt.Errorf("invalid fetched time %q", fetchedText)
+	}
+	return RecordState{Key: keyText, Sequence: sequence, Fetched: timeFromUnix(fetched)}, nil
+}
+
+func parseQuarantineRecord(record StateRecord) (QuarantineState, error) {
+	if !ValidDatasetID(record.Key) {
+		return QuarantineState{}, fmt.Errorf("invalid dataset ID %q", record.Key)
+	}
+	entryText, ok := fieldValue(record.Fields, "entry")
+	if !ok || !isLowerHashToken(entryText) {
+		return QuarantineState{}, fmt.Errorf("invalid entry hash %q", entryText)
+	}
+	return QuarantineState{DatasetID: record.Key, EntryHash: entryText}, nil
+}
+
+func strconvParseUint(value string) (uint64, error) {
+	if value == "" || (len(value) > 1 && value[0] == '0') {
+		return 0, errors.New("not canonical decimal")
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return 0, errors.New("not decimal")
+		}
+	}
+	n, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// DatasetIDs returns the active dataset IDs in sorted order.
+func (s *State) DatasetIDs() []string {
+	return s.datasetIDs()
+}
+
+// DatasetMap returns the active dataset records keyed by dataset ID.
+func (s *State) DatasetMap() map[string]DatasetState {
+	out := make(map[string]DatasetState)
+	for _, dataset := range s.Datasets() {
+		out[dataset.ID] = dataset
+	}
+	return out
+}
