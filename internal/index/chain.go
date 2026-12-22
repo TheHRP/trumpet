@@ -1,16 +1,25 @@
 package index
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrBrokenChain marks an entry whose previous hash does not continue the
+// chain.
+var ErrBrokenChain = errors.New("index: broken entry chain")
 
 // ChainError reports the first entry whose previous field does not equal the
 // hash of the entry before it. Position is the entry number starting at 1;
 // Index is the same position zero-based.
 type ChainError struct {
-	Position int
-	Index    int
-	Expected string
-	Actual   string
-	Err      error
+	Position        int
+	Index           int
+	Expected        string
+	Actual          string
+	Err             error
+	Segment         int
+	SegmentPosition int
 }
 
 func (e *ChainError) Error() string {
@@ -21,6 +30,12 @@ func (e *ChainError) Error() string {
 }
 
 func (e *ChainError) Unwrap() error { return e.Err }
+
+// Is reports a bare chain mismatch as ErrBrokenChain without changing the
+// historical Unwrap behaviour.
+func (e *ChainError) Is(target error) bool {
+	return e.Err == nil && target == ErrBrokenChain
+}
 
 // CheckChain confirms that each entry's previous hash is the hash of the
 // entry before it, starting from startingHash. The first entry's previous
@@ -78,4 +93,22 @@ func FirstChainBreak(entries []Entry, startingHash string) int {
 		return chainErr.Position
 	}
 	return 1
+}
+
+// As lets a caller inspect a chain failure as a segment-local error. The
+// segment and position are zero when CheckChain ran on a bare entry slice.
+func (e *ChainError) As(target any) bool {
+	switch wanted := target.(type) {
+	case **SegmentError:
+		*wanted = &SegmentError{
+			Segment:         e.Segment,
+			Position:        e.Position,
+			Index:           e.Index,
+			SegmentPosition: e.SegmentPosition,
+			Err:             e.Err,
+		}
+		return true
+	default:
+		return false
+	}
 }

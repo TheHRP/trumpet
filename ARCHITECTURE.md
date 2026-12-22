@@ -1145,6 +1145,8 @@ A candidate can be internally valid and still fail the append-only test: a thief
 
 A new client has no held log to compare. It accepts the valid candidate identified by the verified DHT record and root, subject to the bootstrap checks and TOOT-72's fork rules. An empty log is valid: root, policy, key statements and no segment.
 
+TOOT-27's verifier reads segment files in numeric order and requires their names to run contiguously from `000001`. It reports one status per entry. A parseable entry that is invalid for its kind or lacks the required signer is reported as ignored with its 1-based position and reason, and later entries still chain through it. An unparseable line, unsupported version or broken `previous` hash stops verification at that entry. A feed-key anchor that is missing from the log or precedes the previous anchor makes the candidate's key history invalid. The append-only comparison uses complete entry bytes, including signature lines, and reports the last common entry and the first difference; it does not compare segment boundaries. Segment writers use exclusive creation and refuse an existing file. Append verifies the whole new batch chains from the current head before writing, splitting batches at 10,000 entries.
+
 #### Worked test vector
 
 This vector uses the real Ed25519 test keys from TOOT-19. The private seeds are public test material and must never be used for a feed. It reuses the same root statement and `policy.txt`; the root Statement ID is `l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq` and the policy hash is `5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga`. Each code block is a complete file and ends with LF; the long body and signature lines are one physical line each.
