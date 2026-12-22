@@ -541,10 +541,14 @@ func TestRealFetchDiscoversPeerThroughDHT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The DHT send limiter is process-wide, so with other tests running a
+	// loopback reply can be dropped and a lookup waits for a retry that the
+	// test's short deadline never reaches. Wait for a token instead.
 	bootstrap, err := dht.NewServer(&dht.ServerConfig{
-		Conn:       conn,
-		NoSecurity: true,
-		PeerStore:  &peer_store.InMemory{},
+		Conn:        conn,
+		NoSecurity:  true,
+		WaitToReply: true,
+		PeerStore:   &peer_store.InMemory{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -553,6 +557,7 @@ func TestRealFetchDiscoversPeerThroughDHT(t *testing.T) {
 	tune := func(cfg *torrent.ClientConfig) {
 		cfg.ConfigureAnacrolixDhtServer = func(serverConfig *dht.ServerConfig) {
 			serverConfig.NoSecurity = true
+			serverConfig.WaitToReply = true
 		}
 		cfg.DhtStartingNodes = func(string) dht.StartingNodesGetter {
 			return func() ([]dht.Addr, error) {
