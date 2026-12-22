@@ -27,8 +27,9 @@ cross:
 	done
 
 # The scale benchmarks are not part of check. They run one case per process
-# so each case has its own OS peak-RSS high-water mark.
-BENCH_SIZES ?= 10000 100000 1000000 10000000
+# so each case has its own OS peak-RSS high-water mark. The default sizes are
+# the measured set; 10M is explicit because it needs much more memory.
+BENCH_SIZES ?= 10000 100000 1000000
 BENCH_OPS ?= verify fold fill incremental
 
 bench:
@@ -40,10 +41,15 @@ bench:
 	else \
 		mkdir -p "$$root"; \
 	fi; \
+	root="$$(cd "$$root" && pwd)"; \
 	export TRUMPET_BENCH_ROOT="$$root"; \
-	mkdir -p "$$root/fixtures" "$$root/results"; \
-	rm -f "$$root/results/"*.json; \
-	echo "TOOT-78 benchmark fixtures and results: $$root"; \
+	results="$${TRUMPET_BENCH_RESULTS:-$$root/results}"; \
+	mkdir -p "$$root/fixtures" "$$results"; \
+	results="$$(cd "$$results" && pwd)"; \
+	export TRUMPET_BENCH_RESULTS="$$results"; \
+	rm -f "$$results/"*.json; \
+	echo "TOOT-78 benchmark fixtures: $$root/fixtures"; \
+	echo "TOOT-78 benchmark results: $$results"; \
 	for n in $(BENCH_SIZES); do \
 		echo "=== fixture N=$$n ==="; \
 		TRUMPET_BENCH_N=$$n go test -run '^TestScaleFixture$$' -count=1 -v -timeout 2h ./internal/index; \

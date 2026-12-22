@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,6 +67,7 @@ type scaleFixtureMeta struct {
 	Address         string `json:"address"`
 	GeneratorSeed   uint64 `json:"generator_seed"`
 	GeneratorFormat int    `json:"generator_format"`
+	Validated       bool   `json:"validated"`
 }
 
 func scaleKey(tb testing.TB, role string) keys.Key {
@@ -201,9 +203,12 @@ func scaleWriteFile(tb testing.TB, name string, data []byte) {
 }
 
 // buildScaleFixture writes a complete version-1 index directory without
-// holding the whole log in memory. One segment is encoded at a time; the
-// root, one key statement and one version block's padding complete the
-// directory layout. The verifier is exercised by every benchmark run.
+// holding the whole log in memory. It builds in a sibling temporary
+// directory and moves it into place only after the production verifier
+// accepts it, so an interrupted or changed generator never leaves a
+// half-written fixture behind. Metadata is written only after validation.
+// A fixture made by an older revision without the validated marker is
+// verified once and upgraded in place.
 func buildScaleFixture(tb testing.TB, dir string, n int) scaleFixtureMeta {
 	tb.Helper()
 	if n < 7 {
@@ -213,11 +218,42 @@ func buildScaleFixture(tb testing.TB, dir string, n int) scaleFixtureMeta {
 		if meta.N != n {
 			tb.Fatalf("fixture %s has N=%d, want %d", dir, meta.N, n)
 		}
+		if !meta.Validated {
+			meta = validateScaleFixture(tb, dir, meta)
+			writeScaleFixtureMeta(tb, dir, meta)
+		}
 		return meta
 	}
-	if entries, err := os.ReadDir(dir); err == nil && len(entries) != 0 {
-		tb.Fatalf("fixture directory %s is not empty and has no valid metadata", dir)
+
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		tb.Fatalf("mkdir fixture parent: %v", err)
 	}
+	temporary, err := os.MkdirTemp(parent, "."+filepath.Base(dir)+".tmp-")
+	if err != nil {
+		tb.Fatalf("create temporary fixture: %v", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(temporary)
+		}
+	}()
+
+	meta := writeScaleFixture(tb, temporary, n)
+	if err := os.RemoveAll(dir); err != nil {
+		tb.Fatalf("replace old fixture directory: %v", err)
+	}
+	if err := os.Rename(temporary, dir); err != nil {
+		tb.Fatalf("install generated fixture: %v", err)
+	}
+	committed = true
+	writeScaleFixtureMeta(tb, dir, meta)
+	return meta
+}
+
+func writeScaleFixture(tb testing.TB, dir string, n int) scaleFixtureMeta {
+	tb.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, index.IndexSegmentsDirectory), 0o755); err != nil {
 		tb.Fatalf("mkdir segments: %v", err)
 	}
@@ -310,15 +346,96 @@ func buildScaleFixture(tb testing.TB, dir string, n int) scaleFixtureMeta {
 	flush()
 
 	paddingPath := filepath.Join(dir, filepath.FromSlash(index.DirectoryPaddingPath(meta.Segments, 1)))
-	scaleWriteFile(tb, paddingPath, make([]byte, index.PaddingLength(int(blockBytes))))
+	scaleWriteFile(tb, paddingPath, make([]byte, scaleExpectedPaddingLength(blockBytes)))
 
+	meta = validateScaleFixture(tb, dir, meta)
+	return meta
+}
+
+func validateScaleFixture(tb testing.TB, dir string, meta scaleFixtureMeta) scaleFixtureMeta {
+	tb.Helper()
+	identity := newScaleIdentity(tb)
+	verified, err := index.VerifyDirectory(identity.address, dir, index.VerifyDirectoryOptions{Now: scaleNow})
+	if err != nil {
+		tb.Fatalf("validate fixture: %v", err)
+	}
+	if !verified.KeySet.OK() {
+		tb.Fatalf("validate fixture key set: %v", verified.KeySet.Err)
+	}
+	if len(verified.Ignored) != 0 {
+		tb.Fatalf("validate fixture ignored %d items: %+v", len(verified.Ignored), verified.Ignored)
+	}
+	if len(verified.Log.Entries) != meta.Entries {
+		tb.Fatalf("validate fixture entries = %d, want %d", len(verified.Log.Entries), meta.Entries)
+	}
+	if len(verified.Log.Segments) != meta.Segments {
+		tb.Fatalf("validate fixture segments = %d, want %d", len(verified.Log.Segments), meta.Segments)
+	}
+	if err := checkScaleFixturePadding(dir, meta); err != nil {
+		tb.Fatalf("validate fixture padding: %v", err)
+	}
+	meta.Validated = true
 	meta.IndexBytes, meta.IndexAllocated = scaleDirectoryUsage(dir)
+	return meta
+}
+
+func writeScaleFixtureMeta(tb testing.TB, dir string, meta scaleFixtureMeta) {
+	tb.Helper()
 	encodedMeta, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		tb.Fatalf("marshal fixture metadata: %v", err)
 	}
-	scaleWriteFile(tb, scaleMetaPath(dir), append(encodedMeta, '\n'))
-	return meta
+	if err := os.WriteFile(scaleMetaPath(dir), append(encodedMeta, '\n'), 0o644); err != nil {
+		tb.Fatalf("write fixture metadata: %v", err)
+	}
+}
+
+func scaleExpectedPaddingLength(blockBytes int64) int {
+	return index.PaddingLength(int(blockBytes % index.IndexPieceSize))
+}
+
+func checkScaleFixturePadding(dir string, meta scaleFixtureMeta) error {
+	var blockBytes int64
+	paddingFiles := make(map[string]int64)
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		relative, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		relative = filepath.ToSlash(relative)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if relative == index.PaddingDirectory || strings.HasPrefix(relative, index.PaddingDirectory+"/") {
+			paddingFiles[relative] = info.Size()
+			return nil
+		}
+		blockBytes += info.Size()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	expectedPath := index.DirectoryPaddingPath(meta.Segments, 1)
+	expectedSize := int64(scaleExpectedPaddingLength(blockBytes))
+	if len(paddingFiles) != 1 {
+		return fmt.Errorf("padding files = %d, want only %s", len(paddingFiles), expectedPath)
+	}
+	actualSize, exists := paddingFiles[expectedPath]
+	if !exists {
+		return fmt.Errorf("padding file %s is missing", expectedPath)
+	}
+	if actualSize != expectedSize {
+		return fmt.Errorf("padding file %s has %d bytes, want %d", expectedPath, actualSize, expectedSize)
+	}
+	return nil
 }
 
 func scaleVerifyDirectory(tb testing.TB, dir string) index.DirectoryVerification {
@@ -350,9 +467,20 @@ func TestScaleFixture(t *testing.T) {
 	if root == "" || n == 0 {
 		t.Skip("set TRUMPET_BENCH_ROOT and TRUMPET_BENCH_N to generate a benchmark fixture")
 	}
-	dir := filepath.Join(root, "fixtures", fmt.Sprintf("index-%d", n))
+	dir := scaleFixtureDir(root, n)
 	meta := buildScaleFixture(t, dir, n)
 	t.Logf("fixture N=%d entries=%d segments=%d index=%d bytes (%d allocated) datasets=%d bytes", meta.N, meta.Entries, meta.Segments, meta.IndexBytes, meta.IndexAllocated, meta.DatasetBytes)
+}
+
+func TestScalePaddingLengthLargeBlock(t *testing.T) {
+	const blockBytes = int64(3_500_000_000)
+	want := index.PaddingLength(int(blockBytes % index.IndexPieceSize))
+	if got := scaleExpectedPaddingLength(blockBytes); got != want {
+		t.Fatalf("padding length for %d-byte block = %d, want %d", blockBytes, got, want)
+	}
+	if want <= 0 || want > index.IndexPieceSize {
+		t.Fatalf("padding length %d is outside 1..%d", want, index.IndexPieceSize)
+	}
 }
 
 func TestScaleFixtureRoundTrip(t *testing.T) {

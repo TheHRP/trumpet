@@ -1,114 +1,80 @@
 TOOT-78 benchmark fixtures and results: /bench
 === fixture N=10000 ===
 === RUN   TestScaleFixture
-    scale_fixture_test.go:355: fixture N=10000 entries=10005 segments=2 index=3670016 bytes (3686400 allocated) datasets=49794128417605 bytes
+    scale_fixture_test.go:378: fixture N=10000 entries=10005 segments=2 index=3670016 bytes (3686400 allocated) datasets=49794128417605 bytes
 --- PASS: TestScaleFixture (0.01s)
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	0.070s
+ok  	github.com/TheHRP/trumpet/internal/index	0.083s
 === verify N=10000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/verify/N=10000-11         	       1	30951402213 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        68.82 peak_rss_MiB	89491008 B/op	  520672 allocs/op
+BenchmarkIndexScale/verify/N=10000-11         	       1	28506850930 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        63.71 peak_rss_MiB	89486712 B/op	  520677 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	31.212s
+ok  	github.com/TheHRP/trumpet/internal/index	28.642s
 === fold N=10000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/fold/N=10000-11         	       1	 101831288 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        65.02 peak_rss_MiB	 9794328 B/op	   80295 allocs/op
+BenchmarkIndexScale/fold/N=10000-11         	       1	 107797917 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        65.74 peak_rss_MiB	 9794344 B/op	   80296 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	14.129s
+ok  	github.com/TheHRP/trumpet/internal/index	14.000s
 === fill N=10000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/fill/N=10000-11         	       1	 154858223 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        66.99 peak_rss_MiB	15079832 B/op	   10366 allocs/op
+BenchmarkIndexScale/fill/N=10000-11         	       1	 142357875 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        64.71 peak_rss_MiB	15079880 B/op	   10366 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	14.798s
+ok  	github.com/TheHRP/trumpet/internal/index	14.419s
 === incremental N=10000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/incremental/N=10000-11         	       1	26701978489 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	       107.9 peak_rss_MiB	124678880 B/op	  637487 allocs/op
+BenchmarkIndexScale/incremental/N=10000-11         	       1	25043240220 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	       109.2 peak_rss_MiB	124678880 B/op	  637486 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	40.079s
-=== RUN   TestScaleReport
-
-TOOT-78 summary: linux/arm, Go go1.26.12, host f977fc471dc0, 11 CPUs
-Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.
-
-| datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10000 | verify | 30.951372588s | 85.3 MiB | 520672 | 68.8 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | fold | 101.806038ms | 9.3 MiB | 80295 | 65.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | score+fill | 154.843973ms | 14.4 MiB | 10366 | 67.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | incremental full | 26.70188724s | 118.9 MiB | 637487 | 107.9 MiB | 3.5 MiB | 3.5 MiB |
---- PASS: TestScaleReport (0.01s)
-PASS
-ok  	github.com/TheHRP/trumpet/internal/index	0.070s
-TOOT-78 benchmark fixtures and results: /bench
+ok  	github.com/TheHRP/trumpet/internal/index	37.885s
 === fixture N=100000 ===
 === RUN   TestScaleFixture
-    scale_fixture_test.go:355: fixture N=100000 entries=100005 segments=11 index=36651008 bytes (36687872 allocated) datasets=500128424038233 bytes
+    scale_fixture_test.go:378: fixture N=100000 entries=100005 segments=11 index=36651008 bytes (36687872 allocated) datasets=500128424038233 bytes
 --- PASS: TestScaleFixture (0.01s)
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	0.076s
+ok  	github.com/TheHRP/trumpet/internal/index	0.063s
 === verify N=100000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/verify/N=100000-11         	       1	277470129376 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       377.7 peak_rss_MiB	908989008 B/op	 5201352 allocs/op
+BenchmarkIndexScale/verify/N=100000-11         	       1	245065791834 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       407.1 peak_rss_MiB	908996544 B/op	 5201362 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	277.858s
+ok  	github.com/TheHRP/trumpet/internal/index	245.202s
 === fold N=100000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/fold/N=100000-11         	       1	 937434530 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       371.8 peak_rss_MiB	95980536 B/op	  801657 allocs/op
+BenchmarkIndexScale/fold/N=100000-11         	       1	 903435395 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       362.7 peak_rss_MiB	95980536 B/op	  801657 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	135.129s
+ok  	github.com/TheHRP/trumpet/internal/index	126.683s
 === fill N=100000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/fill/N=100000-11         	       1	1411725492 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       403.4 peak_rss_MiB	145601304 B/op	  102185 allocs/op
+BenchmarkIndexScale/fill/N=100000-11         	       1	1371585529 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       374.4 peak_rss_MiB	145601192 B/op	  102181 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	136.774s
+ok  	github.com/TheHRP/trumpet/internal/index	128.173s
 === incremental N=100000 ===
 goos: linux
 goarch: arm
 pkg: github.com/TheHRP/trumpet/internal/index
 cpu: ARMv8 Processor rev 0 (v8l)
-BenchmarkIndexScale/incremental/N=100000-11         	       1	273686750350 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       781.7 peak_rss_MiB	1228235344 B/op	 6311326 allocs/op
+BenchmarkIndexScale/incremental/N=100000-11         	       1	254153552786 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       773.3 peak_rss_MiB	1228235312 B/op	 6311324 allocs/op
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	420.397s
-=== RUN   TestScaleReport
-
-TOOT-78 summary: linux/arm, Go go1.26.12, host f977fc471dc0, 11 CPUs
-Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.
-
-| datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10000 | verify | 30.951372588s | 85.3 MiB | 520672 | 68.8 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | fold | 101.806038ms | 9.3 MiB | 80295 | 65.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | score+fill | 154.843973ms | 14.4 MiB | 10366 | 67.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | incremental full | 26.70188724s | 118.9 MiB | 637487 | 107.9 MiB | 3.5 MiB | 3.5 MiB |
-| 100000 | verify | 4m37.470103334s | 866.9 MiB | 5201352 | 377.7 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | fold | 937.401364ms | 91.5 MiB | 801657 | 371.8 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | score+fill | 1.411701617s | 138.9 MiB | 102185 | 403.4 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | incremental full | 4m33.686683849s | 1171.3 MiB | 6311327 | 781.7 MiB | 35.0 MiB | 35.0 MiB |
---- PASS: TestScaleReport (0.02s)
-PASS
-ok  	github.com/TheHRP/trumpet/internal/index	0.094s
-TOOT-78 benchmark fixtures and results: /bench
+ok  	github.com/TheHRP/trumpet/internal/index	379.186s
 === fixture N=1000000 ===
 === RUN   TestScaleFixture
     scale_fixture_test.go:355: fixture N=1000000 entries=1000005 segments=101 index=366395392 bytes (366612480 allocated) datasets=5003564308252573 bytes
@@ -133,21 +99,21 @@ PASS
 ok  	github.com/TheHRP/trumpet/internal/index	1467.165s
 === RUN   TestScaleReport
 
-TOOT-78 summary: linux/arm, go1.26.12, host f977fc471dc0, 11 CPUs
+TOOT-78 summary: hardware ARMv7 emulated, GOARM=7, linux/arm, go1.26.12
 Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.
 
 | datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10000 | verify | 30.951372588s | 85.3 MiB | 520672 | 68.8 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | fold | 101.806038ms | 9.3 MiB | 80295 | 65.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | score+fill | 154.843973ms | 14.4 MiB | 10366 | 67.0 MiB | 3.5 MiB | 3.5 MiB |
-| 10000 | incremental full | 26.70188724s | 118.9 MiB | 637487 | 107.9 MiB | 3.5 MiB | 3.5 MiB |
-| 100000 | verify | 4m37.470103334s | 866.9 MiB | 5201352 | 377.7 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | fold | 937.401364ms | 91.5 MiB | 801657 | 371.8 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | score+fill | 1.411701617s | 138.9 MiB | 102185 | 403.4 MiB | 35.0 MiB | 35.0 MiB |
-| 100000 | incremental full | 4m33.686683849s | 1171.3 MiB | 6311327 | 781.7 MiB | 35.0 MiB | 35.0 MiB |
+| 10000 | verify | 28.506835681s | 85.3 MiB | 520677 | 63.7 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | fold | 107.772916ms | 9.3 MiB | 80296 | 65.7 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | score+fill | 142.341542ms | 14.4 MiB | 10366 | 64.7 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | incremental full | 25.04318297s | 118.9 MiB | 637486 | 109.2 MiB | 3.5 MiB | 3.5 MiB |
+| 100000 | verify | 4m5.065773876s | 866.9 MiB | 5201362 | 407.1 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | fold | 903.395058ms | 91.5 MiB | 801657 | 362.7 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | score+fill | 1.371559278s | 138.9 MiB | 102181 | 374.4 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | incremental full | 4m14.153530452s | 1171.3 MiB | 6311324 | 773.3 MiB | 35.0 MiB | 35.0 MiB |
 | 1000000 | fold | 14.404013471s | 969.8 MiB | 8024699 | 3396.7 MiB | 349.4 MiB | 349.6 MiB |
 | 1000000 | score+fill | 27.459932113s | 1899.2 MiB | 1032857 | 3528.5 MiB | 349.4 MiB | 349.6 MiB |
---- PASS: TestScaleReport (0.02s)
+--- PASS: TestScaleReport (0.00s)
 PASS
-ok  	github.com/TheHRP/trumpet/internal/index	0.079s
+ok  	github.com/TheHRP/trumpet/internal/index	0.287s

@@ -9,13 +9,17 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/index"
 )
 
-var scaleBenchmarkSizes = []int{10_000, 100_000, 1_000_000, 10_000_000}
+// The three sizes with measurements are the default. Ten million is
+// available explicitly with TRUMPET_BENCH_N=10000000 or
+// `make bench BENCH_SIZES=10000000` on a machine with enough memory.
+var scaleBenchmarkSizes = []int{10_000, 100_000, 1_000_000}
 
 var scaleBenchmarkOps = []string{"verify", "fold", "fill", "incremental"}
 
@@ -31,6 +35,7 @@ type scalePreparedCase struct {
 type scaleResult struct {
 	N              int    `json:"n"`
 	Op             string `json:"op"`
+	Hardware       string `json:"hardware,omitempty"`
 	GOOS           string `json:"goos"`
 	GOARCH         string `json:"goarch"`
 	GoVersion      string `json:"go_version"`
@@ -151,6 +156,7 @@ func scaleRunBenchmark(b *testing.B, n int, op string) {
 	result := scaleResult{
 		N:              n,
 		Op:             op,
+		Hardware:       os.Getenv("TRUMPET_BENCH_HARDWARE"),
 		GOOS:           runtime.GOOS,
 		GOARCH:         runtime.GOARCH,
 		GoVersion:      runtime.Version(),
@@ -194,8 +200,43 @@ func writeScaleResult(result scaleResult) error {
 	if err != nil {
 		return err
 	}
-	name := filepath.Join(results, fmt.Sprintf("%08d-%s.json", result.N, result.Op))
+	name := filepath.Join(results, fmt.Sprintf("%08d-%s-%s-%s-%s.json",
+		result.N, scaleSafeFilePart(result.Op), scaleSafeFilePart(scaleResultHardware(result)),
+		scaleSafeFilePart(result.GoVersion), scaleSafeFilePart(result.Hostname)))
 	return os.WriteFile(name, append(data, '\n'), 0o644)
+}
+
+func scaleResultHardware(result scaleResult) string {
+	if result.Hardware != "" {
+		return result.Hardware
+	}
+	return result.GOOS + "/" + result.GOARCH
+}
+
+func scaleSafeFilePart(text string) string {
+	text = strings.ToLower(text)
+	var b strings.Builder
+	dash := false
+	for _, r := range text {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			dash = false
+		default:
+			if b.Len() > 0 && !dash {
+				b.WriteByte('-')
+				dash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		out = "unknown"
+	}
+	if len(out) > 48 {
+		out = out[:48]
+	}
+	return out
 }
 
 func scaleRootForResults() string {
@@ -208,10 +249,7 @@ func scaleRootForResults() string {
 func scalePrepareCase(tb testing.TB, n int, op string) (scalePreparedCase, error) {
 	root := scaleRoot(tb)
 	dir := scaleFixtureDir(root, n)
-	meta, ok := readScaleFixtureMeta(dir)
-	if !ok {
-		meta = buildScaleFixture(tb, dir, n)
-	}
+	meta := buildScaleFixture(tb, dir, n)
 	identity := newScaleIdentity(tb)
 
 	switch op {
@@ -226,6 +264,12 @@ func scalePrepareCase(tb testing.TB, n int, op string) (scalePreparedCase, error
 				}
 				if len(verified.Log.Entries) != meta.Entries {
 					return fmt.Errorf("verified entries = %d, want %d", len(verified.Log.Entries), meta.Entries)
+				}
+				if !verified.KeySet.OK() {
+					return fmt.Errorf("verified key set: %v", verified.KeySet.Err)
+				}
+				if len(verified.Ignored) != 0 {
+					return fmt.Errorf("verification ignored %d items", len(verified.Ignored))
 				}
 				scaleSink = verified
 				return nil
@@ -274,6 +318,7 @@ func scalePrepareCase(tb testing.TB, n int, op string) (scalePreparedCase, error
 		heldLog := scaleReadLog(tb, dir, meta, false)
 		segmentNumber := len(heldLog.Segments) + 1
 		scaleAppendSegment(tb, candidateDir, segmentNumber, n, 100, heldLog.Head)
+		candidateIndexBytes, _ := scaleDirectoryUsage(candidateDir)
 		return scalePreparedCase{
 			indexBytes: meta.IndexBytes,
 			indexAlloc: meta.IndexAllocated,
@@ -286,8 +331,14 @@ func scalePrepareCase(tb testing.TB, n int, op string) (scalePreparedCase, error
 				if want := meta.Entries + 100; len(candidate.Log.Entries) != want {
 					return fmt.Errorf("candidate entries = %d, want %d", len(candidate.Log.Entries), want)
 				}
+				if !candidate.KeySet.OK() {
+					return fmt.Errorf("candidate key set: %v", candidate.KeySet.Err)
+				}
+				if len(candidate.Ignored) != 0 {
+					return fmt.Errorf("candidate verification ignored %d items", len(candidate.Ignored))
+				}
 				state := index.FoldLog(candidate.Log)
-				result := scaleFill(state, meta.IndexBytes)
+				result := scaleFill(state, candidateIndexBytes)
 				if want := meta.Adds - scaleEntries + 100; result.CandidateNo != want {
 					return fmt.Errorf("incremental candidates = %d, want %d", result.CandidateNo, want)
 				}
@@ -423,6 +474,52 @@ func scaleAppendSegment(tb testing.TB, dir string, segmentNumber, firstIndex, co
 	scaleWriteFile(tb, paddingPath, make([]byte, index.PaddingLength(len(encoded))))
 }
 
+type scaleProvenance struct {
+	hardware  string
+	goos      string
+	goarch    string
+	goVersion string
+}
+
+func TestScaleIncrementalRoundTrip(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "index-10005")
+	meta := buildScaleFixture(t, dir, 10005)
+	identity := newScaleIdentity(t)
+	held, err := index.VerifyDirectory(identity.address, dir, index.VerifyDirectoryOptions{Now: scaleNow})
+	if err != nil {
+		t.Fatalf("verify base fixture: %v", err)
+	}
+	candidateDir, cleanup, err := scaleCloneFixture(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	segmentNumber := len(held.Log.Segments) + 1
+	scaleAppendSegment(t, candidateDir, segmentNumber, meta.N, 100, held.Log.Head)
+	candidateIndexBytes, _ := scaleDirectoryUsage(candidateDir)
+	candidate, err := index.VerifyDirectoryExtension(candidateDir, identity.address, held.Log, index.VerifyDirectoryOptions{Now: scaleNow})
+	if err != nil {
+		t.Fatalf("verify extended fixture: %v", err)
+	}
+	if !candidate.KeySet.OK() {
+		t.Fatalf("candidate key set: %v", candidate.KeySet.Err)
+	}
+	if len(candidate.Ignored) != 0 {
+		t.Fatalf("candidate verification ignored %d items: %+v", len(candidate.Ignored), candidate.Ignored)
+	}
+	if got, want := len(candidate.Log.Entries), meta.Entries+100; got != want {
+		t.Fatalf("candidate entries = %d, want %d", got, want)
+	}
+	state := index.FoldLog(candidate.Log)
+	if len(state.Issues) != 0 {
+		t.Fatalf("candidate fold issues: %+v", state.Issues)
+	}
+	fill := scaleFill(state, candidateIndexBytes)
+	if got, want := fill.CandidateNo, meta.Adds-scaleEntries+100; got != want {
+		t.Fatalf("candidate count = %d, want %d", got, want)
+	}
+}
+
 func TestScaleReport(t *testing.T) {
 	root := os.Getenv("TRUMPET_BENCH_ROOT")
 	if root == "" {
@@ -437,7 +534,7 @@ func TestScaleReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(paths) == 0 {
-		t.Fatalf("no benchmark results in %s", resultsDir)
+		t.Skipf("no benchmark results in %s", resultsDir)
 	}
 	results := make([]scaleResult, 0, len(paths))
 	for _, path := range paths {
@@ -457,23 +554,47 @@ func TestScaleReport(t *testing.T) {
 		}
 		return scaleOpRank(results[i].Op) < scaleOpRank(results[j].Op)
 	})
-	first := results[0]
-	fmt.Printf("\nTOOT-78 summary: %s/%s, %s, host %s, %d CPUs\n", first.GOOS, first.GOARCH, first.GoVersion, first.Hostname, first.CPUs)
-	fmt.Printf("Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.\n\n")
-	fmt.Println("| datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |")
-	fmt.Println("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+	groups := make(map[scaleProvenance][]scaleResult)
+	order := make([]scaleProvenance, 0, 1)
+	hardwareOverride := os.Getenv("TRUMPET_BENCH_HARDWARE")
 	for _, result := range results {
-		name := result.Op
-		switch name {
-		case "fill":
-			name = "score+fill"
-		case "incremental":
-			name = "incremental full"
+		hardware := result.Hardware
+		if hardware == "" {
+			hardware = hardwareOverride
 		}
-		fmt.Printf("| %d | %s | %s | %.1f MiB | %d | %.1f MiB | %.1f MiB | %.1f MiB |\n",
-			result.N, name, time.Duration(result.WallNS), float64(result.AllocBytes)/(1<<20),
-			result.Allocs, float64(result.PeakRSSBytes)/(1<<20),
-			float64(result.IndexBytes)/(1<<20), float64(result.IndexAllocated)/(1<<20))
+		if hardware == "" {
+			hardware = result.GOOS + "/" + result.GOARCH
+		}
+		key := scaleProvenance{
+			hardware:  hardware,
+			goos:      result.GOOS,
+			goarch:    result.GOARCH,
+			goVersion: result.GoVersion,
+		}
+		if _, exists := groups[key]; !exists {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], result)
+	}
+	for _, key := range order {
+		group := groups[key]
+		fmt.Printf("\nTOOT-78 summary: hardware %s, %s/%s, %s\n", key.hardware, key.goos, key.goarch, key.goVersion)
+		fmt.Printf("Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.\n\n")
+		fmt.Println("| datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |")
+		fmt.Println("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+		for _, result := range group {
+			name := result.Op
+			switch name {
+			case "fill":
+				name = "score+fill"
+			case "incremental":
+				name = "incremental full"
+			}
+			fmt.Printf("| %d | %s | %s | %.1f MiB | %d | %.1f MiB | %.1f MiB | %.1f MiB |\n",
+				result.N, name, time.Duration(result.WallNS), float64(result.AllocBytes)/(1<<20),
+				result.Allocs, float64(result.PeakRSSBytes)/(1<<20),
+				float64(result.IndexBytes)/(1<<20), float64(result.IndexAllocated)/(1<<20))
+		}
 	}
 }
 
