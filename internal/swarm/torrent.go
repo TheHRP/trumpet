@@ -29,7 +29,23 @@ var (
 	ErrUnsafePath = errors.New("swarm: torrent file path escapes the target directory")
 	// ErrNoPeer means no connected peer has the pieces a fetch needs.
 	ErrNoPeer = errors.New("swarm: no peer has the requested pieces")
+	// ErrInvalidBlock means a block request is outside the torrent's pieces.
+	ErrInvalidBlock = errors.New("swarm: block is outside the torrent")
+	// ErrPeerLacksPiece means the peer's piece set does not contain the
+	// requested piece, so it is not a holder for this audit.
+	ErrPeerLacksPiece = errors.New("swarm: peer does not hold the requested piece")
+	// ErrNoBlockAnswer means the peer did not answer a block request in time.
+	ErrNoBlockAnswer = errors.New("swarm: peer did not answer the block request")
 )
+
+// BlockRequest names one block of a torrent: a piece index, a byte offset in
+// that piece, and a length. It is the unit of an audit exchange.
+type BlockRequest struct {
+	InfoHash [20]byte
+	Index    int
+	Begin    int
+	Length   int
+}
 
 // Torrent is a public BitTorrent v1 torrent: its info hash and the bytes of
 // its .torrent metadata. No library type is exposed.
