@@ -1,0 +1,252 @@
+# Open-model feed: content policy and publishing plan
+
+**Status: draft for the maintainer's written approval (TOOT-106). Nothing here is in force, and no feed exists.** Approving this document approves the text. It does not approve publishing anything; see [What must be true before anything is published](#what-must-be-true-before-anything-is-published).
+
+The idea is an ordinary Trumpet feed that carries openly licensed AI models. It needs no change to Trumpet. This document holds two things that change at different speeds:
+
+- **The policy** is `policy.txt`. Its hash is in the root statement, so it can never change for the life of the feed. A different policy means a new feed with a new address. The policy therefore states rules, not lists.
+- **The plan** is everything else here. It can change by pull request.
+
+One word needs care. TERMINOLOGY.md reserves "dataset" for one torrent and rules out "bundle" and "shard" for it, and "weight" already means placement weight. This document says **model folder** for everything needed to use one version of one model, and **model file** for a file of model parameters. A model folder usually spans several datasets.
+
+## Draft `policy.txt`
+
+The feed's class is `open`. `follow` shows this text to every volunteer before it starts, so it is short and in plain words.
+
+```text
+Open-model feed content policy, version 1
+
+This feed carries openly licensed AI models and what is needed to use them.
+
+It carries a model only when all of these are true:
+- Its license lets anyone redistribute it, for any purpose, without asking,
+  signing up or accepting terms first.
+- The full license text and every required notice are published with it.
+- Its model files are in safetensors or GGUF format.
+- It comes with its tokenizer, configuration, model card, a record of where
+  every file came from, and the source code of a program that can run it.
+- Every file is listed with its SHA-256 hash.
+
+It never carries:
+- pickle files, or any other model format that can run code when loaded;
+- models that need custom code from the model's publisher to load;
+- built programs, installers or container images;
+- customer material, personal data, private data or secrets, or a model
+  made from customer or private data.
+
+Published files are never changed. A correction is a new version beside the
+old one.
+
+Following this feed stores and shares files. It never runs them. A safe file
+format does not make a model accurate, fair or safe to use.
+
+If something here breaks this policy, the archive will ask every client to
+delete it. No one can promise that every copy is gone.
+```
+
+The exact bytes are fixed only when a root statement is made from the file. Until then this text is a draft with no hash.
+
+## Rules behind the policy
+
+### Licenses and notices
+
+The test is whether every volunteer may pass the files on. A volunteer seeds to strangers, may be a business, and never sees a click-through page.
+
+| License | First feed |
+| --- | --- |
+| Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, CC0-1.0, CC-BY-4.0 | Accepted, once the notices are complete |
+| Licenses that add use restrictions, user limits or terms that bind each recipient, such as the Llama community licenses, the Gemma terms and the OpenRAIL family | Refused |
+| Non-commercial, research-only or no-derivatives licenses | Refused |
+| No license, an unclear license, or a download behind an acceptance page | Refused |
+
+Any license not in the first row is refused until the maintainer adds it to the row by pull request. The policy's own test still applies: a license that fails it cannot be added.
+
+- Check the license of each component. The model files, tokenizer, model card and engine can differ, and a derived model also carries its base model's terms.
+- Read the license file at the pinned revision. A tag on a model page is not evidence.
+- Keep license, notice and attribution files byte for byte, including the engine's and its vendored dependencies'.
+- If the archive converted or quantized a file, say so prominently in `SOURCE.md`. Apache-2.0 and CC-BY-4.0 both require changes to be stated.
+
+This is a screening rule, not legal advice.
+
+### File formats
+
+The check is an allowlist. A file that is not on it is not published.
+
+| Where | Allowed |
+| --- | --- |
+| Model files | `.safetensors` and `.gguf`, confirmed by content and not only by name: GGUF starts with the bytes `GGUF`; safetensors starts with an 8-byte length and a JSON header |
+| Tokenizer, configuration, chat template | Plain data: JSON, text, SentencePiece `.model` files, Jinja templates |
+| Documents | Plain text or Markdown |
+| Inference engine | One source tarball, plus its license |
+
+This excludes pickle in every form, including `.bin`, `.pt`, `.pth`, `.ckpt` and `.pkl`.
+
+**No custom remote code.** Refuse a model that ships Python files, whose configuration has an `auto_map` entry, or whose instructions ask for `trust_remote_code`. It must load with the engine source in its own folder and nothing else. Do not strip an `auto_map` entry to make a model pass; that publishes a modified model that may not work.
+
+**What these formats do not promise.** Safetensors and GGUF hold data and do not run code by design. A bug in the program that reads them can still be exploited. A chat template, including the one embedded in a GGUF file, is a small program that the engine interprets, so a person reads it before publication.
+
+The engine source is the one place code belongs. Trumpet stores it like any other file and never builds or runs it.
+
+### What a model folder holds
+
+```
+<model>/                         the collection root, one collection per model
+  r1/                            one version; never changed once published
+    LICENSE                      the model's license, plus NOTICE and similar files
+    README.md                    the upstream model card, unchanged
+    SOURCE.md                    where every file came from
+    SHA256SUMS                   every other file in this version
+    engine/<name>-<commit>.tar.gz
+    engine/LICENSE
+    model/                       model files, configuration and tokenizer
+```
+
+- **One collection per model.** Volunteers choose with `--only` and `--skip`, which work on collections.
+- **The engine is in every model folder.** Packing does not share files across datasets, so this costs its size again each time. In return, a folder is complete on its own.
+- **Tokenizer and configuration are separate files** even when a GGUF file embeds them, so the original is still there if a conversion was wrong.
+- **`SHA256SUMS` is ordinary `sha256sum` output.** A manifest covers one dataset. This file is what shows that a whole model folder has arrived.
+- **`SOURCE.md` is prose for people.** No program reads it. If one ever needs to, its format goes into ARCHITECTURE.md first.
+
+The engine tarball holds source only: no built programs and no pickle files. It includes submodules and, where their licenses allow, vendored dependencies. `SOURCE.md` names the compiler and anything else needed to build it.
+
+### Versions and hashes
+
+- Pin every upstream by full commit hash. Never record only a branch or a tag, because both can move.
+- Never reuse a path for different bytes. Inside a collection the later file wins, so a reused path would hide the old one.
+- Any change, even a typo in `SOURCE.md`, is a new folder: `r2` beside `r1`. If `r1` should no longer attract copies, the operator retires its datasets.
+- Hash the engine tarball that is published, and keep that file. GitHub does not promise that a tarball it generates will have the same bytes later. Prefer a tarball the engine's project uploaded to its release.
+
+### Source provenance
+
+`SOURCE.md` says, for every file or group of files:
+
+- the upstream project and URL, the full commit hash, and the date it was fetched;
+- the hash or signature upstream publishes, if any, and whether it matched;
+- whether the file is unchanged. If not: the source file's hash, the tool and its commit, and the exact command;
+- which license applies and where its text is.
+
+It also says who published the model and which base model it derives from. Get files from the model's own publisher; a re-upload by someone else needs a hash match with the original. Leave out names, home-directory paths and machine names from the ingest side: this file is public for good.
+
+A matching hash shows the bytes are the ones upstream published. It does not show that upstream was honest.
+
+### No customer material, in any public feed
+
+Customer material never goes into a model feed or a test feed. That covers files, prompts, logs, transcripts, evaluation data, and any model trained or tuned on them.
+
+Every dataset is public and there is no private test mode. A signed delete is best effort, so a mistake cannot be taken back. Test feeds use generated files, or a small model that already passes this policy.
+
+## Files over 10 GB
+
+A dataset holds at most 10,000,000,000 bytes. `publish` splits a larger file into parts, each in its own dataset. **A part is not a model file. No engine can load one.** Join the parts and check the whole file before use.
+
+If upstream already offers the same model in several files under the cap, publish those. Engines read such sets directly and nobody needs to join anything. Upstream names like `-00001-of-00003.gguf` are complete files in a set; Trumpet's `.part0001of0003` names are raw slices.
+
+To join by hand, with every part in one folder:
+
+```
+cat example-12b-f16.gguf.part0001of0003 \
+    example-12b-f16.gguf.part0002of0003 \
+    example-12b-f16.gguf.part0003of0003 > example-12b-f16.gguf.unchecked
+sha256sum example-12b-f16.gguf.unchecked
+```
+
+1. Check that every part is there. `MMMM` in the name is the total.
+2. Join them in number order under a temporary name.
+3. Compare the hash with the file's line in `SHA256SUMS`, or in the `wholes` file that every part dataset carries.
+4. Rename the file only if they match. Otherwise delete it, check each part against its manifest, and fetch the bad one again.
+
+Joining needs free space for the parts and the whole file together: about 50 GB for a 25 GB file.
+
+`trumpet retrieve <dataset ID>` writes a part under its part name today. Joining parts from several datasets is TOOT-63.
+
+## What must be true before anything is published
+
+Writing this policy is separate from publishing under it. This document can be approved now. Publication waits for all of these.
+
+| Needed | Why | State on 2026-12-22 |
+| --- | --- | --- |
+| TOOT-38, `publish` online half | Nothing can be seeded or found without it. `publish` works only with `--no-seed` today | Not started |
+| TOOT-62, `retrieve` from a dataset | Fetching and checking files from one dataset | Merged |
+| TOOT-63, `retrieve` from a feed | Finding a model folder by feed address and joining parts across datasets | Not started |
+| The maintainer's written approval of the exact `policy.txt` | Its hash is permanent | Not given |
+| Keys: one operator key, one feed key and five independent trustees | The root statement names the operator and trustees | Not arranged |
+| The maintainer's written go-ahead for the first model | Publication cannot be undone | Not given |
+
+`follow` is not implemented either. Until volunteers can run it, the archive's machine may hold the only copy and must keep seeding.
+
+## Worked plan
+
+The example is invented: `example-12b`, Apache-2.0, with one 25,000,000,000-byte GGUF file.
+
+**1. Screen.** Read the license, format and remote-code rules above against the pinned upstream revision. Stop at the first failure, before downloading the model files.
+
+**2. Stage.** Build `staging/example-12b/r1/` from real files.
+
+- Copy only the files on the allowlist. `publish` packs every regular file it finds, including hidden files left by download tools.
+- Do not use symbolic links. `publish` skips them with a warning, so a model file linked from a download cache would be missing.
+
+**3. Record.** Write `SOURCE.md`, then make `SHA256SUMS` last, from inside `r1/`, covering every other file.
+
+**4. Test offline.** On a clean machine with no network, check `SHA256SUMS`, build the engine from its tarball, and load the model with it. A second person repeats the license and format checks and reads the chat template.
+
+**5. Pack, with no network.** The first run for a feed also takes the root statement, the policy and the first key statement, which the operator key signs offline:
+
+```
+trumpet publish staging/example-12b --collection example-12b \
+    --work-dir model-feed-work --feed-key feed.key \
+    --root root.txt --policy policy.txt --key-statement key-statement-1.txt \
+    --copy --no-seed
+```
+
+`--copy` matters. By default the datasets share bytes with the staging folder through hard links, and editing a staged file would damage the published one.
+
+Expect these datasets, because files are packed in path order and each part stands alone:
+
+| Dataset | Holds |
+| --- | --- |
+| `example-12b-000001` | `LICENSE`, `README.md`, `SHA256SUMS`, `SOURCE.md`, `engine/`, `model/config.json` |
+| `example-12b-000002` | `model/example-12b-f16.gguf.part0001of0003`, 8,333,333,334 bytes |
+| `example-12b-000003` | `model/example-12b-f16.gguf.part0002of0003`, 8,333,333,334 bytes |
+| `example-12b-000004` | `model/example-12b-f16.gguf.part0003of0003`, 8,333,333,332 bytes |
+| `example-12b-000005` | `model/tokenizer.json`, which sorts after the split file |
+| `catalog-000001` | The manifests, for searching by path |
+
+**6. Review the result.** Any warning is a stop. Compare the paths in the manifests with `SHA256SUMS`, and check that the split count is what you expected. Until the feed is first seeded, a mistake costs nothing: delete the work directory and start again.
+
+**7. Get the go-ahead.** The maintainer approves this model in writing, having seen the license, `SOURCE.md` and the dataset list.
+
+**8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT.
+
+**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/`, let the parts join, check `SHA256SUMS`, build the engine and load the model. Repeat once with a stock BitTorrent client, `cat` and `sha256sum`. Announce the feed only after both work.
+
+**10. Keep seeding** until the seed-and-leave report shows 5 verified holders for every dataset.
+
+**When something is wrong after publication:**
+
+| Problem | Action |
+| --- | --- |
+| A newer version exists | Publish `r2`; retire `r1` if new copies are no longer wanted |
+| A license problem, a refused format, or a wrong file | Signed delete: seeding stops at the next feed read, erasure follows 30 days later |
+| Customer material, private data, or anything no holder should keep | Emergency erase, signed by the operator and three trustees, and tell the people affected |
+
+None of these confirms that every copy is gone.
+
+## Findings for TOOT-76: verifying a Trumpet release through a feed
+
+The same mechanism could carry signed Trumpet releases. TOOT-76 decides how a volunteer verifies a release; these are inputs to it, not a decision and not a new ticket.
+
+1. **It cannot verify a first download.** Checking a feed takes a program that reads BEP 44 records and checks Trumpet's signatures. A volunteer's first binary cannot vouch for itself. A feed can help from the second binary on.
+2. **The feed address must arrive outside GitHub.** An attacker who controls the GitHub account can replace an address in the README as easily as a binary.
+3. **A feed signature is an online signature.** Only the feed key can add datasets, and it lives on the ingest machine. An add signed by the operator key has no effect. A stolen feed key could list a false release until the operator voids it or trustees freeze the key.
+4. **So a feed is a second channel, not a replacement for an offline release signature.** The release should carry its own signature file, checked the same way whether it came from GitHub or a feed.
+5. **The signed entry names a dataset by its BitTorrent v1 info hash, which is SHA-1.** The SHA-256 manifest is protected only through it. This is another reason to sign the release's own SHA-256 list.
+6. **It would need its own feed.** The policy above refuses built programs, and a policy cannot change.
+7. **It fits the rules on self-update and phoning home** as long as a person runs `retrieve` by choice and Trumpet never checks for a new version.
+8. **It has the same prerequisites:** TOOT-38 to publish, and TOOT-63 to fetch by feed address.
+
+## Questions for the maintainer
+
+1. **Is a license elsewhere in the feed enough for a part?** Each part is alone in its dataset, so a volunteer can seed a slice of a model without holding its license. Many licenses require the license to accompany every copy. The feed as a whole includes it, but no format field links a part to it. Recommendation: get a legal answer before publishing any split file, and prefer models whose files are all under the cap. Those can still land in datasets without the license, so ask about both cases.
+2. **Is the short license list right for the first feed?** It leaves out several widely used models. Recommendation: yes. Every volunteer carries the exposure for what the feed lists.
+3. **Should the engine source be in every model folder?** The alternative is one collection for engines, which is smaller but lets a volunteer hold a model feed that no longer includes a way to run it. Recommendation: every folder.
+4. **Is the draft `policy.txt` acceptable as permanent text?** It cannot be edited after the root statement is made.
