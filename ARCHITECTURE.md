@@ -70,7 +70,9 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
-| `trumpet keys` | Archive, trustees | Creates keys and signs statements and operator entries offline (`keys entry`) |
+| `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`) |
+
+`trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
 
