@@ -1,0 +1,525 @@
+package keys
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+)
+
+var (
+	// ErrInvalidRootStatement means the root statement cannot anchor a key
+	// set. A resolver cannot trust any statement without a valid root.
+	ErrInvalidRootStatement = errors.New("keys: invalid root statement for key set")
+)
+
+// ObservedStatement is one key statement and the time this client first saw
+// it. FirstSeen is an input, not something the resolver reads from a clock.
+// TOOT-24 does not start any timer; TOOT-71 uses these times for succession.
+type ObservedStatement struct {
+	Statement Statement
+	FirstSeen time.Time
+}
+
+// StatementObservation is an alias for ObservedStatement.
+type StatementObservation = ObservedStatement
+
+// SeenStatement is an alias for ObservedStatement.
+type SeenStatement = ObservedStatement
+
+// TimedStatement is an alias for ObservedStatement.
+type TimedStatement = ObservedStatement
+
+// FeedKeyTerm is one valid new-feed-key statement in a feed's key history.
+//
+// The key may sign index entries strictly after Anchor, up to and including
+// the next term's Anchor. The last term signs every entry after Anchor.
+// Sequence 1 is anchored at the root Statement ID, as TOOT-19 and TOOT-25
+// specify; later terms use the statement's after field.
+type FeedKeyTerm struct {
+	FeedKey     ed25519.PublicKey
+	Statement   Statement
+	StatementID string
+	Sequence    uint64
+	Anchor      string
+}
+
+// FeedKeyAuthorization is an alias for FeedKeyTerm.
+type FeedKeyAuthorization = FeedKeyTerm
+
+// Key returns a copy of the feed key named by this term.
+func (t FeedKeyTerm) Key() ed25519.PublicKey {
+	return clonePublicKey(t.FeedKey)
+}
+
+// PublicKey returns a copy of the feed key named by this term.
+func (t FeedKeyTerm) PublicKey() ed25519.PublicKey {
+	return clonePublicKey(t.FeedKey)
+}
+
+// After returns the entry-hash anchor after which this key signs. It is the
+// root Statement ID for sequence 1.
+func (t FeedKeyTerm) After() string {
+	return t.Anchor
+}
+
+// SignsEntriesAfter returns the entry-hash anchor after which this key signs.
+func (t FeedKeyTerm) SignsEntriesAfter() string {
+	return t.Anchor
+}
+
+// IgnoredStatement is a statement the resolver did not apply, with a reason a
+// person can read. New-trustee and new-operator-key statements are reported
+// here as "not applied yet": this version recognises them but does not
+// change the key set for them.
+type IgnoredStatement struct {
+	Statement Statement
+	Reason    string
+}
+
+// IgnoredKeyStatement is an alias for IgnoredStatement.
+type IgnoredKeyStatement = IgnoredStatement
+
+// StatementID returns the ignored statement's Statement ID, or "" when the
+// statement is malformed.
+func (i IgnoredStatement) StatementID() string {
+	return i.Statement.StatementID()
+}
+
+// String returns the reason for ignoring the statement.
+func (i IgnoredStatement) String() string {
+	return i.Reason
+}
+
+// KeySet is the answer to "which keys does this client trust right now, and
+// which key was allowed to sign what?".
+//
+// FeedKey is nil when no feed key has been named yet. OperatorKey and
+// TrusteeKeys start at the root statement; this version does not apply
+// new-operator-key or new-trustee statements. FeedKeyHistory holds every
+// valid feed-key term in key-history order, so an entry verifier can keep
+// accepting an earlier feed key's entries at or before the replacement's
+// anchor.
+type KeySet struct {
+	FeedKey        ed25519.PublicKey
+	OperatorKey    ed25519.PublicKey
+	TrusteeKeys    []ed25519.PublicKey
+	Ignored        []IgnoredStatement
+	FeedKeyHistory []FeedKeyTerm
+	Err            error
+}
+
+// OK reports whether the resolver had a valid root statement to work from.
+func (k KeySet) OK() bool {
+	return k.Err == nil
+}
+
+// HasFeedKey reports whether a feed key has been named yet.
+func (k KeySet) HasFeedKey() bool {
+	return len(k.FeedKey) == PublicKeySize
+}
+
+// FeedKeyNamed is an alias for HasFeedKey.
+func (k KeySet) FeedKeyNamed() bool {
+	return k.HasFeedKey()
+}
+
+// FeedKeyStatus returns the current feed key in its common text form, or
+// "none named yet" when key history has not named one.
+func (k KeySet) FeedKeyStatus() string {
+	if !k.HasFeedKey() {
+		return "none named yet"
+	}
+	return EncodePublicKey(k.FeedKey)
+}
+
+// CurrentFeedKey returns a copy of the current feed key, or nil when no feed
+// key has been named yet.
+func (k KeySet) CurrentFeedKey() ed25519.PublicKey {
+	return clonePublicKey(k.FeedKey)
+}
+
+// CurrentOperatorKey returns a copy of the current operator key.
+func (k KeySet) CurrentOperatorKey() ed25519.PublicKey {
+	return clonePublicKey(k.OperatorKey)
+}
+
+// CurrentTrusteeKeys returns a copy of the current five trustee keys.
+func (k KeySet) CurrentTrusteeKeys() []ed25519.PublicKey {
+	return clonePublicKeys(k.TrusteeKeys)
+}
+
+// IgnoredStatements returns a copy of the statements that were not applied,
+// with their reasons.
+func (k KeySet) IgnoredStatements() []IgnoredStatement {
+	return append([]IgnoredStatement(nil), k.Ignored...)
+}
+
+// FeedKeys returns the valid feed-key terms in key-history order.
+func (k KeySet) FeedKeys() []FeedKeyTerm {
+	return append([]FeedKeyTerm(nil), k.FeedKeyHistory...)
+}
+
+// FeedKeyFor answers whether public was ever a valid feed key for this feed
+// and, if so, returns the term that named it. When a key is named by more than
+// one statement, the first term is returned.
+func (k KeySet) FeedKeyFor(public ed25519.PublicKey) (FeedKeyTerm, bool) {
+	for _, term := range k.FeedKeyHistory {
+		if bytes.Equal(term.FeedKey, public) {
+			return term, true
+		}
+	}
+	return FeedKeyTerm{}, false
+}
+
+// FeedKeyStatement returns the first statement in this feed's key history
+// that named public as a feed key.
+func (k KeySet) FeedKeyStatement(public ed25519.PublicKey) (Statement, bool) {
+	term, ok := k.FeedKeyFor(public)
+	if !ok {
+		return Statement{}, false
+	}
+	return term.Statement, true
+}
+
+// WasFeedKey reports whether public was ever a valid feed key for this feed,
+// including a key that a later statement replaced.
+func (k KeySet) WasFeedKey(public ed25519.PublicKey) bool {
+	_, ok := k.FeedKeyFor(public)
+	return ok
+}
+
+// EverFeedKey is an alias for WasFeedKey.
+func (k KeySet) EverFeedKey(public ed25519.PublicKey) bool {
+	return k.WasFeedKey(public)
+}
+
+// ResolveKeySet answers which keys this client trusts from root, a list of
+// key statements with their first-seen times, and a clock reading.
+//
+// It is a pure function: it reads no clock, file or network, and it does not
+// mutate root or statements. now is a parameter for the statement timer
+// rules that TOOT-71 adds; this version has no timer, so now does not change
+// the result.
+//
+// The rules are TOOT-19's key history, restricted to what TOOT-24 applies:
+//
+//   - The root supplies the operator key and the five trustee keys. It names
+//     no feed key.
+//   - Sequence 1 must be a new-feed-key statement signed by the root
+//     operator key and naming the root Statement ID as previous. Each later
+//     statement must take the next sequence and name the preceding valid
+//     statement's ID. The last valid new-feed-key in that gapless history is
+//     the current feed key; an older statement cannot undo a newer one.
+//   - A new-feed-key statement must be signed by the operator key in force.
+//     Because new-operator-key statements are not applied yet, that is the
+//     root operator key in this version.
+//   - A statement for another feed, a malformed statement, a statement with
+//     no valid signature, an unauthorised statement and an unknown kind are
+//     ignored with a reason. New-trustee and new-operator-key statements are
+//     recognised and reported as "not applied yet"; they change nothing.
+//   - Every valid feed-key term is kept in FeedKeyHistory with the anchor
+//     after which it signs, so an index verifier can tell which key was
+//     allowed to sign an entry at a given position.
+//
+// A fork at a sequence stops the history at the last unambiguous statement;
+// this version does not choose between two valid statements with the same
+// sequence and parent.
+func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.Time) KeySet {
+	// now belongs to the signature so TOOT-71 can add timers without changing
+	// callers. No rule in this version reads it.
+	_ = now
+
+	if err := ValidateRootStatement(root); err != nil {
+		return KeySet{Err: fmt.Errorf("%w: %v", ErrInvalidRootStatement, err)}
+	}
+
+	set := KeySet{
+		OperatorKey: clonePublicKey(root.OperatorKey),
+		TrusteeKeys: clonePublicKeys(root.TrusteeKeys),
+	}
+	rootID := root.StatementID()
+
+	candidates := mergeObservedStatements(statements)
+	resolved := make([]*resolverCandidate, 0, len(candidates))
+	for _, observed := range candidates {
+		resolved = append(resolved, classifyStatement(root, rootID, observed))
+	}
+	sort.Slice(resolved, func(i, j int) bool {
+		return resolverCandidateLess(resolved[i], resolved[j])
+	})
+
+	// Walk the valid, gapless key history from the root. A statement that is
+	// not the next link cannot extend it, whatever order it arrived in.
+	alive := true
+	previousSequence := uint64(0)
+	previousID := rootID
+	applied := make(map[*resolverCandidate]bool)
+	forked := make(map[*resolverCandidate]bool)
+
+	for start := 0; start < len(resolved); {
+		end := start
+		sequence := resolved[start].sequence
+		for end < len(resolved) && resolved[end].sequence == sequence {
+			end++
+		}
+		group := resolved[start:end]
+		start = end
+
+		if sequence == 0 {
+			continue
+		}
+		if !alive {
+			continue
+		}
+		if sequence != previousSequence+1 {
+			alive = false
+			continue
+		}
+
+		var links []*resolverCandidate
+		for _, candidate := range group {
+			if !candidate.authorized {
+				continue
+			}
+			if sequence == 1 {
+				// Sequence 1 must be the first feed key, anchored at the root.
+				if candidate.kind != KindNewFeedKey || candidate.statement.Previous != rootID {
+					continue
+				}
+			} else if candidate.statement.Previous != previousID {
+				continue
+			}
+			links = append(links, candidate)
+		}
+
+		if len(links) == 0 {
+			alive = false
+			continue
+		}
+		if len(links) > 1 {
+			// Two different valid statements with the same sequence and
+			// parent are a fork. Arrival order, hash order and signature
+			// count must not choose between them.
+			for _, candidate := range links {
+				forked[candidate] = true
+			}
+			alive = false
+			continue
+		}
+
+		link := links[0]
+		previousSequence = sequence
+		previousID = link.id
+		if link.kind != KindNewFeedKey {
+			// Recognised and reported as "not applied yet" by classify.
+			continue
+		}
+
+		applied[link] = true
+		set.FeedKey = clonePublicKey(link.statement.FeedKey)
+		anchor := link.statement.After
+		if sequence == 1 {
+			anchor = rootID
+		}
+		set.FeedKeyHistory = append(set.FeedKeyHistory, FeedKeyTerm{
+			FeedKey:     clonePublicKey(link.statement.FeedKey),
+			Statement:   link.statement,
+			StatementID: link.id,
+			Sequence:    sequence,
+			Anchor:      anchor,
+		})
+	}
+
+	for _, candidate := range resolved {
+		switch {
+		case candidate.reason != "":
+			set.Ignored = append(set.Ignored, IgnoredStatement{
+				Statement: candidate.statement,
+				Reason:    candidate.reason,
+			})
+		case candidate.kind == KindNewFeedKey && !applied[candidate]:
+			reason := "new feed key: not part of the valid key history"
+			switch {
+			case forked[candidate]:
+				reason = fmt.Sprintf("new feed key: fork in key history at sequence %d", candidate.sequence)
+			case candidate.sequence == 1 && candidate.statement.Previous != rootID:
+				reason = "new feed key: sequence 1 must name the root Statement ID as previous"
+			case candidate.sequence > 0:
+				reason = fmt.Sprintf("new feed key: sequence %d does not extend the valid key history", candidate.sequence)
+			}
+			set.Ignored = append(set.Ignored, IgnoredStatement{
+				Statement: candidate.statement,
+				Reason:    reason,
+			})
+		}
+	}
+
+	return set
+}
+
+// ResolveKeys is an alias for ResolveKeySet.
+func ResolveKeys(root RootStatement, statements []ObservedStatement, now time.Time) KeySet {
+	return ResolveKeySet(root, statements, now)
+}
+
+// Resolve is an alias for ResolveKeySet.
+func Resolve(root RootStatement, statements []ObservedStatement, now time.Time) KeySet {
+	return ResolveKeySet(root, statements, now)
+}
+
+type resolverCandidate struct {
+	statement  Statement
+	observed   ObservedStatement
+	id         string
+	kind       StatementKind
+	sequence   uint64
+	authorized bool
+	reason     string
+}
+
+// classifyStatement applies the checks that do not depend on key-history
+// position. Chain linkage is decided by ResolveKeySet.
+func classifyStatement(root RootStatement, rootID string, observed ObservedStatement) *resolverCandidate {
+	statement := observed.Statement
+	candidate := &resolverCandidate{
+		statement: statement,
+		observed:  observed,
+		id:        statement.StatementID(),
+		kind:      statement.Kind,
+		sequence:  statement.Sequence,
+	}
+
+	if candidate.id == "" || statement.SignedBytes() == nil {
+		candidate.reason = "key statement: malformed statement"
+		return candidate
+	}
+	if statement.Sequence == 0 {
+		candidate.reason = fmt.Sprintf("%s: invalid sequence 0", statement.Kind.Name())
+		return candidate
+	}
+	if statement.Feed != rootID {
+		candidate.reason = fmt.Sprintf("%s: statement is for another feed", statement.Kind.Name())
+		return candidate
+	}
+	if !statement.Kind.Known() {
+		candidate.reason = fmt.Sprintf("unknown key statement kind %q", string(statement.Kind))
+		return candidate
+	}
+
+	check := statement.CheckSignatures()
+	authorization, err := statement.Authorize(root.OperatorKey, root.TrusteeKeys)
+
+	if statement.Kind == KindNewTrustee || statement.Kind == KindNewOperatorKey {
+		// TOOT-24 recognises these kinds but does not apply them. Keep the
+		// exact phrase "not applied yet" in every reason for them, and add
+		// the authorization detail so the report is useful to a person.
+		switch {
+		case err == nil:
+			candidate.authorized = true
+			candidate.reason = fmt.Sprintf("%s: not applied yet", statement.Kind.Name())
+		case len(check.Valid) == 0:
+			candidate.reason = fmt.Sprintf("%s: not applied yet; no valid signature", statement.Kind.Name())
+		default:
+			candidate.reason = fmt.Sprintf("%s: not applied yet; %s", statement.Kind.Name(), authorization.Reason)
+		}
+		return candidate
+	}
+
+	if err != nil {
+		if len(check.Valid) == 0 {
+			candidate.reason = fmt.Sprintf("%s: no valid signature", statement.Kind.Name())
+		} else {
+			candidate.reason = authorization.Reason
+		}
+		return candidate
+	}
+	candidate.authorized = true
+	return candidate
+}
+
+// mergeObservedStatements unions copies of one statement, which may have
+// arrived with different signature lines, without mutating the caller's
+// statements. Signature unions are part of TOOT-19: signers can exchange one
+// file offline and a partially signed statement is not a fork.
+func mergeObservedStatements(statements []ObservedStatement) []ObservedStatement {
+	merged := make([]ObservedStatement, 0, len(statements))
+	byID := make(map[string]int, len(statements))
+	for _, observed := range statements {
+		id := observed.Statement.StatementID()
+		if id == "" {
+			merged = append(merged, observed)
+			continue
+		}
+		if index, ok := byID[id]; ok {
+			existing := &merged[index]
+			combined := make([]Signature, 0, len(existing.Statement.Signatures)+len(observed.Statement.Signatures))
+			combined = append(combined, existing.Statement.Signatures...)
+			combined = append(combined, observed.Statement.Signatures...)
+			existing.Statement.Signatures = combined
+			if observed.FirstSeen.Before(existing.FirstSeen) {
+				existing.FirstSeen = observed.FirstSeen
+			}
+			continue
+		}
+		byID[id] = len(merged)
+		merged = append(merged, observed)
+	}
+	for i := range merged {
+		signatures := append([]Signature(nil), merged[i].Statement.Signatures...)
+		sort.Slice(signatures, func(a, b int) bool {
+			return signatureLess(signatures[a], signatures[b])
+		})
+		merged[i].Statement.Signatures = signatures
+	}
+	return merged
+}
+
+func signatureLess(a, b Signature) bool {
+	if c := bytes.Compare(a.Signer, b.Signer); c != 0 {
+		return c < 0
+	}
+	if c := bytes.Compare(a.Bytes, b.Bytes); c != 0 {
+		return c < 0
+	}
+	return errorString(a.Err) < errorString(b.Err)
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func resolverCandidateLess(a, b *resolverCandidate) bool {
+	if a.sequence != b.sequence {
+		return a.sequence < b.sequence
+	}
+	if a.id != b.id {
+		return a.id < b.id
+	}
+	if a.kind != b.kind {
+		return a.kind < b.kind
+	}
+	if a.statement.Feed != b.statement.Feed {
+		return a.statement.Feed < b.statement.Feed
+	}
+	if a.statement.Previous != b.statement.Previous {
+		return a.statement.Previous < b.statement.Previous
+	}
+	if c := bytes.Compare(a.statement.Encode(), b.statement.Encode()); c != 0 {
+		return c < 0
+	}
+	return a.observed.FirstSeen.Before(b.observed.FirstSeen)
+}
+
+func clonePublicKeys(publicKeys []ed25519.PublicKey) []ed25519.PublicKey {
+	cloned := make([]ed25519.PublicKey, len(publicKeys))
+	for i, public := range publicKeys {
+		cloned[i] = clonePublicKey(public)
+	}
+	return cloned
+}

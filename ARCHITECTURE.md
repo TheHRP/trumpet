@@ -70,7 +70,9 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
-| `trumpet keys` | Archive, trustees | Creates keys and signs statements and operator entries offline (`keys entry`) |
+| `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`) |
+
+`trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
 
@@ -105,7 +107,7 @@ The exact opening rule is:
 
 The marker is deliberately trivial to restore. Its loss is still fail-closed: a non-empty data directory without it looks foreign, so the client writes nothing until the volunteer restores the two lines or moves the data aside.
 
-`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37.
+`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37. Private-key files are explicit output at the path the caller names, not part of this directory: `internal/keys` writes one and removes only that same new file when its write fails (TOOT-83).
 
 ### Layout (question 3)
 
@@ -335,13 +337,13 @@ The ten questions in TOOT-19 have these answers.
 | 1. Signature algorithm | Ed25519 from Go's standard library, using the 32-byte public key and 64-byte signature form that BEP 44 requires. |
 | 2. Hash | SHA-256 over the exact statement body bytes. The root statement's Statement ID is the hash in the feed address. |
 | 3. Encoding | Versioned text. Keys and hashes are lower-case, unpadded RFC 4648 base32; signatures use the same encoding. Statements have one signed body line and separate signature lines, so the field and signature parser can also serve TOOT-25's entries. |
-| 4. Bootstrap | Decided: the address carries the root-statement hash and a feed key hint. The client finds the feed key's DHT record, fetches the index, and checks the root and key history in that index. There is no introducer server. |
+| 4. Bootstrap | Decided, then amended by TOOT-46: the address carries the root-statement hash and a feed key hint. The client fetches the root item under the hint, verifies the root against the hash, resolves key history from key-statement items, then finds the DHT record and the index. There is no introducer server. |
 | 5. First and later feed keys | Sequence 1 is a `new-feed-key` statement signed by the root operator key. A gapless, hash-linked key history orders later statements; the current feed key is the last valid one authorized by the operator key in force. |
 | 6. Address text | `trumpet1-` plus 103 lower-case Crockford base32 symbols and a seven-symbol checksum: 120 characters in all. A dataset ID remains a 40-character hexadecimal info hash, so the two argument forms cannot be confused. |
 | 7. Class | One to 32 ASCII characters matching `[a-z][a-z0-9-]{0,31}`. Only `open` has a defined meaning. |
 | 8. Content policy | The file `policy.txt` at the root of the index torrent. Its SHA-256 is over the exact UTF-8 file bytes, with no normalization. |
 | 9. Private key files | One unencrypted Ed25519 seed per file, mode 0600. There is no passphrase in the first version; this is a known limit. |
-| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (exactly three current trustee signatures), and `new-operator-key` (exactly three current trustee signatures for the delayed form, or exactly four for the immediate form). |
+| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (three or more current trustee signatures), and `new-operator-key` (three current trustee signatures for the delayed level, or four or more for the immediate level). |
 
 ### Common statement encoding
 
@@ -373,7 +375,7 @@ A root statement has no signatures and its body is its whole file. A key stateme
 signature <52-character signer public key> <103-character signature>
 ```
 
-Each signature is over the same Statement body. Signature lines may arrive in any order and must name distinct signer keys. A client may union valid signature lines from copies with the same Statement ID, which lets signers pass one file around offline and also lets each publish the body under its own DHT key. A file with a malformed line, a duplicate signer, or an invalid signature is malformed and is not used.
+Each signature is over the same Statement body. Signature lines may arrive in any order. A client may union valid signature lines from copies with the same Statement ID, which lets signers pass one file around offline and also lets each publish the body under its own DHT key. Verification checks each line independently: a line that is not `signature <key> <signature>` makes the file malformed; a signer key or signature that does not decode is kept as an invalid signature, reported and ignored; and a signer that appears more than once counts once. One bad co-signature therefore cannot spoil a valid threshold.
 
 TOOT-25 must reuse this field and signature grammar for index entries: an entry has one `name=value` body line, followed by signature lines when co-signatures are needed. Its “one signed line” is therefore still one line even for an emergency erase. TOOT-25 chooses the entry fields, kinds and chain hash, not a second encoding.
 
@@ -411,10 +413,10 @@ The version-1 kinds are:
 | Kind | Kind-specific fields | Required signatures | Effect |
 | --- | --- | --- | --- |
 | `new-feed-key` | `feed-key=<public key>`, plus `after=<entry hash>` for sequence 2 and later | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history and the entry after which it signs index entries. The new key must differ from the old one. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition; a later anchor must be an entry in the log. |
-| `new-trustee` | `trustee=<new key> replaces=<old key>` | Exactly three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
-| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Exactly three distinct current trustee keys for `delayed`, or exactly four for `immediate` | Starts a 30-day succession with the old operator's veto in the three-signature form, or replaces the operator key at once in the four-signature form. The new key must differ from the old operator key. |
+| `new-trustee` | `trustee=<new key> replaces=<old key>` | At least three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
+| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Three distinct current trustee keys for the delayed level, or four or more for the immediate level | Starts a 30-day succession with the old operator's veto at the three-trustee level, or replaces the operator key at once at the four-or-more-trustee level. The new key must differ from the old operator key. |
 
-The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
+The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. The authorization library reports the trustee level that actually signed: three trustee signatures are `3 trustees`, and four or more are `4 or more trustees`. It does not apply the statement or start a timer. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
 
 `after` is the entry-hash anchor defined in [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent). It is required for sequence 2 and later; sequence 1 omits it and is anchored at the root Statement ID by definition. The anchor does not change key-history ordering: the statement is still authorized by the operator key in force immediately before it. It decides which index entries the new feed key may sign, so old-key entries at or before the anchor stay valid. The anchor was added to this version-1 kind by TOOT-25 before any implementation.
 
@@ -431,6 +433,16 @@ For each valid statement, the client applies the statement to the key state prod
 The `after` anchor is checked against the index log when key history is used to authorize entries. Sequence 1 is anchored at the root Statement ID by definition. For sequence 2 and later, an anchor that is missing or is before the previous statement's anchor makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log; it does not fall back to the old key. The signature and sequence chain can be valid on its own while the index is still unusable for entry authorization.
 
 Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. Bootstrap stops because it cannot establish a unique current feed key; TOOT-72 defines how a live follower handles such a conflict. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
+
+### The key set resolver (TOOT-24)
+
+`internal/keys` computes the current key set as one pure function. Its inputs are the root statement, a list of key statements each with the time this client first saw it, and the current time. Its result is the current feed key (or "none named yet"), the current operator key, the five current trustee keys, the ignored statements with a reason for each, and the valid feed-key terms in key-history order. The first-seen times and the clock reading are parameters: the resolver reads no clock, file or network and does not mutate its inputs. TOOT-71 can therefore add timers and pending state without changing the callers' shape.
+
+This version applies only `new-feed-key` statements. A `new-trustee` or `new-operator-key` statement is recognised and reported as "not applied yet", with its authorization detail, and changes nothing. Until TOOT-71 applies them, the operator key and trustee set stay at the root's values. A statement for another feed, a malformed statement, one with no valid signature, one with an unauthorised signer, or one of an unknown kind is ignored with a reason a person can read.
+
+For the key history, sequence 1 must be a `new-feed-key` statement that names the root Statement ID as `previous` and is signed by the root operator key. Each later statement must take the next sequence and name the preceding valid statement's ID. The resolver walks that gapless chain; a statement that skips a sequence, names another parent, or meets a fork does not become current by arrival order. The current feed key is the key named by the last valid `new-feed-key` statement in the chain, so replaying an older statement cannot undo a newer one.
+
+The resolver also keeps every valid feed-key term. Sequence 1 is anchored at the root Statement ID; a later term carries its `after` entry hash. A term's key signs entries strictly after its anchor and up to the next term's anchor, as [Key statements and positions in the log](#key-statements-and-positions-in-the-log-question-8) specifies. An index verifier can therefore keep accepting an earlier feed key's entries at or before the replacement's anchor, and can ask whether a given public key was ever a valid feed key and which statement named it. A feed key that is no longer current stays in this history.
 
 ### Publishing statements in BEP 44
 
@@ -450,7 +462,7 @@ The 943-byte case leaves 49 raw bytes below the 996-byte transport limit. The si
 
 ### Feed address text
 
-A feed address carries two things: the 32-byte root Statement ID and a 32-byte **Feed key hint**. The hash is the feed's identity and the only trust root. The hint says where to look first; it is not trusted as a key until the checks below succeed.
+A feed address carries two things: the 32-byte root Statement ID and a 32-byte **Feed key hint**. The hash is the feed's identity and the only trust root. The hint locates the feed's root item; its BEP 44 signature is only a transport check. It is not trusted as the current feed key until key history says so.
 
 The canonical form is:
 
@@ -480,35 +492,36 @@ Two address strings with the same root hash but different hints name the same fe
 
 ### Bootstrap from a feed address
 
-The chosen construction avoids the bootstrap gap without another trusted service:
+The chosen construction avoids the bootstrap gap without another trusted service. TOOT-46 implements steps 1 to 4; the record and index steps belong to the feed loop.
 
-1. Parse the address and checksum. Keep the root hash as the identity and the feed key hint as an untrusted lookup hint.
-2. Derive the hint key's BEP 44 target and fetch its mutable record. Verify the record's BEP 44 signature against the hint key. Read the index torrent info hash from the record.
-3. Fetch that index torrent from BitTorrent peers. Read `root.txt` and require SHA-256 of its exact bytes to equal the root hash in the address. If it is missing or different, stop. Nothing from this index is trusted before this check.
-4. Read the key statements in `key-statements/` and rebuild the key history from the root. Require sequence 1 and every later step to verify. Apply any due succession and compromise rules, then require the resulting current feed key to equal the hint. If it does not, reject the record even though its BEP 44 signature is valid.
-5. Read `policy.txt` from the same index and check its exact bytes against the root's policy hash. Show the class and policy to the volunteer. Only then use the index entries.
+1. Parse the address and checksum. Keep the root hash as the identity and the feed key hint as an untrusted locator.
+2. Fetch the root item under the hint key and the root salt. Check the BEP 44 signature, then require SHA-256 of the exact root file in the value to equal the root hash in the address. If the item is missing after the three approved lookup tries, report "feed not found in the DHT yet" and wait or retry. If an item is present but its root does not match, report a possible attack and stop; never retry with relaxed checks. The hint cannot make a wrong root verify.
+3. Fetch key-statement items: `new-feed-key` under the root's operator key, and `new-trustee` and `new-operator-key` under each root trustee key. Merge them with statements already held from an earlier run or an index directory. A missing item does not erase a held statement.
+4. Rebuild key history with the key-set resolver. Verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply any due succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed. If the history names no current feed key, report "no feed key named". The current feed key may differ from the hint; key history decides it.
+5. Fetch the current feed key's DHT record, verify it, and read its index info hash. The record is not used until the root and key history checks have passed.
+6. Fetch that index torrent from BitTorrent peers. Read `root.txt` and require its exact bytes to equal the root verified in step 2, read the key statements and repeat the key-history checks, then read `policy.txt` and require its exact bytes to hash to the root's policy field. Show the class and policy. Only then use the index entries.
 
-A wrong or forged hint can make steps 2 to 4 fail. It cannot make a client accept a root statement that does not hash to the address. A malicious index can repeat the real root while lying about key history, but it cannot produce operator or trustee signatures it does not have.
+A wrong or forged hint can make step 2 fail. It cannot make a client accept a root statement that does not hash to the address. A malicious index can repeat the real root while lying about key history, but it cannot produce operator or trustee signatures it does not have.
 
-This check establishes that the hint is current **in the key history carried by the fetched index**. It cannot compare that history with one the client was never given. A stale old key can serve an old, internally consistent history; this is one reason the address's offline channel still matters and why a current address is reissued after a key replacement.
+The root item can lapse if nobody re-puts it; BEP 44 permits storage nodes to expire it after two hours. Existing followers re-put it about once an hour. If a new client's lookups find nothing, it waits and retries, asks the archive or a follower to republish it, or obtains the index and key statements out of band and performs the same checks. There is no fallback to an unsigned host, an introducer server or a different root. An ordinary DHT bootstrap node at a memorable address may be added beside the public bootstrap nodes, but it carries no trust and is not part of this format.
 
-The record can lapse if nobody re-puts it; BEP 44 permits storage nodes to expire it after two hours. Existing followers re-put the current record about once an hour, but a new client has no such history. If the lookup finds nothing, it waits and retries, asks the archive or a follower to republish the record, or obtains the index and key statements out of band and performs the same checks. There is no fallback to an unsigned host, an introducer server or a different root. An ordinary DHT bootstrap node at a memorable address may be added beside the public bootstrap nodes, but it carries no trust and is not part of this format.
-
-The three alternatives considered for question 4 were:
+The alternatives considered for the bootstrap construction were:
 
 | Option | Cost and reason not chosen |
 | --- | --- |
-| (a) Hash plus the target of the root as a BEP 44 immutable item | Needs a second DHT object and a second lookup, a longer address, and continual re-putting of both objects. If the immutable item lapses, a new client is stuck in the same way. |
+| (a) Hash plus the target of the root as a BEP 44 immutable item | Needs a target in the address, a second DHT object and a second lookup, a longer address, and continual re-putting of both objects. The current address carries a root hash and a feed key hint, not an immutable target. |
 | (b) Embed the whole root statement in the address | Makes a several-hundred-character address much harder to read and type. It still does not name a current feed key, so the key-history problem remains. |
 | (c) Hash plus the operator public key | Uses an offline key as an online lookup service or needs delegation, and operator replacement makes the hint stale. The current feed key would still have to be found afterwards. |
 
-The chosen hint is the feed key because that key already publishes the DHT record that points to the index. This adds one lookup and no new object.
+The chosen root item is mutable under the feed key hint, with a salt derived from the root hash. This uses the two values the address already carries: the hint gives the target, and the hash authenticates the value. It adds one lookup and no new address field. Because a feed has exactly one root, the transport sequence is 1 and the value never changes; the complete signed item can be re-put without the feed key.
 
-**Known limit: a stale hint.** If the feed key is frozen and replaced, address strings already handed out still contain the old hint. Existing followers are not affected: they hold the root, follow key statements and learn the new feed key. A new volunteer using an old string may fail to find a record; in the stale-history case above it may see only the old history. New volunteers need the reissued string, which has the same hash and a new hint. This limit cannot be repaired by trusting the hint more.
+**Known limit: a stale hint.** If the feed key is frozen and replaced, address strings already handed out still contain the old hint. Existing followers are not affected: they hold the root, follow key statements and learn the new feed key. A new volunteer using an old string can still bootstrap while the old hint's root item remains available: the root hash verifies the same root, and key history names the current feed key. Once that root item has expired or the old key's holder will not serve it, the old string stops working. New volunteers then need the reissued string, which has the same hash and a new hint. A reissued string also keeps a compromised old key from denying bootstrap. This limit cannot be repaired by trusting the hint more.
 
 ### DHT keys, records and lookups (TOOT-35)
 
-This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
+This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. TOOT-46 re-opens the bootstrap construction and adds the root item; decision 0007 records that amendment. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
+
+`internal/feed` implements the root item, the DHT record value, all three salts, the ready-to-put item file, record acceptance, keyless re-puts, the root and key-statement lookups, and bootstrap from an address. It starts no timer and holds no private key on a follower path. The root statement is also `root.txt` in the index torrent; `internal/keys` verifies its exact bytes against a feed address. The index-swarm message, timers and index download belong to their own tickets.
 
 The ten questions in TOOT-35 have these answers.
 
@@ -516,14 +529,14 @@ The ten questions in TOOT-35 have these answers.
 | --- | --- |
 | 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
 | 2. Record salt | A 50-byte, domain-separated salt derived from the root Statement ID. It is not empty. A BEP 46 tool that accepts BEP 44 salts can still follow the value. |
-| 3. Root statement | It is not a DHT item. It is `root.txt` in every index torrent and is republished by seeding that torrent. There is no root-item key, salt, signer or re-put timer. |
+| 3. Root statement | A BEP 44 mutable root item under the feed key hint and the 48-byte root salt holds the exact root file. The address hash authenticates it. It is also `root.txt` in every index torrent and is republished by seeding that torrent. The archive and followers re-put the root item about hourly. |
 | 4. Key statements | The salt is 54 bytes: a domain prefix, the root Statement ID and a one-byte kind code. There is one item per signer and kind, holding the newest statement of that kind signed by that signer. A three-signer statement appears under the three signer keys and a four-signer statement under four. The full history stays in the index. |
 | 5. Offline item and sequence | `trumpet keys` writes a `trumpet-dht-item 1` file with every field needed for a keyless put. A record sequence is the index-version counter in the previous record item. A key-statement transport sequence is independent of key history: it is chosen offline as `max(previous transport sequence + 1, Unix seconds)` for that signer, feed and kind. |
-| 6. Lookups | A new client makes one BEP 44 record lookup, then fetches the index; the root and key history come from that index. A steady-state feed check makes 12 BEP 44 lookups: one record, one operator item and ten trustee items. The six signer keys therefore cost eleven lookups, not six. The proposed cost is 576 logical lookups per feed per day, plus index peer lookups and holder sampling. |
-| 7. Republishing | The archive and every follower re-put the current record about once an hour. A signer's online putter and followers that hold the complete transport item re-put current key-statement items about once an hour. Superseded items and records under an old feed key are not re-put. The root has no DHT timer. |
+| 6. Lookups | A new client makes up to three root-item lookups, then eleven key-statement lookups, then one record lookup, then fetches the index. The root comes from the root item and is checked again in the index. A steady-state feed check makes 12 BEP 44 lookups: one record, one operator item and ten trustee items. The six signer keys therefore cost eleven lookups, not six. The proposed cost is 576 logical lookups per feed per day, plus index peer lookups and holder sampling. |
+| 7. Republishing | The archive and every follower re-put the current record and the root item about once an hour. A signer's online putter and followers that hold the complete transport item re-put current key-statement items about once an hour. Superseded items and records under an old feed key are not re-put. |
 | 8. Acceptance | Sequence numbers are per BEP 44 target. A lower sequence is ignored; an equal sequence with the same value refreshes the item; an equal sequence with a different value is a conflict and never replaces a verified item by arrival order. A record under a key that key history no longer calls current is not used or re-put. Every record still has to pass the index, root and key-history checks. |
 | 9. Index-swarm message | BEP 10 name `tr_dht_record`, version 1 by that name. The payload is the complete signed BEP 44 item, including `k`, `salt`, `seq`, `sig` and `v`. It is sent on connect and after a newer record is adopted, at most once per peer address per 30 seconds. `tr_stats` is reserved; its payload belongs to TOOT-68. |
-| 10. DHT unreachable | A new client with no verified index waits and retries, or imports an out-of-band index and performs the same checks. A returning follower uses its cached verified index and key history and keeps seeding. Later, a client keeps the last verified state, accepts verified records from the index swarm, and retries the DHT; it never falls back to a host or an unsigned record. |
+| 10. DHT unreachable | A new client with no verified root waits and retries the root-item lookup, or imports an out-of-band index and performs the same checks. A returning follower uses its cached verified index, root and key history and keeps seeding. Later, a client keeps the last verified state, accepts verified records from the index swarm, and retries the DHT; it never falls back to a host or an unsigned record. |
 
 #### Item keys, salts and values
 
@@ -532,6 +545,7 @@ A BEP 44 mutable target is `SHA-1(k || salt)`, where `k` is the signer's raw 32-
 | Salt | Exact bytes | Length |
 | --- | --- | ---: |
 | Record | `"trumpet-record-v1\x00" || root` | 18 + 32 = 50 bytes |
+| Root | `"trumpet-root-v1\x00" || root` | 16 + 32 = 48 bytes |
 | Key statement | `"trumpet-statement-v1\x00" || root || kind-code` | 21 + 32 + 1 = 54 bytes |
 
 The prefixes include the final NUL. The kind codes are part of format version 1:
@@ -560,7 +574,7 @@ For the DHT only, signature lines in the value are sorted by raw signer public k
 
 The item under one signer's key and one kind salt is the valid statement with the greatest key-history `sequence` that this signer signed. It is not necessarily the newest statement of that kind in the feed: another signer set may have made a newer one. Each item holds only the newest statement for that signer and kind, because several statements do not fit in 1000 bytes. The complete gapless history remains in the index torrent.
 
-**Root statement.** The approved TOOT-19 bootstrap does not use a BEP 44 immutable root item. The root is only `root.txt` at the root of the index torrent, with the exact bytes fixed in [Root statement](#root-statement). Possessing a file with the address's hash is its proof. Every follower seeds the current index, so the root needs no separate DHT publication or timer. The index-swarm record message does not carry it.
+**Root-item value.** `v` is one bencoded byte string containing the complete root statement file, not a dictionary and not a re-encoding. The root file is at most 996 bytes, so `v` is at most 1000 bytes. The root item's transport sequence is 1 because a feed has exactly one root. Its key is the address's feed key hint, not a key named by the root, and its salt is the root salt. The BEP 44 signature is only a transport check: a client accepts the root only when SHA-256 of the exact file equals the address's root hash. A different valid root at the same target is a possible attack and is never retried with relaxed checks.
 
 | Item kind | DHT key and salt | Value layout | Signer | Who re-puts it | Size (defined fields; ceilings below) |
 | --- | --- | --- | --- | --- | --- |
@@ -568,9 +582,9 @@ The item under one signer's key and one kind salt is the valid statement with th
 | `new-feed-key` | Operator key that signs it; statement salt with code `0x01` | Bencoded byte string containing the complete statement file | The same operator key, both inside the file and on the BEP 44 item | The operator's online putter and followers holding the item, about hourly | File 417 B; `v` 421 B; complete item 625 B |
 | `new-trustee` | Each of the three signing trustee keys; code `0x02` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 811 B; `v` 815 B; complete item 1,019 B |
 | `new-operator-key`, delayed or immediate | Each of the three or four signing trustee keys; code `0x03` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 943 B; `v` 947 B; complete item 1,151 B |
-| Root statement | None: `root.txt` in the index torrent | The root file itself, not a BEP 44 value | None; the address hash authenticates it | Every follower seeds the index | 481 B with defined fields; more with unknown fields |
+| Root statement | Feed key hint; root salt | Bencoded byte string containing the exact root file | The feed key hint, transport only; the address hash authenticates the root | Archive and every follower, about hourly | File 481 B; `v` 485 B; complete item 665 B (max 1,180 B with unknown fields) |
 
-The complete-item sizes include the outer bencoded dictionary with `k`, `salt`, `seq`, `sig` and `v`, a 19-digit sequence and the full salt. They are the payload sizes before any BEP 10 framing; only the record uses that framing. The `v` sizes are the ones that must fit BEP 44's 1000-byte limit. Statement-file sizes are the maxima from [Publishing statements in BEP 44](#publishing-statements-in-bep-44); unknown fields count against the same limit. With unknown fields, a DHT-publishable statement file is at most 996 bytes, so `v` is at most 1000 bytes and a complete item at most 1,204 bytes for any statement kind. A record value with unknown fields has the same 1000-byte `v` ceiling and a 1,200-byte complete-item ceiling. The root has no DHT ceiling: it is 481 bytes with the defined fields, and unknown fields add their bytes.
+The complete-item sizes include the outer bencoded dictionary with `k`, `salt`, `seq`, `sig` and `v`, a 19-digit sequence and the full salt. They are the payload sizes before any BEP 10 framing; only the record uses that framing. The `v` sizes are the ones that must fit BEP 44's 1000-byte limit. Statement-file sizes are the maxima from [Publishing statements in BEP 44](#publishing-statements-in-bep-44); unknown fields count against the same limit. With unknown fields, a DHT-publishable statement file is at most 996 bytes, so `v` is at most 1000 bytes and a complete item at most 1,204 bytes for any statement kind. A record value with unknown fields has the same 1000-byte `v` ceiling and a 1,200-byte complete-item ceiling. A root item uses sequence 1, so its complete item is 665 bytes with the defined fields and at most 1,180 bytes with unknown fields. The root file is also `root.txt` in the index torrent, so an index can carry a root larger than the DHT ceiling; a new client then needs that index out of band because no root item can carry it.
 
 #### Offline ready-to-put items
 
@@ -599,40 +613,40 @@ Transport sequence rules are independent of the statement's key-history `sequenc
 
 #### Lookup order
 
-Trust is checked from the address to the root, then to key history, the current feed key, the record and finally the index. The wire lookups must run partly in the other direction: the hint's record is what locates the index that carries the root.
+Trust is checked from the address to the root, then to key history, the current feed key, the record and finally the index. The wire lookups follow the same order: the hint's root item locates the root, and the root's signer keys locate the key statements.
 
 A new client performs these steps:
 
-1. **Parse the feed address.** Decode the root hash and feed key hint and check the version, length and checksum. On failure, stop; no lookup is made and no key is guessed.
-2. **Fetch the hinted record.** Derive the record salt from the root hash, derive the target from the hint key and salt, and perform one BEP 44 `get`. Verify that the returned key hashes to the target and that the BEP 44 signature verifies under the hint key. If the DHT is unreachable, there is no item, or the item is invalid, there is no trusted root yet. Retry with backoff capped at the 30-minute feed-check interval. The volunteer may ask for a reissued address or an out-of-band index; there is no fallback to a host, an introducer or a different root.
-3. **Fetch the index torrent.** Read `ih` and fetch the index metadata and payload from BitTorrent peers, using a DHT `get_peers` for the index info hash when peers are not already known. If `ih` is malformed, the torrent cannot be fetched, or it does not match the info hash, keep the record unverified and retry. Nothing in the torrent is trusted yet.
-4. **Check the root.** Read `root.txt` and require SHA-256 of its exact bytes to equal the root hash in the address. If it is missing or different, discard the index and stop. A valid record signature does not rescue a wrong root.
-5. **Rebuild key history.** Read `key-statements/`, verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply the succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed: stop bootstrap with no current feed key.
-6. **Check the hint.** Require the current feed key from that history to equal the hint key. If it does not, reject the record and stop. This is the stale-hint case: the volunteer needs the reissued address with the same root hash and the new hint. A valid BEP 44 signature under an old key is not enough.
-7. **Check the policy.** Read `policy.txt` and require its exact bytes to hash to the root's `policy` field. Show the class and policy. On failure, reject the index before using its entries.
+1. **Parse the feed address.** Decode the root hash and feed key hint and check the version, length and checksum. On failure, stop; no lookup is made and no key is guessed. The error suggests a typing error.
+2. **Fetch the root item.** Derive the root salt from the root hash and the target from the hint key and salt. Perform up to three BEP 44 `get` operations. Verify the item's key, salt, bencoded value and BEP 44 signature. If it is missing after three tries, report "feed not found in the DHT yet" and retry with backoff capped at the 30-minute feed-check interval. If an item is found but its root file does not hash to the address, report a possible attack and stop; never retry with relaxed checks. The volunteer may ask for a reissued address or an out-of-band index; there is no fallback to a host, an introducer or a different root.
+3. **Fetch key statements.** Query the operator key under the `new-feed-key` salt and each of the five trustee keys under both trustee-kind salts. Merge the parsed statements with statements already held from an earlier run or an index directory. A missing or invalid item does not erase a held statement.
+4. **Rebuild key history.** Verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply the succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed: stop bootstrap with no current feed key. If no feed key is named, report that distinct result. The current feed key may differ from the hint.
+5. **Fetch the record.** Derive the record target from the current feed key and the root, perform one BEP 44 `get`, verify the BEP 44 signature and read `ih`. A record under the hint is not used unless the hint is also the current feed key. If `ih` is malformed, keep the record unverified and retry.
+6. **Fetch the index torrent.** Fetch the metadata and payload from BitTorrent peers, using a DHT `get_peers` for the index info hash when peers are not already known. Nothing in the torrent is trusted yet.
+7. **Check the index.** Read `root.txt` and require its exact bytes to equal the root verified in step 2; read `key-statements/` and repeat the key-history checks; then read `policy.txt` and require its exact bytes to hash to the root's `policy` field. If any check fails, discard the candidate and keep the previous verified state.
 8. **Use the index.** Only now adopt its entries and cache the verified record, root, key statements and index. Cache the complete transport items so they can be re-put.
 
 An existing follower's 30-minute feed check is:
 
 1. **Fetch the current record and the key-statement targets.** Derive the current feed key's record target and perform one `get`. Also query the operator key under the `new-feed-key` salt and each of the five trustee keys under both trustee-kind salts. A missing or invalid item leaves the last verified state in place and is retried at the next check; it is not evidence of a delete, freeze or key change.
 2. **Apply verified statements.** A valid statement extends key history and starts its timers. If it changes the current feed key, derive the new record target and fetch that record. If the new record is unavailable, keep seeding the last verified index and retry; the old feed key's record is no longer accepted for updates.
-3. **Fetch a changed index.** If the verified record names a new info hash, fetch it and repeat steps 4 through 7 above, including the requirement that the record's key is the current feed key. If any check fails, keep the previous index and the previous verified record sequence and retry. A signed record is not adopted merely because its sequence is high.
+3. **Fetch a changed index.** If the verified record names a new info hash, fetch it and repeat steps 6 and 7 above, including the requirement that the record's key is the current feed key. If any check fails, keep the previous index and the previous verified record sequence and retry. A signed record is not adopted merely because its sequence is high.
 4. **Refresh and re-put.** Record the fetch time, schedule the hourly re-puts, and continue with the ordinary feed checks. A record and a swarm copy with the same item cause one index download, not two.
 
-The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup. The proposal accepts this cost for the first version because it is bounded, parallelizable and buys prompt delivery of a freeze or key replacement; a follower with many feeds pays it per feed.
+The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. A cold bootstrap adds up to three root-item lookups and the eleven statement lookups. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup.
 
 #### What a client accepts
 
-All items first pass the BEP 44 checks: target, public key, salt, sequence, bencoded value and signature. A key-statement item then passes the statement checks and the key-history checks. The BEP 44 signature is only the transport check; the signatures inside the statement are the offline authorization.
+All items first pass the BEP 44 checks: target, public key, salt, sequence, bencoded value and signature. A root item then passes the root check: its value must be the exact root file whose SHA-256 is the address's root hash. A key-statement item passes the statement checks and the key-history checks. The BEP 44 signature is only the transport check; the signatures inside a key statement are the offline authorization.
 
 The per-target sequence rules are:
 
 - **Lower sequence.** Ignore it and keep the verified item. It may be an old copy or a replay.
 - **Equal sequence, identical value.** Accept it as a refresh of fetch and re-put state. For the same key and value the Ed25519 signature is deterministic, so a different signature is invalid.
-- **Equal sequence, different value.** Do not replace a verified item by arrival order, hash order or peer preference. Keep the verified item and report a conflict. For a record with no verified value yet, wait for a consistent answer or for an index that resolves the conflict; for a key statement, a same-sequence conflict in key history is a fork and follows TOOT-72 rather than a DHT race.
+- **Equal sequence, different value.** Do not replace a verified item by arrival order, hash order or peer preference. Keep the verified item and report a conflict. For a root item, a different value at sequence 1 is a possible attack and is never accepted by arrival order: the root hash decides. For a record with no verified value yet, wait for a consistent answer or for an index that resolves the conflict; for a key statement, a same-sequence conflict in key history is a fork and follows TOOT-72 rather than a DHT race.
 - **Higher sequence.** Verify it fully. For a record, update the last verified sequence only after the index it names passes the root, policy and key-history checks. For a key statement, the statement's own `sequence` and `previous` fields, not the transport sequence, decide its place in key history.
 
-A record under a feed key that is no longer current is not used for updates and is not re-put, even if its sequence is higher. During bootstrap the stale-hint rule at step 6 rejects it. After a verified key change, the client keeps its old index for continuity but accepts new records only under the new current key. Sequence state is per key, so a later return to a key does not revive an old record without the normal verification.
+A record under a feed key that is no longer current is not used for updates and is not re-put, even if its sequence is higher. During bootstrap the record target is derived from the current feed key named by key history, so a record under the hint is used only when the hint is also current. After a verified key change, the client keeps its old index for continuity but accepts new records only under the new current key. Sequence state is per key, so a later return to a key does not revive an old record without the normal verification.
 
 A follower also treats the index as the authority for statement history. A DHT item can be missing, expired or stale without erasing a statement already verified in an index. Conversely, a DHT item that is signed correctly but does not fit the verified chain does not change key state.
 
@@ -643,11 +657,11 @@ BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed 
 - **Record.** The archive and every follower re-put the current verified record under the current feed key. The re-put uses only `k`, `salt`, `seq`, `v` and `sig`; it needs no feed private key.
 - **Key statements.** The online machine that received a ready-to-put file re-puts it about hourly for as long as that signer's statement is current or its succession or protective timer is still live. Followers that hold the complete transport item do the same. A follower re-put uses the same keyless fields. A statement file in the index alone is not enough to reconstruct the transport signature.
 - **Superseded or unauthorized items.** Do not re-put a record under an old feed key, a statement replaced by a newer statement under the same signer and kind, or a statement that is not part of the verified key history or a pending succession or protective action. Let those expire.
-- **Root.** There is no DHT re-put. Keep the current index torrent seeded.
+- **Root item.** The archive and every follower that holds the complete signed item re-put it under the address's hint key. It needs no private key. Keep the current index torrent seeded as well, because it carries `root.txt`.
 
 A follower may apply BEP 44's load-reduction rule: skip a re-put when the lookup found more than eight copies and all eight closest eligible storage nodes have the current sequence. Otherwise it re-puts. This keeps a large follower set from multiplying every item by every follower while preserving the hourly floor when copies are scarce.
 
-The per-feed cache stores the complete transport item, not only the statement text. `dht-record` holds the record's five transport fields; the key-statement cache holds the same fields beside each verified statement, one per signer that published it. Losing this rebuildable cache costs a refetch, not a key or a timer.
+The per-feed cache stores the complete transport item, not only the statement text. `dht-record` holds the record's five transport fields; the key-statement cache holds the same fields beside each verified statement, one per signer that published it; the root-item cache holds the root's five fields. Losing this rebuildable cache costs a refetch, not a key or a timer.
 
 #### Index-swarm record message
 
@@ -729,7 +743,7 @@ The receiver decodes the same `k`, salt, sequence, signature and `v`, checks the
 
 #### When the DHT is unreachable
 
-- **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the record lookup with backoff capped at the normal 30-minute feed-check interval and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 4 through 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
+- **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the root-item lookup with backoff capped at the normal 30-minute feed-check interval and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 3, 4, 6 and 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
 - **At start, with a cached verified index.** A returning follower loads that index, root and key history, keeps seeding, and joins the index swarm at once. It can receive a newer record from a peer even with no DHT. It retries the DHT in the background.
 - **After running.** Keep the last verified index, key state, seeding and ordinary local behaviour. Do not interpret silence as a delete, freeze, key replacement or permission to erase. Keep the last verified record for re-put attempts, accept records received through the index swarm under the same checks, and retry the DHT at the next feed check. A later successful check resumes the normal sequence and conflict rules; it never rolls back a verified higher sequence.
 
@@ -2356,7 +2370,7 @@ Known weaknesses:
 - Placement ignores geography and network diversity.
 - Reading the DHT record needs a tool that speaks BEP 44. Stock clients take over only from the index torrent onward.
 - The DHT record lapses unless followers keep republishing it.
-- A feed address with a stale feed key hint cannot bootstrap a new volunteer until it is reissued. Existing followers learn the replacement key from key statements.
+- A feed address with a stale feed key hint works only while the old hint's root item remains available. After that, a new volunteer needs the reissued string. Existing followers learn the replacement key from key statements.
 
 ## Starting values
 
@@ -2373,6 +2387,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Delete quarantine | 30 days |
 | Emergency erase | Operator key plus 3 trustees |
 | Feed check interval | 30 minutes |
+| Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Index-record message maximum payload | 1,280 bytes |
@@ -2435,6 +2450,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
+- TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.
 - TOOT-66: the `survey` evidence levels, output, snapshot rule and cost limits are proposed above. Questions 1 and 2 (full-claim and piece-check evidence for a non-holder, and the local verified-holder column) need the maintainer's explicit written answer on the pull request. The other questions have proposed answers. No survey number is a rescue, eviction or seed-and-leave input.
 - TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary are defined by TOOT-25 and take effect when that proposal is approved. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
