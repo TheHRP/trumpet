@@ -1365,6 +1365,8 @@ A catalog's weight is the largest weight among the datasets it covers, so path l
 
 If one segment's copies do not fit one catalog dataset, they are packed into several catalog datasets by the same deterministic rule, and all are listed in the following catalog segment or segments. If a copied manifest would need to be split to fit a catalog, publish refuses with an error. At the production cap this cannot happen for a dataset within the file cap on a supported filesystem.
 
+`internal/catalog` builds the logical tree above and passes it through `internal/dataset`'s ordinary packer, with catalog mode refusing to split any copied file. A reader recovers dataset IDs by joining each `<segment number>/<torrent name>` to the verified log's add entries; the catalog bytes carry no IDs, so a read without that log order returns names, collections and copies only. The packer may place one dataset's `manifest` and `wholes` copies on opposite sides of a catalog boundary, so path search joins a segment's catalog set by dataset ID before it resolves "later wins" within a collection.
+
 ### Publish inputs and the archive's working directory (question 10)
 
 The command is:

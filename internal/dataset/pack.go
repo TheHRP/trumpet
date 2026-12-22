@@ -36,6 +36,10 @@ var (
 	ErrDatasetExists = errors.New("dataset directory already exists with different content")
 	// ErrInvalidPackOptions means a pack option is outside the format.
 	ErrInvalidPackOptions = errors.New("invalid pack options")
+	// ErrSplitForbidden means a file would need to be split, but the caller
+	// requires every source file to stay whole. Catalogs use it because a
+	// copied manifest that does not fit must be refused, not split.
+	ErrSplitForbidden = errors.New("file would need to be split")
 )
 
 // PackOptions controls one deterministic packing run. Zero caps and a zero
@@ -62,6 +66,14 @@ type PackOptions struct {
 	// Warnings receives one line for every non-regular file that is
 	// skipped. Nil discards the lines; the result still lists them.
 	Warnings io.Writer
+
+	// allowReservedCollection is for the dataset package's catalog builder.
+	// Ordinary Pack calls never set it, so ValidateCollection still refuses
+	// the reserved name catalog for callers outside this package.
+	allowReservedCollection bool
+	// forbidSplit is for catalog packing: a copied manifest that would need
+	// to become a part dataset is an error rather than a catalog of parts.
+	forbidSplit bool
 }
 
 // Warning reports a source entry that publish does not pack.
@@ -211,7 +223,10 @@ func ValidateCollection(name string) error {
 }
 
 func normalizePackOptions(options PackOptions) (PackOptions, error) {
-	if err := ValidateCollection(options.Collection); err != nil {
+	if options.Collection == CatalogCollection && options.allowReservedCollection {
+		// The catalog builder is the one producer allowed to use the
+		// reserved collection. Its own checks are in PackCatalog.
+	} else if err := ValidateCollection(options.Collection); err != nil {
 		return options, fmt.Errorf("%w: %v", ErrInvalidPackOptions, err)
 	}
 	if options.StartSequence == 0 {
@@ -373,6 +388,9 @@ func scanFiles(root string, options PackOptions, published map[Entry]struct{}) (
 		if _, ok := published[Entry{Hash: plan.hash, Path: plan.path}]; ok {
 			skipped = append(skipped, Entry{Hash: plan.hash, Path: plan.path})
 			return nil
+		}
+		if plan.split && options.forbidSplit {
+			return &FileError{Path: rel, Err: ErrSplitForbidden}
 		}
 		if plan.splitErr != nil {
 			return &FileError{Path: rel, Err: plan.splitErr}
