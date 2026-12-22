@@ -85,12 +85,13 @@ func (s *FakeSwarm) NewClient(cfg FakeClientConfig) *FakeClient {
 		dataDir = "."
 	}
 	client := &FakeClient{
-		Fake:     s.DHT,
-		swarm:    s,
-		dataDir:  dataDir,
-		port:     port,
-		ip:       ip,
-		torrents: make(map[[20]byte]*fakeClientTorrent),
+		Fake:          s.DHT,
+		swarm:         s,
+		dataDir:       dataDir,
+		port:          port,
+		ip:            ip,
+		torrents:      make(map[[20]byte]*fakeClientTorrent),
+		fetchedPieces: make(map[[20]byte]int),
 	}
 	s.mu.Lock()
 	s.clients[client] = struct{}{}
@@ -114,6 +115,7 @@ type FakeClient struct {
 
 	blockBehavior FakeBlockBehavior
 	blockRequests []BlockRequest
+	fetchedPieces map[[20]byte]int
 }
 
 type fakeClientTorrent struct {
@@ -134,6 +136,14 @@ func (f *Fake) NewClient(cfg FakeClientConfig) *FakeClient {
 		f.swarmNet.DHT = f
 	})
 	return f.swarmNet.NewClient(cfg)
+}
+
+// PiecesFetched returns how many piece payloads this client has
+// downloaded for infoHash. It is a test hook for reuse checks.
+func (c *FakeClient) PiecesFetched(infoHash [20]byte) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.fetchedPieces[infoHash]
 }
 
 // SetIP changes the address other fake clients see for this one.
@@ -370,7 +380,6 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 			BytesTotal:     total,
 		})
 	}
-	report()
 
 	// The library creates zero-length files when it opens storage. Do the
 	// same before any piece is written.
@@ -391,6 +400,28 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 	}
 
 	needed := layout.neededPieces(selected)
+	// A caller may have placed bytes in dir before fetching (the index
+	// loop copies the previous version's immutable files). Mark a piece
+	// complete when the bytes on disk already match its hash, so they are
+	// not fetched again. The real library reuses by path and length; the
+	// fake is stricter and checks content.
+	for _, piece := range needed {
+		c.mu.RLock()
+		have := piece < len(local.pieces) && local.pieces[piece]
+		c.mu.RUnlock()
+		if have {
+			continue
+		}
+		data, err := readPiece(layout, target, piece)
+		if err != nil || sha1.Sum(data) != layout.pieces[piece] {
+			continue
+		}
+		c.mu.Lock()
+		local.pieces[piece] = true
+		c.mu.Unlock()
+	}
+	report()
+
 	for _, piece := range needed {
 		c.mu.RLock()
 		have := piece < len(local.pieces) && local.pieces[piece]
@@ -416,6 +447,7 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 		}
 		c.mu.Lock()
 		local.pieces[piece] = true
+		c.fetchedPieces[infoHash]++
 		c.mu.Unlock()
 		c.connect(infoHash, source)
 		report()
@@ -457,6 +489,31 @@ func (c *FakeClient) StopSeeding(infoHash [20]byte) error {
 	return nil
 }
 
+// StopSeedingFrom stops seeding only when the torrent is open in dir.
+func (c *FakeClient) StopSeedingFrom(infoHash [20]byte, dir string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	local := c.torrents[infoHash]
+	if local == nil || local.dir != target {
+		c.mu.Unlock()
+		return ErrTorrentNotFound
+	}
+	local.seeding = false
+	c.mu.Unlock()
+	c.swarm.mu.Lock()
+	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
+		delete(swarmTorrent.sources, c)
+	}
+	c.swarm.mu.Unlock()
+	return nil
+}
+
 // Remove drops a torrent and deletes its files.
 func (c *FakeClient) Remove(infoHash [20]byte) error {
 	if err := c.checkOpen(); err != nil {
@@ -488,6 +545,75 @@ func (c *FakeClient) Remove(infoHash [20]byte) error {
 		return err
 	}
 	return removeTorrentFiles(local.dir, layout)
+}
+
+// RemoveFrom drops a torrent and deletes its files only when it is open in
+// dir.
+func (c *FakeClient) RemoveFrom(infoHash [20]byte, dir string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	local := c.torrents[infoHash]
+	if local == nil || local.dir != target {
+		c.mu.Unlock()
+		return ErrTorrentNotFound
+	}
+	delete(c.torrents, infoHash)
+	c.mu.Unlock()
+	c.swarm.mu.Lock()
+	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
+		delete(swarmTorrent.sources, c)
+	}
+	for conn := range c.swarm.conns {
+		if conn.infoHash == infoHash && (conn.a == c || conn.b == c) {
+			delete(c.swarm.conns, conn)
+		}
+	}
+	c.swarm.mu.Unlock()
+	info, err := parseMetadata(local.metadata)
+	if err != nil {
+		return err
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		return err
+	}
+	return removeTorrentFiles(local.dir, layout)
+}
+
+// Release drops a torrent from the client but keeps its files.
+func (c *FakeClient) Release(infoHash [20]byte, dir string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	local := c.torrents[infoHash]
+	if local == nil || local.dir != target {
+		c.mu.Unlock()
+		return ErrTorrentNotFound
+	}
+	delete(c.torrents, infoHash)
+	c.mu.Unlock()
+	c.swarm.mu.Lock()
+	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
+		delete(swarmTorrent.sources, c)
+	}
+	for conn := range c.swarm.conns {
+		if conn.infoHash == infoHash && (conn.a == c || conn.b == c) {
+			delete(c.swarm.conns, conn)
+		}
+	}
+	c.swarm.mu.Unlock()
+	return nil
 }
 
 // Peers lists the fake clients connected to this one for the torrent.
@@ -641,6 +767,84 @@ func (c *FakeClient) Verify(ctx context.Context, infoHash [20]byte) ([]int, erro
 		}
 	}
 	return failed, nil
+}
+
+// Metadata returns the public .torrent metadata for a torrent this fake
+// client already knows.
+func (c *FakeClient) Metadata(infoHash [20]byte) (Torrent, bool, error) {
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, false, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	local := c.torrents[infoHash]
+	if local == nil {
+		return Torrent{}, false, nil
+	}
+	return Torrent{InfoHash: infoHash, Metadata: bytes.Clone(local.metadata)}, true, nil
+}
+
+// FetchMetadata returns the metadata the fake swarm already holds for
+// infoHash without transferring any payload.
+func (c *FakeClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, err
+	}
+	c.swarm.mu.RLock()
+	swarmTorrent := c.swarm.torrents[infoHash]
+	var metadata []byte
+	if swarmTorrent != nil {
+		metadata = bytes.Clone(swarmTorrent.metadata)
+	}
+	c.swarm.mu.RUnlock()
+	if swarmTorrent == nil {
+		return Torrent{}, ErrTorrentNotFound
+	}
+	return Torrent{InfoHash: infoHash, Metadata: metadata}, nil
+}
+
+// SeedTorrent adds a torrent from its public .torrent metadata and seeds the
+// files already present in dir. It verifies every piece before becoming a
+// source, just as the real implementation does.
+func (c *FakeClient) SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, err
+	}
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	info, err := parseMetadata(metadata)
+	if err != nil {
+		return Torrent{}, err
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		return Torrent{}, err
+	}
+	infoHash, err := MetadataInfoHash(metadata)
+	if err != nil {
+		return Torrent{}, err
+	}
+	pieces := make([]bool, len(layout.pieces))
+	for piece := range layout.pieces {
+		data, err := readPiece(layout, target, piece)
+		if err != nil || sha1.Sum(data) != layout.pieces[piece] {
+			return Torrent{}, errors.New("swarm: seeded files do not match the torrent")
+		}
+		pieces[piece] = true
+	}
+	torrent := Torrent{InfoHash: infoHash, Metadata: bytes.Clone(metadata)}
+	if err := c.register(torrent, info, layout, target, pieces, true); err != nil {
+		return Torrent{}, err
+	}
+	return torrent, nil
 }
 
 func (c *FakeClient) pieceBytes(infoHash [20]byte, piece int) ([]byte, error) {

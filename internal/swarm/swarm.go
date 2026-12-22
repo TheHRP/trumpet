@@ -99,9 +99,23 @@ type Client interface {
 	// StopSeeding stops uploading the torrent but keeps its files.
 	StopSeeding(infoHash [20]byte) error
 
+	// StopSeedingFrom stops seeding only when the torrent is open in dir.
+	// It never changes a torrent that is open in another folder.
+	StopSeedingFrom(infoHash [20]byte, dir string) error
+
 	// Remove stops the torrent and deletes its files from the directory it
 	// was seeded or fetched into.
 	Remove(infoHash [20]byte) error
+
+	// RemoveFrom stops the torrent and deletes its files only when it is
+	// open in dir. A caller that does not own the open folder cannot remove
+	// another caller's copy.
+	RemoveFrom(infoHash [20]byte, dir string) error
+
+	// Release drops the torrent from the client without deleting its files.
+	// It is the cleanup for a one-shot fetch that must leave its folder but
+	// must not keep seeding or occupy the client's torrent slot.
+	Release(infoHash [20]byte, dir string) error
 
 	// Peers lists the torrent's connected peers.
 	Peers(infoHash [20]byte) ([]Peer, error)
@@ -125,4 +139,22 @@ type Client interface {
 	// Verify re-hashes the torrent's pieces and returns the indexes that
 	// are incomplete or failed their hash.
 	Verify(ctx context.Context, infoHash [20]byte) ([]int, error)
+
+	// Metadata returns the public .torrent metadata for a torrent the client
+	// already knows. found is false when the info hash is unknown. A caller
+	// uses it to cache the metadata of a fetched index so it can be seeded
+	// again after a restart.
+	Metadata(infoHash [20]byte) (torrent Torrent, found bool, err error)
+
+	// FetchMetadata obtains only the .torrent metadata for infoHash from the
+	// swarm, without downloading the payload. It is used to rebuild a lost
+	// metadata cache without pulling the whole index again.
+	FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error)
+
+	// SeedTorrent adds a torrent from its public .torrent metadata and seeds
+	// the files in dir. Unlike Seed, it does not rebuild the info dictionary
+	// from dir, so a torrent whose file order is part of its format (the
+	// index) keeps the same info hash. dir must be inside the client's data
+	// directory.
+	SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error)
 }

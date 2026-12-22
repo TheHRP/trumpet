@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -76,10 +77,14 @@ type Peer struct {
 // MetadataInfo is the library-independent view of a .torrent file needed by
 // format checks. Files are slash-separated paths in info-dictionary order.
 type MetadataInfo struct {
-	InfoHash     [20]byte
-	Name         string
-	PieceLength  int64
-	Files        []string
+	InfoHash    [20]byte
+	Name        string
+	PieceLength int64
+	Files       []string
+	// FileLengths are the exact byte lengths, parallel to Files.
+	FileLengths []int64
+	// TotalLength is the sum of FileLengths.
+	TotalLength  int64
 	V1           bool
 	V2           bool
 	HasPrivate   bool
@@ -91,6 +96,87 @@ type MetadataInfo struct {
 	CreationDate int64
 	Comment      string
 	CreatedBy    string
+}
+
+// BuildOrderedTorrent creates a public v1 torrent whose file list is the
+// exact order given, rather than a lexical directory walk. Index versions
+// need this: their historical version-block order is what keeps earlier
+// pieces unchanged. files are slash-separated paths relative to dir.
+func BuildOrderedTorrent(dir, name string, pieceLength int64, files []string) (Torrent, error) {
+	if len(files) == 0 {
+		return Torrent{}, errors.New("swarm: a torrent needs at least one file")
+	}
+	if name != "" {
+		if err := validatePathComponent(name); err != nil {
+			return Torrent{}, fmt.Errorf("swarm: invalid torrent name: %w", err)
+		}
+	}
+	if pieceLength <= 0 {
+		pieceLength = DefaultPieceLength
+	}
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	rootDir, err := os.OpenRoot(dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	defer rootDir.Close()
+	info := &metainfo.Info{PieceLength: pieceLength}
+	if name != "" {
+		info.Name = name
+	} else {
+		info.Name = filepath.Base(root)
+	}
+	for _, relative := range files {
+		if relative == "" || strings.HasPrefix(relative, "/") {
+			return Torrent{}, fmt.Errorf("%w: %q", ErrUnsafePath, relative)
+		}
+		components := strings.Split(relative, "/")
+		for _, component := range components {
+			if err := validatePathComponent(component); err != nil {
+				return Torrent{}, err
+			}
+		}
+		fileInfo, err := rootDir.Lstat(filepath.Join(components...))
+		if err != nil {
+			return Torrent{}, err
+		}
+		if !fileInfo.Mode().IsRegular() {
+			return Torrent{}, fmt.Errorf("swarm: %s is not a regular file", relative)
+		}
+		info.Files = append(info.Files, metainfo.FileInfo{
+			Path:   components,
+			Length: fileInfo.Size(),
+		})
+	}
+	if err := validateTorrentInfo(info); err != nil {
+		return Torrent{}, err
+	}
+	if err := info.GeneratePieces(func(fi metainfo.FileInfo) (io.ReadCloser, error) {
+		return rootDir.Open(filepath.Join(fi.BestPath()...))
+	}); err != nil {
+		return Torrent{}, err
+	}
+	infoBytes, err := bencode.Marshal(info)
+	if err != nil {
+		return Torrent{}, err
+	}
+	mi := metainfo.MetaInfo{InfoBytes: infoBytes}
+	metadata, err := bencode.Marshal(mi)
+	if err != nil {
+		return Torrent{}, err
+	}
+	ih := mi.HashInfoBytes()
+	torrent := Torrent{Metadata: metadata}
+	copy(torrent.InfoHash[:], ih[:])
+	return torrent, nil
+}
+
+// BuildOrdered is an alias for BuildOrderedTorrent.
+func BuildOrdered(dir, name string, pieceLength int64, files []string) (Torrent, error) {
+	return BuildOrderedTorrent(dir, name, pieceLength, files)
 }
 
 // buildTorrent creates a public v1 torrent from dir. The info dictionary's
@@ -194,11 +280,16 @@ func ReadMetadata(metadata []byte) (MetadataInfo, error) {
 	if len(info.Files) == 0 {
 		if info.Length != 0 {
 			result.Files = []string{info.BestName()}
+			result.FileLengths = []int64{info.Length}
+			result.TotalLength = info.Length
 		}
 	} else {
 		result.Files = make([]string, 0, len(info.Files))
+		result.FileLengths = make([]int64, 0, len(info.Files))
 		for _, file := range info.Files {
 			result.Files = append(result.Files, strings.Join(file.BestPath(), "/"))
+			result.FileLengths = append(result.FileLengths, file.Length)
+			result.TotalLength += file.Length
 		}
 	}
 	return result, nil

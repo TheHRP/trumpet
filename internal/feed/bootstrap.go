@@ -109,6 +109,16 @@ type IgnoredStatement struct {
 	Reason    string
 }
 
+// StatementItem is one complete signed key-statement transport item found
+// in the DHT. A follower can re-put Item without a private key; Statement is
+// parsed so the caller can check that it belongs to this feed and kind.
+type StatementItem struct {
+	Item      Item
+	Statement keys.Statement
+	Signer    ed25519.PublicKey
+	Kind      keys.StatementKind
+}
+
 // BootstrapResult is the verified answer for one feed address.
 //
 // Root is valid only when the root item's exact bytes hashed to the address.
@@ -124,6 +134,10 @@ type BootstrapResult struct {
 	KeySet     keys.KeySet
 	Class      string
 	PolicyHash []byte
+	// StatementItems holds the complete transport items fetched under the
+	// root's signer keys. It lets a follower cache and re-put them without a
+	// private key. It is empty for a refresh that found no items.
+	StatementItems []StatementItem
 }
 
 // Bootstrap takes a volunteer from the text of a feed address to a verified
@@ -165,11 +179,41 @@ func Bootstrap(ctx context.Context, addressText string, dht swarm.DHT, held []ke
 	result.Class = root.Class
 	result.PolicyHash = append([]byte(nil), root.PolicyHash...)
 
-	observed, malformed, err := fetchBootstrapStatements(ctx, dht, address, root)
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+}
+
+// RefreshKeySet is the steady-state form of Bootstrap. A returning follower
+// already holds the root statement, so this skips the root-item lookup and
+// performs only the eleven key-statement lookups. It uses the same merge and
+// resolver rules: a missing item never erases a held statement.
+func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	result := BootstrapResult{
+		Address:    address,
+		Root:       root,
+		Class:      root.Class,
+		PolicyHash: append([]byte(nil), root.PolicyHash...),
+	}
+	if !keys.VerifyRootStatement(address, root.Bytes()) {
+		return result, ErrRootMismatch
+	}
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+}
+
+// Refresh is an alias for RefreshKeySet.
+func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	return RefreshKeySet(ctx, address, root, dht, held, firstSeen, now)
+}
+
+func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	address := result.Address
+	root := result.Root
+
+	observed, malformed, items, err := fetchBootstrapStatements(ctx, dht, address, root)
 	if err != nil {
 		return result, err
 	}
 	result.Ignored = append(result.Ignored, malformed...)
+	result.StatementItems = append(result.StatementItems, items...)
 
 	_, order := mergeBootstrapStatements(held, observed)
 	statements, err := recordBootstrapFirstSeen(order, firstSeen, now)
@@ -239,7 +283,7 @@ type bootstrapAggregate struct {
 // fetchBootstrapStatements asks the operator key for new-feed-key items and
 // each trustee key for the two trustee-kind items, exactly as the lookup
 // order names them.
-func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, root keys.RootStatement) ([]bootstrapObserved, []IgnoredStatement, error) {
+func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, root keys.RootStatement) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
 	type query struct {
 		signer ed25519.PublicKey
 		kind   keys.StatementKind
@@ -255,6 +299,7 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 
 	var observed []bootstrapObserved
 	var ignored []IgnoredStatement
+	var items []StatementItem
 	for _, query := range queries {
 		source := StatementSource{
 			Origin: StatementFromDHT,
@@ -273,7 +318,7 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 		copy(key[:], query.signer)
 		value, sequence, signature, found, err := getBootstrapStatementItem(ctx, dht, key, salt)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !found {
 			continue
@@ -303,8 +348,14 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 			continue
 		}
 		observed = append(observed, bootstrapObserved{statement: statement, source: source})
+		items = append(items, StatementItem{
+			Item:      item.Clone(),
+			Statement: statement,
+			Signer:    append(ed25519.PublicKey(nil), query.signer...),
+			Kind:      query.kind,
+		})
 	}
-	return observed, ignored, nil
+	return observed, ignored, items, nil
 }
 
 func getBootstrapStatementItem(ctx context.Context, dht swarm.DHT, key [keys.PublicKeySize]byte, salt []byte) ([]byte, int64, [keys.SignatureSize]byte, bool, error) {

@@ -507,6 +507,20 @@ func TestBootstrapFirstSeenRecordedOnceForStatementUnderThreeSigners(t *testing.
 	}
 }
 
+func TestRefreshKeySetRequiresRootToHashToAddress(t *testing.T) {
+	ctx := context.Background()
+	hint := testKey(t, testFeedKey1Seed)
+	root, address, _, _ := bootstrapMaterial(t, hint)
+	otherRoot, err := keys.NewRootStatement(root.TrusteeKeys, root.OperatorKey, "other", root.PolicyHash)
+	if err != nil {
+		t.Fatalf("NewRootStatement: %v", err)
+	}
+	_, err = RefreshKeySet(ctx, address, otherRoot, swarm.NewFake(), nil, newFakeFirstSeen(), testBootstrapTime)
+	if !errors.Is(err, ErrRootMismatch) {
+		t.Fatalf("RefreshKeySet error = %v, want ErrRootMismatch", err)
+	}
+}
+
 func TestBootstrapFakeDHTFailingThenRecovering(t *testing.T) {
 	ctx := context.Background()
 	feedKey := testKey(t, testFeedKey1Seed)

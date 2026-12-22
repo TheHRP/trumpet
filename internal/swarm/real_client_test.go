@@ -152,6 +152,31 @@ func TestRealCreateUsesV1AndTheRequestedPieceSize(t *testing.T) {
 	}
 }
 
+func TestRealFetchTimeoutCanBeRetried(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	a := newTestReal(t, dirA, nil)
+	b := newTestReal(t, dirB, nil)
+	source := filepath.Join(dirA, "payload")
+	writeFakeFile(t, source, "a.bin", fakeTestBytes(1000, 1))
+	seeded, err := a.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	destination := filepath.Join(dirB, "incoming")
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer shortCancel()
+	if err := b.Fetch(shortCtx, seeded.InfoHash, destination, nil, nil); err == nil {
+		t.Fatal("metadata fetch without a peer unexpectedly succeeded")
+	}
+	if err := fetchReal(t, ctx, b, seeded.InfoHash, destination, nil, a); err != nil {
+		t.Fatalf("retry after timeout: %v", err)
+	}
+}
+
 func TestRealSeedFetchAndPeers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
