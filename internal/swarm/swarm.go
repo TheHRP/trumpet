@@ -96,6 +96,12 @@ type Client interface {
 	// completion.
 	Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(FetchProgress)) error
 
+	// FetchMetadata downloads only the torrent metadata for infoHash. It
+	// writes no data file and returns the metadata only after its info
+	// dictionary hashes to infoHash, so a caller can trust the torrent name,
+	// file list and piece hashes before selecting any file.
+	FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error)
+
 	// StopSeeding stops uploading the torrent but keeps its files.
 	StopSeeding(infoHash [20]byte) error
 

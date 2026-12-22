@@ -106,10 +106,12 @@ func TestKeysNewRefusesToOverwrite(t *testing.T) {
 	}
 }
 
-// TestKeysPathDoesNotImportSwarm guards the offline promise: the binary must
-// not carry the BitTorrent/DHT stack into the keys command.
-func TestKeysPathDoesNotImportSwarm(t *testing.T) {
-	command := exec.Command("go", "list", "-deps", ".")
+// TestKeysPackageDoesNotImportSwarm guards the offline promise: the keys
+// package must not carry the BitTorrent/DHT stack. The one binary also
+// contains retrieve now, so the check is on the keys package itself rather
+// than on the whole command.
+func TestKeysPackageDoesNotImportSwarm(t *testing.T) {
+	command := exec.Command("go", "list", "-deps", "github.com/TheHRP/trumpet/internal/keys")
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -deps: %v\n%s", err, output)
@@ -118,7 +120,7 @@ func TestKeysPathDoesNotImportSwarm(t *testing.T) {
 		imported = strings.TrimSpace(imported)
 		if imported == "github.com/TheHRP/trumpet/internal/swarm" ||
 			strings.HasPrefix(imported, "github.com/TheHRP/trumpet/internal/swarm/") {
-			t.Fatalf("cmd/trumpet imports %s; the keys command must not touch the swarm", imported)
+			t.Fatalf("internal/keys imports %s; the keys command must not touch the swarm", imported)
 		}
 	}
 }
