@@ -35,7 +35,7 @@ func TestEvictionCreditRejectsFutureEntries(t *testing.T) {
 	// Question 9 replays at each entry's own timestamp. A future entry
 	// leaves last past the query time, so the replay is not usable.
 	future := []EvictionRecord{{Time: epoch.Add(100 * 24 * time.Hour), Bytes: 1_000_000_000}}
-	if _, ok := EvictionCredit(future, epoch, budget, epoch.Add(10*24*time.Hour), params); ok {
+	if _, ok := EvictionCreditFrom(future, 0, epoch, budget, epoch.Add(10*24*time.Hour), params); ok {
 		t.Fatal("future-dated ledger entry reported usable credit")
 	}
 
@@ -45,7 +45,7 @@ func TestEvictionCreditRejectsFutureEntries(t *testing.T) {
 		{Time: epoch.Add(10 * 24 * time.Hour), Bytes: 1_000_000_000},
 		{Time: epoch.Add(5 * 24 * time.Hour), Bytes: 1_000_000_000},
 	}
-	if _, ok := EvictionCredit(entries, epoch, budget, epoch.Add(4*24*time.Hour), params); ok {
+	if _, ok := EvictionCreditFrom(entries, 0, epoch, budget, epoch.Add(4*24*time.Hour), params); ok {
 		t.Fatal("future entries reported usable credit with last past now")
 	}
 
@@ -55,7 +55,7 @@ func TestEvictionCreditRejectsFutureEntries(t *testing.T) {
 		{Time: epoch.Add(40 * 24 * time.Hour), Bytes: 1_000_000_000},
 		{Time: epoch.Add(29 * 24 * time.Hour), Bytes: 0},
 	}
-	if _, ok := EvictionCredit(entries, epoch, budget, epoch.Add(30*24*time.Hour), params); ok {
+	if _, ok := EvictionCreditFrom(entries, 0, epoch, budget, epoch.Add(30*24*time.Hour), params); ok {
 		t.Fatal("future entry followed by an earlier entry reported usable credit")
 	}
 }
@@ -161,24 +161,28 @@ func TestEvictionCreditEpochBoundary(t *testing.T) {
 	entries := []EvictionRecord{old, postA, postB}
 	now := epoch.Add(4 * 24 * time.Hour)
 
-	// Question 9's timestamp rule skips the old entry. The exact position
-	// does the same, because the caller persisted that the old entry is
-	// outside the epoch.
-	got, ok := EvictionCredit(entries, epoch, budget, now, params)
+	// Position 1 says the old entry is outside the epoch, so it is
+	// skipped and only A and B are replayed.
+	got, ok := EvictionCreditFrom(entries, 1, epoch, budget, now, params)
 	if !ok {
-		t.Fatal("timestamp replay of the old entry failed")
+		t.Fatal("exact epoch suffix was not replayed")
 	}
-	from, ok := EvictionCreditFrom(entries, 1, epoch, budget, now, params)
-	if !ok || from != got {
-		t.Fatalf("suffix credit = %d, ok %v; want timestamp replay %d, true", from, ok, got)
+	want, ok := EvictionCreditFrom([]EvictionRecord{postA, postB}, 0, epoch, budget, now, params)
+	if !ok || got != want {
+		t.Fatalf("suffix credit = %d, ok %v; want %d, true", got, ok, want)
+	}
+	// Position 0 would replay the old entry as part of the epoch and its
+	// negative balance would stop eviction.
+	if _, ok := EvictionCreditFrom(entries, 0, epoch, budget, now, params); ok {
+		t.Fatal("old entry replayed as post-epoch did not fail")
 	}
 
 	// A post-epoch eviction whose clock rolled back before the epoch is
-	// first in the slice. The timestamp form cannot see it; the exact
-	// position can, and its negative balance stops eviction.
+	// first in the slice. The exact position can replay it, and its
+	// negative balance stops eviction; position 1 skips it.
 	rollback := []EvictionRecord{{Time: epoch.Add(-24 * time.Hour), Bytes: 10_000_000_000}}
-	if _, ok := EvictionCredit(rollback, epoch, budget, epoch.Add(7*24*time.Hour), params); !ok {
-		t.Fatal("timestamp replay did not skip the pre-epoch entry")
+	if _, ok := EvictionCreditFrom(rollback, 1, epoch, budget, epoch.Add(7*24*time.Hour), params); !ok {
+		t.Fatal("position 1 did not skip the pre-epoch entry")
 	}
 	if _, ok := EvictionCreditFrom(rollback, 0, epoch, budget, epoch.Add(7*24*time.Hour), params); ok {
 		t.Fatal("rolled-back first eviction replayed by position did not fail")
@@ -190,14 +194,14 @@ func TestEvictionCreditRejectsOutOfRangeTimes(t *testing.T) {
 	epoch := time.Unix(testEvictionNow, 0)
 	bad := time.Unix(math.MaxInt64, 0)
 
-	if _, ok := EvictionCredit(nil, bad, 200_000_000_000, epoch, params); ok {
+	if _, ok := EvictionCreditFrom(nil, 0, bad, 200_000_000_000, epoch, params); ok {
 		t.Fatal("out-of-range epoch reported usable")
 	}
-	if _, ok := EvictionCredit(nil, epoch, 200_000_000_000, bad, params); ok {
+	if _, ok := EvictionCreditFrom(nil, 0, epoch, 200_000_000_000, bad, params); ok {
 		t.Fatal("out-of-range query time reported usable")
 	}
 	entries := []EvictionRecord{{Time: bad, Bytes: 1}}
-	if _, ok := EvictionCredit(entries, epoch, 200_000_000_000, epoch.Add(time.Hour), params); ok {
+	if _, ok := EvictionCreditFrom(entries, 0, epoch, 200_000_000_000, epoch.Add(time.Hour), params); ok {
 		t.Fatal("out-of-range entry reported usable")
 	}
 	if _, ok := EvictedBytesInWindow(nil, bad, 7*24*time.Hour); ok {
@@ -210,7 +214,7 @@ func TestEvictionCreditRejectsOutOfRangeTimes(t *testing.T) {
 
 func TestEvictionCreditRejectsSubSecondEpoch(t *testing.T) {
 	epoch := time.Unix(testEvictionNow, 900_000_000)
-	if _, ok := EvictionCredit(nil, epoch, 10_000_000_000, epoch.Add(time.Second), DefaultEvictionParams()); ok {
+	if _, ok := EvictionCreditFrom(nil, 0, epoch, 10_000_000_000, epoch.Add(time.Second), DefaultEvictionParams()); ok {
 		t.Fatal("sub-second epoch created credit")
 	}
 	if _, ok := EvictionCreditFrom(nil, 0, epoch, 10_000_000_000, epoch.Add(time.Second), DefaultEvictionParams()); ok {
@@ -223,25 +227,25 @@ func TestEvictionCreditReplay(t *testing.T) {
 	params := DefaultEvictionParams()
 	budget := int64(200_000_000_000) // W = 10 GB, K = 20 GB.
 
-	credit, ok := EvictionCredit(nil, epoch, budget, epoch.Add(7*24*time.Hour), params)
+	credit, ok := EvictionCreditFrom(nil, 0, epoch, budget, epoch.Add(7*24*time.Hour), params)
 	if !ok || credit != 10_000_000_000 {
 		t.Fatalf("one week credit = %d, ok %v; want 10 GB", credit, ok)
 	}
 
 	entries := []EvictionRecord{{Time: epoch.Add(7 * 24 * time.Hour), Bytes: 4_000_000_000}}
-	credit, ok = EvictionCredit(entries, epoch, budget, epoch.Add(14*24*time.Hour), params)
+	credit, ok = EvictionCreditFrom(entries, 0, epoch, budget, epoch.Add(14*24*time.Hour), params)
 	if !ok || credit != 16_000_000_000 {
 		t.Fatalf("credit after a 4 GB eviction and another week = %d, ok %v; want 16 GB", credit, ok)
 	}
 
-	credit, ok = EvictionCredit(entries, epoch, budget, epoch.Add(21*24*time.Hour), params)
+	credit, ok = EvictionCreditFrom(entries, 0, epoch, budget, epoch.Add(21*24*time.Hour), params)
 	if !ok || credit != 20_000_000_000 {
 		t.Fatalf("credit after two more weeks = %d, ok %v; want the 20 GB cap", credit, ok)
 	}
 
 	// Spending more than the balance makes the state untrustworthy.
 	bad := []EvictionRecord{{Time: epoch.Add(time.Hour), Bytes: 20_000_000_000}}
-	if _, ok := EvictionCredit(bad, epoch, budget, epoch.Add(8*24*time.Hour), params); ok {
+	if _, ok := EvictionCreditFrom(bad, 0, epoch, budget, epoch.Add(8*24*time.Hour), params); ok {
 		t.Fatal("negative credit replay reported usable")
 	}
 
@@ -252,11 +256,11 @@ func TestEvictionCreditReplay(t *testing.T) {
 		{Time: epoch.Add(24 * time.Hour), Bytes: 1},
 	}
 	now := epoch.Add(72 * time.Hour)
-	base, ok := EvictionCredit(nil, epoch, budget, now, params)
+	base, ok := EvictionCreditFrom(nil, 0, epoch, budget, now, params)
 	if !ok {
 		t.Fatal("base replay failed")
 	}
-	credit, ok = EvictionCredit(outOfOrder, epoch, budget, now, params)
+	credit, ok = EvictionCreditFrom(outOfOrder, 0, epoch, budget, now, params)
 	if !ok || credit != base-2 {
 		t.Fatalf("out-of-order credit = %d, ok %v; want %d, true", credit, ok, base-2)
 	}
@@ -265,13 +269,13 @@ func TestEvictionCreditReplay(t *testing.T) {
 	// the approved replay makes the ledger untrustworthy.
 	outOfOrder[0].Bytes = 1_000_000_000
 	outOfOrder[1].Bytes = 1_000_000_000
-	if _, ok := EvictionCredit(outOfOrder, epoch, budget, now, params); ok {
+	if _, ok := EvictionCreditFrom(outOfOrder, 0, epoch, budget, now, params); ok {
 		t.Fatal("out-of-order entries with a negative balance reported usable")
 	}
 
 	// Entries at or before the epoch do not belong to it.
 	before := []EvictionRecord{{Time: epoch, Bytes: 1_000_000_000}}
-	credit, ok = EvictionCredit(before, epoch, budget, epoch.Add(7*24*time.Hour), params)
+	credit, ok = EvictionCreditFrom(before, 1, epoch, budget, epoch.Add(7*24*time.Hour), params)
 	if !ok || credit != 10_000_000_000 {
 		t.Fatalf("credit with a pre-epoch entry = %d, ok %v; want 10 GB", credit, ok)
 	}

@@ -613,27 +613,24 @@ func evictionCreditFor(in EvictionInput, params EvictionParams) (int64, bool) {
 	return credit, true
 }
 
-// EvictionCredit replays the exact credit arithmetic of ARCHITECTURE.md
-// question 9 for a feed's append-only eviction ledger. Credit starts at zero
-// at epoch, accrues at budget / (20 * window) bytes per second up to
-// K = max(weekly allowance, credit-cap floor), and is reduced by every entry
-// after the epoch in file order. An entry at or before the epoch is skipped
-// by timestamp, as question 9 says. A timestamp earlier than the previous
+// EvictionCreditFrom replays the exact credit arithmetic of
+// ARCHITECTURE.md question 9 for a feed's append-only eviction ledger. Credit
+// starts at zero at epoch, accrues at budget / (20 * window) bytes per second
+// up to K = max(weekly allowance, credit-cap floor), and is reduced by every
+// entry after the epoch in file order. A timestamp earlier than the previous
 // entry replays with negative elapsed time, as the formula requires. It
 // returns false when the epoch or balance is not trustworthy; automatic
 // eviction must then stop.
 //
-// The epoch is a timestamp, not a stored ledger offset. EvictionCredit
-// follows question 9's literal rule and skips entries at or before it. That
-// cannot distinguish an old entry from a post-epoch eviction whose clock
-// rolled back across the epoch, so a caller that persists the epoch's ledger
-// position must use EvictionCreditFrom to replay the exact suffix. Both
-// forms replay the ledger's whole-second timestamps on the same grid the
+// epochEntry is the epoch's exact ledger position: the index of the first
+// entry appended after the epoch began. Entries before that index are not
+// replayed, even when their timestamps are after the epoch, and entries from
+// it are replayed even when a clock rollback put their timestamps at or
+// before it. The position comes from the caller's state; it is the only
+// unambiguous epoch boundary. A timestamp-only form is deliberately not
+// exported: it would let a rolled-back eviction disappear from the replay.
+// The replay uses the ledger's whole-second timestamps on the same grid the
 // store writes; a sub-second entry is not a valid ledger record.
-func EvictionCredit(entries []EvictionRecord, epoch time.Time, budget int64, now time.Time, params EvictionParams) (int64, bool) {
-	return evictionCredit(entries, -1, epoch, budget, now, params)
-}
-
 // EvictionCreditFrom is EvictionCredit with the epoch's exact ledger
 // position: epochEntry is the index of the first entry appended after the
 // epoch began. Entries before that index are not replayed, even when their
@@ -711,11 +708,6 @@ func evictionCredit(entries []EvictionRecord, epochEntry int, epoch time.Time, b
 		return 0, false
 	}
 	return accrueEvictionCredit(credit, cap, budget, nowSeconds-last, params.Window, params.WeeklyPercent), true
-}
-
-// ReplayEvictionCredit is an alias for EvictionCredit.
-func ReplayEvictionCredit(entries []EvictionRecord, epoch time.Time, budget int64, now time.Time, params EvictionParams) (int64, bool) {
-	return EvictionCredit(entries, epoch, budget, now, params)
 }
 
 func accrueEvictionCredit(credit, cap, budget int64, elapsedSeconds int64, window time.Duration, percent int64) int64 {

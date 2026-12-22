@@ -187,7 +187,7 @@ func TestEvictionLargeBatchUnder200GBFollowsCreditRule(t *testing.T) {
 	params := place.DefaultEvictionParams()
 	budget := int64(100_000_000_000) // W = 5 GB: a 10 GB dataset is large.
 
-	credit, ok := place.EvictionCredit(nil, now.Add(-14*24*time.Hour), budget, now, params)
+	credit, ok := place.EvictionCreditFrom(nil, 0, now.Add(-14*24*time.Hour), budget, now, params)
 	if !ok || credit != 10_000_000_000 {
 		t.Fatalf("credit after 14 days = %d, ok %v; want 10 GB, true", credit, ok)
 	}
@@ -213,7 +213,7 @@ func TestEvictionLargeBatchUnder200GBFollowsCreditRule(t *testing.T) {
 	}
 
 	// 13 days accrues only 9.285714285 GB, so the large batch must wait.
-	short, ok := place.EvictionCredit(nil, now.Add(-13*24*time.Hour), budget, now, params)
+	short, ok := place.EvictionCreditFrom(nil, 0, now.Add(-13*24*time.Hour), budget, now, params)
 	if !ok || short >= 10_000_000_000 {
 		t.Fatalf("credit after 13 days = %d, ok %v; want less than 10 GB", short, ok)
 	}
@@ -234,7 +234,7 @@ func TestEvictionLargeBatchUnder200GBWaitsForCreditFromZero(t *testing.T) {
 	params := place.DefaultEvictionParams()
 	budget := int64(21_000_000_000) // W = 1.05 GB; the approved table waits 66 days 16 hours.
 	wait := 66*24*time.Hour + 16*time.Hour
-	credit, ok := place.EvictionCredit(nil, now.Add(-wait), budget, now, params)
+	credit, ok := place.EvictionCreditFrom(nil, 0, now.Add(-wait), budget, now, params)
 	if !ok || credit != 10_000_000_000 {
 		t.Fatalf("credit after %v = %d, ok %v; want exactly 10 GB", wait, credit, ok)
 	}
@@ -254,7 +254,7 @@ func TestEvictionLargeBatchUnder200GBWaitsForCreditFromZero(t *testing.T) {
 		t.Fatalf("10 GB after the approved wait at 21 GB budget: %+v, want allow", got)
 	}
 
-	early, ok := place.EvictionCredit(nil, now.Add(-wait+time.Second), budget, now, params)
+	early, ok := place.EvictionCreditFrom(nil, 0, now.Add(-wait+time.Second), budget, now, params)
 	if !ok || early >= 10_000_000_000 {
 		t.Fatalf("credit one second early = %d, ok %v; want less than 10 GB", early, ok)
 	}
@@ -507,7 +507,7 @@ func TestEvictionBatchRecheckSurvivesTimePassing(t *testing.T) {
 	// the recheck must still succeed with the original batch context.
 	in.Now = now.Add(time.Hour)
 	in.Evictions = []place.EvictionRecord{{Time: now, Bytes: 4_000_000_000}}
-	credit, ok := place.EvictionCredit(in.Evictions, epoch, budget, in.Now, params)
+	credit, ok := place.EvictionCreditFrom(in.Evictions, 0, epoch, budget, in.Now, params)
 	if !ok {
 		t.Fatal("credit replay failed")
 	}
@@ -536,7 +536,7 @@ func TestEvictionBatchRecheckAfterEarlierVictimAgesOut(t *testing.T) {
 	in.BatchUsed = 0
 	in.BatchCredit = 8_000_000_000
 	in.Evictions = []place.EvictionRecord{{Time: now.Add(-8 * 24 * time.Hour), Bytes: 4_000_000_000}}
-	credit, ok := place.EvictionCredit(in.Evictions, epoch, budget, now, params)
+	credit, ok := place.EvictionCreditFrom(in.Evictions, 0, epoch, budget, now, params)
 	if !ok {
 		t.Fatal("credit replay failed")
 	}
@@ -598,7 +598,7 @@ func TestEvictionCreditRoundTripsWholeSecondLedger(t *testing.T) {
 	budget := int64(200_000_000_000) // about 16.5 KB of credit per second
 	now := epoch.Add(1900 * time.Millisecond)
 
-	credit, ok := place.EvictionCredit(nil, epoch, budget, now, params)
+	credit, ok := place.EvictionCreditFrom(nil, 0, epoch, budget, now, params)
 	if !ok || credit != 16_534 {
 		t.Fatalf("credit at 1.9s = %d, ok %v; want 16534, true", credit, ok)
 	}
@@ -618,14 +618,14 @@ func TestEvictionCreditRoundTripsWholeSecondLedger(t *testing.T) {
 	// The store records the eviction at whole-second resolution. Replaying
 	// that entry must remain valid and leave the same credit.
 	entries := []place.EvictionRecord{{Time: epoch.Add(time.Second), Bytes: 16_000}}
-	credit, ok = place.EvictionCredit(entries, epoch, budget, now, params)
+	credit, ok = place.EvictionCreditFrom(entries, 0, epoch, budget, now, params)
 	if !ok || credit != 534 {
 		t.Fatalf("replayed credit = %d, ok %v; want 534, true", credit, ok)
 	}
 
 	// A sub-second entry is not a valid ledger record.
 	bad := []place.EvictionRecord{{Time: epoch.Add(500 * time.Millisecond), Bytes: 1}}
-	if _, ok := place.EvictionCredit(bad, epoch, budget, now, params); ok {
+	if _, ok := place.EvictionCreditFrom(bad, 0, epoch, budget, now, params); ok {
 		t.Fatal("sub-second ledger entry was accepted")
 	}
 }
@@ -649,7 +649,7 @@ func TestEvictionCreditFollowsConfiguredWeeklyPercent(t *testing.T) {
 	params := place.DefaultEvictionParams()
 	params.WeeklyPercent = 1 // W = 1 GB, not the 5 GB default.
 
-	credit, ok := place.EvictionCredit(nil, epoch, budget, epoch.Add(7*24*time.Hour), params)
+	credit, ok := place.EvictionCreditFrom(nil, 0, epoch, budget, epoch.Add(7*24*time.Hour), params)
 	if !ok || credit != 1_000_000_000 {
 		t.Fatalf("credit at 1%% for one week = %d, ok %v; want 1 GB", credit, ok)
 	}
@@ -665,7 +665,7 @@ func TestEvictionCreditFollowsConfiguredWeeklyPercent(t *testing.T) {
 
 	// A higher percentage accrues faster as well.
 	params.WeeklyPercent = 10 // W = 10 GB.
-	credit, ok = place.EvictionCredit(nil, epoch, budget, epoch.Add(7*24*time.Hour), params)
+	credit, ok = place.EvictionCreditFrom(nil, 0, epoch, budget, epoch.Add(7*24*time.Hour), params)
 	if !ok || credit != 10_000_000_000 {
 		t.Fatalf("credit at 10%% for one week = %d, ok %v; want 10 GB", credit, ok)
 	}
@@ -715,7 +715,7 @@ func TestEvictionPropertyOrdinaryWindowNeverExceedsAllowance(t *testing.T) {
 			t.Fatalf("step %d: %d bytes in the window exceed the %d allowance", step, used, allowance)
 		}
 		size := rng.Int63n(allowance) + 1
-		credit, creditOK := place.EvictionCredit(history, epoch, budget, now, params)
+		credit, creditOK := place.EvictionCreditFrom(history, 0, epoch, budget, now, params)
 		if !creditOK {
 			t.Fatalf("step %d: generated ledger has no usable credit", step)
 		}
@@ -762,7 +762,7 @@ func TestEvictionPropertyLargeBatchIsAloneAndWithinCreditCap(t *testing.T) {
 		if !ok {
 			t.Fatalf("step %d: unusable generated history", step)
 		}
-		credit, ok := place.EvictionCredit(history, epoch, budget, now, params)
+		credit, ok := place.EvictionCreditFrom(history, 0, epoch, budget, now, params)
 		if !ok {
 			t.Fatalf("step %d: generated ledger has no usable credit", step)
 		}
