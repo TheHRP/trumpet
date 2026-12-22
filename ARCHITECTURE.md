@@ -434,6 +434,16 @@ The `after` anchor is checked against the index log when key history is used to 
 
 Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. Bootstrap stops because it cannot establish a unique current feed key; TOOT-72 defines how a live follower handles such a conflict. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
 
+### The key set resolver (TOOT-24)
+
+`internal/keys` computes the current key set as one pure function. Its inputs are the root statement, a list of key statements each with the time this client first saw it, and the current time. Its result is the current feed key (or "none named yet"), the current operator key, the five current trustee keys, the ignored statements with a reason for each, and the valid feed-key terms in key-history order. The first-seen times and the clock reading are parameters: the resolver reads no clock, file or network and does not mutate its inputs. TOOT-71 can therefore add timers and pending state without changing the callers' shape.
+
+This version applies only `new-feed-key` statements. A `new-trustee` or `new-operator-key` statement is recognised and reported as "not applied yet", with its authorization detail, and changes nothing. Until TOOT-71 applies them, the operator key and trustee set stay at the root's values. A statement for another feed, a malformed statement, one with no valid signature, one with an unauthorised signer, or one of an unknown kind is ignored with a reason a person can read.
+
+For the key history, sequence 1 must be a `new-feed-key` statement that names the root Statement ID as `previous` and is signed by the root operator key. Each later statement must take the next sequence and name the preceding valid statement's ID. The resolver walks that gapless chain; a statement that skips a sequence, names another parent, or meets a fork does not become current by arrival order. The current feed key is the key named by the last valid `new-feed-key` statement in the chain, so replaying an older statement cannot undo a newer one.
+
+The resolver also keeps every valid feed-key term. Sequence 1 is anchored at the root Statement ID; a later term carries its `after` entry hash. A term's key signs entries strictly after its anchor and up to the next term's anchor, as [Key statements and positions in the log](#key-statements-and-positions-in-the-log-question-8) specifies. An index verifier can therefore keep accepting an earlier feed key's entries at or before the replacement's anchor, and can ask whether a given public key was ever a valid feed key and which statement named it. A feed key that is no longer current stays in this history.
+
 ### Publishing statements in BEP 44
 
 A key statement is published under each signer's DHT key as a BEP 44 mutable item. The item's bencoded `v` is one byte string containing the complete statement file, including the signature lines available to that publisher. The BEP 44 signature is a transport check made by that signer's key. The signatures inside the file are the lasting, offline authorization checked again when the statement travels in the index. Neither replaces the other.
