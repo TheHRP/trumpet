@@ -1029,6 +1029,23 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, got) {
 		t.Fatal("legacy index.torrent was rebuilt in a different order")
 	}
+
+	// If publish-state names an index that no candidate reproduces, repair
+	// must refuse to write rather than silently change the identity.
+	state, ok, err = readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = strings.Repeat("0", 40)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
+		t.Fatalf("error = %v, want an unmatched publish-state refusal", err)
+	}
 }
 
 func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
@@ -1264,5 +1281,29 @@ func TestLegacyLastAppendOrderSurvivesMissingTorrent(t *testing.T) {
 	}
 	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, after) {
 		t.Fatal("legacy index.torrent was rebuilt in a different order")
+	}
+
+	// A DHT record must not override an unmatched publish-state. The state
+	// is the current-index authority; the record can lag behind it.
+	record, err := feed.SignRecord(id.root.RootHash(), legacy.InfoHash, 1, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	state, ok, err = readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = strings.Repeat("0", 40)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
+		t.Fatalf("error = %v, want publish-state to take precedence over the DHT record", err)
 	}
 }

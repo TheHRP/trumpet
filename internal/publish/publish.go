@@ -1078,70 +1078,74 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 // torrent is unavailable. The current writer uses key-history sequence
 // order, but a work directory written before that fix can hold path-byte
 // order inside a version block. When publish-state or the DHT record names
-// the old info hash, try both reconstructions and keep the one that matches;
-// otherwise a cache repair could silently change the index identity.
+// an old info hash, try the legacy orders too; publish-state wins, and a
+// mismatch there is an error rather than a silent identity change.
 func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	dir := r.work.IndexDir()
-	stateHash, hasStateHash, expected := r.knownIndexInfoHashes()
 	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(dir)
 	if err != nil {
 		return nil, fmt.Errorf("publish: read index file order: %w", err)
 	}
-	if len(canonical) == 0 || len(expected) == 0 {
-		return canonical, nil
+	if len(canonical) == 0 {
+		return nil, nil
 	}
-	if sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction) {
+	recorded := r.recordedIndexHashes()
+	if !recorded.hasState && !recorded.hasRecord {
 		return canonical, nil
 	}
 
+	orders := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		orders = append(orders, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		orders = append(orders, legacyReconstruction)
+	}
 	indexName := "trumpet-index-" + r.root.StatementID()
-	orders := [][]string{canonical, legacy, legacyReconstruction}
-	hashes := make([][20]byte, len(orders))
-	built := make([]bool, len(orders))
-	for _, wanted := range expected {
-		for i, order := range orders {
-			if !built[i] {
-				torrent, err := swarm.BuildOrderedTorrent(r.ctx, dir, indexName, index.IndexPieceSize, order)
-				if err != nil {
-					return nil, fmt.Errorf("publish: rebuild index torrent order: %w", err)
-				}
-				hashes[i] = torrent.InfoHash
-				built[i] = true
-			}
-			if hashes[i] == wanted {
+	for _, order := range orders {
+		torrent, err := swarm.BuildOrderedTorrent(r.ctx, dir, indexName, index.IndexPieceSize, order)
+		if err != nil {
+			return nil, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+		}
+		if recorded.hasState {
+			if torrent.InfoHash == recorded.state {
 				return order, nil
 			}
+			continue
+		}
+		if recorded.hasRecord && torrent.InfoHash == recorded.record {
+			return order, nil
 		}
 	}
-	if hasStateHash {
-		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(stateHash))
+	if recorded.hasState {
+		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(recorded.state))
 	}
 	return canonical, nil
 }
 
-// knownIndexInfoHashes returns the index identities the work directory
-// already records, newest first, and whether publish-state names the current
-// one. They let a missing index.torrent be rebuilt in the exact historical
-// order that produced one of them.
-func (r *publishRun) knownIndexInfoHashes() (stateHash [20]byte, hasState bool, hashes [][20]byte) {
-	seen := make(map[[20]byte]bool)
-	add := func(hash [20]byte) {
-		if !seen[hash] {
-			seen[hash] = true
-			hashes = append(hashes, hash)
-		}
-	}
+type recordedIndexHashes struct {
+	state     [20]byte
+	hasState  bool
+	record    [20]byte
+	hasRecord bool
+}
+
+// recordedIndexHashes returns the index identities the work directory
+// already records. publish-state is the current-index authority; the DHT
+// record is only a fallback because it can lag behind the index on disk.
+func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
+	var recorded recordedIndexHashes
 	if state, ok, err := readPublishState(r.work); err == nil && ok {
 		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
-			stateHash = [20]byte(id)
-			hasState = true
-			add(stateHash)
+			recorded.state = [20]byte(id)
+			recorded.hasState = true
 		}
 	}
 	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil {
-		add(record.IndexInfoHash)
+		recorded.record = record.IndexInfoHash
+		recorded.hasRecord = true
 	}
-	return stateHash, hasState, hashes
+	return recorded
 }
 
 func sameStringSlices(a, b []string) bool {
