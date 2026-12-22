@@ -74,12 +74,14 @@ type Peer struct {
 }
 
 // MetadataInfo is the library-independent view of a .torrent file needed by
-// format checks. Files are slash-separated paths in info-dictionary order.
+// format checks. Files are slash-separated paths in info-dictionary order,
+// and FileSizes holds each file's length in the same order.
 type MetadataInfo struct {
 	InfoHash     [20]byte
 	Name         string
 	PieceLength  int64
 	Files        []string
+	FileSizes    []int64
 	V1           bool
 	V2           bool
 	HasPrivate   bool
@@ -194,11 +196,14 @@ func ReadMetadata(metadata []byte) (MetadataInfo, error) {
 	if len(info.Files) == 0 {
 		if info.Length != 0 {
 			result.Files = []string{info.BestName()}
+			result.FileSizes = []int64{info.Length}
 		}
 	} else {
 		result.Files = make([]string, 0, len(info.Files))
+		result.FileSizes = make([]int64, 0, len(info.Files))
 		for _, file := range info.Files {
 			result.Files = append(result.Files, strings.Join(file.BestPath(), "/"))
+			result.FileSizes = append(result.FileSizes, file.Length)
 		}
 	}
 	return result, nil

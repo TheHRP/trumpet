@@ -69,6 +69,11 @@ func (c *OfflineClient) Fetch(context.Context, [20]byte, string, []string, func(
 	return ErrOffline
 }
 
+// FetchMetadata refuses: fetching metadata would open the network.
+func (c *OfflineClient) FetchMetadata(context.Context, [20]byte) (Torrent, error) {
+	return Torrent{}, ErrOffline
+}
+
 // StopSeeding refuses: there is no local seeding session.
 func (c *OfflineClient) StopSeeding([20]byte) error { return ErrOffline }
 

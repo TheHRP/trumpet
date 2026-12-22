@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -108,10 +109,30 @@ func TestKeysNewRefusesToOverwrite(t *testing.T) {
 	}
 }
 
-// TestKeysFilesDoNotImportPublishOrSwarm guards the offline promise: the
-// keys command's own source must not reach the publish pipeline or the
-// BitTorrent/DHT stack. The binary as a whole now carries them because
-// `publish` builds torrents, but no keys path calls them.
+// TestKeysPackageDoesNotImportSwarm guards the offline promise: the keys
+// package must not carry the BitTorrent/DHT stack. The one binary also
+// contains publish and retrieve now, so the check is on the keys package
+// itself rather than on the whole command.
+func TestKeysPackageDoesNotImportSwarm(t *testing.T) {
+	command := exec.Command("go", "list", "-deps", "github.com/TheHRP/trumpet/internal/keys")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps: %v\n%s", err, output)
+	}
+	for _, imported := range strings.Split(string(output), "\n") {
+		imported = strings.TrimSpace(imported)
+		if imported == "github.com/TheHRP/trumpet/internal/swarm" ||
+			strings.HasPrefix(imported, "github.com/TheHRP/trumpet/internal/swarm/") {
+			t.Fatalf("internal/keys imports %s; the keys command must not touch the swarm", imported)
+		}
+	}
+}
+
+// TestKeysFilesDoNotImportPublishOrSwarm guards the offline promise at the
+// command-source level: the keys command's own source must not reach the
+// publish pipeline or the BitTorrent/DHT stack. The binary as a whole now
+// carries them because publish and retrieve build torrents, but no keys
+// path calls them.
 func TestKeysFilesDoNotImportPublishOrSwarm(t *testing.T) {
 	files, err := filepath.Glob("keys*.go")
 	if err != nil {

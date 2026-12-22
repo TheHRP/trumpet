@@ -31,7 +31,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
-| `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names |
+| `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
 | `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
@@ -56,6 +56,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - [ARCHITECTURE.md](ARCHITECTURE.md): the full design.
 - [TERMINOLOGY.md](TERMINOLOGY.md): the words this project uses, and what each one means.
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository. `CLAUDE.md` is a symlink to it.
+- [docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md): the advisory Ergo/Ponytail pull-request review, its local entry point, and the GitHub/AWS permissions, secrets and setup it needs.
 
 ## Credit
 
