@@ -83,11 +83,11 @@ The check is an allowlist. A file that is not on it is not published.
 
 This excludes pickle in every form, including `.bin`, `.pt`, `.pth`, `.ckpt` and `.pkl`.
 
-**No custom remote code.** Refuse a model that ships Python files, whose configuration has an `auto_map` entry, or whose instructions ask for `trust_remote_code`. It must load with the engine source in its own folder and nothing else. Do not strip an `auto_map` entry to make a model pass; that publishes a modified model that may not work.
+**No custom remote code.** This rule covers everything outside `engine/`. Refuse a model that ships Python files or other loader code, whose configuration has an `auto_map` entry, or whose instructions ask for `trust_remote_code`. It must load with the engine source in its own folder and nothing else. Do not strip an `auto_map` entry to make a model pass; that publishes a modified model that may not work.
 
 **What these formats do not promise.** Safetensors and GGUF hold data and do not run code by design. A bug in the program that reads them can still be exploited. A chat template, including the one embedded in a GGUF file, is a small program that the engine interprets, so a person reads it before publication.
 
-The engine source is the one place code belongs. Trumpet stores it like any other file and never builds or runs it.
+The source tarball in `engine/` is the one place program code belongs, and it may be in any language, Python included. The chat template is the one exception outside it, and only after a person has read it. Trumpet stores it like any other file and never builds or runs it.
 
 ### What a model folder holds
 
@@ -115,7 +115,9 @@ The engine tarball holds source only: no built programs and no pickle files. It 
 
 - Pin every upstream by full commit hash. Never record only a branch or a tag, because both can move.
 - Never reuse a path for different bytes. Inside a collection the later file wins, so a reused path would hide the old one.
-- Any change, even a typo in `SOURCE.md`, is a new folder: `r2` beside `r1`. If `r1` should no longer attract copies, the operator retires its datasets.
+- A change to a model, tokenizer, configuration or engine file is a new folder: `r2` beside `r1`. If `r1` should no longer attract copies, the operator retires its datasets.
+- A new folder costs its full size again. `publish` skips a file only when both its path and hash are already listed, so an unchanged 25 GB model file under `r2/` is another 25 GB on volunteers' disks, times the number of copies.
+- A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds the corrected documents, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are.
 - Hash the engine tarball that is published, and keep that file. GitHub does not promise that a tarball it generates will have the same bytes later. Prefer a tarball the engine's project uploaded to its release.
 
 ### Source provenance
@@ -204,7 +206,7 @@ trumpet publish staging/example-12b --collection example-12b \
 
 `--copy` matters. By default the datasets share bytes with the staging folder through hard links, and editing a staged file would damage the published one.
 
-Expect these datasets, because files are packed in path order and each part stands alone. Manifest paths start at the collection root, so every path below begins with `r1/`:
+Expect these datasets, because files are packed in path order and each part stands alone. This assumes everything before the GGUF file fits in one dataset together. Manifest paths start at the collection root, so every path below begins with `r1/`:
 
 | Dataset | Holds |
 | --- | --- |
@@ -230,6 +232,7 @@ Expect these datasets, because files are packed in path order and each part stan
 | Problem | Action |
 | --- | --- |
 | A newer version exists | Publish `r2`; retire `r1` if new copies are no longer wanted |
+| A mistake only in the documents | Publish `r1-docs1` |
 | A license problem, a refused format, or a wrong file | Signed delete: seeding stops at the next feed read, erasure follows 30 days later |
 | Customer material, private data, or anything no holder should keep | Emergency erase, signed by the operator and three trustees, and tell the people affected |
 
