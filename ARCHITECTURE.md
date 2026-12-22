@@ -1957,6 +1957,8 @@ The eviction function receives only local facts: the wanted set, held dataset si
 
 Fake peers can therefore make a rescue happen later than it should, and fake low counts can cause extra rescue copies. They cannot change scores, the allowance, the five-group gate or any other eviction input. The relay weakness above remains the way audits themselves can be fooled.
 
+TOOT-59 implements this invariant in `internal/place` as `MayEvict`, with `PlanEviction` as the one-step planner over fill's two lists. `MayEvict` is pure: its `EvictionInput` holds the candidate, the space-needed and replacement-verified facts, an opaque `VerifiedHolderCount` minted only inside `internal/audit`, the eviction history or its rolling sum, the whole batch's byte total and recheck context, replayed credit, the store's automatic-eviction block end, the budget, and the injected `now`. Its five refusal reasons are the five conditions above. `EvictionCreditFrom` replays the question 9 credit arithmetic from the caller's persisted epoch ledger position; both ordinary and large batches require usable credit. An import-graph test fails if `internal/place` ever reaches DHT, swarm, or holder-estimate code.
+
 ### Score, fill and the reserve
 
 This is the TOOT-43 design proposal. The maintainer answered questions 3, 4 and 6 in the Tomrade thread on 2026-12-21: stop at the first dataset that does not fit; a 10 GB minimum budget with a reserve of 10% of the budget; and the recommended candidate and catalog rule. Those decisions are recorded below and become settled when this pull request is approved and merged. Question 5 restates the budget accounting accepted in TOOT-40. TOOT-25 supplies the weight encoding and range, and the exact status table behind question 6.
