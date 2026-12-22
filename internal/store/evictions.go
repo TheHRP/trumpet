@@ -10,7 +10,47 @@ import (
 	"time"
 )
 
-const evictionWindow = 7 * 24 * time.Hour
+const (
+	evictionWindow        = 7 * 24 * time.Hour
+	evictionWindowSeconds = int64(evictionWindow / time.Second)
+
+	// maxUnixSeconds is the largest Unix second whose time.Time internal
+	// offset does not overflow. Beyond it, time.Time comparisons can wrap
+	// and make a future instant sort as old.
+	maxUnixSeconds = int64(math.MaxInt64 - 62135596800)
+)
+
+func validUnixSeconds(seconds int64) bool {
+	return seconds >= 0 && seconds <= maxUnixSeconds
+}
+
+// unixSeconds returns t's raw Unix seconds when they are in the range where
+// durable timestamps and time.Time arithmetic remain usable.
+func unixSeconds(t time.Time) (int64, bool) {
+	if t.IsZero() {
+		return 0, false
+	}
+	seconds := t.Unix()
+	if !validUnixSeconds(seconds) {
+		return 0, false
+	}
+	return seconds, true
+}
+
+func evictionBlockActive(now, blockedUntil time.Time) bool {
+	if blockedUntil.IsZero() {
+		return false
+	}
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return true
+	}
+	blockedUntilSeconds, ok := unixSeconds(blockedUntil)
+	if !ok {
+		return true
+	}
+	return nowSeconds < blockedUntilSeconds
+}
 
 // Eviction records bytes removed by ordinary eviction for one feed.
 type Eviction struct {
@@ -37,6 +77,9 @@ func (s *Store) LoadEvictions(now time.Time) ([]Eviction, EvictionStatus, error)
 	if err := s.checkOpenLocked(); err != nil {
 		return nil, EvictionStatus{}, err
 	}
+	if _, ok := unixSeconds(now); !ok {
+		return nil, EvictionStatus{}, errors.New("store: current time is outside the supported Unix-second range")
+	}
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return nil, EvictionStatus{}, err
 	}
@@ -44,6 +87,11 @@ func (s *Store) LoadEvictions(now time.Time) ([]Eviction, EvictionStatus, error)
 }
 
 func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, error) {
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return nil, EvictionStatus{}, errors.New("store: current time is outside the supported Unix-second range")
+	}
+
 	entries, status, err := s.readEvictionsLocked()
 	if err == nil && status.Valid {
 		return entries, status, nil
@@ -51,20 +99,36 @@ func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, 
 
 	// Loss is fail-closed: never start with an empty allowance. The block is
 	// itself durable, so a restart cannot clear it early.
-	blockedUntil := time.Unix(now.Unix(), 0).Add(evictionLossBlock)
+	blockedUntilSeconds := nowSeconds + int64(evictionLossBlock/time.Second)
+	if blockedUntilSeconds > maxUnixSeconds {
+		return nil, status, errors.New("store: eviction loss block is outside the supported Unix-second range")
+	}
 	// The file may be damaged beyond use but still carry a longer
 	// block from an earlier loss. Reading it for that one protective
 	// value can only delay eviction; never trust its allowances.
-	if best := s.bestEffortEvictionBlockLocked(); best.After(status.BlockedUntil) {
-		status.BlockedUntil = best
+	if best := s.bestEffortEvictionBlockLocked(); !best.IsZero() {
+		bestSeconds, ok := unixSeconds(best)
+		if !ok {
+			return nil, status, errors.New("store: eviction block is outside the supported Unix-second range")
+		}
+		if bestSeconds > blockedUntilSeconds {
+			blockedUntilSeconds = bestSeconds
+		}
 	}
-	if status.BlockedUntil.After(blockedUntil) {
-		blockedUntil = status.BlockedUntil
+	if !status.BlockedUntil.IsZero() {
+		statusSeconds, ok := unixSeconds(status.BlockedUntil)
+		if !ok {
+			return nil, status, errors.New("store: eviction block is outside the supported Unix-second range")
+		}
+		if statusSeconds > blockedUntilSeconds {
+			blockedUntilSeconds = statusSeconds
+		}
 	}
+	blockedUntil := time.Unix(blockedUntilSeconds, 0)
 	status.Valid = false
 	status.Lost = true
 	status.BlockedUntil = blockedUntil
-	if writeErr := s.writeFileDirectLocked("evictions", []byte(evictionsHeader+"\nblocked-until="+fmt.Sprintf("%d", blockedUntil.Unix())+"\n"), false); writeErr != nil {
+	if writeErr := s.writeFileDirectLocked("evictions", []byte(evictionsHeader+"\nblocked-until="+fmt.Sprintf("%d", blockedUntilSeconds)+"\n"), false); writeErr != nil {
 		return nil, status, errors.Join(err, writeErr)
 	}
 	return nil, status, nil
@@ -79,7 +143,7 @@ func (s *Store) bestEffortEvictionBlockLocked() time.Time {
 	if err != nil {
 		return time.Time{}
 	}
-	var latest time.Time
+	var latest int64 = -1
 	for _, line := range strings.Split(string(contents), "\n") {
 		fields, err := parseFields(line)
 		if err != nil {
@@ -90,15 +154,17 @@ func (s *Store) bestEffortEvictionBlockLocked() time.Time {
 			continue
 		}
 		seconds, err := parseDecimal(text)
-		if err != nil || seconds < 0 {
+		if err != nil || !validUnixSeconds(seconds) {
 			continue
 		}
-		blocked := time.Unix(seconds, 0)
-		if blocked.After(latest) {
-			latest = blocked
+		if seconds > latest {
+			latest = seconds
 		}
 	}
-	return latest
+	if latest < 0 {
+		return time.Time{}
+	}
+	return time.Unix(latest, 0)
 }
 
 func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
@@ -125,6 +191,8 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 
 	var entries []Eviction
 	status := EvictionStatus{Valid: true}
+	var blockedUntilSeconds int64
+	hasBlockedUntil := false
 	for _, line := range lines[1 : len(lines)-1] {
 		if line == "" {
 			return nil, EvictionStatus{Lost: true}, nil
@@ -138,12 +206,13 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 				return nil, EvictionStatus{Lost: true}, nil
 			}
 			seconds, err := parseDecimal(blockedText)
-			if err != nil || seconds < 0 {
+			if err != nil || !validUnixSeconds(seconds) {
 				return nil, EvictionStatus{Lost: true}, nil
 			}
-			blocked := time.Unix(seconds, 0)
-			if blocked.After(status.BlockedUntil) {
-				status.BlockedUntil = blocked
+			if !hasBlockedUntil || seconds > blockedUntilSeconds {
+				blockedUntilSeconds = seconds
+				hasBlockedUntil = true
+				status.BlockedUntil = time.Unix(seconds, 0)
 			}
 			continue
 		}
@@ -153,7 +222,7 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 			return nil, EvictionStatus{Lost: true}, nil
 		}
 		seconds, err := parseDecimal(timeText)
-		if err != nil || seconds < 0 {
+		if err != nil || !validUnixSeconds(seconds) {
 			return nil, EvictionStatus{Lost: true}, nil
 		}
 		feed, ok := fieldValue(fields, "feed")
@@ -193,6 +262,10 @@ func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Tim
 	if bytes < 0 {
 		return errors.New("store: evicted bytes cannot be negative")
 	}
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return errors.New("store: eviction time is outside the supported Unix-second range")
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -207,7 +280,7 @@ func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Tim
 	if err != nil {
 		return err
 	}
-	line := "time=" + fmt.Sprintf("%d", now.Unix()) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes)
+	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes)
 	return s.appendLineLocked("evictions", line)
 }
 
@@ -222,6 +295,9 @@ func (s *Store) AddEviction(feed, datasetID string, bytes int64, now time.Time) 
 func (s *Store) EvictedBytesLast7Days(feed string, now time.Time) (int64, error) {
 	if !validPathComponent(feed) {
 		return 0, fmt.Errorf("%w: invalid feed address", ErrInvalidPath)
+	}
+	if _, ok := unixSeconds(now); !ok {
+		return 0, errors.New("store: current time is outside the supported Unix-second range")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,18 +316,27 @@ func (s *Store) EvictedBytesLast7Days(feed string, now time.Time) (int64, error)
 }
 
 func sumEvictions(entries []Eviction, feed string, now time.Time) (int64, error) {
-	nowSeconds := now.Unix()
-	windowStart := nowSeconds - int64(evictionWindow/time.Second)
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return 0, errors.New("store: current time is outside the supported Unix-second range")
+	}
+	windowStart := nowSeconds - evictionWindowSeconds
 	var total int64
 	for _, entry := range entries {
+		seconds, ok := unixSeconds(entry.Time)
+		if !ok {
+			return 0, errors.New("store: eviction entry time is outside the supported Unix-second range")
+		}
 		if entry.Feed != feed {
 			continue
 		}
-		seconds := entry.Time.Unix()
-		if entry.Time.After(now) {
+		// Compare the raw Unix seconds. A time.Time built from an
+		// out-of-range durable timestamp can sort as old; an entry in the
+		// future counts at now, so a clock rollback cannot hide its bytes.
+		if seconds > nowSeconds {
 			seconds = nowSeconds
 		}
-		if seconds <= windowStart || seconds > nowSeconds {
+		if seconds <= windowStart {
 			continue
 		}
 		if math.MaxInt64-total < entry.Bytes {
@@ -281,6 +366,10 @@ func (s *Store) EvictionBlocked(now time.Time) (bool, time.Time, error) {
 	if err := s.checkOpenLocked(); err != nil {
 		return true, time.Time{}, err
 	}
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return true, time.Time{}, errors.New("store: current time is outside the supported Unix-second range")
+	}
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return true, time.Time{}, err
 	}
@@ -288,7 +377,14 @@ func (s *Store) EvictionBlocked(now time.Time) (bool, time.Time, error) {
 	if err != nil {
 		return true, status.BlockedUntil, err
 	}
-	return !status.BlockedUntil.IsZero() && now.Before(status.BlockedUntil), status.BlockedUntil, nil
+	if status.BlockedUntil.IsZero() {
+		return false, status.BlockedUntil, nil
+	}
+	blockedUntilSeconds, ok := unixSeconds(status.BlockedUntil)
+	if !ok {
+		return true, status.BlockedUntil, errors.New("store: eviction block is outside the supported Unix-second range")
+	}
+	return nowSeconds < blockedUntilSeconds, status.BlockedUntil, nil
 }
 
 // EvictionRecord is an alias for Eviction.
