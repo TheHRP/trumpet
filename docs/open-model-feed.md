@@ -78,7 +78,8 @@ The check is an allowlist. A file that is not on it is not published.
 | Where | Allowed |
 | --- | --- |
 | Model files | `.safetensors` and `.gguf`, confirmed by content and not only by name: GGUF starts with the bytes `GGUF`; safetensors starts with an 8-byte length and a JSON header |
-| Tokenizer, configuration, chat template | Plain data: JSON, text, SentencePiece `.model` files, Jinja templates |
+| Tokenizer, configuration | Plain data: JSON, text, SentencePiece `.model` files |
+| Chat template | A Jinja template, alone or inside another file. It is a small program, so a person must read it first |
 | Documents | Plain text or Markdown |
 | Inference engine | One source tarball, plus its license |
 
@@ -160,11 +161,11 @@ sha256sum example-12b-f16.gguf.unchecked
 1. Check that every part is there. `MMMM` in the name is the total.
 2. Join them in number order under a temporary name.
 3. Compare the hash with the file's line in `SHA256SUMS`, or in the `wholes` file that every part dataset carries.
-4. Rename the file only if they match. Otherwise delete it, check each part against its manifest, delete the bad part and fetch it again. `retrieve` does not replace an existing file unless given `--overwrite`.
+4. Rename the file only if they match. Otherwise delete it. `retrieve` has already checked each part's own hash, so the usual cause is a missing part or parts from two versions. Delete the parts and fetch them again from datasets of one version.
 
 Joining needs free space for the parts and the whole file together: about 50 GB for a 25 GB file.
 
-Today, `trumpet retrieve <dataset ID> 'example-12b-f16\.gguf' ./out` writes the one part that dataset holds, under its part name. Run it once for each part dataset. It does not keep the `wholes` file, so also fetch the hash list from the dataset that holds the documents (`example-12b-000001` in the plan below): `trumpet retrieve <dataset ID> 'SHA256SUMS$' ./out`. The archive publishes the list of dataset IDs and names that `publish` printed, so people can tell which is which. Joining parts from several datasets is TOOT-63.
+Joining parts from several datasets, starting from a feed address, is TOOT-63. Today `trumpet retrieve` takes only a dataset ID and writes the one part that dataset holds, under its part name. Use that for rehearsals with generated files only. For a real model, dataset IDs must come from the feed's verified index: with an ID from a web page or a message, every hash can match and the model can still be the wrong one.
 
 ## What must be true before anything is published
 
