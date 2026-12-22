@@ -218,6 +218,11 @@ func parseLogicalPath(path string) (logicalPath, error) {
 	if segmentText == "" || (len(segmentText) > 1 && segmentText[0] == '0') {
 		return parsed, invalidWrap(path, "segment number has a leading zero", ErrInvalidCatalog)
 	}
+	for i := 0; i < len(segmentText); i++ {
+		if segmentText[i] < '0' || segmentText[i] > '9' {
+			return parsed, invalidWrap(path, "segment number is not decimal", ErrInvalidCatalog)
+		}
+	}
 	segment, err := strconv.Atoi(segmentText)
 	if err != nil || segment < 1 || segment > 999999 {
 		return parsed, invalidWrap(path, "invalid segment number", ErrInvalidCatalog)
