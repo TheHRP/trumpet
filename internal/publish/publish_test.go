@@ -1182,3 +1182,87 @@ func indexTorrentKeyStatements(files []string) []string {
 	}
 	return statements
 }
+
+func TestLegacyLastAppendOrderSurvivesMissingTorrent(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := id.statement
+	statements := map[uint64]keys.Statement{1: previous}
+	for sequence := uint64(2); sequence <= 11; sequence++ {
+		statement, err := keys.NewFeedKeyStatement(id.root.StatementID(), sequence, previous.StatementID(), id.feed.PublicKey(), first.HeadEntryHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement, err = statement.AddSignatureChecked(id.operator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(base, fmt.Sprintf("statement-%02d.txt", sequence))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		opts := id.options(source, work)
+		opts.KeyStatementPaths = []string{path}
+		if _, err := Run(context.Background(), opts); err != nil {
+			t.Fatalf("publish sequence %d: %v", sequence, err)
+		}
+		statements[sequence] = statement
+		previous = statement
+	}
+
+	// The old writer's last append reconstructed sequences 1..10 lexically
+	// and then appended 11, producing 1,10,2,...,9,11.
+	legacyOrder, err := index.DirectoryFileOrderLegacy(filepath.Join(work, IndexDirectory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSequences := []uint64{1, 10, 2, 3, 4, 5, 6, 7, 8, 9, 11}
+	wantPaths := make([]string, 0, len(wantSequences))
+	for _, sequence := range wantSequences {
+		wantPaths = append(wantPaths, index.KeyStatementPath(statements[sequence]))
+	}
+	if got := indexTorrentKeyStatements(legacyOrder); strings.Join(got, "\n") != strings.Join(wantPaths, "\n") {
+		t.Fatalf("legacy order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantPaths, "\n"))
+	}
+
+	indexName := "trumpet-index-" + id.root.StatementID()
+	legacy, err := swarm.BuildOrderedTorrent(context.Background(), filepath.Join(work, IndexDirectory), indexName, index.IndexPieceSize, legacyOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
+	workDir := mustOpenWork(t, work)
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = dataset.FormatDatasetID(legacy.InfoHash)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("legacy no-op publish: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("legacy no-op reported new content")
+	}
+	if result.IndexInfoText != dataset.FormatDatasetID(legacy.InfoHash) {
+		t.Fatalf("repaired index info hash = %s, want legacy %s", result.IndexInfoText, dataset.FormatDatasetID(legacy.InfoHash))
+	}
+	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, after) {
+		t.Fatal("legacy index.torrent was rebuilt in a different order")
+	}
+}

@@ -1082,23 +1082,15 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 // otherwise a cache repair could silently change the index identity.
 func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	dir := r.work.IndexDir()
-	canonical, err := index.DirectoryFileOrder(dir)
+	stateHash, hasStateHash, expected := r.knownIndexInfoHashes()
+	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(dir)
 	if err != nil {
 		return nil, fmt.Errorf("publish: read index file order: %w", err)
 	}
-	if len(canonical) == 0 {
-		return nil, nil
+	if len(canonical) == 0 || len(expected) == 0 {
+		return canonical, nil
 	}
-	legacy, err := index.DirectoryFileOrderLegacy(dir)
-	if err != nil {
-		return nil, fmt.Errorf("publish: read legacy index file order: %w", err)
-	}
-	legacyReconstruction, err := index.DirectoryFileOrderLegacyReconstruction(dir)
-	if err != nil {
-		return nil, fmt.Errorf("publish: read legacy index reconstruction: %w", err)
-	}
-	expected := r.knownIndexInfoHashes()
-	if len(expected) == 0 || (sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction)) {
+	if sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction) {
 		return canonical, nil
 	}
 
@@ -1121,14 +1113,17 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			}
 		}
 	}
+	if hasStateHash {
+		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(stateHash))
+	}
 	return canonical, nil
 }
 
 // knownIndexInfoHashes returns the index identities the work directory
-// already records, newest first. They let a missing index.torrent be rebuilt
-// in the exact historical order that produced one of them.
-func (r *publishRun) knownIndexInfoHashes() [][20]byte {
-	var hashes [][20]byte
+// already records, newest first, and whether publish-state names the current
+// one. They let a missing index.torrent be rebuilt in the exact historical
+// order that produced one of them.
+func (r *publishRun) knownIndexInfoHashes() (stateHash [20]byte, hasState bool, hashes [][20]byte) {
 	seen := make(map[[20]byte]bool)
 	add := func(hash [20]byte) {
 		if !seen[hash] {
@@ -1138,13 +1133,15 @@ func (r *publishRun) knownIndexInfoHashes() [][20]byte {
 	}
 	if state, ok, err := readPublishState(r.work); err == nil && ok {
 		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
-			add([20]byte(id))
+			stateHash = [20]byte(id)
+			hasState = true
+			add(stateHash)
 		}
 	}
 	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil {
 		add(record.IndexInfoHash)
 	}
-	return hashes
+	return stateHash, hasState, hashes
 }
 
 func sameStringSlices(a, b []string) bool {

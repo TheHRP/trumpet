@@ -501,10 +501,11 @@ func DirectoryFileOrder(dir string) ([]string, error) {
 	return directoryFileOrder(dir, 0)
 }
 
-// DirectoryFileOrderLegacy returns the order the writer used before key
-// statements were ordered by sequence: statement names and version blocks
-// are sorted by path bytes. It exists only to match the info hash of an index
-// made by that older writer; new indexes use DirectoryFileOrder.
+// DirectoryFileOrderLegacy returns the order an old writer would have
+// produced on its last append: it reconstructed every earlier block with the
+// old lexical rule, then appended the final version's files in path-byte
+// order. It exists only to match the info hash of an index made by that
+// writer; new indexes use DirectoryFileOrder.
 func DirectoryFileOrderLegacy(dir string) ([]string, error) {
 	return directoryFileOrder(dir, 1)
 }
@@ -538,6 +539,25 @@ func directoryFileOrder(dir string, mode int) ([]string, error) {
 	default:
 		return existing.fileOrder(), nil
 	}
+}
+
+// DirectoryFileOrderCandidates returns the canonical order and the two
+// legacy orders from one inspection of dir. It is for matching an existing
+// index identity without rereading the payload for every candidate.
+func DirectoryFileOrderCandidates(dir string) (canonical, legacy, legacyReconstruction []string, err error) {
+	if dir == "" {
+		return nil, nil, nil, ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer root.Close()
+	existing, err := inspectDirectoryForWrite(root)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return existing.fileOrder(), existing.legacyFileOrder(), existing.legacyReconstructionFileOrder(), nil
 }
 
 // ValidateDirectoryFileOrder checks that order names every layout payload
@@ -1549,12 +1569,60 @@ func (existing existingDirectory) fileOrder() []string {
 	return existing.fileOrderWith(existing.statementPaths, newIndexFileLess)
 }
 
-// legacyFileOrder is fileOrder with the path-byte ordering the old writer
-// used inside each version block. Statement membership in a block still
-// follows key-history sequence order, which is what the padding counts and
-// the publisher's gapless history determine.
+// legacyFileOrder is the order the old writer produced on its final append:
+// the old lexical reconstruction of all earlier versions, then the new
+// version's files in path-byte order.
 func (existing existingDirectory) legacyFileOrder() []string {
-	return existing.fileOrderWith(existing.statementPaths, func(a, b string) bool { return a < b })
+	if len(existing.paddingVersions) == 0 {
+		return nil
+	}
+	last := existing.paddingVersions[len(existing.paddingVersions)-1]
+	pathLess := func(a, b string) bool { return a < b }
+
+	var block []string
+	addSegments := func(from, to int) {
+		for number := from; number <= to; number++ {
+			if _, ok := existing.segments[number]; ok {
+				block = append(block, path.Join(IndexSegmentsDirectory, SegmentFileName(number)))
+			}
+		}
+	}
+	addStatements := func(from, to int) {
+		for i := from; i < to && i < len(existing.statementPaths); i++ {
+			block = append(block, existing.statementPaths[i])
+		}
+	}
+
+	if len(existing.paddingVersions) == 1 {
+		var order []string
+		if existing.hasRoot {
+			order = append(order, IndexRootFile)
+		}
+		if existing.hasPolicy {
+			order = append(order, IndexPolicyFile)
+		}
+		addSegments(1, last.segments)
+		addStatements(0, last.statements)
+		sort.Slice(block, func(i, j int) bool { return pathLess(block[i], block[j]) })
+		order = append(order, block...)
+		return append(order, last.path)
+	}
+
+	previous := existing.paddingVersions[len(existing.paddingVersions)-2]
+	prefix := existing
+	prefix.paddingVersions = append([]existingPadding(nil), existing.paddingVersions[:len(existing.paddingVersions)-1]...)
+	statementCount := previous.statements
+	if statementCount > len(existing.statementPaths) {
+		statementCount = len(existing.statementPaths)
+	}
+	prefix.statementPaths = append([]string(nil), existing.statementPaths[:statementCount]...)
+	order := prefix.legacyReconstructionFileOrder()
+
+	addSegments(previous.segments+1, last.segments)
+	addStatements(previous.statements, last.statements)
+	sort.Slice(block, func(i, j int) bool { return pathLess(block[i], block[j]) })
+	order = append(order, block...)
+	return append(order, last.path)
 }
 
 // legacyReconstructionFileOrder is the old repair path: statement names were
