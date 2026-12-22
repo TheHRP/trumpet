@@ -341,7 +341,7 @@ The ten questions in TOOT-19 have these answers.
 | 7. Class | One to 32 ASCII characters matching `[a-z][a-z0-9-]{0,31}`. Only `open` has a defined meaning. |
 | 8. Content policy | The file `policy.txt` at the root of the index torrent. Its SHA-256 is over the exact UTF-8 file bytes, with no normalization. |
 | 9. Private key files | One unencrypted Ed25519 seed per file, mode 0600. There is no passphrase in the first version; this is a known limit. |
-| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (exactly three current trustee signatures), and `new-operator-key` (exactly three current trustee signatures for the delayed form, or exactly four for the immediate form). |
+| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (three or more current trustee signatures), and `new-operator-key` (three current trustee signatures for the delayed level, or four or more for the immediate level). |
 
 ### Common statement encoding
 
@@ -373,7 +373,7 @@ A root statement has no signatures and its body is its whole file. A key stateme
 signature <52-character signer public key> <103-character signature>
 ```
 
-Each signature is over the same Statement body. Signature lines may arrive in any order and must name distinct signer keys. A client may union valid signature lines from copies with the same Statement ID, which lets signers pass one file around offline and also lets each publish the body under its own DHT key. A file with a malformed line, a duplicate signer, or an invalid signature is malformed and is not used.
+Each signature is over the same Statement body. Signature lines may arrive in any order. A client may union valid signature lines from copies with the same Statement ID, which lets signers pass one file around offline and also lets each publish the body under its own DHT key. Verification checks each line independently: a line that is not `signature <key> <signature>` makes the file malformed; a signer key or signature that does not decode is kept as an invalid signature, reported and ignored; and a signer that appears more than once counts once. One bad co-signature therefore cannot spoil a valid threshold.
 
 TOOT-25 must reuse this field and signature grammar for index entries: an entry has one `name=value` body line, followed by signature lines when co-signatures are needed. Its “one signed line” is therefore still one line even for an emergency erase. TOOT-25 chooses the entry fields, kinds and chain hash, not a second encoding.
 
@@ -411,10 +411,10 @@ The version-1 kinds are:
 | Kind | Kind-specific fields | Required signatures | Effect |
 | --- | --- | --- | --- |
 | `new-feed-key` | `feed-key=<public key>`, plus `after=<entry hash>` for sequence 2 and later | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history and the entry after which it signs index entries. The new key must differ from the old one. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition; a later anchor must be an entry in the log. |
-| `new-trustee` | `trustee=<new key> replaces=<old key>` | Exactly three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
-| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Exactly three distinct current trustee keys for `delayed`, or exactly four for `immediate` | Starts a 30-day succession with the old operator's veto in the three-signature form, or replaces the operator key at once in the four-signature form. The new key must differ from the old operator key. |
+| `new-trustee` | `trustee=<new key> replaces=<old key>` | At least three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
+| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Three distinct current trustee keys for the delayed level, or four or more for the immediate level | Starts a 30-day succession with the old operator's veto at the three-trustee level, or replaces the operator key at once at the four-or-more-trustee level. The new key must differ from the old operator key. |
 
-The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
+The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. The authorization library reports the trustee level that actually signed: three trustee signatures are `3 trustees`, and four or more are `4 or more trustees`. It does not apply the statement or start a timer. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
 
 `after` is the entry-hash anchor defined in [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent). It is required for sequence 2 and later; sequence 1 omits it and is anchored at the root Statement ID by definition. The anchor does not change key-history ordering: the statement is still authorized by the operator key in force immediately before it. It decides which index entries the new feed key may sign, so old-key entries at or before the anchor stay valid. The anchor was added to this version-1 kind by TOOT-25 before any implementation.
 
