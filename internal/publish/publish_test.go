@@ -935,6 +935,78 @@ func TestInterruptedIndexRenameRecovers(t *testing.T) {
 	}
 }
 
+func TestCrashedWorkMarkerWriteRecovers(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		contents string
+	}{
+		{name: "empty file", contents: ""},
+		{name: "first line", contents: "trumpet archive work directory\n"},
+		{name: "partial line", contents: "trumpet archive work dir"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := t.TempDir()
+			source := filepath.Join(base, "demo")
+			work := filepath.Join(base, "work")
+			makeWorkedSource(t, source)
+			id := makeIdentity(t, base)
+			// The first publish creates the work directory and starts writing
+			// TRUMPET-WORK. A process death here leaves a prefix, not a
+			// marker the next run may trust.
+			writeTestFile(t, filepath.Join(work, WorkMarker), []byte(test.contents), 0o644)
+
+			if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+				t.Fatalf("publish after interrupted marker write: %v", err)
+			}
+			contents, err := os.ReadFile(filepath.Join(work, WorkMarker))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(contents) != workMarkerContents {
+				t.Fatalf("marker = %q, want %q", contents, workMarkerContents)
+			}
+			mustOpenWork(t, work)
+		})
+	}
+}
+
+func TestTruncatedWorkMarkerWithOtherFilesIsRefused(t *testing.T) {
+	work := t.TempDir()
+	marker := filepath.Join(work, WorkMarker)
+	truncated := []byte("trumpet archive work")
+	writeTestFile(t, marker, truncated, 0o644)
+	writeTestFile(t, filepath.Join(work, "keep.bin"), []byte("unknown"), 0o600)
+
+	if _, err := OpenWorkDir(work, true); !errors.Is(err, ErrWorkDirMarker) {
+		t.Fatalf("error = %v, want %v", err, ErrWorkDirMarker)
+	}
+	contents, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(contents, truncated) {
+		t.Fatalf("truncated marker changed: %q", contents)
+	}
+}
+
+func TestNonPrefixWorkMarkerIsRefused(t *testing.T) {
+	work := t.TempDir()
+	marker := filepath.Join(work, WorkMarker)
+	contents := []byte("trumpet archive work directorX")
+	writeTestFile(t, marker, contents, 0o644)
+
+	if _, err := OpenWorkDir(work, true); !errors.Is(err, ErrWorkDirMarker) {
+		t.Fatalf("error = %v, want %v", err, ErrWorkDirMarker)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, contents) {
+		t.Fatalf("foreign marker changed: %q", got)
+	}
+}
+
 func TestRecoveryLeavesUnknownLookalikesAfterFailedPublish(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")

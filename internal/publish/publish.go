@@ -331,8 +331,14 @@ func workDirIsFirst(path string) (bool, error) {
 	if len(entries) == 0 {
 		return true, nil
 	}
-	if err := checkMarker(path); err != nil {
+	truncated, err := truncatedWorkMarker(path, entries)
+	if err != nil {
 		return false, err
+	}
+	if !truncated {
+		if err := checkMarker(path); err != nil {
+			return false, err
+		}
 	}
 	if err := recoverInterruptedCommit(path); err != nil {
 		return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
