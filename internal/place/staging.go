@@ -72,6 +72,7 @@ type StagingPlan struct {
 	// Invalid plans are refused and must not start a download or eviction.
 	Valid  bool
 	Action StagingAction
+	Kind   StagingAction
 
 	B int64
 	R int64
@@ -117,6 +118,7 @@ type StagingPlan struct {
 	NoEviction    bool
 	Eviction      bool
 	Evict         bool
+	Stage         bool
 	StageAndEvict bool
 	NeedsEviction bool
 	CanStage      bool
@@ -263,6 +265,7 @@ func checkStaging(in StagingInput) StagingPlan {
 	plan.RequiredVictim = plan.VictimBytes
 	plan.RequiredVictimBytes = plan.VictimBytes
 	plan.VictimNeeded = plan.VictimBytes
+	plan.Kind = plan.Action
 	plan.setFlags()
 	plan.PeakWithinBudget = plan.Action != StagingRefused && plan.PeakBytes <= budget
 	return plan
@@ -276,6 +279,7 @@ func (p *StagingPlan) setFlags() {
 	p.NoEviction = p.Action == StagingOrdinary
 	p.Eviction = p.Action == StagingEvict
 	p.Evict = p.Eviction
+	p.Stage = p.Eviction
 	p.StageAndEvict = p.Eviction
 	p.NeedsEviction = p.Eviction
 	p.CanStage = p.Eviction
@@ -293,6 +297,7 @@ func invalidStagingPlan(in StagingInput) StagingPlan {
 		Size:        in.Size,
 		LogicalSize: in.Size,
 		Action:      StagingRefused,
+		Kind:        StagingRefused,
 		Refused:     true,
 	}
 }
