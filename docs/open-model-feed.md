@@ -25,14 +25,16 @@ It carries a model only when all of these are true:
 - Its model files are in safetensors or GGUF format.
 - It comes with its tokenizer, configuration, model card, a record of where
   every file came from, and the source code of a program that can run it.
-- A hash list published with it gives the SHA-256 of every other file.
+- A hash list published with it gives the SHA-256 of every other file, as
+  the file is before any splitting for storage.
 
 It never carries:
 - pickle files, or any other model format that can run code when loaded;
 - models that need custom code from the model's publisher to load;
 - built programs, installers or container images;
-- customer material, personal data, private data or secrets, or a model
-  made from customer or private data.
+- customer material, private data about people, other private data or
+  secrets, or a model made from any of these. Names that the publisher made
+  public in license notices, credits and model cards are allowed.
 
 Published files are never changed. A correction is a new version beside the
 old one.
@@ -95,7 +97,7 @@ The engine source is the one place code belongs. Trumpet stores it like any othe
     LICENSE                      the model's license, plus NOTICE and similar files
     README.md                    the upstream model card, unchanged
     SOURCE.md                    where every file came from
-    SHA256SUMS                   every other file in this version
+    SHA256SUMS                   every other file in this version, before splitting
     engine/<name>-<commit>.tar.gz
     engine/LICENSE
     model/                       model files, configuration and tokenizer
@@ -104,7 +106,7 @@ The engine source is the one place code belongs. Trumpet stores it like any othe
 - **One collection per model.** Volunteers choose with `--only` and `--skip`, which work on collections.
 - **The engine is in every model folder.** Packing does not share files across datasets, so this costs its size again each time. In return, a folder is complete on its own.
 - **Tokenizer and configuration are separate files** even when a GGUF file embeds them, so the original is still there if a conversion was wrong.
-- **`SHA256SUMS` is ordinary `sha256sum` output.** A manifest covers one dataset. This file is what shows that a whole model folder has arrived.
+- **`SHA256SUMS` is ordinary `sha256sum` output.** A manifest covers one dataset. This file is what shows that a whole model folder has arrived. It lists a split file once, by its original path; the hashes of the parts are in the part datasets' manifests.
 - **`SOURCE.md` is prose for people.** No program reads it. If one ever needs to, its format goes into ARCHITECTURE.md first.
 
 The engine tarball holds source only: no built programs and no pickle files. It includes submodules and, where their licenses allow, vendored dependencies. `SOURCE.md` names the compiler and anything else needed to build it.
@@ -122,10 +124,10 @@ The engine tarball holds source only: no built programs and no pickle files. It 
 
 - the upstream project and URL, the full commit hash, and the date it was fetched;
 - the hash or signature upstream publishes, if any, and whether it matched;
-- whether the file is unchanged. If not: the source file's hash, the tool and its commit, and the exact command;
+- whether the file is unchanged. If not: the source file's hash, the tool and its commit, and the exact command, run from a neutral folder with relative paths so it reveals nothing private;
 - which license applies and where its text is.
 
-It also says who published the model and which base model it derives from. Get files from the model's own publisher; a re-upload by someone else needs a hash match with the original. Leave out names, home-directory paths and machine names from the ingest side: this file is public for good.
+It also says who published the model and which base model it derives from. Get files from the model's own publisher; a re-upload by someone else needs a hash match with the original. Leave out the ingest side's user names, home-directory paths and machine names: this file is public for good.
 
 A matching hash shows the bytes are the ones upstream published. It does not show that upstream was honest.
 
@@ -165,12 +167,14 @@ Writing this policy is separate from publishing under it. This document can be a
 
 | Needed | Why | State on 2026-12-22 |
 | --- | --- | --- |
-| TOOT-38, `publish` online half | Nothing can be seeded or found without it. `publish` works only with `--no-seed` today | Not started |
+| TOOT-38, `publish` online half | Trumpet cannot seed a feed, and nobody can find one by its address, without it. `publish` works only with `--no-seed` today | Not started |
 | TOOT-62, `retrieve` from a dataset | Fetching and checking files from one dataset | Merged |
 | TOOT-63, `retrieve` from a feed | Finding a model folder by feed address and joining parts across datasets | Not started |
 | The maintainer's written approval of the exact `policy.txt` | Its hash is permanent | Not given |
 | Keys: one operator key, one feed key and five independent trustees | The root statement names the operator and trustees | Not arranged |
 | The maintainer's written go-ahead for the first model | Publication cannot be undone | Not given |
+
+One rehearsal is possible before TOOT-38: pack generated files with `--no-seed`, seed a dataset with a stock BitTorrent client, and fetch it elsewhere with `trumpet retrieve <dataset ID> '<path regex>' <dest folder>`. That dataset is public too, so the rule on customer material applies.
 
 `follow` is not implemented either. Until volunteers can run it, the archive's machine may hold the only copy and must keep seeding.
 
