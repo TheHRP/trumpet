@@ -435,6 +435,34 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 	return nil
 }
 
+// FetchMetadata returns the metadata the fake swarm holds for infoHash. It
+// writes nothing. The metadata is verified against infoHash before it is
+// returned, as in the real client.
+func (c *FakeClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, err
+	}
+	c.swarm.mu.RLock()
+	swarmTorrent := c.swarm.torrents[infoHash]
+	var metadata []byte
+	if swarmTorrent != nil {
+		metadata = bytes.Clone(swarmTorrent.metadata)
+	}
+	c.swarm.mu.RUnlock()
+	if swarmTorrent == nil {
+		return Torrent{}, ErrTorrentNotFound
+	}
+	if err := VerifyMetadata(metadata, infoHash); err != nil {
+		return Torrent{}, err
+	}
+	result := Torrent{Metadata: metadata}
+	copy(result.InfoHash[:], infoHash[:])
+	return result, nil
+}
+
 // StopSeeding stops serving a torrent but keeps its files.
 func (c *FakeClient) StopSeeding(infoHash [20]byte) error {
 	if err := c.checkOpen(); err != nil {

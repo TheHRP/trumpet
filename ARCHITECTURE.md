@@ -67,7 +67,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
 | `trumpet publish --append <entry file>…` | Archive | Appends offline-signed retire, delete and void entries after checking the head |
 | `trumpet publish --export-head <file>` | Archive | Exports the head and targets for offline signing |
-| `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
+| `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
 | `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`) |
@@ -486,7 +486,7 @@ The complete address is 120 characters and matches:
 
 `trumpet keys root` builds a root statement and its address offline. It takes five `--trustee <public key>` flags, `--operator <public key>`, `--class <class>`, `--policy <file>` and `--out <file>`, plus the required `--feed-key <public key>` that supplies the address's feed key hint; the root statement itself deliberately does not name that key. The command hashes the policy file's exact bytes, writes the root file without overwriting an existing one, and prints the address, class and policy hash. The same keys, class and policy bytes always produce a byte-identical root file and the same address.
 
-A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
+A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring. Only the dataset-ID form is implemented; a valid feed address prints `not implemented yet`.
 
 Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
 
@@ -2063,7 +2063,7 @@ A dataset is a candidate only when all three conditions hold:
 2. Its dataset ID is not in the volunteer's durable local-drop list.
 3. Its collection passes `--only` and `--skip`. Apply `--only` first and `--skip` second, so a collection named by both is excluded. These flags filter collections, never popularity.
 
-Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. `retrieve` can fetch catalogs from other peers, and `rebuild` continues to ignore them.
+Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. The feed form of `retrieve` will fetch catalogs from other peers, and `rebuild` continues to ignore them.
 
 #### 7. The index is outside scoring
 
@@ -2102,14 +2102,42 @@ The archive's work ends at step 2; everything after runs without it.
 
 ## Retrieving one file
 
-`trumpet retrieve <feed or dataset> <path regex> <dest folder>` fetches matching files without following the feed or storing anything else.
+`trumpet retrieve <dataset ID> <path regex> <dest folder>` fetches matching
+files from one dataset without following the feed or storing anything else.
+The feed-address form is not implemented yet; until it lands, a valid feed
+address prints `not implemented yet`. It opens no data directory and takes no
+lock; `--port` chooses the BitTorrent and DHT port, so it can run beside a
+following client.
 
-1. **Find.** Given a dataset, it downloads only that dataset's manifest. Given a feed, it searches the catalog. A feed path is `<collection>/<path>`; where the same collection and path appear in several datasets, the latest wins. The regex is matched against that full path.
-2. **Fetch.** It downloads only the pieces that cover the matching files. For a split file it fetches every part, each from its own dataset.
-3. **Assemble.** It writes each file into `<dest folder>/<collection>/<path>`, joining parts in order. For a single dataset, the collection comes from the torrent name.
-4. **Verify.** It checks every file's SHA-256, and the whole-file hash for split files.
+1. **Find.** It downloads only the dataset's torrent metadata and accepts it
+   only when its info hash equals the dataset ID. It then downloads only the
+   `manifest` file and, when the dataset has one, the `wholes` file.
+2. **Match.** The expression is Go's RE2 syntax, matched against each
+   original path. For a split file the original path is the path before
+   `.partNNNNofMMMM`, and a part path also selects that part. The expression
+   is unanchored unless the caller anchors it with `^` or `$`. `--list`
+   prints the matching paths and sizes and stops. No match exits with a
+   distinct non-zero code.
+3. **Fetch.** It downloads only the stored files the matches need. Two paths
+   with the same content share one stored file and therefore one download.
+   A stored data file lives at `<first two hex>/<full SHA-256>` in the
+   torrent.
+4. **Assemble.** It writes each file into `<dest folder>/<original path>`
+   with the manifest path-safety rules, creating folders as needed. When
+   every part of a split file is in this dataset it joins the parts in part
+   order into `<dest folder>/<original path>`; when the other parts are in
+   other datasets, this dataset-only form writes each available part under
+   its part name and says the full file needs the feed form. An existing
+   destination file is never replaced unless `--overwrite` is given.
+5. **Verify.** It checks every written file's SHA-256 against its manifest
+   line, and the whole-file hash from `wholes` for a joined split file. A
+   mismatch deletes that output file. Temporary download data lives in a
+   temporary folder inside the destination and is removed on success,
+   failure and interrupt.
 
-For example, `trumpet retrieve <address> 'xyz\.pdf$' ./out` pulls one PDF out of a feed. The requester is an ordinary peer, so its IP address is visible to the holders it downloads from.
+For example, `trumpet retrieve <dataset ID> 'xyz\.pdf$' ./out` pulls one PDF
+out of a dataset. The requester is an ordinary peer, so its IP address is
+visible to the holders it downloads from.
 
 ## Survey
 
