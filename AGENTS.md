@@ -61,17 +61,12 @@ internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries and the hash chain
 internal/place/     score and the rescue join test
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
-internal/swarm/     BEP 44 items and BitTorrent clients, torrents and peer lookups behind interfaces, with real and fake implementations
+internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups and one-block requests behind interfaces, with real and fake implementations
+internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
 Makefile            the build, test and lint commands
-```
-
-These are proposed, and each is created by the change that first needs it:
-
-```
-internal/audit/     block audits, verified-holder counts
 ```
 
 Keep the BitTorrent library behind `internal/swarm` so it can be replaced.

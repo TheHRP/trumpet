@@ -106,6 +106,15 @@ type Client interface {
 	// Peers lists the torrent's connected peers.
 	Peers(infoHash [20]byte) ([]Peer, error)
 
+	// RequestBlock asks one given peer for one block of a torrent and returns
+	// the bytes. index is the piece index, begin the byte offset inside that
+	// piece, and length the number of bytes. The context bounds the exchange;
+	// the real implementation also applies the audit timeouts from
+	// ARCHITECTURE.md when the context has no earlier deadline. It uses a
+	// dedicated BitTorrent peer-protocol connection to that peer only: it
+	// never asks another peer for the block and never writes the block to disk.
+	RequestBlock(ctx context.Context, infoHash [20]byte, peer string, index, begin, length int) ([]byte, error)
+
 	// FindPeers looks up peers for infoHash in the DHT and returns their
 	// IP:port addresses.
 	FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error)

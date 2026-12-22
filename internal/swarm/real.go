@@ -36,6 +36,10 @@ type Config struct {
 	// Port is the BitTorrent and DHT port. The same number is used for TCP
 	// and UDP.
 	Port int
+	// Loopback confines the client to 127.0.0.1 for tests: no public DHT
+	// bootstrap, tracker, peer exchange, IPv6, uTP or router port mapping.
+	// Port 0 still selects DefaultPort; callers choose a free port.
+	Loopback bool
 }
 
 // Real is a Client backed by anacrolix/dht and anacrolix/torrent.
@@ -114,6 +118,17 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 	// torrents; Announce forces an immediate announce when the caller wants
 	// one.
 	torrentConfig.PeriodicallyAnnounceTorrentsToDht = true
+	if cfg.Loopback {
+		torrentConfig.ListenHost = torrent.LoopbackListenHost
+		torrentConfig.NoDefaultPortForwarding = true
+		torrentConfig.DisableTrackers = true
+		torrentConfig.DisablePEX = true
+		torrentConfig.DisableIPv6 = true
+		torrentConfig.DisableUTP = true
+		torrentConfig.DhtStartingNodes = func(string) dht.StartingNodesGetter {
+			return func() ([]dht.Addr, error) { return nil, nil }
+		}
+	}
 	defaultStorage := newFileStorage(dataDir)
 	torrentConfig.DefaultStorage = defaultStorage
 	if tune != nil {
