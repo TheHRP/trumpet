@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -80,7 +79,7 @@ func writeIndexOrder(work *WorkDir, order []string) error {
 	if err != nil {
 		return err
 	}
-	current, _ := os.ReadFile(path)
+	current, _ := readFileIfRegular(path)
 	if bytes.Equal(current, data) {
 		return nil
 	}

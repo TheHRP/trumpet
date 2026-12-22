@@ -1057,18 +1057,24 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		sources = append(sources, order)
 	}
 	for _, order := range sources {
-		missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
-		if err == nil && len(missing) == 0 {
+		if err := index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order); err == nil {
 			return append([]string(nil), order...), true, nil
 		}
 	}
-	for _, order := range sources {
-		full, authoritative, err := r.completePrefixOrder(order)
+	if len(sources) > 0 {
+		canonical, _, _, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
 		if err != nil {
-			return nil, false, err
+			return nil, false, fmt.Errorf("publish: read index file order: %w", err)
 		}
-		if authoritative {
-			return full, true, nil
+		recorded := r.recordedIndexHashes()
+		for _, order := range sources {
+			full, authoritative, err := r.completePrefixOrder(order, canonical, recorded)
+			if err != nil {
+				return nil, false, err
+			}
+			if authoritative {
+				return full, true, nil
+			}
 		}
 	}
 	return nil, false, nil
@@ -1109,21 +1115,17 @@ func (r *publishRun) torrentFileOrder() ([]string, bool) {
 // completePrefixOrder accepts a prefix that matches the index identity the
 // work directory recorded and appends the files added since, in canonical
 // order.
-func (r *publishRun) completePrefixOrder(order []string) ([]string, bool, error) {
+func (r *publishRun) completePrefixOrder(order []string, canonical []string, recorded recordedIndexHashes) ([]string, bool, error) {
 	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
 	if err != nil || len(missing) == 0 {
 		return nil, false, nil
 	}
-	matches, err := r.prefixMatchesRecorded(order)
+	matches, err := r.prefixMatchesRecorded(order, recorded)
 	if err != nil {
 		return nil, false, err
 	}
 	if !matches {
 		return nil, false, nil
-	}
-	canonical, _, _, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
-	if err != nil {
-		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
 	}
 	missingSet := make(map[string]bool, len(missing))
 	for _, name := range missing {
@@ -1135,14 +1137,13 @@ func (r *publishRun) completePrefixOrder(order []string) ([]string, bool, error)
 			full = append(full, name)
 		}
 	}
-	if err := index.ValidateDirectoryFileOrder(r.work.IndexDir(), full); err != nil {
+	if err := index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full); err != nil {
 		return nil, false, nil
 	}
 	return full, true, nil
 }
 
-func (r *publishRun) prefixMatchesRecorded(prefix []string) (bool, error) {
-	recorded := r.recordedIndexHashes()
+func (r *publishRun) prefixMatchesRecorded(prefix []string, recorded recordedIndexHashes) (bool, error) {
 	if !recorded.hasState && !recorded.hasRecord {
 		return false, nil
 	}
@@ -1165,10 +1166,11 @@ func (r *publishRun) prefixMatchesRecorded(prefix []string) (bool, error) {
 // mismatch there is an error rather than a silent identity change.
 func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	dir := r.work.IndexDir()
-	canonical, legacy, legacyReconstruction, versions, err := index.DirectoryFileOrderCandidatesWithCount(dir)
+	candidates, err := index.InspectDirectoryOrderCandidates(dir)
 	if err != nil {
 		return nil, fmt.Errorf("publish: read index file order: %w", err)
 	}
+	canonical, legacy, legacyReconstruction, versions := candidates.Canonical, candidates.Legacy, candidates.LegacyReconstruction, candidates.Versions
 	if len(canonical) == 0 {
 		return nil, nil
 	}
@@ -1201,7 +1203,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 		}
 	}
 	for count := versions - 1; count >= 1; count-- {
-		prefixCanonical, prefixLegacy, prefixReconstruction, err := index.DirectoryFileOrderCandidatesPrefix(dir, count)
+		prefixCanonical, prefixLegacy, prefixReconstruction, err := candidates.Prefix(count)
 		if err != nil {
 			return nil, fmt.Errorf("publish: read index order prefix: %w", err)
 		}
@@ -1213,7 +1215,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			prefixOrders = append(prefixOrders, prefixReconstruction)
 		}
 		for _, order := range prefixOrders {
-			full, ok, err := r.completePrefixOrder(order)
+			full, ok, err := r.completePrefixOrder(order, canonical, recorded)
 			if err != nil {
 				return nil, err
 			}

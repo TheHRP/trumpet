@@ -549,22 +549,70 @@ func DirectoryFileOrderCandidates(dir string) (canonical, legacy, legacyReconstr
 	return canonical, legacy, legacyReconstruction, err
 }
 
-// DirectoryFileOrderCandidatesWithCount also returns the number of version
-// blocks, so callers can try earlier versions without another inspection.
-func DirectoryFileOrderCandidatesWithCount(dir string) (canonical, legacy, legacyReconstruction []string, versions int, err error) {
+// DirectoryOrderCandidates is one inspection of an index directory, with
+// the canonical and legacy orders and the prefix orders derived from it.
+type DirectoryOrderCandidates struct {
+	Canonical            []string
+	Legacy               []string
+	LegacyReconstruction []string
+	Versions             int
+	existing             existingDirectory
+}
+
+// InspectDirectoryOrderCandidates reads the directory once for callers that
+// may need several candidate orders.
+func InspectDirectoryOrderCandidates(dir string) (*DirectoryOrderCandidates, error) {
 	if dir == "" {
-		return nil, nil, nil, 0, ErrNoDirectory
+		return nil, ErrNoDirectory
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return nil, err
 	}
 	defer root.Close()
 	existing, err := inspectDirectoryForWrite(root)
 	if err != nil {
+		return nil, err
+	}
+	return &DirectoryOrderCandidates{
+		Canonical:            existing.fileOrder(),
+		Legacy:               existing.legacyFileOrder(),
+		LegacyReconstruction: existing.legacyReconstructionFileOrder(),
+		Versions:             len(existing.paddingVersions),
+		existing:             existing,
+	}, nil
+}
+
+// Prefix returns the candidate orders for the state after the first
+// versions version blocks, from the same inspection.
+func (candidates *DirectoryOrderCandidates) Prefix(versions int) (canonical, legacy, legacyReconstruction []string, err error) {
+	if candidates == nil {
+		return nil, nil, nil, ErrNoDirectory
+	}
+	if versions < 0 || versions > candidates.Versions {
+		return nil, nil, nil, fmt.Errorf("index: version count %d is outside 0..%d", versions, candidates.Versions)
+	}
+	prefix := candidates.existing
+	prefix.paddingVersions = append([]existingPadding(nil), candidates.existing.paddingVersions[:versions]...)
+	statementCount := 0
+	if versions > 0 {
+		statementCount = prefix.paddingVersions[versions-1].statements
+	}
+	if statementCount > len(candidates.existing.statementPaths) {
+		statementCount = len(candidates.existing.statementPaths)
+	}
+	prefix.statementPaths = append([]string(nil), candidates.existing.statementPaths[:statementCount]...)
+	return prefix.fileOrder(), prefix.legacyFileOrder(), prefix.legacyReconstructionFileOrder(), nil
+}
+
+// DirectoryFileOrderCandidatesWithCount also returns the number of version
+// blocks, so callers can try earlier versions without another inspection.
+func DirectoryFileOrderCandidatesWithCount(dir string) (canonical, legacy, legacyReconstruction []string, versions int, err error) {
+	candidates, err := InspectDirectoryOrderCandidates(dir)
+	if err != nil {
 		return nil, nil, nil, 0, err
 	}
-	return existing.fileOrder(), existing.legacyFileOrder(), existing.legacyReconstructionFileOrder(), len(existing.paddingVersions), nil
+	return candidates.Canonical, candidates.Legacy, candidates.LegacyReconstruction, candidates.Versions, nil
 }
 
 // DirectoryVersionCount returns the number of version blocks recorded by
@@ -589,32 +637,11 @@ func DirectoryVersionCount(dir string) (int, error) {
 // the state after the first versions version blocks. It is used to match an
 // index identity recorded before a later version reached the directory.
 func DirectoryFileOrderCandidatesPrefix(dir string, versions int) (canonical, legacy, legacyReconstruction []string, err error) {
-	if dir == "" {
-		return nil, nil, nil, ErrNoDirectory
-	}
-	root, err := os.OpenRoot(dir)
+	candidates, err := InspectDirectoryOrderCandidates(dir)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	defer root.Close()
-	existing, err := inspectDirectoryForWrite(root)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if versions < 0 || versions > len(existing.paddingVersions) {
-		return nil, nil, nil, fmt.Errorf("index: version count %d is outside 0..%d", versions, len(existing.paddingVersions))
-	}
-	prefix := existing
-	prefix.paddingVersions = append([]existingPadding(nil), existing.paddingVersions[:versions]...)
-	statementCount := 0
-	if versions > 0 {
-		statementCount = prefix.paddingVersions[versions-1].statements
-	}
-	if statementCount > len(existing.statementPaths) {
-		statementCount = len(existing.statementPaths)
-	}
-	prefix.statementPaths = append([]string(nil), existing.statementPaths[:statementCount]...)
-	return prefix.fileOrder(), prefix.legacyFileOrder(), prefix.legacyReconstructionFileOrder(), nil
+	return candidates.Prefix(versions)
 }
 
 // ValidateDirectoryFileOrder checks that order names every layout payload
@@ -751,6 +778,131 @@ func validateFileOrderSet(expected map[string]bool, order []string) error {
 		seen[name] = true
 	}
 	return nil
+}
+
+// ValidateDirectoryFileOrderStructure checks that order is a legal
+// version-block layout: root.txt and policy.txt first, then blocks that end
+// in their padding file, with contiguous segments and statements ordered
+// either by key-history sequence or by the older path-byte rule. It is the
+// structural companion to ValidateDirectoryFileOrder's exact set check.
+func ValidateDirectoryFileOrderStructure(dir string, order []string) error {
+	if dir == "" {
+		return ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	expected, err := directoryPayloadNames(root)
+	if err != nil {
+		return err
+	}
+	if err := validateFileOrderSet(expected, order); err != nil {
+		return err
+	}
+
+	position := 0
+	if expected[IndexRootFile] {
+		if position >= len(order) || order[position] != IndexRootFile {
+			return fmt.Errorf("index: file order does not start with %s", IndexRootFile)
+		}
+		position++
+	}
+	if expected[IndexPolicyFile] {
+		if position >= len(order) || order[position] != IndexPolicyFile {
+			return fmt.Errorf("index: file order does not put %s after %s", IndexPolicyFile, IndexRootFile)
+		}
+		position++
+	}
+
+	segmentTotal, statementTotal := 0, 0
+	for position < len(order) {
+		var block []string
+		padded := false
+		for position < len(order) {
+			name := order[position]
+			position++
+			if path.Dir(name) == IndexPaddingDirectory {
+				segments, statements, valid := parsePaddingFileName(path.Base(name))
+				if !valid {
+					return fmt.Errorf("index: invalid padding path %q", name)
+				}
+				if err := validateVersionBlock(block, segments, statements, &segmentTotal, &statementTotal); err != nil {
+					return fmt.Errorf("index: %s: %w", name, err)
+				}
+				padded = true
+				break
+			}
+			if name == IndexRootFile || name == IndexPolicyFile {
+				return fmt.Errorf("index: %s appears outside the first version block", name)
+			}
+			block = append(block, name)
+		}
+		if !padded {
+			return errors.New("index: file order ends without a padding file")
+		}
+	}
+	return nil
+}
+
+func validateVersionBlock(block []string, segments, statements int, segmentTotal, statementTotal *int) error {
+	segmentCount, statementCount := 0, 0
+	seenSegment := false
+	var sequenceOrder []uint64
+	var pathOrder []string
+	for _, name := range block {
+		directory, base := path.Dir(name), path.Base(name)
+		switch directory {
+		case IndexSegmentsDirectory:
+			seenSegment = true
+			number, ok := parseSegmentFileName(base)
+			if !ok || number != *segmentTotal+segmentCount+1 {
+				return fmt.Errorf("unexpected segment %q", name)
+			}
+			segmentCount++
+		case IndexKeyStatementsDirectory:
+			if seenSegment {
+				return errors.New("key statement follows a segment in its version block")
+			}
+			sequence, _, ok := parseKeyStatementFileName(base)
+			if !ok {
+				return fmt.Errorf("invalid key statement path %q", name)
+			}
+			sequenceOrder = append(sequenceOrder, sequence)
+			pathOrder = append(pathOrder, name)
+			statementCount++
+		default:
+			return fmt.Errorf("unexpected payload path %q", name)
+		}
+	}
+	*segmentTotal += segmentCount
+	*statementTotal += statementCount
+	if segments != *segmentTotal || statements != *statementTotal {
+		return fmt.Errorf("padding totals %d/%d do not match block totals %d/%d", segments, statements, *segmentTotal, *statementTotal)
+	}
+	if !strictlyIncreasingUint64(sequenceOrder) && !strictlyIncreasingStrings(pathOrder) {
+		return errors.New("key statements are in neither sequence nor path order")
+	}
+	return nil
+}
+
+func strictlyIncreasingUint64(values []uint64) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i] <= values[i-1] {
+			return false
+		}
+	}
+	return true
+}
+
+func strictlyIncreasingStrings(values []string) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i] <= values[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 // DirectoryFileOrderPrefix checks that order names distinct payload files

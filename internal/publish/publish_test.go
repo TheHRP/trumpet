@@ -1511,3 +1511,41 @@ func TestUnusableIndexOrderDoesNotBlockPublish(t *testing.T) {
 		t.Fatal("index did not advance")
 	}
 }
+
+func TestReversedIndexOrderDoesNotChangeIndex(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderPath := filepath.Join(work, IndexOrderFile)
+	original := readTestPath(t, orderPath)
+	lines := strings.Split(strings.TrimSuffix(string(original), "\n"), "\n")
+	reversed := []string{lines[0]}
+	for i := len(lines) - 1; i >= 1; i-- {
+		reversed = append(reversed, lines[i])
+	}
+	writeTestFile(t, orderPath, []byte(strings.Join(reversed, "\n")+"\n"), 0o644)
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("repair with reversed index-order: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("repair reported new content")
+	}
+	if result.IndexInfoText != first.IndexInfoText {
+		t.Fatalf("repaired index info hash = %s, want %s", result.IndexInfoText, first.IndexInfoText)
+	}
+	if after := readTestPath(t, orderPath); !bytes.Equal(original, after) {
+		t.Fatal("reversed index-order was not replaced with the canonical order")
+	}
+}
