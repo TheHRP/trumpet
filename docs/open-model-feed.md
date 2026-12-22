@@ -119,6 +119,7 @@ The engine tarball holds source only: no built programs and no pickle files. It 
 - A new folder costs its full size again. `publish` skips a file only when both its path and hash are already listed, so an unchanged 25 GB model file under `r2/` is another 25 GB on volunteers' disks, times the number of copies.
 - A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds the corrected documents, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are.
 - Hash the engine tarball that is published, and keep that file. GitHub does not promise that a tarball it generates will have the same bytes later. Prefer a tarball the engine's project uploaded to its release.
+- If the archive must make the tarball, export it from the pinned commit into a clean folder, without `.git` or untracked files, and set the owner and group to neutral values. An ordinary `tar` of a checkout records the local user name and can carry an access token from `.git/config`. List the contents, owners included, before staging it.
 
 ### Source provenance
 
@@ -157,11 +158,11 @@ sha256sum example-12b-f16.gguf.unchecked
 1. Check that every part is there. `MMMM` in the name is the total.
 2. Join them in number order under a temporary name.
 3. Compare the hash with the file's line in `SHA256SUMS`, or in the `wholes` file that every part dataset carries.
-4. Rename the file only if they match. Otherwise delete it, check each part against its manifest, and fetch the bad one again.
+4. Rename the file only if they match. Otherwise delete it, check each part against its manifest, delete the bad part and fetch it again. `retrieve` does not replace an existing file unless given `--overwrite`.
 
 Joining needs free space for the parts and the whole file together: about 50 GB for a 25 GB file.
 
-Today, `trumpet retrieve <dataset ID> 'example-12b-f16\.gguf' ./out` writes the one part that dataset holds, under its part name. Run it once for each part dataset. Joining parts from several datasets is TOOT-63.
+Today, `trumpet retrieve <dataset ID> 'example-12b-f16\.gguf' ./out` writes the one part that dataset holds, under its part name. Run it once for each part dataset. It does not keep the `wholes` file, so also fetch the hash list from the dataset that holds the documents (`example-12b-000001` in the plan below): `trumpet retrieve <dataset ID> 'SHA256SUMS$' ./out`. The archive publishes the list of dataset IDs and names that `publish` printed, so people can tell which is which. Joining parts from several datasets is TOOT-63.
 
 ## What must be true before anything is published
 
