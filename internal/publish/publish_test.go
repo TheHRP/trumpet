@@ -1023,6 +1023,9 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
 	result, err = Run(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("legacy-order repair: %v", err)
@@ -1161,6 +1164,9 @@ func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
 
 	result, err := Run(context.Background(), opts)
 	if err != nil {
@@ -1285,6 +1291,9 @@ func TestLegacyLastAppendOrderSurvivesMissingTorrent(t *testing.T) {
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
 
 	opts := id.options(source, work)
 	opts.KeyStatementPaths = nil
@@ -1387,15 +1396,26 @@ func TestOutOfSequenceStatementsKeepPublishedOrder(t *testing.T) {
 	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(metadata, after) {
 		t.Fatal("out-of-sequence index.torrent was rebuilt in a different order")
 	}
+
+	// Without the order log the directory alone cannot prove which
+	// statements arrived in which version. It must refuse rather than guess
+	// a different identity.
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
+		t.Fatalf("error = %v, want an out-of-sequence cache-loss refusal", err)
+	}
 }
 
 func TestInterruptedPublishKeepsOldOrderAndAdvances(t *testing.T) {
-	for _, removeTorrent := range []bool{false, true} {
-		name := "old torrent present"
-		if removeTorrent {
-			name = "old torrent missing"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, mode := range []string{"old torrent present", "old torrent missing", "both caches missing"} {
+		t.Run(mode, func(t *testing.T) {
 			base := t.TempDir()
 			source := filepath.Join(base, "demo")
 			work := filepath.Join(base, "work")
@@ -1423,8 +1443,13 @@ func TestInterruptedPublishKeepsOldOrderAndAdvances(t *testing.T) {
 			writeTestFile(t, filepath.Join(work, IndexTorrentFile), oldTorrent, 0o644)
 			writeTestFile(t, filepath.Join(work, IndexOrderFile), oldOrder, 0o644)
 			writeTestFile(t, filepath.Join(work, PublishStateFile), oldState, 0o644)
-			if removeTorrent {
+			if mode != "old torrent present" {
 				if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "both caches missing" {
+				if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
 					t.Fatal(err)
 				}
 			}

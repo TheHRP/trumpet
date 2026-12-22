@@ -1165,7 +1165,7 @@ func (r *publishRun) prefixMatchesRecorded(prefix []string) (bool, error) {
 // mismatch there is an error rather than a silent identity change.
 func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	dir := r.work.IndexDir()
-	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(dir)
+	canonical, legacy, legacyReconstruction, versions, err := index.DirectoryFileOrderCandidatesWithCount(dir)
 	if err != nil {
 		return nil, fmt.Errorf("publish: read index file order: %w", err)
 	}
@@ -1200,10 +1200,32 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			return order, nil
 		}
 	}
+	for count := versions - 1; count >= 1; count-- {
+		prefixCanonical, prefixLegacy, prefixReconstruction, err := index.DirectoryFileOrderCandidatesPrefix(dir, count)
+		if err != nil {
+			return nil, fmt.Errorf("publish: read index order prefix: %w", err)
+		}
+		prefixOrders := [][]string{prefixCanonical}
+		if !sameStringSlices(prefixCanonical, prefixLegacy) {
+			prefixOrders = append(prefixOrders, prefixLegacy)
+		}
+		if !sameStringSlices(prefixCanonical, prefixReconstruction) && !sameStringSlices(prefixLegacy, prefixReconstruction) {
+			prefixOrders = append(prefixOrders, prefixReconstruction)
+		}
+		for _, order := range prefixOrders {
+			full, ok, err := r.completePrefixOrder(order)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return full, nil
+			}
+		}
+	}
 	if recorded.hasState {
 		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(recorded.state))
 	}
-	return canonical, nil
+	return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded DHT index %s", dataset.FormatDatasetID(recorded.record))
 }
 
 type recordedIndexHashes struct {

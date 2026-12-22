@@ -1425,7 +1425,7 @@ trumpet-index-order 1
 <one payload path per line, in index.torrent order>
 ```
 
-It exists so that losing `index.torrent` does not require guessing a historical order. A complete `index-order` (or `index.torrent` file list) is authoritative. An earlier version's list is also authoritative when the info hash computed from it matches `publish-state` or the DHT record; the files added since are appended in canonical order. If neither file survives, publish tries the canonical order and the legacy orders, and refuses to rewrite when `publish-state` names an index that none of them reproduces.
+It exists so that losing `index.torrent` does not require guessing a historical order. A complete `index-order` (or `index.torrent` file list) is authoritative. An earlier version's list is also authoritative when the info hash computed from it matches `publish-state` or the DHT record; the files added since are appended in canonical order. If neither file survives, publish tries the canonical order and the legacy orders, and refuses to rewrite when `publish-state` names an index that none of them reproduces. A legacy index whose statements arrived out of sequence has no unambiguous directory-only reconstruction, so it also requires one of the two order files.
 
 `publish-state` is versioned text written by replace-and-rename after `index.torrent`:
 

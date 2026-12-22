@@ -545,6 +545,50 @@ func directoryFileOrder(dir string, mode int) ([]string, error) {
 // legacy orders from one inspection of dir. It is for matching an existing
 // index identity without rereading the payload for every candidate.
 func DirectoryFileOrderCandidates(dir string) (canonical, legacy, legacyReconstruction []string, err error) {
+	canonical, legacy, legacyReconstruction, _, err = DirectoryFileOrderCandidatesWithCount(dir)
+	return canonical, legacy, legacyReconstruction, err
+}
+
+// DirectoryFileOrderCandidatesWithCount also returns the number of version
+// blocks, so callers can try earlier versions without another inspection.
+func DirectoryFileOrderCandidatesWithCount(dir string) (canonical, legacy, legacyReconstruction []string, versions int, err error) {
+	if dir == "" {
+		return nil, nil, nil, 0, ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	defer root.Close()
+	existing, err := inspectDirectoryForWrite(root)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return existing.fileOrder(), existing.legacyFileOrder(), existing.legacyReconstructionFileOrder(), len(existing.paddingVersions), nil
+}
+
+// DirectoryVersionCount returns the number of version blocks recorded by
+// the directory's padding files.
+func DirectoryVersionCount(dir string) (int, error) {
+	if dir == "" {
+		return 0, ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	existing, err := inspectDirectoryForWrite(root)
+	if err != nil {
+		return 0, err
+	}
+	return len(existing.paddingVersions), nil
+}
+
+// DirectoryFileOrderCandidatesPrefix is DirectoryFileOrderCandidates for
+// the state after the first versions version blocks. It is used to match an
+// index identity recorded before a later version reached the directory.
+func DirectoryFileOrderCandidatesPrefix(dir string, versions int) (canonical, legacy, legacyReconstruction []string, err error) {
 	if dir == "" {
 		return nil, nil, nil, ErrNoDirectory
 	}
@@ -557,7 +601,20 @@ func DirectoryFileOrderCandidates(dir string) (canonical, legacy, legacyReconstr
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return existing.fileOrder(), existing.legacyFileOrder(), existing.legacyReconstructionFileOrder(), nil
+	if versions < 0 || versions > len(existing.paddingVersions) {
+		return nil, nil, nil, fmt.Errorf("index: version count %d is outside 0..%d", versions, len(existing.paddingVersions))
+	}
+	prefix := existing
+	prefix.paddingVersions = append([]existingPadding(nil), existing.paddingVersions[:versions]...)
+	statementCount := 0
+	if versions > 0 {
+		statementCount = prefix.paddingVersions[versions-1].statements
+	}
+	if statementCount > len(existing.statementPaths) {
+		statementCount = len(existing.statementPaths)
+	}
+	prefix.statementPaths = append([]string(nil), existing.statementPaths[:statementCount]...)
+	return prefix.fileOrder(), prefix.legacyFileOrder(), prefix.legacyReconstructionFileOrder(), nil
 }
 
 // ValidateDirectoryFileOrder checks that order names every layout payload
