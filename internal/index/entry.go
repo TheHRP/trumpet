@@ -1,6 +1,7 @@
 // Package index builds and verifies the entries of a feed's append-only
-// index. It has no file or network access: an Entry is only its exact bytes,
-// the fields parsed from those bytes, and the signatures over them.
+// index and the directory that becomes the index torrent. Entry values are
+// byte-only: exact bytes, the fields parsed from them and the signatures over
+// them. The directory functions use the filesystem but never the network.
 package index
 
 import (
