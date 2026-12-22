@@ -1,13 +1,15 @@
-// Package place computes the score of a dataset for a client.
+// Package place computes dataset scores and the pure fill plan for a client.
 //
 // The score is weighted rendezvous hashing: a client's random 32-byte client
 // ID picks a repeatable private point for every dataset, so copies spread
-// without a coordinator. The lowest score is best. The package is pure: it
-// has no state, clock, randomness or I/O, and the client ID is always a
-// parameter, so calls are safe from several goroutines.
+// without a coordinator. The lowest score is best. Fill selects the wanted
+// set from those scores and the client's budget and reserve. The package is
+// pure: it has no state, clock, randomness or I/O, and the client ID is
+// always a parameter, so calls are safe from several goroutines.
 //
-// Only score and the rescue join test live here now. Fill, rescue timing and
-// eviction belong to later tickets.
+// Rescue timing and eviction belong to later tickets. Fill reports held but
+// unwanted datasets and datasets waiting for eviction; it never erases,
+// downloads, stops seeding or decides an eviction.
 package place
 
 import (

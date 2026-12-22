@@ -60,7 +60,7 @@ internal/dataset/   manifests, wholes files, split parts, packing, and path-safe
 internal/catalog/   catalog datasets for one segment: build, confined read, and log-order path search
 internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries and the hash chain
-internal/place/     score and the rescue join test
+internal/place/     score, fill and the rescue join test
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups and one-block requests behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
