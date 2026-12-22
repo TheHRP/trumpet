@@ -522,6 +522,8 @@ The chosen hint is the feed key because that key already publishes the DHT recor
 
 This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
 
+`internal/feed` implements the DHT record value, both salts, the ready-to-put item file, record acceptance, keyless re-puts, and the record and key-statement lookups. It starts no timer and holds no private key on a follower path. The root statement remains only `root.txt` in the index torrent; `internal/keys` verifies its exact bytes against a feed address. The index-swarm message, timers and index download belong to their own tickets.
+
 The ten questions in TOOT-35 have these answers.
 
 | Question | Answer |
