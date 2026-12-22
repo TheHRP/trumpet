@@ -99,6 +99,53 @@ func fetchReal(t *testing.T, ctx context.Context, real *Real, infoHash [20]byte,
 	}
 }
 
+// TestWaitForFilesWaitsForFinalPath covers the .part promotion race: a
+// completed piece can report its full byte count before anacrolix renames the
+// part file to its final name. Fetch must not return while a caller that opens
+// the final path would still find nothing.
+func TestWaitForFilesWaitsForFinalPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dataDir := t.TempDir()
+	real := newTestReal(t, dataDir, nil)
+	source := filepath.Join(dataDir, "payload")
+	destination := filepath.Join(dataDir, "incoming")
+	data := fakeTestBytes(realTestPieceLength, 1)
+	writeFakeFile(t, source, "a.bin", data)
+	seeded, err := real.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tr, ok := real.torrent.Torrent(metainfo.Hash(seeded.InfoHash))
+	if !ok {
+		t.Fatal("seeded torrent is not in the client")
+	}
+	files := tr.Files()
+	if len(files) != 1 {
+		t.Fatalf("seeded files = %d, want 1", len(files))
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- waitForFiles(ctx, destination, files, nil)
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("waitForFiles returned before the final file existed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	writeFakeFile(t, destination, "a.bin", data)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("waitForFiles after the final file appeared: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitForFiles did not return after the final file appeared")
+	}
+}
+
 func TestRealCreateUsesV1AndTheRequestedPieceSize(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
