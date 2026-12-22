@@ -892,6 +892,24 @@ func TestTruncatedWorkMarkerWithOtherFilesIsRefused(t *testing.T) {
 	}
 }
 
+func TestNonPrefixWorkMarkerIsRefused(t *testing.T) {
+	work := t.TempDir()
+	marker := filepath.Join(work, WorkMarker)
+	contents := []byte("trumpet archive work directorX")
+	writeTestFile(t, marker, contents, 0o644)
+
+	if _, err := OpenWorkDir(work, true); !errors.Is(err, ErrWorkDirMarker) {
+		t.Fatalf("error = %v, want %v", err, ErrWorkDirMarker)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, contents) {
+		t.Fatalf("foreign marker changed: %q", got)
+	}
+}
+
 func TestRecoveryLeavesUnknownLookalikesAfterFailedPublish(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
