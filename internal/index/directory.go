@@ -513,6 +513,61 @@ func DirectoryFileOrder(dir string) ([]string, error) {
 	return existing.fileOrder(), nil
 }
 
+// ValidateDirectoryFileOrder checks that order names every layout payload
+// file in dir exactly once and no other path. It does not decide whether the
+// order is historical: a caller may treat an order that passes this check as
+// authoritative, for example the file list of an existing index torrent.
+func ValidateDirectoryFileOrder(dir string, order []string) error {
+	if dir == "" {
+		return ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	existing, err := inspectDirectoryForWrite(root)
+	if err != nil {
+		return err
+	}
+	return existing.validateFileOrder(order)
+}
+
+func (existing existingDirectory) validateFileOrder(order []string) error {
+	expected := make(map[string]bool)
+	if existing.hasRoot {
+		expected[IndexRootFile] = true
+	}
+	if existing.hasPolicy {
+		expected[IndexPolicyFile] = true
+	}
+	for number := 1; number <= existing.segmentCount; number++ {
+		if _, ok := existing.segments[number]; ok {
+			expected[path.Join(IndexSegmentsDirectory, SegmentFileName(number))] = true
+		}
+	}
+	for _, name := range existing.statementPaths {
+		expected[name] = true
+	}
+	for _, version := range existing.paddingVersions {
+		expected[version.path] = true
+	}
+	if len(order) != len(expected) {
+		return fmt.Errorf("index: file order names %d files, directory payload has %d", len(order), len(expected))
+	}
+	seen := make(map[string]bool, len(order))
+	for _, name := range order {
+		if !expected[name] {
+			return fmt.Errorf("index: file order names %q, which is not an index payload file", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("index: file order names %q twice", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
 // VerifyDirectory verifies an index directory from a feed address alone. It
 // accepts, in any order, the feed address (keys.FeedAddress or its text), the
 // directory name, first-seen times and a clock reading. First-seen times may
@@ -1174,7 +1229,7 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 	for _, statement := range newStatements {
 		newFiles = append(newFiles, newFile{path: statement.path, data: statement.data})
 	}
-	sort.Slice(newFiles, func(i, j int) bool { return newFiles[i].path < newFiles[j].path })
+	sort.Slice(newFiles, func(i, j int) bool { return newIndexFileLess(newFiles[i].path, newFiles[j].path) })
 
 	if !firstVersion && len(newFiles) == 0 {
 		// The caller supplied only files that are already present. A new
@@ -1347,7 +1402,9 @@ func inspectDirectoryForWrite(root *os.Root) (existingDirectory, error) {
 		for name := range existing.statements {
 			existing.statementPaths = append(existing.statementPaths, name)
 		}
-		sort.Strings(existing.statementPaths)
+		sort.Slice(existing.statementPaths, func(i, j int) bool {
+			return keyStatementFileLess(existing.statementPaths[i], existing.statementPaths[j])
+		})
 	}
 
 	if ok, err := rootDirectory(root, IndexPaddingDirectory); err != nil {
@@ -2017,6 +2074,35 @@ func KeyStatementFileName(sequence uint64, statementID string) string {
 // KeyStatementPath returns key-statements/<sequence>-<Statement ID>.txt.
 func KeyStatementPath(statement keys.Statement) string {
 	return path.Join(IndexKeyStatementsDirectory, KeyStatementFileName(statement.Sequence, statement.StatementID()))
+}
+
+// newIndexFileLess orders the files of one version block. Key statements
+// follow key-history sequence order, not the lexical order of their decimal
+// names, so 9 sorts before 10. Segment names have fixed-width numbers, so
+// their lexical order is already their sequence order.
+func newIndexFileLess(a, b string) bool {
+	aDir, bDir := path.Dir(a), path.Dir(b)
+	if aDir != bDir {
+		return aDir < bDir
+	}
+	if aDir == IndexKeyStatementsDirectory {
+		return keyStatementFileLess(a, b)
+	}
+	return a < b
+}
+
+func keyStatementFileLess(a, b string) bool {
+	aSequence, aID, aOK := parseKeyStatementFileName(path.Base(a))
+	bSequence, bID, bOK := parseKeyStatementFileName(path.Base(b))
+	if aOK && bOK {
+		if aSequence != bSequence {
+			return aSequence < bSequence
+		}
+		if aID != bID {
+			return aID < bID
+		}
+	}
+	return a < b
 }
 
 // KeyStatementFilePath is an alias for KeyStatementPath.

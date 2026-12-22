@@ -842,6 +842,19 @@ func (r *publishRun) finish() (Result, error) {
 		return r.noNewResult(result)
 	}
 
+	// The existing index torrent records the historical file order, including
+	// any order that directory reconstruction cannot infer unambiguously.
+	// Preserve that list and append the new version block to it.
+	var priorOrder []string
+	hasPriorOrder := false
+	if !r.first {
+		var err error
+		priorOrder, hasPriorOrder, err = r.currentIndexOrder()
+		if err != nil {
+			return result, err
+		}
+	}
+
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
 	allSegments = append(allSegments, r.existingSegs...)
 	allSegments = append(allSegments, r.newDataSegs...)
@@ -881,7 +894,11 @@ func (r *publishRun) finish() (Result, error) {
 	// The index torrent's file order is the historical version-block
 	// order the directory writer reports, not a lexical sort of the
 	// staging directory. Dataset torrents use the ordinary sorted order.
-	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	order := written.Files
+	if hasPriorOrder {
+		order = append(append([]string(nil), priorOrder...), written.VersionFiles...)
+	}
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return result, fmt.Errorf("publish: create index torrent: %w", err)
 	}
@@ -958,9 +975,15 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 // harmless on a run that has nothing new to publish: unchanged files are
 // left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
-	order, err := index.DirectoryFileOrder(r.work.IndexDir())
+	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
-		return fmt.Errorf("publish: read index file order: %w", err)
+		return err
+	}
+	if !authoritative {
+		order, err = index.DirectoryFileOrder(r.work.IndexDir())
+		if err != nil {
+			return fmt.Errorf("publish: read index file order: %w", err)
+		}
 	}
 	if len(order) == 0 {
 		return errors.New("publish: index directory has no payload files")
@@ -1002,6 +1025,46 @@ func (r *publishRun) repairMetadata() error {
 		}
 	}
 	return nil
+}
+
+// currentIndexOrder reads the work directory's index torrent and returns
+// its file list when the torrent is a valid description of the verified
+// index directory. The list is the authoritative historical order: a
+// directory listing cannot recover an order that differs from the canonical
+// sequence order, for example one written by an older lexical sort.
+//
+// A missing, malformed or stale torrent is not authoritative, so the caller
+// falls back to the directory writer's reconstruction.
+func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
+	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("publish: read index torrent order: %w", err)
+	}
+	info, err := swarm.ReadMetadata(data)
+	if err != nil {
+		return nil, false, nil
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	if info.Name != indexName || info.PieceLength != index.IndexPieceSize || !info.V1 || info.V2 {
+		return nil, false, nil
+	}
+	if len(info.Files) == 0 || len(info.Files) != len(info.FileSizes) {
+		return nil, false, nil
+	}
+	if err := index.ValidateDirectoryFileOrder(r.work.IndexDir(), info.Files); err != nil {
+		return nil, false, nil
+	}
+	for i, name := range info.Files {
+		path := filepath.Join(r.work.IndexDir(), filepath.FromSlash(name))
+		fileInfo, err := os.Lstat(path)
+		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
+			return nil, false, nil
+		}
+	}
+	return append([]string(nil), info.Files...), true, nil
 }
 
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {

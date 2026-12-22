@@ -882,3 +882,226 @@ func TestInvalidWeightAndCollectionFailBeforeWorkDir(t *testing.T) {
 		t.Fatal("work directory created for invalid collection")
 	}
 }
+
+func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := id.statement
+	wantStatements := []string{index.KeyStatementPath(previous)}
+	for sequence := uint64(2); sequence <= 10; sequence++ {
+		statement, err := keys.NewFeedKeyStatement(id.root.StatementID(), sequence, previous.StatementID(), id.feed.PublicKey(), first.HeadEntryHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement, err = statement.AddSignatureChecked(id.operator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(base, fmt.Sprintf("statement-%02d.txt", sequence))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+
+		opts := id.options(source, work)
+		opts.KeyStatementPaths = []string{path}
+		result, err := Run(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("publish sequence %d: %v", sequence, err)
+		}
+		if result.NothingNew || result.NewStatements != 1 {
+			t.Fatalf("sequence %d: nothing new = %v, new statements = %d", sequence, result.NothingNew, result.NewStatements)
+		}
+		wantStatements = append(wantStatements, index.KeyStatementPath(statement))
+		previous = statement
+	}
+
+	before := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	info, err := swarm.ReadMetadata(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Files) < 6 {
+		t.Fatalf("index torrent has too few files: %v", info.Files)
+	}
+	if got := indexTorrentKeyStatements(info.Files); strings.Join(got, "\n") != strings.Join(wantStatements, "\n") {
+		t.Fatalf("key statement order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantStatements, "\n"))
+	}
+	if info.Files[len(info.Files)-1] != "padding/2-10" {
+		t.Fatalf("last index file = %q, want padding/2-10", info.Files[len(info.Files)-1])
+	}
+
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("no-op publish: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("no-op publish reported new content")
+	}
+	after := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	if !bytes.Equal(before, after) {
+		beforeInfo, _ := swarm.ReadMetadata(before)
+		afterInfo, _ := swarm.ReadMetadata(after)
+		t.Fatalf("index.torrent changed on a no-op publish\nbefore: %v\nafter:  %v", beforeInfo.Files, afterInfo.Files)
+	}
+
+	// Losing the torrent entirely falls back to the directory writer's
+	// sequence-ordered reconstruction, which must reproduce the same bytes.
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	result, err = Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("no-op publish with missing index.torrent: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("missing-torrent repair reported new content")
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(before, got) {
+		t.Fatal("index.torrent changed while repairing the missing torrent")
+	}
+
+	// A work directory written by the old lexical reconstruction can hold a
+	// different, but still structurally valid, historical order. The existing
+	// index.torrent is authoritative, so the no-op repair must not "correct"
+	// it back into canonical sequence order.
+	legacyOrder := append([]string(nil), info.Files[:6]...)
+	for version := 2; version <= 10; version++ {
+		sequence := version - 1
+		if version == 2 {
+			sequence = 10
+		}
+		legacyOrder = append(legacyOrder,
+			wantStatements[sequence-1],
+			fmt.Sprintf("padding/2-%d", version),
+		)
+	}
+	indexName := "trumpet-index-" + id.root.StatementID()
+	legacy, err := swarm.BuildOrderedTorrent(context.Background(), filepath.Join(work, IndexDirectory), indexName, index.IndexPieceSize, legacyOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
+
+	result, err = Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("no-op publish over legacy order: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("legacy-order no-op reported new content")
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, got) {
+		t.Fatal("no-op publish rewrote the authoritative legacy index.torrent order")
+	}
+}
+
+func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	// Put sequence 1 and sequences 2 through 8 in the first block, then add
+	// 9 and 10 together. Lexical path order would put 10 before 9 in the
+	// second block.
+	statements := testTrusteeStatementChain(t, id, 2, 8, id.statement)
+	paths := []string{id.stmtPath}
+	for i, statement := range statements {
+		path := filepath.Join(base, fmt.Sprintf("early-%02d.txt", i+2))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		paths = append(paths, path)
+	}
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = paths
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+
+	previous := statements[len(statements)-1]
+	last := testTrusteeStatementChain(t, id, 9, 10, previous)
+	paths = nil
+	for i, statement := range last {
+		path := filepath.Join(base, fmt.Sprintf("late-%02d.txt", i+9))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		paths = append(paths, path)
+	}
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = paths
+	before, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	if before.NothingNew || before.NewStatements != 2 {
+		t.Fatalf("nothing new = %v, new statements = %d", before.NothingNew, before.NewStatements)
+	}
+
+	wantStatements := []string{index.KeyStatementPath(id.statement)}
+	for _, statement := range append(append([]keys.Statement(nil), statements...), last...) {
+		wantStatements = append(wantStatements, index.KeyStatementPath(statement))
+	}
+	metadata := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := indexTorrentKeyStatements(info.Files); strings.Join(got, "\n") != strings.Join(wantStatements, "\n") {
+		t.Fatalf("key statement order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantStatements, "\n"))
+	}
+
+	// The no-op run must keep the block it just appended byte-for-byte.
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("no-op publish: %v", err)
+	}
+	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(metadata, after) {
+		t.Fatal("index.torrent changed on the no-op publish after sequence 10")
+	}
+}
+
+func testTrusteeStatementChain(t *testing.T, id testIdentity, from, to uint64, previous keys.Statement) []keys.Statement {
+	t.Helper()
+	signers := []keys.Key{testKey(t, 1), testKey(t, 2), testKey(t, 3)}
+	statements := make([]keys.Statement, 0, to-from+1)
+	for sequence := from; sequence <= to; sequence++ {
+		replacement := testKey(t, byte(20+sequence))
+		statement, err := keys.NewTrusteeStatement(
+			id.root.StatementID(),
+			sequence,
+			previous.StatementID(),
+			replacement.PublicKey(),
+			testKey(t, 5).PublicKey(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, signer := range signers {
+			statement, err = statement.AddSignatureChecked(signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		statements = append(statements, statement)
+		previous = statement
+	}
+	return statements
+}
+
+func indexTorrentKeyStatements(files []string) []string {
+	prefix := index.KeyStatementsDirectory + "/"
+	var statements []string
+	for _, name := range files {
+		if strings.HasPrefix(name, prefix) {
+			statements = append(statements, name)
+		}
+	}
+	return statements
+}
