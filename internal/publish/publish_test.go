@@ -807,7 +807,12 @@ func TestInterruptedIndexRenameRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
-	backup := filepath.Join(work, indexBackupPrefix+"test")
+	managed := managedTempPath(work)
+	if err := os.Mkdir(managed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, managedTempMarkerName), []byte(managedTempMarkerContent), 0o600)
+	backup := filepath.Join(managed, indexBackupPrefix+"test")
 	if err := os.Rename(filepath.Join(work, IndexDirectory), backup); err != nil {
 		t.Fatal(err)
 	}
@@ -827,6 +832,74 @@ func TestInterruptedIndexRenameRecovers(t *testing.T) {
 	}
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("backup still exists: %v", err)
+	}
+}
+
+func TestRecoveryLeavesUnknownLookalikesAfterFailedPublish(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+
+	lookalikes := []string{
+		filepath.Join(work, ".index-tmp-notes", "keep.bin"),
+		filepath.Join(work, ".publish-datasets-notes", "keep.bin"),
+		filepath.Join(work, ".index-old-notes", "keep.bin"),
+		filepath.Join(work, ".index-torrent-old-notes", "keep.bin"),
+		filepath.Join(work, ".publish-tmp-notes", "keep.bin"),
+	}
+	for _, path := range lookalikes {
+		writeTestFile(t, path, []byte("unknown"), 0o600)
+	}
+
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point == "index-swapped" {
+			return errors.New("stop commit")
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err == nil {
+		t.Fatal("run did not stop")
+	}
+
+	managed := managedTempPath(work)
+	entries, err := os.ReadDir(managed)
+	if err != nil {
+		t.Fatalf("managed temporary directory after failed publish: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("failed publish left no managed temporary entries to recover")
+	}
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	for _, path := range lookalikes {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("unknown lookalike %s was not left alone: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
+func TestRecoveryLeavesUnmarkedManagedLookalike(t *testing.T) {
+	root := t.TempDir()
+	lookalike := filepath.Join(root, managedTempDirName, "keep.bin")
+	writeTestFile(t, lookalike, []byte("unknown"), 0o600)
+
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if _, err := os.Stat(lookalike); err != nil {
+		t.Fatalf("unmarked managed-directory lookalike was not left alone: %v", err)
 	}
 }
 

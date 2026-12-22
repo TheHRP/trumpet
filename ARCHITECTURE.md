@@ -1413,7 +1413,18 @@ A missing or empty directory gets the marker. A non-empty directory with that ex
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
+  .publish-tmp/                staging and commit files, present only during a run
+    TRUMPET-TMP                temporary-directory ownership marker
 ```
+
+Publish's staging and commit files live in `.publish-tmp/`. The directory is created with mode 0700 and its `TRUMPET-TMP` marker is a regular file containing exactly these two lines and a final newline:
+
+```
+trumpet publish temporary directory
+format 1
+```
+
+Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside `.publish-tmp/`, then removes the directory. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside `.publish-tmp/`, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
 
