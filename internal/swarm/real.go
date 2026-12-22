@@ -197,6 +197,19 @@ func (r *Real) Close() {
 // Create builds a public v1 torrent from dir. It does not add the torrent to
 // the client.
 func (r *Real) Create(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	return r.create(ctx, dir, "", pieceLength)
+}
+
+// CreateNamed builds a public v1 torrent from dir with name as the info
+// dictionary's name. It does not add the torrent to the client.
+func (r *Real) CreateNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
+	if name == "" {
+		return Torrent{}, errors.New("swarm: torrent name is empty")
+	}
+	return r.create(ctx, dir, name, pieceLength)
+}
+
+func (r *Real) create(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
 	if err := ctx.Err(); err != nil {
 		return Torrent{}, err
 	}
@@ -206,12 +219,25 @@ func (r *Real) Create(ctx context.Context, dir string, pieceLength int64) (Torre
 	if closed {
 		return Torrent{}, errors.New("swarm: client is not running")
 	}
-	t, _, err := buildTorrent(dir, pieceLength)
+	t, _, err := buildNamedTorrent(dir, name, pieceLength)
 	return t, err
 }
 
 // Seed builds a public v1 torrent from dir, adds it and seeds it.
 func (r *Real) Seed(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	return r.seed(ctx, dir, "", pieceLength)
+}
+
+// SeedNamed builds a public v1 torrent from dir with name as the info
+// dictionary's name, adds it and seeds it.
+func (r *Real) SeedNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
+	if name == "" {
+		return Torrent{}, errors.New("swarm: torrent name is empty")
+	}
+	return r.seed(ctx, dir, name, pieceLength)
+}
+
+func (r *Real) seed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
 	r.mu.Lock()
 	client := r.torrent
 	dataDir := r.dataDir
@@ -224,7 +250,7 @@ func (r *Real) Seed(ctx context.Context, dir string, pieceLength int64) (Torrent
 	if err != nil {
 		return Torrent{}, err
 	}
-	t, info, err := buildTorrent(target, pieceLength)
+	t, info, err := buildNamedTorrent(target, name, pieceLength)
 	if err != nil {
 		return Torrent{}, err
 	}

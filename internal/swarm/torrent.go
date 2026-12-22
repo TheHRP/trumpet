@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +30,9 @@ var (
 	ErrUnsafePath = errors.New("swarm: torrent file path escapes the target directory")
 	// ErrNoPeer means no connected peer has the pieces a fetch needs.
 	ErrNoPeer = errors.New("swarm: no peer has the requested pieces")
+	// ErrInfoHashMismatch means a torrent's info dictionary does not hash to
+	// the info hash the caller expected.
+	ErrInfoHashMismatch = errors.New("swarm: torrent info hash does not match")
 )
 
 // Torrent is a public BitTorrent v1 torrent: its info hash and the bytes of
@@ -53,14 +57,57 @@ type Peer struct {
 	ClaimsAll bool
 }
 
-// buildTorrent creates a public v1 torrent from dir. File order and every
-// other field that affects the info hash are deterministic: there is no
-// announce URL, no private flag, no creation date, no comment and no web seed.
+// MetadataInfo is the library-independent view of a .torrent file needed by
+// format checks. Files are slash-separated paths in info-dictionary order.
+type MetadataInfo struct {
+	InfoHash     [20]byte
+	Name         string
+	PieceLength  int64
+	Files        []string
+	V1           bool
+	V2           bool
+	HasPrivate   bool
+	Private      bool
+	Announce     string
+	AnnounceList [][]string
+	WebSeeds     []string
+	Nodes        int
+	CreationDate int64
+	Comment      string
+	CreatedBy    string
+}
+
+// buildTorrent creates a public v1 torrent from dir. The info dictionary's
+// name is dir's base name; buildNamedTorrent overrides it.
 func buildTorrent(dir string, pieceLength int64) (Torrent, *metainfo.Info, error) {
+	return buildNamedTorrent(dir, "", pieceLength)
+}
+
+// buildNamedTorrent creates a public v1 torrent from dir. When name is not
+// empty it replaces the base-name-derived info name.
+//
+// File order and every other field that affects the info hash are
+// deterministic. BuildFromFilePath sorts files by slash-joined stored path
+// using Go's byte-wise string comparison, which is independent of locale and
+// of the host's path separator. The metadata is built only from InfoBytes:
+// there is no tracker, DHT node, web seed, private flag, creation date,
+// comment or "created by" field. Those optional metainfo fields are left
+// out rather than merely left zero, so they cannot make two identical
+// dataset directories produce different IDs.
+func buildNamedTorrent(dir, name string, pieceLength int64) (Torrent, *metainfo.Info, error) {
 	if pieceLength <= 0 {
 		pieceLength = DefaultPieceLength
 	}
+	if name != "" {
+		if err := validatePathComponent(name); err != nil {
+			return Torrent{}, nil, fmt.Errorf("swarm: invalid torrent name: %w", err)
+		}
+	}
 	root, err := filepath.Abs(dir)
+	if err != nil {
+		return Torrent{}, nil, err
+	}
+	rootInfo, err := os.Stat(root)
 	if err != nil {
 		return Torrent{}, nil, err
 	}
@@ -68,7 +115,11 @@ func buildTorrent(dir string, pieceLength int64) (Torrent, *metainfo.Info, error
 	if err := info.BuildFromFilePath(root); err != nil {
 		return Torrent{}, nil, err
 	}
-	if len(info.UpvertedFiles()) == 0 {
+	if name != "" {
+		info.Name = name
+		info.NameUtf8 = ""
+	}
+	if rootInfo.IsDir() && len(info.Files) == 0 {
 		return Torrent{}, nil, fmt.Errorf("swarm: %s contains no files", dir)
 	}
 	if err := validateTorrentInfo(info); err != nil {
@@ -78,6 +129,10 @@ func buildTorrent(dir string, pieceLength int64) (Torrent, *metainfo.Info, error
 	if err != nil {
 		return Torrent{}, nil, err
 	}
+	// Do not call mi.SetDefaults: it would add a creation date and created-by
+	// string. A dataset ID is a hash of InfoBytes, so those fields are
+	// outside the ID's reach, but leaving them out makes the whole .torrent
+	// file deterministic as well.
 	mi := metainfo.MetaInfo{InfoBytes: infoBytes}
 	metadata, err := bencode.Marshal(mi)
 	if err != nil {
@@ -87,6 +142,80 @@ func buildTorrent(dir string, pieceLength int64) (Torrent, *metainfo.Info, error
 	t := Torrent{Metadata: metadata}
 	copy(t.InfoHash[:], ih[:])
 	return t, info, nil
+}
+
+// ReadMetadata decodes a .torrent file into a library-independent view. It
+// preserves the info-dictionary file order and the presence of optional
+// fields, so callers can prove which bytes determine an info hash.
+func ReadMetadata(metadata []byte) (MetadataInfo, error) {
+	var result MetadataInfo
+	mi, err := metainfo.Load(bytes.NewReader(metadata))
+	if err != nil {
+		return result, err
+	}
+	if len(mi.InfoBytes) == 0 {
+		return result, errors.New("swarm: torrent has no info dictionary")
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return result, err
+	}
+	ih := mi.HashInfoBytes()
+	copy(result.InfoHash[:], ih[:])
+	result.Name = info.BestName()
+	result.PieceLength = info.PieceLength
+	result.V1 = info.HasV1()
+	result.V2 = info.HasV2()
+	result.HasPrivate = info.Private != nil
+	result.Private = info.Private != nil && *info.Private
+	result.Announce = mi.Announce
+	result.AnnounceList = append([][]string(nil), mi.AnnounceList...)
+	result.WebSeeds = append([]string(nil), mi.UrlList...)
+	result.Nodes = len(mi.Nodes)
+	result.CreationDate = mi.CreationDate
+	result.Comment = mi.Comment
+	result.CreatedBy = mi.CreatedBy
+	if len(info.Files) == 0 {
+		if info.Length != 0 {
+			result.Files = []string{info.BestName()}
+		}
+	} else {
+		result.Files = make([]string, 0, len(info.Files))
+		for _, file := range info.Files {
+			result.Files = append(result.Files, strings.Join(file.BestPath(), "/"))
+		}
+	}
+	return result, nil
+}
+
+// MetadataInfoHash returns the SHA-1 info hash of the info dictionary in
+// metadata. It is the raw 20-byte form of a dataset ID.
+func MetadataInfoHash(metadata []byte) ([20]byte, error) {
+	var hash [20]byte
+	mi, err := metainfo.Load(bytes.NewReader(metadata))
+	if err != nil {
+		return hash, err
+	}
+	if len(mi.InfoBytes) == 0 {
+		return hash, errors.New("swarm: torrent has no info dictionary")
+	}
+	ih := mi.HashInfoBytes()
+	copy(hash[:], ih[:])
+	return hash, nil
+}
+
+// VerifyMetadata accepts metadata only when its info dictionary hashes to
+// expected. The info hash commits every info-dictionary field, so this also
+// authenticates the name, file order, piece length and piece hashes.
+func VerifyMetadata(metadata []byte, expected [20]byte) error {
+	actual, err := MetadataInfoHash(metadata)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("%w: got %x, want %x", ErrInfoHashMismatch, actual, expected)
+	}
+	return nil
 }
 
 // metadataInfoBytes returns the info dictionary bytes inside a .torrent file.
