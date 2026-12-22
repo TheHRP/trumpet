@@ -105,7 +105,7 @@ The exact opening rule is:
 
 The marker is deliberately trivial to restore. Its loss is still fail-closed: a non-empty data directory without it looks foreign, so the client writes nothing until the volunteer restores the two lines or moves the data aside.
 
-`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37.
+`internal/store` is the one place that opens this directory and builds paths in it. It resolves every relative path against the canonical data-directory path and refuses a result outside it, including through a symbolic link or a dangling symbolic link. It validates dataset IDs as 40 lower-case hex characters before building a dataset path, and its single delete function takes a dataset ID, never a caller-built path, and does not follow links. The archive's separate publish work directory belongs to TOOT-37. Private-key files are explicit output at the path the caller names, not part of this directory: `internal/keys` writes one and removes only that same new file when its write fails (TOOT-83).
 
 ### Layout (question 3)
 
