@@ -1180,7 +1180,7 @@ func (r *publishRun) commit() error {
 		_ = os.RemoveAll(oldTorrentBackup)
 	}
 	_ = os.RemoveAll(r.stagingDatasets)
-	_ = os.RemoveAll(managedTempPath(r.work.Root))
+	_ = retireManagedTempDir(r.work.Root)
 	return nil
 }
 

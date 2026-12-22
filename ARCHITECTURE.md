@@ -1417,14 +1417,16 @@ A missing or empty directory gets the marker. A non-empty directory with that ex
     TRUMPET-TMP                temporary-directory ownership marker
 ```
 
-Publish's staging and commit files live in `.publish-tmp/`. The directory is created with mode 0700 and its `TRUMPET-TMP` marker is a regular file containing exactly these two lines and a final newline:
+Publish's recovery-managed staging and commit files live in `.publish-tmp/`. The directory is created with mode 0700 and its `TRUMPET-TMP` marker is a regular file containing exactly these two lines and a final newline:
 
 ```
 trumpet publish temporary directory
 format 1
 ```
 
-Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside `.publish-tmp/`, then removes the directory. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside `.publish-tmp/`, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
+Publish builds the marked directory under a unique `.publish-tmp-init-*` name and renames it to `.publish-tmp`, so a crash cannot leave a markerless `.publish-tmp`. Cleanup renames it to a unique `.publish-tmp-old-*` name before removing it. Recovery removes those init and old siblings only when they carry the exact marker.
+
+Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
 
