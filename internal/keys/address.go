@@ -64,8 +64,9 @@ var (
 )
 
 // FeedAddress is the text a volunteer obtains. RootHash is the root
-// statement's Statement ID and is the feed's identity. FeedKeyHint only finds
-// the first DHT record; it is not trusted until key history confirms it.
+// statement's Statement ID and is the feed's identity. FeedKeyHint finds the
+// feed's root item; it is not trusted until the root hash and key history
+// confirm it.
 type FeedAddress struct {
 	RootHash    [sha256.Size]byte
 	FeedKeyHint ed25519.PublicKey

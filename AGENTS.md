@@ -62,6 +62,7 @@ internal/index/     entries and the hash chain
 internal/place/     score and the rescue join test
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items behind the DHT interface, with a real and a fake implementation
+internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI
 Makefile            the build, test and lint commands
@@ -70,7 +71,6 @@ Makefile            the build, test and lint commands
 These are proposed, and each is created by the change that first needs it:
 
 ```
-internal/feed/      DHT record: fetch, verify, republish
 internal/audit/     block audits, verified-holder counts
 ```
 
