@@ -119,8 +119,8 @@ The engine tarball holds source only: no built programs and no pickle files. It 
 - Never reuse a path for different bytes. Inside a collection the later file wins, so a reused path would hide the old one.
 - A change to a model, tokenizer, configuration or engine file is a new folder: `r2` beside `r1`. If `r1` should no longer attract copies, the operator retires its datasets.
 - A new folder costs its full size again. `publish` skips a file only when both its path and hash are already listed, so an unchanged 25 GB model file under `r2/` is another 25 GB on volunteers' disks, times the number of copies.
-- A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds the corrected documents, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are. Before using `r1`, list the collection's paths and read the highest-numbered `r1-docs` folder, if there is one.
-- Take a retired or deleted folder out of the staging tree before the next `publish`. `publish` skips only files that are still listed, so a deleted version left in staging is packed and listed again.
+- A mistake only in the documents therefore gets a small folder, `r1-docs1`. It holds every document corrected so far, not only the latest, a line saying they replace those in `r1`, and its own `SHA256SUMS`. The model files stay where they are. Before using `r1`, list the collection's paths and read the highest-numbered `r1-docs` folder, if there is one. A later `r2` includes the corrections.
+- Take any folder that is no longer listed, whether retired, deleted or voided, out of the staging tree before the next `publish`. `publish` skips only files that are still listed, so a withdrawn version left in staging is packed and listed again.
 - Hash the engine tarball that is published, and keep that file. GitHub does not promise that a tarball it generates will have the same bytes later. Prefer a tarball the engine's project uploaded to its release.
 - If the archive must make the tarball, export it from the pinned commit into a clean folder, without `.git` or untracked files, and set the owner and group to neutral values. An ordinary `tar` of a checkout records the local user name and can carry an access token from `.git/config`. List the contents, owners included, before staging it.
 
@@ -194,7 +194,7 @@ The example is invented: `example-12b`, Apache-2.0, with one 25,000,000,000-byte
 
 **2. Stage.** Build `staging/example-12b/r1/` from real files.
 
-- Remove any version that has been retired or deleted.
+- Remove any version that has been retired, deleted or voided.
 - Copy only the files on the allowlist. `publish` packs every regular file it finds, including hidden files left by download tools.
 - Do not use symbolic links. `publish` skips them with a warning, so a model file linked from a download cache would be missing.
 
@@ -230,7 +230,7 @@ Expect these datasets, because files are packed in path order and each part stan
 
 **8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT.
 
-**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/` and any `r1-docs` folder, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
+**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/` and the highest-numbered `r1-docs` folder, if any, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
 
 **10. Keep seeding** until the seed-and-leave report shows 5 verified holders for every dataset.
 
