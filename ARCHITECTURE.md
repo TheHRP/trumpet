@@ -1344,6 +1344,8 @@ Sealing assigns the next sequence number. The final, partly filled dataset is a 
 
 The same file tree, collection name and starting sequence give the same datasets and the same dataset IDs on every machine. Torrent creation is deterministic too: v1 only, 4 MiB pieces, files listed by stored path in byte order, a fixed info dictionary, and no creation date, comment, `created by` or other host-dependent field in the `.torrent`.
 
+`internal/dataset` makes the dataset torrent through `internal/swarm`. The info dictionary's `name` is the dataset's torrent name, passed independently of the directory's on-disk name, so the two names need not match. The metainfo contains the info dictionary and nothing else: no announce URL, announce list, DHT node, web seed, private flag, creation date, comment or `created by`. Those optional fields are omitted, not merely set to zero. The pieces are 4 MiB (4,194,304 bytes), and the file list is sorted by slash-joined stored path using byte comparison, not locale collation, so a directory copied to another target keeps the same dataset ID. The torrent is saved at `<work-dir>/torrents/<dataset ID>.torrent`; the dataset ID is the info hash written as 40 lower-case hexadecimal characters. Metadata received for a dataset ID is accepted only when the SHA-1 of its exact info-dictionary bytes equals that ID; the same check rejects a torrent whose name, file order, piece length or piece hashes differ.
+
 ### Catalog (question 9)
 
 The collection name `catalog` is reserved. Publish refuses it for ordinary data. In this section, an "ordinary" add entry is one outside the `catalog` collection.

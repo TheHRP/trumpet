@@ -193,18 +193,44 @@ func joinFakeAddress(ip string, port int) string {
 
 // Create builds a public v1 torrent from dir.
 func (c *FakeClient) Create(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	return c.create(ctx, dir, "", pieceLength)
+}
+
+// CreateNamed builds a public v1 torrent from dir with name as the info
+// dictionary's name.
+func (c *FakeClient) CreateNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
+	if name == "" {
+		return Torrent{}, errors.New("swarm: torrent name is empty")
+	}
+	return c.create(ctx, dir, name, pieceLength)
+}
+
+func (c *FakeClient) create(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
 	if err := ctx.Err(); err != nil {
 		return Torrent{}, err
 	}
 	if err := c.checkOpen(); err != nil {
 		return Torrent{}, err
 	}
-	t, _, err := buildTorrent(dir, pieceLength)
+	t, _, err := buildNamedTorrent(dir, name, pieceLength)
 	return t, err
 }
 
 // Seed builds a public v1 torrent from dir and seeds it from dir.
 func (c *FakeClient) Seed(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	return c.seed(ctx, dir, "", pieceLength)
+}
+
+// SeedNamed builds a public v1 torrent from dir with name as the info
+// dictionary's name and seeds it from dir.
+func (c *FakeClient) SeedNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
+	if name == "" {
+		return Torrent{}, errors.New("swarm: torrent name is empty")
+	}
+	return c.seed(ctx, dir, name, pieceLength)
+}
+
+func (c *FakeClient) seed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error) {
 	if err := ctx.Err(); err != nil {
 		return Torrent{}, err
 	}
@@ -215,7 +241,7 @@ func (c *FakeClient) Seed(ctx context.Context, dir string, pieceLength int64) (T
 	if err != nil {
 		return Torrent{}, err
 	}
-	t, info, err := buildTorrent(target, pieceLength)
+	t, info, err := buildNamedTorrent(target, name, pieceLength)
 	if err != nil {
 		return Torrent{}, err
 	}

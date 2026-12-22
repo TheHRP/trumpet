@@ -1,5 +1,6 @@
-// Package dataset packs directory trees into datasets and reads and writes
-// the text files inside one.
+// Package dataset packs directory trees into datasets, reads and writes the
+// text files inside one, and makes the public BitTorrent v1 torrent whose
+// info hash is the dataset ID.
 //
 // Manifests and wholes files use the sha256sum line format. Paths are
 // restored only after they pass the target-independent safety rules, because

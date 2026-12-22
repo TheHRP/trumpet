@@ -70,12 +70,22 @@ type Client interface {
 
 	// Create builds a public BitTorrent v1 torrent from dir with the given
 	// piece length and returns its info hash and .torrent metadata. It does
-	// not seed the torrent.
+	// not seed the torrent. The info dictionary's name is dir's base name.
 	Create(ctx context.Context, dir string, pieceLength int64) (Torrent, error)
+
+	// CreateNamed is Create with the info dictionary's name set to name.
+	// name is one path component, not a path. The torrent's file list and
+	// every other field are built exactly as Create builds them.
+	CreateNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error)
 
 	// Seed builds a public v1 torrent from dir, adds it to the client and
 	// seeds it. dir must be inside the client's data directory.
 	Seed(ctx context.Context, dir string, pieceLength int64) (Torrent, error)
+
+	// SeedNamed is Seed with the info dictionary's name set to name. It is
+	// the seeding counterpart of CreateNamed, so a dataset directory whose
+	// on-disk base name differs from its torrent name still has one ID.
+	SeedNamed(ctx context.Context, dir, name string, pieceLength int64) (Torrent, error)
 
 	// Fetch downloads the torrent named by infoHash into dir. If files is
 	// empty it fetches every file; otherwise it fetches only the named
