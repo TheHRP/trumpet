@@ -54,15 +54,42 @@ func (id ClientIdentity) EvictionBlockedUntil() time.Time {
 	if id.CreatedAt.IsZero() {
 		return time.Time{}
 	}
-	return id.CreatedAt.Add(clientIDWarningPeriod)
+	createdSeconds, ok := unixSeconds(id.CreatedAt)
+	if !ok {
+		// An unusable creation time must not open the eviction window.
+		return time.Unix(maxUnixSeconds, 0)
+	}
+	blockedUntilSeconds := createdSeconds + int64(clientIDWarningPeriod/time.Second)
+	if blockedUntilSeconds > maxUnixSeconds {
+		// The 30-day window cannot be represented safely beyond this point.
+		// Keep the block at the latest usable instant instead of letting
+		// time.Time arithmetic wrap.
+		blockedUntilSeconds = maxUnixSeconds
+	}
+	return time.Unix(blockedUntilSeconds, 0)
 }
 
 // AutomaticEvictionBlocked reports the TOOT-40 safety window for a new
 // client ID. Placement treats the new ID as unproven until 30 days have
 // passed on the injected clock.
 func (id ClientIdentity) AutomaticEvictionBlocked(now time.Time) bool {
-	until := id.EvictionBlockedUntil()
-	return !until.IsZero() && now.Before(until)
+	if id.CreatedAt.IsZero() {
+		return false
+	}
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return true
+	}
+	createdSeconds, ok := unixSeconds(id.CreatedAt)
+	if !ok {
+		return true
+	}
+	blockedUntilSeconds := createdSeconds + int64(clientIDWarningPeriod/time.Second)
+	if blockedUntilSeconds > maxUnixSeconds {
+		// No usable clock reading can be past the end of this window.
+		return true
+	}
+	return nowSeconds < blockedUntilSeconds
 }
 
 // Warning reports the 30-day warning required after a client-id loss. The
@@ -70,7 +97,7 @@ func (id ClientIdentity) AutomaticEvictionBlocked(now time.Time) bool {
 // restart, so it warns for the whole safety window.
 func (id ClientIdentity) Warning(now time.Time) (string, bool) {
 	until := id.EvictionBlockedUntil()
-	if until.IsZero() || !now.Before(until) {
+	if until.IsZero() || !id.AutomaticEvictionBlocked(now) {
 		return "", false
 	}
 	if id.Replaced {
@@ -202,7 +229,7 @@ func (s *Store) LoadDurable(now time.Time) (DurableStatus, error) {
 	}
 	if evictionsStatus.Lost {
 		status.Warnings = append(status.Warnings, fmt.Sprintf("eviction ledger is missing or damaged; automatic eviction is disabled until %s", evictionsStatus.BlockedUntil.UTC().Format(time.RFC3339)))
-	} else if !evictionsStatus.BlockedUntil.IsZero() && now.Before(evictionsStatus.BlockedUntil) {
+	} else if evictionBlockActive(now, evictionsStatus.BlockedUntil) {
 		status.Warnings = append(status.Warnings, fmt.Sprintf("automatic eviction is disabled until %s", evictionsStatus.BlockedUntil.UTC().Format(time.RFC3339)))
 	}
 
@@ -314,7 +341,7 @@ func parseClientID(contents []byte) (ClientIdentity, error) {
 				return ClientIdentity{}, errors.New("duplicate created field")
 			}
 			seconds, err := parseDecimal(value)
-			if err != nil || seconds < 0 {
+			if err != nil || !validUnixSeconds(seconds) {
 				return ClientIdentity{}, errors.New("bad creation time")
 			}
 			created = seconds
@@ -333,7 +360,11 @@ func (s *Store) createClientIDLocked(now time.Time) (ClientIdentity, error) {
 	if _, err := rand.Read(id[:]); err != nil {
 		return ClientIdentity{}, fmt.Errorf("store: secure random client ID: %w", err)
 	}
-	createdAt := time.Unix(now.Unix(), 0)
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return ClientIdentity{}, errors.New("store: client-id creation time is outside the supported Unix-second range")
+	}
+	createdAt := time.Unix(nowSeconds, 0)
 	contents := []byte(clientIDHeader + "\n" + id.String() + "\ncreated=" + fmt.Sprintf("%d", createdAt.Unix()) + "\n")
 	if err := s.writeNewFileLocked("client-id", contents); err != nil {
 		// An existing file may have appeared between the read and the
@@ -361,7 +392,11 @@ func (s *Store) replaceClientIDLocked(now time.Time) (ClientIdentity, error) {
 	if _, err := rand.Read(id[:]); err != nil {
 		return ClientIdentity{}, err
 	}
-	createdAt := time.Unix(now.Unix(), 0)
+	nowSeconds, ok := unixSeconds(now)
+	if !ok {
+		return ClientIdentity{}, errors.New("store: client-id creation time is outside the supported Unix-second range")
+	}
+	createdAt := time.Unix(nowSeconds, 0)
 	contents := []byte(clientIDHeader + "\n" + id.String() + "\ncreated=" + fmt.Sprintf("%d", createdAt.Unix()) + "\n")
 	if err := s.writeFileDirectLocked("client-id", contents, false); err != nil {
 		return ClientIdentity{}, err
