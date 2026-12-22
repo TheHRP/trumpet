@@ -1465,7 +1465,7 @@ func (existing existingDirectory) fileOrder() []string {
 			block = append(block, existing.statementPaths[statementAt])
 			statementAt++
 		}
-		sort.Strings(block)
+		sort.Slice(block, func(i, j int) bool { return newIndexFileLess(block[i], block[j]) })
 		order = append(order, block...)
 		order = append(order, version.path)
 		previousSegments, previousStatements = version.segments, version.statements

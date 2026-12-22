@@ -1056,14 +1056,18 @@ func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
 		t.Fatalf("key statement order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantStatements, "\n"))
 	}
 
-	// The no-op run must keep the block it just appended byte-for-byte.
+	// A no-op with no index.torrent must rebuild it from the directory's
+	// sequence-ordered blocks, not from a lexical block sort.
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
 	opts = id.options(source, work)
 	opts.KeyStatementPaths = nil
 	if _, err := Run(context.Background(), opts); err != nil {
-		t.Fatalf("no-op publish: %v", err)
+		t.Fatalf("no-op publish with missing index.torrent: %v", err)
 	}
 	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(metadata, after) {
-		t.Fatal("index.torrent changed on the no-op publish after sequence 10")
+		t.Fatal("rebuilt index.torrent differs after sequence 10")
 	}
 }
 
