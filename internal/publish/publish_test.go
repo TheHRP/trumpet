@@ -1000,6 +1000,35 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, got) {
 		t.Fatal("no-op publish rewrote the authoritative legacy index.torrent order")
 	}
+
+	// The same legacy order may already be the one recorded in
+	// publish-state. With the torrent gone, repair must find that order
+	// instead of silently returning to canonical sequence order.
+	workDir := mustOpenWork(t, work)
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = dataset.FormatDatasetID(legacy.InfoHash)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	result, err = Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("legacy-order repair: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("legacy-order repair reported new content")
+	}
+	if result.IndexInfoText != dataset.FormatDatasetID(legacy.InfoHash) {
+		t.Fatalf("repaired legacy index info hash = %s, want %s", result.IndexInfoText, dataset.FormatDatasetID(legacy.InfoHash))
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, got) {
+		t.Fatal("legacy index.torrent was rebuilt in a different order")
+	}
 }
 
 func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
@@ -1068,6 +1097,50 @@ func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
 	}
 	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(metadata, after) {
 		t.Fatal("rebuilt index.torrent differs after sequence 10")
+	}
+
+	// A pre-fix writer put 10 before 9 in this second block. Reproduce that
+	// directory and its recorded info hash, remove the torrent, and check
+	// that repair matches the legacy order rather than changing identity.
+	legacyOrder := append([]string(nil), info.Files...)
+	position := make(map[string]int, len(legacyOrder))
+	for i, name := range legacyOrder {
+		position[name] = i
+	}
+	statement9 := index.KeyStatementPath(last[0])
+	statement10 := index.KeyStatementPath(last[1])
+	legacyOrder[position[statement9]], legacyOrder[position[statement10]] = legacyOrder[position[statement10]], legacyOrder[position[statement9]]
+	indexName := "trumpet-index-" + id.root.StatementID()
+	legacy, err := swarm.BuildOrderedTorrent(context.Background(), filepath.Join(work, IndexDirectory), indexName, index.IndexPieceSize, legacyOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
+	workDir := mustOpenWork(t, work)
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = dataset.FormatDatasetID(legacy.InfoHash)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("legacy no-op publish: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("legacy no-op reported new content")
+	}
+	if result.IndexInfoText != dataset.FormatDatasetID(legacy.InfoHash) {
+		t.Fatalf("repaired index info hash = %s, want legacy %s", result.IndexInfoText, dataset.FormatDatasetID(legacy.InfoHash))
+	}
+	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(legacy.Metadata, after) {
+		t.Fatal("legacy index.torrent was rebuilt in a different order")
 	}
 }
 

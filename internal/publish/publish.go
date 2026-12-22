@@ -853,6 +853,13 @@ func (r *publishRun) finish() (Result, error) {
 		if err != nil {
 			return result, err
 		}
+		if !hasPriorOrder {
+			priorOrder, err = r.reconstructedIndexOrder()
+			if err != nil {
+				return result, err
+			}
+			hasPriorOrder = len(priorOrder) > 0
+		}
 	}
 
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
@@ -980,9 +987,9 @@ func (r *publishRun) repairMetadata() error {
 		return err
 	}
 	if !authoritative {
-		order, err = index.DirectoryFileOrder(r.work.IndexDir())
+		order, err = r.reconstructedIndexOrder()
 		if err != nil {
-			return fmt.Errorf("publish: read index file order: %w", err)
+			return err
 		}
 	}
 	if len(order) == 0 {
@@ -1065,6 +1072,91 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		}
 	}
 	return append([]string(nil), info.Files...), true, nil
+}
+
+// reconstructedIndexOrder rebuilds the historical order when the index
+// torrent is unavailable. The current writer uses key-history sequence
+// order, but a work directory written before that fix can hold path-byte
+// order inside a version block. When publish-state or the DHT record names
+// the old info hash, try both reconstructions and keep the one that matches;
+// otherwise a cache repair could silently change the index identity.
+func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
+	dir := r.work.IndexDir()
+	canonical, err := index.DirectoryFileOrder(dir)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	if len(canonical) == 0 {
+		return nil, nil
+	}
+	legacy, err := index.DirectoryFileOrderLegacy(dir)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read legacy index file order: %w", err)
+	}
+	legacyReconstruction, err := index.DirectoryFileOrderLegacyReconstruction(dir)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read legacy index reconstruction: %w", err)
+	}
+	expected := r.knownIndexInfoHashes()
+	if len(expected) == 0 || (sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction)) {
+		return canonical, nil
+	}
+
+	indexName := "trumpet-index-" + r.root.StatementID()
+	orders := [][]string{canonical, legacy, legacyReconstruction}
+	hashes := make([][20]byte, len(orders))
+	built := make([]bool, len(orders))
+	for _, wanted := range expected {
+		for i, order := range orders {
+			if !built[i] {
+				torrent, err := swarm.BuildOrderedTorrent(r.ctx, dir, indexName, index.IndexPieceSize, order)
+				if err != nil {
+					return nil, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+				}
+				hashes[i] = torrent.InfoHash
+				built[i] = true
+			}
+			if hashes[i] == wanted {
+				return order, nil
+			}
+		}
+	}
+	return canonical, nil
+}
+
+// knownIndexInfoHashes returns the index identities the work directory
+// already records, newest first. They let a missing index.torrent be rebuilt
+// in the exact historical order that produced one of them.
+func (r *publishRun) knownIndexInfoHashes() [][20]byte {
+	var hashes [][20]byte
+	seen := make(map[[20]byte]bool)
+	add := func(hash [20]byte) {
+		if !seen[hash] {
+			seen[hash] = true
+			hashes = append(hashes, hash)
+		}
+	}
+	if state, ok, err := readPublishState(r.work); err == nil && ok {
+		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
+			add([20]byte(id))
+		}
+	}
+	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil {
+		add(record.IndexInfoHash)
+	}
+	return hashes
+}
+
+func sameStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {

@@ -498,6 +498,26 @@ func PlanDirectory(args ...any) (DirectoryVerification, error) {
 // padding files. It is the order an index torrent must use. The directory is
 // not modified.
 func DirectoryFileOrder(dir string) ([]string, error) {
+	return directoryFileOrder(dir, 0)
+}
+
+// DirectoryFileOrderLegacy returns the order the writer used before key
+// statements were ordered by sequence: statement names and version blocks
+// are sorted by path bytes. It exists only to match the info hash of an index
+// made by that older writer; new indexes use DirectoryFileOrder.
+func DirectoryFileOrderLegacy(dir string) ([]string, error) {
+	return directoryFileOrder(dir, 1)
+}
+
+// DirectoryFileOrderLegacyReconstruction returns the order produced by the
+// old repair path: statement names are assigned to version blocks in global
+// lexical order, and each block is sorted by path bytes. It exists only to
+// recognise an index whose identity was already changed by that old bug.
+func DirectoryFileOrderLegacyReconstruction(dir string) ([]string, error) {
+	return directoryFileOrder(dir, 2)
+}
+
+func directoryFileOrder(dir string, mode int) ([]string, error) {
 	if dir == "" {
 		return nil, ErrNoDirectory
 	}
@@ -510,13 +530,23 @@ func DirectoryFileOrder(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return existing.fileOrder(), nil
+	switch mode {
+	case 1:
+		return existing.legacyFileOrder(), nil
+	case 2:
+		return existing.legacyReconstructionFileOrder(), nil
+	default:
+		return existing.fileOrder(), nil
+	}
 }
 
 // ValidateDirectoryFileOrder checks that order names every layout payload
 // file in dir exactly once and no other path. It does not decide whether the
 // order is historical: a caller may treat an order that passes this check as
 // authoritative, for example the file list of an existing index torrent.
+//
+// The check lists directory names only. It does not read or parse the
+// payload, so validating a large index does not build a second copy of it.
 func ValidateDirectoryFileOrder(dir string, order []string) error {
 	if dir == "" {
 		return ErrNoDirectory
@@ -526,32 +556,110 @@ func ValidateDirectoryFileOrder(dir string, order []string) error {
 		return err
 	}
 	defer root.Close()
-	existing, err := inspectDirectoryForWrite(root)
+	expected, err := directoryPayloadNames(root)
 	if err != nil {
 		return err
 	}
-	return existing.validateFileOrder(order)
+	return validateFileOrderSet(expected, order)
 }
 
-func (existing existingDirectory) validateFileOrder(order []string) error {
+func directoryPayloadNames(root *os.Root) (map[string]bool, error) {
 	expected := make(map[string]bool)
-	if existing.hasRoot {
-		expected[IndexRootFile] = true
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return nil, err
 	}
-	if existing.hasPolicy {
-		expected[IndexPolicyFile] = true
-	}
-	for number := 1; number <= existing.segmentCount; number++ {
-		if _, ok := existing.segments[number]; ok {
-			expected[path.Join(IndexSegmentsDirectory, SegmentFileName(number))] = true
+	for _, entry := range entries {
+		switch entry.Name() {
+		case IndexRootFile, IndexPolicyFile:
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, entry.Name())
+			}
+			expected[entry.Name()] = true
 		}
 	}
-	for _, name := range existing.statementPaths {
-		expected[name] = true
+
+	segments := make(map[int]bool)
+	if ok, err := rootDirectory(root, IndexSegmentsDirectory); err != nil {
+		return nil, err
+	} else if ok {
+		entries, err := fs.ReadDir(root.FS(), IndexSegmentsDirectory)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			number, valid := parseSegmentFileName(entry.Name())
+			if !valid {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, path.Join(IndexSegmentsDirectory, entry.Name()))
+			}
+			segments[number] = true
+			expected[path.Join(IndexSegmentsDirectory, entry.Name())] = true
+		}
 	}
-	for _, version := range existing.paddingVersions {
-		expected[version.path] = true
+	for number := 1; number <= len(segments); number++ {
+		if !segments[number] {
+			return nil, fmt.Errorf("%w: existing segment %06d is missing", ErrDirectoryConflict, number)
+		}
 	}
+
+	if ok, err := rootDirectory(root, IndexKeyStatementsDirectory); err != nil {
+		return nil, err
+	} else if ok {
+		entries, err := fs.ReadDir(root.FS(), IndexKeyStatementsDirectory)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if _, _, valid := parseKeyStatementFileName(entry.Name()); !valid {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, path.Join(IndexKeyStatementsDirectory, entry.Name()))
+			}
+			expected[path.Join(IndexKeyStatementsDirectory, entry.Name())] = true
+		}
+	}
+
+	if ok, err := rootDirectory(root, IndexPaddingDirectory); err != nil {
+		return nil, err
+	} else if ok {
+		entries, err := fs.ReadDir(root.FS(), IndexPaddingDirectory)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if _, _, valid := parsePaddingFileName(entry.Name()); !valid {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, path.Join(IndexPaddingDirectory, entry.Name()))
+			}
+			expected[path.Join(IndexPaddingDirectory, entry.Name())] = true
+		}
+	}
+	return expected, nil
+}
+
+func validateFileOrderSet(expected map[string]bool, order []string) error {
 	if len(order) != len(expected) {
 		return fmt.Errorf("index: file order names %d files, directory payload has %d", len(order), len(expected))
 	}
@@ -1437,8 +1545,28 @@ func inspectDirectoryForWrite(root *os.Root) (existingDirectory, error) {
 
 // fileOrder reconstructs the payload order of the blocks already in the
 // directory from their padding files. A directory written elsewhere without
-// padding files yields no earlier order.
 func (existing existingDirectory) fileOrder() []string {
+	return existing.fileOrderWith(existing.statementPaths, newIndexFileLess)
+}
+
+// legacyFileOrder is fileOrder with the path-byte ordering the old writer
+// used inside each version block. Statement membership in a block still
+// follows key-history sequence order, which is what the padding counts and
+// the publisher's gapless history determine.
+func (existing existingDirectory) legacyFileOrder() []string {
+	return existing.fileOrderWith(existing.statementPaths, func(a, b string) bool { return a < b })
+}
+
+// legacyReconstructionFileOrder is the old repair path: statement names were
+// assigned to version blocks in global lexical order, and each block was
+// then sorted by path bytes.
+func (existing existingDirectory) legacyReconstructionFileOrder() []string {
+	statementPaths := append([]string(nil), existing.statementPaths...)
+	sort.Strings(statementPaths)
+	return existing.fileOrderWith(statementPaths, func(a, b string) bool { return a < b })
+}
+
+func (existing existingDirectory) fileOrderWith(statementPaths []string, less func(a, b string) bool) []string {
 	if len(existing.paddingVersions) == 0 {
 		return nil
 	}
@@ -1461,11 +1589,11 @@ func (existing existingDirectory) fileOrder() []string {
 				block = append(block, name)
 			}
 		}
-		for count := previousStatements; count < version.statements && statementAt < len(existing.statementPaths); count++ {
-			block = append(block, existing.statementPaths[statementAt])
+		for count := previousStatements; count < version.statements && statementAt < len(statementPaths); count++ {
+			block = append(block, statementPaths[statementAt])
 			statementAt++
 		}
-		sort.Slice(block, func(i, j int) bool { return newIndexFileLess(block[i], block[j]) })
+		sort.Slice(block, func(i, j int) bool { return less(block[i], block[j]) })
 		order = append(order, block...)
 		order = append(order, version.path)
 		previousSegments, previousStatements = version.segments, version.statements
