@@ -28,7 +28,7 @@ A new cross-cutting choice gets a new numbered note there, in the same change.
 4. **Trust keys only.** Every instruction the client acts on must verify back to the feed address. Never trust a hostname, a peer's word or an unsigned file.
 5. **Destructive actions are slow; protective actions are immediate.** Signed deletes quarantine for 30 days. Freezes apply at once. Do not add a faster way to erase data, other than the emergency erase and the local drop already in the design.
 6. **Eviction needs the client's own evidence.** Counts from the DHT or from other peers may delay a rescue. They must never cause an eviction.
-7. **Stay inside the data directory.** The client writes and deletes only inside its own folder, and refuses a non-empty folder it did not create.
+7. **Stay inside the data directory.** The client writes and deletes only inside its own folder, and refuses a non-empty folder it did not create. Private-key output is the explicit exception: `trumpet keys` writes to the file the user names, and `internal/keys` removes only that same new file when its write fails.
 8. **Recovery works with stock tools.** Datasets are plain BitTorrent v1 torrents, manifests are `sha256sum` format, and split files join with `cat`. Do not introduce a container or archive format.
 9. **Formats are versioned.** Readers ignore fields they do not know.
 10. **Do not invent formats silently.** ARCHITECTURE.md has a "Not yet specified" list. Propose a format there, in the same change, before or with the code that uses it.
