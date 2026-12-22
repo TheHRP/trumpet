@@ -1096,6 +1096,10 @@ The fold rules are exact:
 5. Voiding the current retire or delete restores the state before that entry, skipping cancelled entries. Voiding a non-current retire or delete leaves the current state alone. A later add overrides every earlier state.
 6. An add, retire or delete naming an unknown dataset, and a void naming an unknown target, has no effect and is reported.
 
+TOOT-28 is the one implementation of these rules. Its input is the ordered entries with the ignored marks from TOOT-27; it does not verify signatures, read files or use a clock. Its output has one row per dataset that has an effective add, in first-effective-add log order, with the current add's fields and position, the current status, and the delete or void position where the status needs it. A deleted row also carries the delete's co-signed flag. A later re-add updates the row's fields and add position without moving the row in the list. The output has no time field: the client's first-seen records drive every timer.
+
+The fold reports an operation it cannot apply, including an unknown dataset or target entry and a re-add that changes the name, size or collection. Helpers return collections in first-appearance order with their datasets, the datasets whose current add position is in a given segment (for the catalog builder), and add-position order for "later wins" resolution. The fold, not each caller, is where log entries acquire their meaning; placement, publish, retrieve, rebuild and survey read its result.
+
 The resulting effects are:
 
 | Entry or status | Wanted? | Seeding | Disk | Budget |
