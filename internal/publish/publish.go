@@ -1032,7 +1032,15 @@ func (r *publishRun) computeNextRecordSequence() error {
 	next := int64(1)
 	state, ok, err := readPublishState(r.work)
 	if err != nil {
-		return err
+		var parseErr *publishStateParseError
+		if !errors.As(err, &parseErr) {
+			// A path escape or an I/O failure is not a cache miss.
+			return err
+		}
+		// publish-state is a cache of facts the verified index and the
+		// signed DHT record can supply. Treat a malformed file as absent
+		// and let the repair path write a fresh one.
+		ok = false
 	}
 	currentKey := r.feedKey.PublicKeyText()
 	if ok && state.FeedKey == currentKey && state.NextRecordSequence >= 1 {

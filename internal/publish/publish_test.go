@@ -648,6 +648,103 @@ func mustOpenWork(t *testing.T, path string) *WorkDir {
 	return work
 }
 
+func TestCorruptPublishStateIsRebuilt(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), first.IndexInfoHash, 5, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+
+	// A publish that adds data must not be stopped by a damaged cache.
+	writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+	second, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("publish with corrupt state: %v", err)
+	}
+	if second.NothingNew {
+		t.Fatal("second run reported nothing new")
+	}
+	if second.NextRecordSeq != 6 {
+		t.Fatalf("next record sequence = %d, want 6", second.NextRecordSeq)
+	}
+	assertRepairedPublishState(t, work, second, 6)
+
+	// A no-op run must reach the repair path and rewrite the same state.
+	writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged again\n"), 0o644)
+	third, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("no-op with corrupt state: %v", err)
+	}
+	if !third.NothingNew {
+		t.Fatal("third run did not report nothing new")
+	}
+	if third.NextRecordSeq != 6 {
+		t.Fatalf("repaired next record sequence = %d, want 6", third.NextRecordSeq)
+	}
+	assertRepairedPublishState(t, work, third, 6)
+}
+
+func TestPublishStateDirectoryIsFatal(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, PublishStateFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	if _, err := Run(context.Background(), id.options(source, work)); err == nil ||
+		!strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("error = %v, want non-regular publish-state failure", err)
+	}
+}
+
+func assertRepairedPublishState(t *testing.T, work string, result Result, sequence int64) {
+	t.Helper()
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired publish state: ok=%v err=%v", ok, err)
+	}
+	if state.NextRecordSequence != sequence {
+		t.Fatalf("stored next record sequence = %d, want %d", state.NextRecordSequence, sequence)
+	}
+	address, err := result.Address.Text()
+	if err != nil {
+		t.Fatalf("encode feed address: %v", err)
+	}
+	if state.Address != address {
+		t.Fatalf("state address = %q, want %q", state.Address, address)
+	}
+	if state.FeedKey != result.FeedKey.PublicKeyText() {
+		t.Fatalf("state feed key = %q, want %q", state.FeedKey, result.FeedKey.PublicKeyText())
+	}
+	if state.IndexInfoHash != result.IndexInfoText {
+		t.Fatalf("state index info hash = %q, want %q", state.IndexInfoHash, result.IndexInfoText)
+	}
+}
+
 func TestKeyStatementOnlyPublishReplacesFeedKey(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")

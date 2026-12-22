@@ -1440,7 +1440,7 @@ index=<40 lower-case hex index info hash>
 next-record-sequence=<n>
 ```
 
-`next-record-sequence` is the sequence the online half must put next under the named feed key. It starts at 1 for each feed key, and is one above the sequence in `dht-record.item` when that file was signed by the same key; a lost state file never lowers it. The signed record itself belongs to the online half.
+`next-record-sequence` is the sequence the online half must put next under the named feed key. It starts at 1 for each feed key, and is one above the sequence in `dht-record.item` when that file was signed by the same key; a lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. The signed record itself belongs to the online half.
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 
