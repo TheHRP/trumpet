@@ -25,7 +25,7 @@ It carries a model only when all of these are true:
 - Its model files are in safetensors or GGUF format.
 - It comes with its tokenizer, configuration, model card, a record of where
   every file came from, and the source code of a program that can run it.
-- Every file is listed with its SHA-256 hash.
+- A hash list published with it gives the SHA-256 of every other file.
 
 It never carries:
 - pickle files, or any other model format that can run code when loaded;
@@ -137,9 +137,9 @@ Every dataset is public and there is no private test mode. A signed delete is be
 
 ## Files over 10 GB
 
-A dataset holds at most 10,000,000,000 bytes. `publish` splits a larger file into parts, each in its own dataset. **A part is not a model file. No engine can load one.** Join the parts and check the whole file before use.
+A dataset holds at most 10,000,000,000 bytes, including its manifest. A file stays whole only if it and its own manifest line fit under that cap; otherwise `publish` splits it into parts, each in its own dataset. A file just short of 10 GB can therefore still be split. **A part is not a model file. No engine can load one.** Join the parts and check the whole file before use.
 
-If upstream already offers the same model in several files under the cap, publish those. Engines read such sets directly and nobody needs to join anything. Upstream names like `-00001-of-00003.gguf` are complete files in a set; Trumpet's `.part0001of0003` names are raw slices.
+If upstream already offers the same model in several files of 9.9 GB or less, publish those. Engines read such sets directly and nobody needs to join anything. Upstream names like `-00001-of-00003.gguf` are complete files in a set; Trumpet's `.part0001of0003` names are raw slices.
 
 To join by hand, with every part in one folder:
 
@@ -157,7 +157,7 @@ sha256sum example-12b-f16.gguf.unchecked
 
 Joining needs free space for the parts and the whole file together: about 50 GB for a 25 GB file.
 
-`trumpet retrieve <dataset ID>` writes a part under its part name today. Joining parts from several datasets is TOOT-63.
+Today, `trumpet retrieve <dataset ID> 'example-12b-f16\.gguf' ./out` writes the one part that dataset holds, under its part name. Run it once for each part dataset. Joining parts from several datasets is TOOT-63.
 
 ## What must be true before anything is published
 
@@ -200,18 +200,18 @@ trumpet publish staging/example-12b --collection example-12b \
 
 `--copy` matters. By default the datasets share bytes with the staging folder through hard links, and editing a staged file would damage the published one.
 
-Expect these datasets, because files are packed in path order and each part stands alone:
+Expect these datasets, because files are packed in path order and each part stands alone. Manifest paths start at the collection root, so every path below begins with `r1/`:
 
 | Dataset | Holds |
 | --- | --- |
-| `example-12b-000001` | `LICENSE`, `README.md`, `SHA256SUMS`, `SOURCE.md`, `engine/`, `model/config.json` |
-| `example-12b-000002` | `model/example-12b-f16.gguf.part0001of0003`, 8,333,333,334 bytes |
-| `example-12b-000003` | `model/example-12b-f16.gguf.part0002of0003`, 8,333,333,334 bytes |
-| `example-12b-000004` | `model/example-12b-f16.gguf.part0003of0003`, 8,333,333,332 bytes |
-| `example-12b-000005` | `model/tokenizer.json`, which sorts after the split file |
+| `example-12b-000001` | Under `r1/`: `LICENSE`, `README.md`, `SHA256SUMS`, `SOURCE.md`, `engine/`, `model/config.json` |
+| `example-12b-000002` | `r1/model/example-12b-f16.gguf.part0001of0003`, 8,333,333,334 bytes |
+| `example-12b-000003` | `r1/model/example-12b-f16.gguf.part0002of0003`, 8,333,333,334 bytes |
+| `example-12b-000004` | `r1/model/example-12b-f16.gguf.part0003of0003`, 8,333,333,332 bytes |
+| `example-12b-000005` | `r1/model/tokenizer.json`, which sorts after the split file |
 | `catalog-000001` | The manifests, for searching by path |
 
-**6. Review the result.** Any warning is a stop. Compare the paths in the manifests with `SHA256SUMS`, and check that the split count is what you expected. Until the feed is first seeded, a mistake costs nothing: delete the work directory and start again.
+**6. Review the result.** Any warning is a stop. Compare the manifests with `SHA256SUMS`: its paths start inside `r1/`, so add that prefix, and look up a split file in `wholes` instead. Check that the split count is what you expected. Until the feed is first seeded, a mistake costs nothing: delete the work directory and start again.
 
 **7. Get the go-ahead.** The maintainer approves this model in writing, having seen the license, `SOURCE.md` and the dataset list.
 
@@ -246,7 +246,7 @@ The same mechanism could carry signed Trumpet releases. TOOT-76 decides how a vo
 
 ## Questions for the maintainer
 
-1. **Is a license elsewhere in the feed enough for a part?** Each part is alone in its dataset, so a volunteer can seed a slice of a model without holding its license. Many licenses require the license to accompany every copy. The feed as a whole includes it, but no format field links a part to it. Recommendation: get a legal answer before publishing any split file, and prefer models whose files are all under the cap. Those can still land in datasets without the license, so ask about both cases.
+1. **Is a license elsewhere in the feed enough for a part?** Each part is alone in its dataset, so a volunteer can seed a slice of a model without holding its license. Many licenses require the license to accompany every copy. The feed as a whole includes it, but no format field links a part to it. Recommendation: get a legal answer before publishing any split file, and prefer models whose files all stay whole. Those can still land in datasets without the license, so ask about both cases.
 2. **Is the short license list right for the first feed?** It leaves out several widely used models. Recommendation: yes. Every volunteer carries the exposure for what the feed lists.
 3. **Should the engine source be in every model folder?** The alternative is one collection for engines, which is smaller but lets a volunteer hold a model feed that no longer includes a way to run it. Recommendation: every folder.
 4. **Is the draft `policy.txt` acceptable as permanent text?** It cannot be edited after the root statement is made.
