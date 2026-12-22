@@ -217,7 +217,7 @@ Expect these datasets, because files are packed in path order and each part stan
 
 **8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT.
 
-**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/`, let the parts join, check `SHA256SUMS`, build the engine and load the model. Repeat once with a stock BitTorrent client, `cat` and `sha256sum`. Announce the feed only after both work.
+**9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/`, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
 
 **10. Keep seeding** until the seed-and-leave report shows 5 verified holders for every dataset.
 
@@ -229,7 +229,7 @@ Expect these datasets, because files are packed in path order and each part stan
 | A license problem, a refused format, or a wrong file | Signed delete: seeding stops at the next feed read, erasure follows 30 days later |
 | Customer material, private data, or anything no holder should keep | Emergency erase, signed by the operator and three trustees, and tell the people affected |
 
-None of these confirms that every copy is gone.
+None of these confirms that every copy is gone. They act on this feed only: a volunteer who also follows another feed that lists the same dataset, such as a fork, keeps holding and seeding it for that feed.
 
 ## Findings for TOOT-76: verifying a Trumpet release through a feed
 
