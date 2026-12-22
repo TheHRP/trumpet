@@ -22,61 +22,32 @@ const (
 	StagingRefusal       = StagingRefused
 	RefuseStaging        = StagingRefused
 	StagingOrdinaryFetch = StagingOrdinary
-	StagingFetch         = StagingOrdinary
-	StagingNoEviction    = StagingOrdinary
 	OrdinaryFetch        = StagingOrdinary
 	StagingEviction      = StagingEvict
 	StagingStageAndEvict = StagingEvict
-	StagingStage         = StagingEvict
 	StageAndEvict        = StagingEvict
-	StageEvict           = StagingEvict
-	Evict                = StagingEvict
-	NoEviction           = StagingOrdinary
-	Ordinary             = StagingOrdinary
-	Fetch                = StagingOrdinary
-	StagingRefuse        = StagingRefused
-	Refuse               = StagingRefused
-	Refused              = StagingRefused
 )
-
-// StagingMode, StagingKind and ReserveStagingAction are aliases for
-// StagingAction.
-type StagingMode = StagingAction
-type StagingKind = StagingAction
-type ReserveStagingAction = StagingAction
 
 // StagingInput is the reserve-staging check's whole input.
 //
-// B is the feed's budget, R the reserve inside it, X every non-reserve byte
-// charged to the feed or reserved for another planned download, and S the
-// replacement's logical size. X is measured before this replacement's own
-// staging reservation; D's new reservation is the S being tested and must
-// not also be subtracted from X. The B, R and S fields are aliases for
-// Budget, Reserve and Size, matching question 10a's notation.
+// Budget B is the feed's budget, Reserve R the reserve inside it, X every
+// non-reserve byte charged to the feed or reserved for another planned
+// download, and Size s the replacement's logical size. X is measured
+// before this replacement's own staging reservation; D's new reservation
+// is the s being tested and must not also be subtracted from X. B, R and S
+// are aliases for Budget, Reserve and Size, matching question 10a's
+// notation. Two different nonzero aliases for one quantity are invalid.
 type StagingInput struct {
 	Budget  int64
 	Reserve int64
 	X       int64
 	Size    int64
 
-	// Aliases for the same four quantities.
-	B                  int64
-	R                  int64
-	S                  int64
-	BudgetBytes        int64
-	ReserveBytes       int64
-	Charged            int64
-	Charge             int64
-	ChargedBytes       int64
-	NonReserve         int64
-	NonReserveBytes    int64
-	NonReserveCharge   int64
-	Actual             int64
-	ActualCharge       int64
-	ReplacementSize    int64
-	ReplacementBytes   int64
-	LogicalSize        int64
-	ReplacementLogical int64
+	// Aliases for the same quantities.
+	B               int64
+	R               int64
+	S               int64
+	ReplacementSize int64
 }
 
 // StagingRequest, ReserveStagingInput, ReserveStagingRequest and
@@ -85,8 +56,6 @@ type StagingRequest = StagingInput
 type ReserveStagingInput = StagingInput
 type ReserveStagingRequest = StagingInput
 type StagingParams = StagingInput
-type StageInput = StagingInput
-type EvictionStagingInput = StagingInput
 
 // StagingPlan is one replacement's staging decision and the arithmetic
 // behind it. F and H always mean question 10a's actual free space and actual
@@ -99,13 +68,10 @@ type EvictionStagingInput = StagingInput
 // and VictimBytes are zero. For StagingRefused nothing is downloaded or
 // evicted, and Shortfall is S-H.
 type StagingPlan struct {
-	// Valid is false when an input was negative. Invalid plans are refused
-	// and must not start a download or eviction.
-	Valid    bool
-	Action   StagingAction
-	Kind     StagingAction
-	Decision StagingAction
-	Mode     StagingAction
+	// Valid is false for a negative, conflicting or malformed input.
+	// Invalid plans are refused and must not start a download or eviction.
+	Valid  bool
+	Action StagingAction
 
 	B int64
 	R int64
@@ -120,24 +86,22 @@ type StagingPlan struct {
 	Size        int64
 	LogicalSize int64
 
-	Ordinary          int64
-	OrdinaryBytes     int64
-	OrdinaryFree      int64
-	OrdinaryFreeBytes int64
-	FromOrdinary      int64
-	ReserveBytes      int64
-	ReserveNeeded     int64
-	ReserveRequired   int64
-	FromReserve       int64
+	Ordinary      int64
+	OrdinaryBytes int64
+	OrdinaryFree  int64
+	FromOrdinary  int64
+
+	// Reserve is R, the reserve target. ReserveBytes and FromReserve are
+	// the part of the replacement staged from the reserve.
+	ReserveBytes  int64
+	ReserveNeeded int64
+	FromReserve   int64
 
 	Victim              int64
 	VictimBytes         int64
-	VictimRequired      int64
 	RequiredVictim      int64
 	RequiredVictimBytes int64
 	VictimNeeded        int64
-	NeededVictim        int64
-	NeededVictimBytes   int64
 
 	PeakBytes        int64
 	Peak             int64
@@ -147,48 +111,34 @@ type StagingPlan struct {
 	Missing          int64
 	PeakWithinBudget bool
 
-	// NoEviction and its aliases report the ordinary free-space answer.
-	NoEviction       bool
-	Fetch            bool
-	OrdinaryFetch    bool
-	NoEvictionNeeded bool
-
-	// Eviction, Evict, Stage and their aliases report stage-and-evict.
-	Eviction         bool
-	Evict            bool
-	Stage            bool
-	StageAndEvict    bool
-	NeedsEviction    bool
-	EvictionNeeded   bool
-	EvictionRequired bool
-	CanStage         bool
-
-	// Refused and Refuse report the no-download/no-eviction answer. OK and
-	// Allowed are true for the two answers that may start a download.
-	Refused bool
-	Refuse  bool
-	OK      bool
-	Allowed bool
-	Fits    bool
+	// NoEviction reports the ordinary free-space answer. Eviction and its
+	// aliases report stage-and-evict. Refused reports the
+	// no-download/no-eviction answer.
+	NoEviction    bool
+	Eviction      bool
+	Evict         bool
+	StageAndEvict bool
+	NeedsEviction bool
+	CanStage      bool
+	Refused       bool
+	OK            bool
+	Allowed       bool
+	Fits          bool
 }
 
-// StagingDecision, StagingResult, ReserveStagingPlan, ReserveStagingResult,
-// StagingOutcome and StagePlan are aliases for StagingPlan.
+// StagingDecision, StagingResult, ReserveStagingPlan and
+// ReserveStagingResult are aliases for StagingPlan.
 type StagingDecision = StagingPlan
 type StagingResult = StagingPlan
 type ReserveStagingPlan = StagingPlan
 type ReserveStagingResult = StagingPlan
-type StagingOutcome = StagingPlan
-type StagingAnswer = StagingPlan
-type StagingVerdict = StagingPlan
-type StagePlan = StagingPlan
 
 // CheckStaging applies ARCHITECTURE.md "Reserve staging: which free space
 // may hold the replacement (TOOT-82)" to one replacement D.
 //
 // It is pure: no clock, I/O, network or global state. The caller supplies
-// the budget B, reserve R, X (the actual non-reserve charge and other
-// operations' reservations, measured before D's own staging reservation),
+// the budget B, reserve R, X (the actual non-reserve charge and every other
+// operation's reservation, measured before D's own staging reservation),
 // and D's logical size s. It computes F = B - R - X and H = B - X.
 //
 // The three answers are:
@@ -212,12 +162,14 @@ type StagePlan = StagingPlan
 //
 // The usual call is CheckStaging(StagingInput{Budget: B, Reserve: R, X: X,
 // Size: s}). For convenience it also accepts the four numbers as
-// CheckStaging(B, R, X, s), or a FillResult and a size, in which case
-// F = FreeNow and X = B - R - FreeNow.
+// CheckStaging(B, R, X, s). It deliberately does not derive X from
+// FillResult.FreeNow: a fill result does not carry every other rescue or
+// eviction reservation, and omitting one would let two downloads spend the
+// same bytes.
 func CheckStaging(args ...any) StagingPlan {
 	in, ok := normalizeStagingInput(args)
 	if !ok {
-		return invalidStagingPlan(in)
+		return invalidStagingPlan(StagingInput{})
 	}
 	return checkStaging(in)
 }
@@ -234,47 +186,11 @@ func ReserveStagingCheck(args ...any) StagingPlan { return CheckStaging(args...)
 // StagingCheck is an alias for CheckStaging.
 func StagingCheck(args ...any) StagingPlan { return CheckStaging(args...) }
 
-// StageCheck is an alias for CheckStaging.
-func StageCheck(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// CheckEvictionStaging is an alias for CheckStaging.
-func CheckEvictionStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// EvictionStaging is an alias for CheckStaging.
-func EvictionStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
 // PlanStaging is an alias for CheckStaging.
 func PlanStaging(args ...any) StagingPlan { return CheckStaging(args...) }
 
-// DecideStaging is an alias for CheckStaging.
-func DecideStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// PlanReserveStaging is an alias for CheckStaging.
-func PlanReserveStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
 // StageReplacement is an alias for CheckStaging.
 func StageReplacement(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// CanStageReplacement is an alias for CheckStaging.
-func CanStageReplacement(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// ReplacementStaging is an alias for CheckStaging.
-func ReplacementStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// CheckReplacementStaging is an alias for CheckStaging.
-func CheckReplacementStaging(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// StagingForReplacement is an alias for CheckStaging.
-func StagingForReplacement(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// StageForEviction is an alias for CheckStaging.
-func StageForEviction(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// Stage is an alias for CheckStaging.
-func Stage(args ...any) StagingPlan { return CheckStaging(args...) }
-
-// Staging is an alias for CheckStaging.
-func Staging(args ...any) StagingPlan { return CheckStaging(args...) }
 
 // Check makes a staging plan from a StagingInput.
 func (in StagingInput) Check() StagingPlan { return CheckStaging(in) }
@@ -286,14 +202,15 @@ func (in StagingInput) Plan() StagingPlan { return CheckStaging(in) }
 func (in StagingInput) ReserveStaging() StagingPlan { return CheckStaging(in) }
 
 func checkStaging(in StagingInput) StagingPlan {
-	budget := stagingValue(in.Budget, in.B, in.BudgetBytes)
-	reserve := stagingValue(in.Reserve, in.R, in.ReserveBytes)
-	charged := stagingValue(in.X, in.Charged, in.Charge, in.ChargedBytes,
-		in.NonReserve, in.NonReserveBytes, in.NonReserveCharge, in.Actual, in.ActualCharge)
-	size := stagingValue(in.Size, in.S, in.ReplacementSize, in.ReplacementBytes,
-		in.LogicalSize, in.ReplacementLogical)
+	budget, budgetOK := stagingValue(in.Budget, in.B)
+	reserve, reserveOK := stagingValue(in.Reserve, in.R)
+	size, sizeOK := stagingValue(in.Size, in.S, in.ReplacementSize)
+	charged := in.X
 
 	normalized := StagingInput{Budget: budget, Reserve: reserve, X: charged, Size: size}
+	if !budgetOK || !reserveOK || !sizeOK {
+		return invalidStagingPlan(normalized)
+	}
 	if budget < 0 || reserve < 0 || charged < 0 || size < 0 {
 		return invalidStagingPlan(normalized)
 	}
@@ -339,21 +256,13 @@ func checkStaging(in StagingInput) StagingPlan {
 
 	plan.Ordinary = plan.OrdinaryBytes
 	plan.OrdinaryFree = plan.OrdinaryBytes
-	plan.OrdinaryFreeBytes = plan.OrdinaryBytes
 	plan.FromOrdinary = plan.OrdinaryBytes
 	plan.ReserveNeeded = plan.ReserveBytes
-	plan.ReserveRequired = plan.ReserveBytes
 	plan.FromReserve = plan.ReserveBytes
 	plan.Victim = plan.VictimBytes
-	plan.VictimRequired = plan.VictimBytes
 	plan.RequiredVictim = plan.VictimBytes
 	plan.RequiredVictimBytes = plan.VictimBytes
 	plan.VictimNeeded = plan.VictimBytes
-	plan.NeededVictim = plan.VictimBytes
-	plan.NeededVictimBytes = plan.VictimBytes
-	plan.Kind = plan.Action
-	plan.Decision = plan.Action
-	plan.Mode = plan.Action
 	plan.setFlags()
 	plan.PeakWithinBudget = plan.Action != StagingRefused && plan.PeakBytes <= budget
 	return plan
@@ -361,26 +270,19 @@ func checkStaging(in StagingInput) StagingPlan {
 
 func (p *StagingPlan) setFlags() {
 	p.Refused = p.Action == StagingRefused
-	p.Refuse = p.Refused
 	p.OK = !p.Refused
 	p.Allowed = p.OK
 	p.Fits = p.Action != StagingRefused
 	p.NoEviction = p.Action == StagingOrdinary
-	p.Fetch = p.NoEviction
-	p.OrdinaryFetch = p.NoEviction
-	p.NoEvictionNeeded = p.NoEviction
 	p.Eviction = p.Action == StagingEvict
 	p.Evict = p.Eviction
-	p.Stage = p.Eviction
 	p.StageAndEvict = p.Eviction
 	p.NeedsEviction = p.Eviction
-	p.EvictionNeeded = p.Eviction
-	p.EvictionRequired = p.Eviction
 	p.CanStage = p.Eviction
 }
 
 func invalidStagingPlan(in StagingInput) StagingPlan {
-	plan := StagingPlan{
+	return StagingPlan{
 		B:           in.Budget,
 		R:           in.Reserve,
 		X:           in.X,
@@ -391,54 +293,8 @@ func invalidStagingPlan(in StagingInput) StagingPlan {
 		Size:        in.Size,
 		LogicalSize: in.Size,
 		Action:      StagingRefused,
-		Kind:        StagingRefused,
-		Decision:    StagingRefused,
-		Mode:        StagingRefused,
+		Refused:     true,
 	}
-	plan.setFlags()
-	return plan
-}
-
-// StagingFromFill derives X from fill's FreeNow and applies the staging
-// check. FreeNow is F, not H: X = B - R - FreeNow. Fill's S/FillSpace and
-// unused wanted-set capacity are deliberately not consulted, because they
-// can be occupied by held datasets awaiting eviction.
-func StagingFromFill(plan FillResult, size int64) StagingPlan {
-	budget := plan.Budget
-	reserve := plan.Reserve
-	charged := stagingSub(stagingSub(budget, reserve), plan.FreeNow)
-	return CheckStaging(StagingInput{Budget: budget, Reserve: reserve, X: charged, Size: size})
-}
-
-// CheckStagingFromFill is an alias for StagingFromFill. It accepts
-// (FillResult, s) or (s, FillResult).
-func CheckStagingFromFill(args ...any) StagingPlan {
-	var plan FillResult
-	var size int64
-	havePlan, haveSize := false, false
-	for _, arg := range args {
-		switch value := arg.(type) {
-		case FillResult:
-			plan, havePlan = value, true
-		case *FillResult:
-			if value != nil {
-				plan, havePlan = *value, true
-			}
-		default:
-			if n, ok := stagingInt64(arg); ok {
-				size, haveSize = n, true
-			}
-		}
-	}
-	if !havePlan || !haveSize {
-		return invalidStagingPlan(StagingInput{})
-	}
-	return StagingFromFill(plan, size)
-}
-
-// ReserveStagingFromFill is an alias for StagingFromFill.
-func ReserveStagingFromFill(args ...any) StagingPlan {
-	return CheckStagingFromFill(args...)
 }
 
 // RequiredVictimBytes is the minimum logical victim sum for staging a
@@ -452,9 +308,6 @@ func RequiredVictimBytes(size, free int64) int64 {
 // VictimBytesNeeded is an alias for RequiredVictimBytes.
 func VictimBytesNeeded(size, free int64) int64 { return RequiredVictimBytes(size, free) }
 
-// VictimSpaceNeeded is an alias for RequiredVictimBytes.
-func VictimSpaceNeeded(size, free int64) int64 { return RequiredVictimBytes(size, free) }
-
 // VictimBatchSufficient reports whether a logical victim sum v is large
 // enough for the staging arithmetic: v >= s - F, and, when H and R are
 // supplied, H + v - s >= R so the batch restores the reserve after D
@@ -464,16 +317,30 @@ func VictimSpaceNeeded(size, free int64) int64 { return RequiredVictimBytes(size
 //
 // The usual calls are VictimBatchSufficient(v, s, F),
 // VictimBatchSufficient(v, s, F, H, R), or VictimBatchSufficient(v, plan).
-// With a plan, the plan must be a valid stage-and-evict plan.
+// With a plan, the plan must be a valid stage-and-evict plan. A plan
+// argument may appear on either side of v; two plans, a nil plan, or any
+// other arity is refused.
 func VictimBatchSufficient(args ...any) bool {
 	var plan *StagingPlan
+	planSeen := false
+	badPlan := false
 	numbers := make([]int64, 0, len(args))
 	for _, arg := range args {
 		switch value := arg.(type) {
 		case StagingPlan:
+			if planSeen {
+				badPlan = true
+			}
+			planSeen = true
 			planCopy := value
 			plan = &planCopy
 		case *StagingPlan:
+			if planSeen || value == nil {
+				badPlan = true
+				planSeen = true
+				continue
+			}
+			planSeen = true
 			plan = value
 		default:
 			n, ok := stagingInt64(arg)
@@ -484,32 +351,37 @@ func VictimBatchSufficient(args ...any) bool {
 		}
 	}
 
-	if plan != nil {
-		if len(numbers) != 1 || plan.Action != StagingEvict {
+	if planSeen {
+		if badPlan || plan == nil || len(numbers) != 1 || !plan.Valid || plan.Action != StagingEvict {
 			return false
 		}
 		return victimBatchArithmetic(numbers[0], plan.S, plan.F, plan.H, plan.R)
 	}
-	if len(numbers) < 3 {
+	switch len(numbers) {
+	case 3:
+		// H = F + R, so v >= s - F is exactly H + v - s >= R.
+		return victimBatchArithmetic(numbers[0], numbers[1], numbers[2])
+	case 5:
+		return victimBatchArithmetic(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4])
+	default:
 		return false
 	}
-	if len(numbers) >= 5 {
-		return victimBatchArithmetic(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4])
-	}
-	// H = F + R, so v >= s - F is exactly H + v - s >= R.
-	return victimBatchArithmetic(numbers[0], numbers[1], numbers[2])
 }
 
 func victimBatchArithmetic(victim, size, free int64, headroomReserve ...int64) bool {
-	if victim < 0 {
+	if victim < 0 || size < 0 {
 		return false
 	}
 	if victim < RequiredVictimBytes(size, free) {
 		return false
 	}
 	if len(headroomReserve) >= 2 {
-		after := stagingSub(stagingAdd(headroomReserve[0], victim), size)
-		return after >= headroomReserve[1]
+		headroom, reserve := headroomReserve[0], headroomReserve[1]
+		if headroom < 0 || reserve < 0 {
+			return false
+		}
+		after := stagingSub(stagingAdd(headroom, victim), size)
+		return after >= reserve
 	}
 	// H = F + R, so v >= s - F is exactly H + v - s >= R.
 	return true
@@ -518,20 +390,8 @@ func victimBatchArithmetic(victim, size, free int64, headroomReserve ...int64) b
 // VictimBatchOK is an alias for VictimBatchSufficient.
 func VictimBatchOK(args ...any) bool { return VictimBatchSufficient(args...) }
 
-// VictimBatchEnough is an alias for VictimBatchSufficient.
-func VictimBatchEnough(args ...any) bool { return VictimBatchSufficient(args...) }
-
 // CheckVictimBatch is an alias for VictimBatchSufficient.
 func CheckVictimBatch(args ...any) bool { return VictimBatchSufficient(args...) }
-
-// SufficientVictimBatch is an alias for VictimBatchSufficient.
-func SufficientVictimBatch(args ...any) bool { return VictimBatchSufficient(args...) }
-
-// VictimBatch is an alias for VictimBatchSufficient.
-func VictimBatch(args ...any) bool { return VictimBatchSufficient(args...) }
-
-// VictimBatchCovers is an alias for VictimBatchSufficient.
-func VictimBatchCovers(args ...any) bool { return VictimBatchSufficient(args...) }
 
 // VictimBatchForPlan is an alias for StagingPlan.VictimBatchSufficient.
 func VictimBatchForPlan(plan StagingPlan, victim int64) bool {
@@ -543,24 +403,14 @@ func VictimBatchForPlan(plan StagingPlan, victim int64) bool {
 // permits no eviction, and an ordinary plan needs no victim. A sufficient
 // batch also restores the reserve, so H + v - s >= R.
 func (p StagingPlan) VictimBatchSufficient(victim int64) bool {
-	if p.Action != StagingEvict {
+	if !p.Valid || p.Action != StagingEvict {
 		return false
 	}
-	return VictimBatchSufficient(victim, p.S, p.F, p.H, p.R)
-}
-
-// VictimBatch is an alias for StagingPlan.VictimBatchSufficient.
-func (p StagingPlan) VictimBatch(victim int64) bool {
-	return p.VictimBatchSufficient(victim)
+	return victimBatchArithmetic(victim, p.S, p.F, p.H, p.R)
 }
 
 // VictimBatchOK is an alias for StagingPlan.VictimBatchSufficient.
 func (p StagingPlan) VictimBatchOK(victim int64) bool {
-	return p.VictimBatchSufficient(victim)
-}
-
-// VictimBatchEnough is an alias for StagingPlan.VictimBatchSufficient.
-func (p StagingPlan) VictimBatchEnough(victim int64) bool {
 	return p.VictimBatchSufficient(victim)
 }
 
@@ -592,38 +442,14 @@ func normalizeStagingInput(args []any) (StagingInput, bool) {
 			if value != nil {
 				return *value, true
 			}
-			return StagingInput{}, false
-		case FillResult:
-			return stagingInputFromFill(value, 0), true
-		case *FillResult:
-			if value != nil {
-				return stagingInputFromFill(*value, 0), true
-			}
-			return StagingInput{}, false
 		}
+		// A lone number or FillResult is not a complete staging request.
+		return StagingInput{}, false
 	}
 
-	// (FillResult, s) or (s, FillResult).
-	if len(args) == 2 {
-		var plan *FillResult
-		var size int64
-		for _, arg := range args {
-			switch value := arg.(type) {
-			case FillResult:
-				plan = &value
-			case *FillResult:
-				plan = value
-			default:
-				if n, ok := stagingInt64(arg); ok {
-					size = n
-				}
-			}
-		}
-		if plan != nil {
-			return stagingInputFromFill(*plan, size), true
-		}
+	if len(args) != 4 {
+		return StagingInput{}, false
 	}
-
 	numbers := make([]int64, 0, len(args))
 	for _, arg := range args {
 		n, ok := stagingInt64(arg)
@@ -632,28 +458,28 @@ func normalizeStagingInput(args []any) (StagingInput, bool) {
 		}
 		numbers = append(numbers, n)
 	}
-	if len(numbers) == 4 {
-		return StagingInput{Budget: numbers[0], Reserve: numbers[1], X: numbers[2], Size: numbers[3]}, true
-	}
-	return StagingInput{}, false
+	return StagingInput{Budget: numbers[0], Reserve: numbers[1], X: numbers[2], Size: numbers[3]}, true
 }
 
-func stagingInputFromFill(plan FillResult, size int64) StagingInput {
-	return StagingInput{
-		Budget:  plan.Budget,
-		Reserve: plan.Reserve,
-		X:       stagingSub(stagingSub(plan.Budget, plan.Reserve), plan.FreeNow),
-		Size:    size,
-	}
-}
-
-func stagingValue(values ...int64) int64 {
+// stagingValue returns the one nonzero value supplied through aliases.
+// Two different nonzero values are a conflict, not a precedence rule: a
+// stale alias must never silently change the staging arithmetic.
+func stagingValue(values ...int64) (int64, bool) {
+	var result int64
+	found := false
 	for _, value := range values {
-		if value != 0 {
-			return value
+		if value == 0 {
+			continue
+		}
+		if !found {
+			result, found = value, true
+			continue
+		}
+		if value != result {
+			return 0, false
 		}
 	}
-	return 0
+	return result, true
 }
 
 func stagingInt64(value any) (int64, bool) {

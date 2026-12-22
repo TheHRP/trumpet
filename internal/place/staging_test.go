@@ -167,10 +167,11 @@ func TestStagingVictimBatchRestoresReserve(t *testing.T) {
 	}
 }
 
-func TestStagingUsesFillFreeNowNotUnusedFillCapacity(t *testing.T) {
+func TestStagingUsesActualFreeNotUnusedFillCapacity(t *testing.T) {
 	// Fill reports S=9 GB and 6 GB unused by its wanted set, but those
-	// bytes are occupied by the held 9 GB dataset. FreeNow is the only
-	// actual ordinary free space, so X=9 GB and staging must refuse.
+	// bytes are occupied by the held 9 GB dataset. FreeNow is the actual
+	// ordinary free space, so the caller supplies X=9 GB and staging must
+	// refuse. The check itself takes only B, R, X and s.
 	fill := FillResult{
 		Budget:    10 * stagingTestGB,
 		Reserve:   1 * stagingTestGB,
@@ -178,7 +179,8 @@ func TestStagingUsesFillFreeNowNotUnusedFillCapacity(t *testing.T) {
 		S:         9 * stagingTestGB,
 		FreeNow:   0,
 	}
-	plan := StagingFromFill(fill, 3*stagingTestGB)
+	charged := fill.Budget - fill.Reserve - fill.FreeNow
+	plan := CheckStaging(fill.Budget, fill.Reserve, charged, 3*stagingTestGB)
 
 	if plan.X != 9*stagingTestGB || plan.F != 0 || plan.H != 1*stagingTestGB {
 		t.Fatalf("X,F,H = %d,%d,%d; want 9 GB,0,1 GB", plan.X, plan.F, plan.H)
@@ -187,17 +189,28 @@ func TestStagingUsesFillFreeNowNotUnusedFillCapacity(t *testing.T) {
 		t.Fatalf("action=%v shortfall=%d; want refusal 2 GB short", plan.Action, plan.Shortfall)
 	}
 
-	// The same plan arrives through the convenient argument forms.
 	for name, got := range map[string]StagingPlan{
 		"struct":     CheckStaging(StagingInput{B: 10 * stagingTestGB, R: 1 * stagingTestGB, X: 9 * stagingTestGB, S: 3 * stagingTestGB}),
 		"positional": CheckStaging(10*stagingTestGB, 1*stagingTestGB, 9*stagingTestGB, 3*stagingTestGB),
-		"fill":       CheckStaging(fill, 3*stagingTestGB),
-		"fill first": CheckStagingFromFill(fill, 3*stagingTestGB),
-		"size first": CheckStagingFromFill(3*stagingTestGB, fill),
 	} {
 		if got.Action != StagingRefused || got.Shortfall != 2*stagingTestGB {
 			t.Errorf("%s form: action=%v shortfall=%d", name, got.Action, got.Shortfall)
 		}
+	}
+}
+
+func TestStagingIncludesOtherReservationsInX(t *testing.T) {
+	// Fill's FreeNow=7 GB hides nothing: a separate 5 GB rescue reservation
+	// must already be in X. With B=30, R=3, X=25 and s=8, F=2 and H=5, so
+	// the replacement must be refused. Without that reservation X=20 and
+	// the check would wrongly stage at a peak of 28 GB; the real peak is
+	// 33 GB, above the 30 GB budget.
+	plan := CheckStaging(30*stagingTestGB, 3*stagingTestGB, 25*stagingTestGB, 8*stagingTestGB)
+	if plan.X != 25*stagingTestGB || plan.F != 2*stagingTestGB || plan.H != 5*stagingTestGB {
+		t.Fatalf("X,F,H = %d,%d,%d; want 25 GB,2 GB,5 GB", plan.X, plan.F, plan.H)
+	}
+	if plan.Action != StagingRefused || plan.Shortfall != 3*stagingTestGB {
+		t.Fatalf("action=%v shortfall=%d; want refusal 3 GB short", plan.Action, plan.Shortfall)
 	}
 }
 
@@ -271,5 +284,89 @@ func TestStagingPropertyAcceptedPlansFitAndRestoreReserve(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestStagingRejectsMalformedCalls(t *testing.T) {
+	fill := FillResult{Budget: 10, Reserve: 1, FreeNow: 0}
+	cases := []struct {
+		name string
+		plan StagingPlan
+	}{
+		{"fill result", CheckStaging(fill)},
+		{"fill result and size", CheckStaging(fill, 3)},
+		{"three numbers", CheckStaging(10, 1, 5)},
+		{"five numbers", CheckStaging(10, 1, 5, 2, 9)},
+		{"not a number", CheckStaging("10")},
+		{"nil", CheckStaging(nil)},
+	}
+	for _, tc := range cases {
+		if tc.plan.Valid || tc.plan.Action != StagingRefused || tc.plan.OK {
+			t.Errorf("%s: plan = %+v; want invalid refusal", tc.name, tc.plan)
+		}
+	}
+}
+
+func TestStagingRejectsConflictingAliases(t *testing.T) {
+	cases := []StagingInput{
+		{Budget: 10, B: 20, Reserve: 1, Size: 1},
+		{Budget: 10, B: -1, Reserve: 1, Size: 1},
+		{Budget: 10, Reserve: 1, Size: 1, S: 2},
+		{Budget: 10, Reserve: 1, Size: 1, ReplacementSize: 2},
+	}
+	for _, in := range cases {
+		if plan := CheckStaging(in); plan.Valid || plan.Action != StagingRefused {
+			t.Errorf("CheckStaging(%+v) = %+v; want invalid refusal", in, plan)
+		}
+	}
+
+	// Matching aliases are the same input, not a conflict.
+	plan := CheckStaging(StagingInput{Budget: 10, B: 10, Reserve: 1, R: 1, Size: 1, S: 1})
+	if !plan.Valid || plan.Action != StagingOrdinary {
+		t.Fatalf("matching aliases: plan = %+v; want valid ordinary fetch", plan)
+	}
+}
+
+func TestVictimBatchCheckRejectsMalformedCalls(t *testing.T) {
+	plan := CheckStaging(30, 3, 20, 8)
+	if !plan.Valid || plan.Action != StagingEvict {
+		t.Fatalf("plan = %+v; want valid stage-and-evict", plan)
+	}
+
+	for name, got := range map[string]bool{
+		"four numbers":      VictimBatchSufficient(1, 8, 7, 10),
+		"six numbers":       VictimBatchSufficient(1, 8, 7, 10, 3, 99),
+		"negative size":     VictimBatchSufficient(0, -1, 0),
+		"negative reserve":  VictimBatchSufficient(0, 1, 0, 1, -1),
+		"negative headroom": VictimBatchSufficient(0, 1, 0, -1, 1),
+		"unvalidated plan":  VictimBatchSufficient(1, StagingPlan{Action: StagingEvict}),
+		"wrong action":      VictimBatchSufficient(1, StagingPlan{Valid: true, Action: StagingOrdinary}),
+		"extra numeric":     VictimBatchSufficient(1, plan, 2),
+		"two plans":         VictimBatchSufficient(1, plan, StagingPlan{Valid: true, Action: StagingEvict}),
+		"nil plan":          VictimBatchSufficient(1, (*StagingPlan)(nil)),
+		"no arguments":      VictimBatchSufficient(),
+	} {
+		if got {
+			t.Errorf("%s: malformed victim check returned true", name)
+		}
+	}
+
+	if !VictimBatchSufficient(1, plan) {
+		t.Error("valid plan as second argument must pass")
+	}
+	if !VictimBatchSufficient(plan, 1) {
+		t.Error("valid plan as first argument must pass")
+	}
+	if !VictimBatchSufficient(1, plan.S, plan.F, plan.H, plan.R) {
+		t.Error("five-number form must pass")
+	}
+
+	manual := StagingPlan{Valid: true, Action: StagingEvict, S: 8, F: 7, H: 10, R: 3}
+	if !manual.VictimBatchSufficient(1) {
+		t.Error("valid manual plan must pass")
+	}
+	manual.Valid = false
+	if manual.VictimBatchSufficient(1) {
+		t.Error("invalid plan must not pass")
 	}
 }
