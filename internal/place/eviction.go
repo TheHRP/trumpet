@@ -25,7 +25,27 @@ const (
 	// DefaultEvictionCreditCapFloor is the 20 GB floor under the eviction
 	// credit cap: two 10 GB dataset size caps.
 	DefaultEvictionCreditCapFloor int64 = 20_000_000_000
+
+	// maxUnixSeconds is the largest Unix second time.Time can represent
+	// without its internal offset overflowing. Beyond it, comparisons can
+	// wrap and make a future instant sort as old.
+	maxUnixSeconds = int64(math.MaxInt64 - 62135596800)
 )
+
+// unixSeconds returns t as Unix seconds when t is in the range where
+// time.Time comparisons and arithmetic stay valid. The store's durable
+// records use nonnegative Unix seconds, so a negative or out-of-range value
+// is not usable evidence.
+func unixSeconds(t time.Time) (int64, bool) {
+	if t.IsZero() {
+		return 0, false
+	}
+	seconds := t.Unix()
+	if seconds < 0 || seconds > maxUnixSeconds {
+		return 0, false
+	}
+	return seconds, true
+}
 
 // VerifiedHolderCount is the audit ledger's own count of other verified
 // holders. It is an alias for audit.VerifiedHolderCount, whose mint is
@@ -274,6 +294,11 @@ type EvictionDecision struct {
 func MayEvict(in EvictionInput) EvictionDecision {
 	params := in.Params.withDefaults()
 
+	if _, ok := unixSeconds(in.Now); !ok {
+		d := evictionRefusal(ReasonWeeklyLimitReached)
+		d.BytesUsed = in.EvictedLast7Days
+		return d
+	}
 	if in.Budget <= 0 {
 		d := evictionRefusal(ReasonWeeklyLimitReached)
 		d.BytesUsed = in.EvictedLast7Days
@@ -317,7 +342,7 @@ func evictionRefusal(reason EvictionReason) EvictionDecision {
 // block reason, so a block reports the weekly-limit refusal with RetryAt at
 // the block's end.
 func evictionBlockRefusal(in EvictionInput, params EvictionParams) (EvictionDecision, bool) {
-	if in.BlockedUntil.IsZero() || !in.Now.Before(in.BlockedUntil) {
+	if in.BlockedUntil.IsZero() {
 		return EvictionDecision{}, false
 	}
 	used, _, ok := evictionWindowUsage(in, params)
@@ -327,11 +352,24 @@ func evictionBlockRefusal(in EvictionInput, params EvictionParams) (EvictionDeci
 			used = in.BytesEvictedLast7Days
 		}
 	}
-	d := evictionRefusal(ReasonWeeklyLimitReached)
-	d.BytesUsed = used
-	d.BytesAllowed = EvictionWeeklyAllowance(in.Budget, params)
-	d.RetryAt = in.BlockedUntil
-	return d, true
+	blocked := func(retry time.Time) (EvictionDecision, bool) {
+		d := evictionRefusal(ReasonWeeklyLimitReached)
+		d.BytesUsed = used
+		d.BytesAllowed = EvictionWeeklyAllowance(in.Budget, params)
+		d.RetryAt = retry
+		return d, true
+	}
+	if _, ok := unixSeconds(in.Now); !ok {
+		return blocked(time.Time{})
+	}
+	if _, ok := unixSeconds(in.BlockedUntil); !ok {
+		// An unusable block time must not read as expired.
+		return blocked(time.Time{})
+	}
+	if !in.Now.Before(in.BlockedUntil) {
+		return EvictionDecision{}, false
+	}
+	return blocked(in.BlockedUntil)
 }
 
 func evictionAllow() EvictionDecision {
@@ -534,10 +572,16 @@ func EvictedBytesInWindow(entries []EvictionRecord, now time.Time, window time.D
 	if window <= 0 {
 		return 0, false
 	}
+	if _, ok := unixSeconds(now); !ok {
+		return 0, false
+	}
 	start := now.Add(-window)
 	var total int64
 	for _, entry := range entries {
 		if entry.Bytes < 0 {
+			return 0, false
+		}
+		if _, ok := unixSeconds(entry.Time); !ok {
 			return 0, false
 		}
 		at := entry.Time
@@ -610,22 +654,29 @@ func ReplayEvictionCreditFrom(entries []EvictionRecord, epochEntry int, epoch ti
 
 func evictionCredit(entries []EvictionRecord, epochEntry int, epoch time.Time, budget int64, now time.Time, params EvictionParams) (int64, bool) {
 	params = params.withDefaults()
-	if epoch.IsZero() || budget <= 0 {
+	if epoch.IsZero() || budget <= 0 || epoch.Nanosecond() != 0 {
 		return 0, false
 	}
-	// The durable ledger stores unix seconds. Replay on the same grid so
-	// a sub-second decision cannot be replayed differently after a restart.
-	epoch = epoch.Truncate(time.Second)
-	now = now.Truncate(time.Second)
-	if now.Before(epoch) {
+	epochSeconds, ok := unixSeconds(epoch)
+	if !ok {
+		return 0, false
+	}
+	// The durable ledger stores unix seconds. Truncating now down can only
+	// under-credit; an epoch between seconds is not usable evidence.
+	nowSeconds, ok := unixSeconds(now)
+	if !ok || nowSeconds < epochSeconds {
 		return 0, false
 	}
 	cap := EvictionCreditCap(budget, params)
 	credit := int64(0)
-	last := epoch
+	last := epochSeconds
 	started := epochEntry >= 0
 	for i, entry := range entries {
 		if entry.Bytes < 0 || entry.Time.Nanosecond() != 0 {
+			return 0, false
+		}
+		entrySeconds, ok := unixSeconds(entry.Time)
+		if !ok {
 			return 0, false
 		}
 		if epochEntry >= 0 {
@@ -633,32 +684,33 @@ func evictionCredit(entries []EvictionRecord, epochEntry int, epoch time.Time, b
 				continue
 			}
 		} else if !started {
-			if !entry.Time.After(epoch) {
+			if entrySeconds <= epochSeconds {
 				continue
 			}
 			started = true
-		} else if !entry.Time.After(epoch) {
+		} else if entrySeconds <= epochSeconds {
 			// A post-epoch entry followed by one at or before the epoch is
 			// ambiguous. Only an exact ledger position can tell an old
 			// entry from a rolled-back one, so fail closed here.
 			return 0, false
 		}
 		// Replay the approved formula literally at the entry's own
-		// timestamp. A clock correction can make elapsed time negative, and
-		// a future entry pushes last past the query time; both are checked
-		// below. No clamping may turn a bad ledger into usable credit.
-		at := entry.Time
-		credit = accrueEvictionCredit(credit, cap, budget, at.Sub(last), params)
+		// timestamp. A future entry is not evidence about the past, so it
+		// fails closed wherever it appears in the file.
+		if entrySeconds > nowSeconds {
+			return 0, false
+		}
+		credit = accrueEvictionCredit(credit, cap, budget, entrySeconds-last, params.Window, params.WeeklyPercent)
 		if entry.Bytes > credit {
 			return 0, false
 		}
 		credit -= entry.Bytes
-		last = at
+		last = entrySeconds
 	}
-	if now.Before(last) {
+	if nowSeconds < last {
 		return 0, false
 	}
-	return accrueEvictionCredit(credit, cap, budget, now.Sub(last), params), true
+	return accrueEvictionCredit(credit, cap, budget, nowSeconds-last, params.Window, params.WeeklyPercent), true
 }
 
 // ReplayEvictionCredit is an alias for EvictionCredit.
@@ -666,17 +718,17 @@ func ReplayEvictionCredit(entries []EvictionRecord, epoch time.Time, budget int6
 	return EvictionCredit(entries, epoch, budget, now, params)
 }
 
-func accrueEvictionCredit(credit, cap, budget int64, elapsed time.Duration, params EvictionParams) int64 {
-	if elapsed == 0 || budget <= 0 {
+func accrueEvictionCredit(credit, cap, budget int64, elapsedSeconds int64, window time.Duration, percent int64) int64 {
+	if elapsedSeconds == 0 || budget <= 0 {
 		return credit
 	}
-	if elapsed > 0 && credit >= cap {
+	if elapsedSeconds > 0 && credit >= cap {
 		return cap
 	}
-	if params.Window <= 0 {
+	if window <= 0 {
 		return credit
 	}
-	add := evictionAccrual(budget, params.WeeklyPercent, elapsed, params.Window)
+	add := evictionAccrual(budget, percent, elapsedSeconds, int64(window))
 	if add >= 0 {
 		if credit >= cap-add {
 			return cap
@@ -688,20 +740,21 @@ func accrueEvictionCredit(credit, cap, budget int64, elapsed time.Duration, para
 	return credit + add
 }
 
-// evictionAccrual returns floor(budget * percent * elapsed / (100 *
-// window)), the exact credit earned at the configured weekly percentage.
-// elapsed may be negative when the ledger's clock moved back; floor
-// division rounds toward negative infinity, as question 9's formula does.
-// big.Int keeps the three-factor product exact for every int64 input.
-func evictionAccrual(budget, percent int64, elapsed, window time.Duration) int64 {
-	if budget <= 0 || percent <= 0 || window <= 0 || elapsed == 0 {
+// evictionAccrual returns floor(budget * percent * elapsedSeconds * 1e9 /
+// (100 * windowNanos)), the exact credit earned at the configured weekly
+// percentage. elapsedSeconds may be negative when the ledger's clock moved
+// back; floor division rounds toward negative infinity, as question 9's
+// formula does. big.Int keeps the product exact for every int64 input.
+func evictionAccrual(budget, percent, elapsedSeconds, windowNanos int64) int64 {
+	if budget <= 0 || percent <= 0 || windowNanos <= 0 || elapsedSeconds == 0 {
 		return 0
 	}
 	numerator := big.NewInt(budget)
 	numerator.Mul(numerator, big.NewInt(percent))
-	numerator.Mul(numerator, big.NewInt(int64(elapsed)))
+	numerator.Mul(numerator, big.NewInt(elapsedSeconds))
+	numerator.Mul(numerator, big.NewInt(1_000_000_000))
 	denominator := big.NewInt(100)
-	denominator.Mul(denominator, big.NewInt(int64(window)))
+	denominator.Mul(denominator, big.NewInt(windowNanos))
 	quotient, remainder := new(big.Int), new(big.Int)
 	quotient.QuoRem(numerator, denominator, remainder)
 	if numerator.Sign() < 0 && remainder.Sign() != 0 {
@@ -751,6 +804,9 @@ func nextEvictionPermit(entries []EvictionRecord, now time.Time, window time.Dur
 	if window <= 0 {
 		return time.Time{}
 	}
+	if _, ok := unixSeconds(now); !ok {
+		return time.Time{}
+	}
 	if empty {
 		if used == 0 {
 			return now
@@ -773,12 +829,19 @@ func nextEvictionPermit(entries []EvictionRecord, now time.Time, window time.Dur
 		if entry.Bytes < 0 {
 			return time.Time{}
 		}
-		// A future entry counts at now, but it does not leave the window
-		// until its real timestamp is a full window old.
+		if _, ok := unixSeconds(entry.Time); !ok {
+			return time.Time{}
+		}
 		if !entry.Time.After(start) {
 			continue
 		}
-		events = append(events, expiry{at: entry.Time.Add(window), bytes: entry.Bytes})
+		// A future entry counts at now, but it does not leave the window
+		// until its real timestamp is a full window old.
+		at := entry.Time.Add(window)
+		if _, ok := unixSeconds(at); !ok {
+			return time.Time{}
+		}
+		events = append(events, expiry{at: at, bytes: entry.Bytes})
 	}
 	sort.Slice(events, func(i, j int) bool { return events[i].at.Before(events[j].at) })
 
@@ -824,21 +887,22 @@ func nextEvictionCreditPermit(budget int64, params EvictionParams, credit, size 
 	if budget <= 0 || size > EvictionCreditCap(budget, params) {
 		return time.Time{}
 	}
-	if params.Window <= 0 {
+	nowSeconds, ok := unixSeconds(now)
+	if !ok || params.Window <= 0 {
 		return time.Time{}
 	}
-	now = now.Truncate(time.Second)
 	wait, ok := evictionCreditDuration(size-credit, budget, params.WeeklyPercent, params.Window)
 	if !ok {
 		return time.Time{}
 	}
-	if remainder := wait % time.Second; remainder != 0 {
-		if wait > time.Duration(math.MaxInt64)-(time.Second-remainder) {
-			return time.Time{}
-		}
-		wait += time.Second - remainder
+	waitSeconds := int64(wait / time.Second)
+	if wait%time.Second != 0 {
+		waitSeconds++
 	}
-	return now.Add(wait)
+	if waitSeconds > maxUnixSeconds-nowSeconds {
+		return time.Time{}
+	}
+	return time.Unix(nowSeconds+waitSeconds, 0)
 }
 
 func laterPermit(a, b time.Time) time.Time {
@@ -919,12 +983,12 @@ func NextEviction(waitingForEviction, heldButNotWanted []EvictionCandidate) Evic
 		return EvictionPair{}
 	}
 	for _, candidate := range waitingForEviction {
-		if !finiteScore(candidate.Score) {
+		if !finiteScore(candidate.Score) || candidate.Size <= 0 {
 			return EvictionPair{}
 		}
 	}
 	for _, candidate := range heldButNotWanted {
-		if !finiteScore(candidate.Score) {
+		if !finiteScore(candidate.Score) || candidate.Size <= 0 {
 			return EvictionPair{}
 		}
 	}
@@ -939,6 +1003,10 @@ func NextEviction(waitingForEviction, heldButNotWanted []EvictionCandidate) Evic
 		if worseEvictionCandidate(candidate, victim) {
 			victim = candidate
 		}
+	}
+	// A dataset cannot be its own replacement.
+	if replacement.ID == victim.ID {
+		return EvictionPair{}
 	}
 	// Fill orders equal scores by the lower raw dataset ID, so a
 	// replacement with the same score and a lower ID ranks ahead of the

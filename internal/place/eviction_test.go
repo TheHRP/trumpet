@@ -48,6 +48,16 @@ func TestEvictionCreditRejectsFutureEntries(t *testing.T) {
 	if _, ok := EvictionCredit(entries, epoch, budget, epoch.Add(4*24*time.Hour), params); ok {
 		t.Fatal("future entries reported usable credit with last past now")
 	}
+
+	// A future entry followed by an earlier one must not move last back
+	// and hide the future entry.
+	entries = []EvictionRecord{
+		{Time: epoch.Add(40 * 24 * time.Hour), Bytes: 1_000_000_000},
+		{Time: epoch.Add(29 * 24 * time.Hour), Bytes: 0},
+	}
+	if _, ok := EvictionCredit(entries, epoch, budget, epoch.Add(30*24*time.Hour), params); ok {
+		t.Fatal("future entry followed by an earlier entry reported usable credit")
+	}
 }
 
 func TestPlanEvictionRejectsNonFiniteScores(t *testing.T) {
@@ -83,6 +93,26 @@ func TestPlanEvictionSkipsNonPositiveSizes(t *testing.T) {
 	}
 	if pair := PlanEviction(client, waiting, held[:1]); pair.OK {
 		t.Fatal("zero-size-only held list produced a pair")
+	}
+}
+
+func TestNextEvictionRejectsInvalidCandidateFacts(t *testing.T) {
+	valid := testEvictionCandidate(2, 1, 5)
+	for _, bad := range []EvictionCandidate{
+		testEvictionCandidate(1, 0, 1),
+		testEvictionCandidate(1, -1, 1),
+	} {
+		if pair := NextEviction([]EvictionCandidate{bad}, []EvictionCandidate{valid}); pair.OK {
+			t.Fatalf("zero/negative replacement size %d produced a pair", bad.Size)
+		}
+		if pair := NextEviction([]EvictionCandidate{valid}, []EvictionCandidate{bad}); pair.OK {
+			t.Fatalf("zero/negative victim size %d produced a pair", bad.Size)
+		}
+	}
+
+	same := testEvictionCandidate(2, 1, 1)
+	if pair := NextEviction([]EvictionCandidate{same}, []EvictionCandidate{valid}); pair.OK {
+		t.Fatal("a dataset was planned as its own replacement")
 	}
 }
 
@@ -152,6 +182,39 @@ func TestEvictionCreditEpochBoundary(t *testing.T) {
 	}
 	if _, ok := EvictionCreditFrom(rollback, 0, epoch, budget, epoch.Add(7*24*time.Hour), params); ok {
 		t.Fatal("rolled-back first eviction replayed by position did not fail")
+	}
+}
+
+func TestEvictionCreditRejectsOutOfRangeTimes(t *testing.T) {
+	params := DefaultEvictionParams()
+	epoch := time.Unix(testEvictionNow, 0)
+	bad := time.Unix(math.MaxInt64, 0)
+
+	if _, ok := EvictionCredit(nil, bad, 200_000_000_000, epoch, params); ok {
+		t.Fatal("out-of-range epoch reported usable")
+	}
+	if _, ok := EvictionCredit(nil, epoch, 200_000_000_000, bad, params); ok {
+		t.Fatal("out-of-range query time reported usable")
+	}
+	entries := []EvictionRecord{{Time: bad, Bytes: 1}}
+	if _, ok := EvictionCredit(entries, epoch, 200_000_000_000, epoch.Add(time.Hour), params); ok {
+		t.Fatal("out-of-range entry reported usable")
+	}
+	if _, ok := EvictedBytesInWindow(nil, bad, 7*24*time.Hour); ok {
+		t.Fatal("out-of-range window query time reported usable")
+	}
+	if _, ok := EvictedBytesInWindow(entries, epoch, 7*24*time.Hour); ok {
+		t.Fatal("out-of-range window entry reported usable")
+	}
+}
+
+func TestEvictionCreditRejectsSubSecondEpoch(t *testing.T) {
+	epoch := time.Unix(testEvictionNow, 900_000_000)
+	if _, ok := EvictionCredit(nil, epoch, 10_000_000_000, epoch.Add(time.Second), DefaultEvictionParams()); ok {
+		t.Fatal("sub-second epoch created credit")
+	}
+	if _, ok := EvictionCreditFrom(nil, 0, epoch, 10_000_000_000, epoch.Add(time.Second), DefaultEvictionParams()); ok {
+		t.Fatal("sub-second epoch created credit through the exact form")
 	}
 }
 

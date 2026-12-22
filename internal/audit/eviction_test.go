@@ -1,6 +1,7 @@
 package audit_test
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -271,6 +272,55 @@ func TestEvictionRejectsNonPositiveBudget(t *testing.T) {
 		requireEvictionRefusal(t, place.MayEvict(in), place.ReasonWeeklyLimitReached)
 	}
 }
+func TestEvictionRejectsInvalidNow(t *testing.T) {
+	in := testEvictionInput()
+	in.Now = time.Time{}
+	in.Evictions = nil
+	in.EvictedLast7Days = 0
+	requireEvictionRefusal(t, place.MayEvict(in), place.ReasonWeeklyLimitReached)
+}
+
+func TestEvictionSubSecondWindowCountsRecentEntries(t *testing.T) {
+	params := place.DefaultEvictionParams()
+	params.Window = 500 * time.Millisecond
+	in := testEvictionInput()
+	in.Budget = 100_000_000_000 // W = 5 GB.
+	in.Params = params
+	in.Candidate.Size = 1_000_000_000
+	in.Evictions = []place.EvictionRecord{{Time: in.Now, Bytes: 5_000_000_000}}
+	requireEvictionRefusal(t, place.MayEvict(in), place.ReasonWeeklyLimitReached)
+
+	// One second is outside a 500 ms window.
+	in.Evictions[0].Time = in.Now.Add(-time.Second)
+	if got := place.MayEvict(in); !got.Allow {
+		t.Fatalf("entry outside the sub-second window still counts: %+v", got)
+	}
+}
+
+func TestEvictionBlockUsesSubSecondPrecision(t *testing.T) {
+	in := testEvictionInput()
+	in.BlockedUntil = in.Now.Add(900 * time.Millisecond)
+	got := place.MayEvict(in)
+	requireEvictionRefusal(t, got, place.ReasonWeeklyLimitReached)
+	if !got.RetryAt.Equal(in.BlockedUntil) {
+		t.Fatalf("retry at = %v, want the exact block end %v", got.RetryAt, in.BlockedUntil)
+	}
+	in.Now = in.BlockedUntil
+	if got := place.MayEvict(in); !got.Allow {
+		t.Fatalf("eviction at the exact sub-second block end: %+v, want allow", got)
+	}
+}
+
+func TestEvictionBlockRejectsOutOfRangeTime(t *testing.T) {
+	in := testEvictionInput()
+	in.BlockedUntil = time.Unix(math.MaxInt64, 0)
+	got := place.MayEvict(in)
+	requireEvictionRefusal(t, got, place.ReasonWeeklyLimitReached)
+	if !got.RetryAt.IsZero() {
+		t.Fatalf("retry at = %v, want unknown for an unusable block time", got.RetryAt)
+	}
+}
+
 func TestEvictionAutomaticBlock(t *testing.T) {
 	now := time.Unix(testEvictionNow, 0)
 	in := testEvictionInput()
