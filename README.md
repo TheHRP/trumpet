@@ -61,6 +61,8 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 Trumpet starts from [Elephant](https://github.com/skorokithakis/elephant) by Stavros Korokithakis, which solves the same problem with a central coordinator. Trumpet keeps Elephant's datasets, manifests and deletion safeguards, and replaces the coordinator with a signed feed and clients that place data themselves.
 
+A hat tip to Elephant, the source of the initial idea. The maintainer brought that idea to Anthropic's Fable together with their own ideas and claudememory. Trumpet was a collaboration with Fable as architect and Amazon Ergo as lead engineer.
+
 ## License
 
 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), SPDX identifier `LicenseRef-MITNC-1.0`. This is a source-available license, not an OSI open source license. Third-party dependencies keep their own licenses and notices.
