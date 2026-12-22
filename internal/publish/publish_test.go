@@ -741,3 +741,144 @@ func TestEveryDatasetDirectoryIsListed(t *testing.T) {
 		}
 	}
 }
+
+func TestNoopRepairsMissingIndexTorrentAndState(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("no-op repair: %v", err)
+	}
+	if !second.NothingNew {
+		t.Fatal("expected nothing new")
+	}
+	if second.IndexInfoText != first.IndexInfoText {
+		t.Fatalf("repaired index info hash = %s, want %s", second.IndexInfoText, first.IndexInfoText)
+	}
+	if got := treeSnapshot(t, filepath.Join(work, IndexDirectory)); !bytes.Equal(got, indexBefore) {
+		t.Fatal("index changed during repair")
+	}
+	if _, err := os.Stat(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatalf("index.torrent not repaired: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatalf("publish-state not repaired: %v", err)
+	}
+}
+
+func TestNoopReportsCorruptRecord(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(work, "dht-record.item"), []byte("not a record\n"), 0o600)
+	if _, err := Run(context.Background(), id.options(source, work)); err == nil || !strings.Contains(err.Error(), "dht record") {
+		t.Fatalf("error = %v, want corrupt record failure", err)
+	}
+}
+
+func TestInterruptedIndexRenameRecovers(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
+	backup := filepath.Join(work, indexBackupPrefix+"test")
+	if err := os.Rename(filepath.Join(work, IndexDirectory), backup); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	if !second.NothingNew {
+		t.Fatal("expected nothing new")
+	}
+	if second.IndexInfoText != first.IndexInfoText {
+		t.Fatalf("index info hash = %s, want %s", second.IndexInfoText, first.IndexInfoText)
+	}
+	if got := treeSnapshot(t, filepath.Join(work, IndexDirectory)); !bytes.Equal(got, indexBefore) {
+		t.Fatal("recovered index differs")
+	}
+	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backup still exists: %v", err)
+	}
+}
+
+func TestDatasetsSymlinkIsRefused(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.Rename(filepath.Join(work, "datasets"), outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(work, "datasets")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), id.options(source, work)); err == nil || !strings.Contains(err.Error(), "not a real directory") {
+		t.Fatalf("error = %v, want symlinked datasets refusal", err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 6 {
+		t.Fatalf("outside dataset directory was modified: %d entries", len(entries))
+	}
+}
+
+func TestInvalidWeightAndCollectionFailBeforeWorkDir(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	weightOpts := id.options(source, filepath.Join(base, "weight-work"))
+	weightOpts.Weight = 0
+	if _, err := Run(context.Background(), weightOpts); err == nil || !strings.Contains(err.Error(), "weight") {
+		t.Fatalf("weight 0 error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "weight-work")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("work directory created for invalid weight")
+	}
+
+	collectionOpts := id.options(source, filepath.Join(base, "collection-work"))
+	collectionOpts.Collection = "My Files"
+	if _, err := Run(context.Background(), collectionOpts); err == nil || !strings.Contains(err.Error(), "collection") {
+		t.Fatalf("collection error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "collection-work")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("work directory created for invalid collection")
+	}
+}

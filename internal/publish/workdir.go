@@ -200,3 +200,83 @@ func pathInside(parent, path string) bool {
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
+
+const (
+	indexBackupPrefix        = ".index-old-"
+	indexStagingPrefix       = ".index-tmp-"
+	indexTorrentBackupPrefix = ".index-torrent-old-"
+	datasetStagingPrefix     = ".publish-datasets-"
+)
+
+// recoverInterruptedCommit finishes the part of an index replacement that
+// is safe to finish automatically. The index directory is swapped with two
+// renames; a crash between them leaves the previous index in .index-old-*,
+// and a crash later leaves that backup behind. It also removes temporary
+// staging directories and obsolete torrent backups, which are never inputs.
+func recoverInterruptedCommit(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var backups []string
+	for _, entry := range entries {
+		name := entry.Name()
+		path := filepath.Join(root, name)
+		switch {
+		case strings.HasPrefix(name, indexBackupPrefix):
+			if entry.IsDir() {
+				backups = append(backups, path)
+			}
+		case strings.HasPrefix(name, indexStagingPrefix),
+			strings.HasPrefix(name, datasetStagingPrefix):
+			if entry.IsDir() {
+				if err := os.RemoveAll(path); err != nil {
+					return err
+				}
+			}
+		case strings.HasPrefix(name, indexTorrentBackupPrefix):
+			if err := os.RemoveAll(path); err != nil {
+				return err
+			}
+		}
+	}
+
+	indexPath := filepath.Join(root, IndexDirectory)
+	indexInfo, err := os.Lstat(indexPath)
+	indexExists := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if indexExists && (!indexInfo.IsDir() || indexInfo.Mode()&os.ModeSymlink != 0) {
+		// The normal open path reports this with a clearer error.
+		return nil
+	}
+
+	if !indexExists && len(backups) > 0 {
+		newest := 0
+		var newestTime int64
+		for i, backup := range backups {
+			info, err := os.Stat(backup)
+			if err != nil {
+				return err
+			}
+			if i == 0 || info.ModTime().UnixNano() > newestTime {
+				newest = i
+				newestTime = info.ModTime().UnixNano()
+			}
+		}
+		if err := os.Rename(backups[newest], indexPath); err != nil {
+			return fmt.Errorf("publish: restore interrupted index: %w", err)
+		}
+		backups = append(backups[:newest], backups[newest+1:]...)
+	}
+	for _, backup := range backups {
+		if err := os.RemoveAll(backup); err != nil {
+			return err
+		}
+	}
+	return nil
+}

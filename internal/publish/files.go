@@ -2,6 +2,7 @@ package publish
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -202,4 +203,24 @@ func sameFileContents(a, b string) (bool, error) {
 			return false, nil
 		}
 	}
+}
+
+// ensureRealDir requires path to be a real directory, never a symbolic
+// link. When create is true it creates the directory first; the check is
+// repeated afterwards so a link cannot redirect the write.
+func ensureRealDir(path string, create bool) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && create {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return err
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("publish: %s is not a real directory", path)
+	}
+	return nil
 }

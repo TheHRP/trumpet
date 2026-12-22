@@ -21,10 +21,6 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-const (
-	defaultWeight = int64(1)
-)
-
 // Options are the inputs of one offline publish run. File paths are read
 // exactly as the command-line flags name them.
 type Options struct {
@@ -160,9 +156,6 @@ func Run(ctx context.Context, options Options) (Result, error) {
 	if run.stderr == nil {
 		run.stderr = io.Discard
 	}
-	if options.Weight == 0 {
-		options.Weight = defaultWeight
-	}
 	if options.Weight < index.MinWeight || options.Weight > index.MaxWeight {
 		return Result{}, fmt.Errorf("publish: weight %d is outside %d..%d", options.Weight, index.MinWeight, index.MaxWeight)
 	}
@@ -244,7 +237,7 @@ func (r *publishRun) prepare() error {
 	if r.options.Collection == "" {
 		return errors.New("publish: --collection is required")
 	}
-	if err := dataset.ValidateCollection(r.options.Collection); err != nil {
+	if err := catalog.ValidateCollection(r.options.Collection); err != nil {
 		return fmt.Errorf("publish: invalid collection: %w", err)
 	}
 	if r.options.FeedKeyPath == "" {
@@ -337,6 +330,9 @@ func workDirIsFirst(path string) (bool, error) {
 	}
 	if err := checkMarker(path); err != nil {
 		return false, err
+	}
+	if err := recoverInterruptedCommit(path); err != nil {
+		return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
 	}
 	indexPath := filepath.Join(path, IndexDirectory)
 	indexEntries := 0
@@ -440,9 +436,10 @@ func (r *publishRun) loadIdentity() error {
 
 	// Later runs take the root and policy from the verified index. The
 	// flags may repeat them, but must not change them.
-	state, haveState, err := readPublishState(r.work)
-	if err != nil {
-		return err
+	state, haveState, stateErr := readPublishState(r.work)
+	if stateErr != nil {
+		// publish-state is a cache: the verified index can rebuild it.
+		haveState = false
 	}
 	address := keys.FeedAddress{}
 	if haveState {
@@ -608,6 +605,9 @@ func (r *publishRun) collectPublished() error {
 	if r.first {
 		return nil
 	}
+	if err := ensureRealDir(r.work.DatasetsDir(), false); err != nil {
+		return err
+	}
 	state := r.existing.Log.State()
 	for _, row := range state.Listed() {
 		if row.Collection != r.options.Collection {
@@ -616,7 +616,11 @@ func (r *publishRun) collectPublished() error {
 		if _, err := dataset.ParseDatasetID(row.DatasetID); err != nil {
 			return fmt.Errorf("publish: log lists invalid dataset ID %q: %w", row.DatasetID, err)
 		}
-		manifestPath := filepath.Join(r.work.DatasetsDir(), row.DatasetID, "manifest")
+		datasetDir := filepath.Join(r.work.DatasetsDir(), row.DatasetID)
+		if err := ensureRealDir(datasetDir, false); err != nil {
+			return fmt.Errorf("publish: dataset %s: %w", row.DatasetID, err)
+		}
+		manifestPath := filepath.Join(datasetDir, "manifest")
 		data, err := readFileIfRegular(manifestPath)
 		if err != nil {
 			return fmt.Errorf("publish: read manifest for dataset %s: %w", row.DatasetID, err)
@@ -631,7 +635,7 @@ func (r *publishRun) collectPublished() error {
 		// wholes, not in the manifest (which names only the part). The
 		// already-published rule needs both, so a later run can skip the
 		// whole file without re-splitting it.
-		wholesPath := filepath.Join(r.work.DatasetsDir(), row.DatasetID, "wholes")
+		wholesPath := filepath.Join(datasetDir, "wholes")
 		wholes, err := readFileIfRegular(wholesPath)
 		if err == nil {
 			wholeEntries, err := dataset.ReadWholes(bytes.NewReader(wholes))
@@ -835,12 +839,7 @@ func (r *publishRun) finish() (Result, error) {
 
 	newVersion := len(r.dataEntries) > 0 || len(r.newStmts) > 0
 	if !newVersion {
-		result.NothingNew = true
-		result.IndexInfoHash, result.IndexInfoText = r.currentIndexInfo()
-		result.HeadEntryHash = r.oldHead
-		_ = r.computeNextRecordSequence()
-		result.NextRecordSeq = r.nextRecord
-		return result, nil
+		return r.noNewResult(result)
 	}
 
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
@@ -865,12 +864,7 @@ func (r *publishRun) finish() (Result, error) {
 		return result, fmt.Errorf("publish: write new index directory: %w", err)
 	}
 	if len(written.VersionFiles) == 0 {
-		result.NothingNew = true
-		result.IndexInfoHash, result.IndexInfoText = r.currentIndexInfo()
-		result.HeadEntryHash = r.oldHead
-		_ = r.computeNextRecordSequence()
-		result.NextRecordSeq = r.nextRecord
-		return result, nil
+		return r.noNewResult(result)
 	}
 
 	staged, err := index.VerifyDirectory(r.address, stage, r.now)
@@ -944,6 +938,72 @@ func (r *publishRun) finish() (Result, error) {
 	return result, nil
 }
 
+func (r *publishRun) noNewResult(result Result) (Result, error) {
+	result.NothingNew = true
+	result.HeadEntryHash = r.oldHead
+	if err := r.computeNextRecordSequence(); err != nil {
+		return result, err
+	}
+	if err := r.repairMetadata(); err != nil {
+		return result, err
+	}
+	result.IndexInfoHash = r.indexTorrent.InfoHash
+	result.IndexInfoText = r.indexInfoText
+	result.NextRecordSeq = r.nextRecord
+	return result, nil
+}
+
+// repairMetadata makes the index torrent and publish-state agree with the
+// verified index. It is what makes an interrupted commit or a deleted cache
+// harmless on a run that has nothing new to publish: unchanged files are
+// left byte-for-byte alone, and a missing or stale one is rewritten.
+func (r *publishRun) repairMetadata() error {
+	order, err := index.DirectoryFileOrder(r.work.IndexDir())
+	if err != nil {
+		return fmt.Errorf("publish: read index file order: %w", err)
+	}
+	if len(order) == 0 {
+		return errors.New("publish: index directory has no payload files")
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
+	if err != nil {
+		return fmt.Errorf("publish: rebuild index torrent: %w", err)
+	}
+	r.indexTorrent = torrent
+	r.indexInfoText = dataset.FormatDatasetID(torrent.InfoHash)
+
+	currentTorrent, _ := os.ReadFile(r.work.IndexTorrentPath())
+	if !bytes.Equal(currentTorrent, torrent.Metadata) {
+		if err := atomicWriteFile(r.work, IndexTorrentFile, torrent.Metadata, 0o644); err != nil {
+			return fmt.Errorf("publish: repair index torrent: %w", err)
+		}
+	}
+
+	addressText, err := r.address.Text()
+	if err != nil {
+		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	desired := publishState{
+		Address:            addressText,
+		FeedKey:            r.feedKey.PublicKeyText(),
+		IndexInfoHash:      r.indexInfoText,
+		NextRecordSequence: r.nextRecord,
+	}
+	state, ok, err := readPublishState(r.work)
+	if err != nil {
+		// The state file is a cache of facts the verified index and record
+		// can supply. Rebuild it rather than refusing a run.
+		ok = false
+	}
+	if !ok || state != desired {
+		if err := writePublishState(r.work, desired); err != nil {
+			return fmt.Errorf("publish: repair publish state: %w", err)
+		}
+	}
+	return nil
+}
+
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 	var zero [20]byte
 	data, err := os.ReadFile(r.work.IndexTorrentPath())
@@ -995,7 +1055,7 @@ func (r *publishRun) commitHook(point string) error {
 func (r *publishRun) commit() error {
 	// Dataset directories first. They are content-addressed, so a crash
 	// after this point leaves extra files, never a different old index.
-	if err := os.MkdirAll(r.work.DatasetsDir(), 0o755); err != nil {
+	if err := ensureRealDir(r.work.DatasetsDir(), true); err != nil {
 		return fmt.Errorf("publish: create datasets directory: %w", err)
 	}
 	committed := make([]string, 0, len(r.dataPlans)+len(r.catalogPlans))

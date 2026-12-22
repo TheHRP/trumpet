@@ -109,10 +109,12 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 // standard flag package sees every flag. Go's flag package stops at the first
 // positional argument, while the approved command line puts <dir> first.
 func reorderPublishArgs(args []string) (positional, flagsOut []string) {
+	separator := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			positional = append(positional, args[i+1:]...)
+			separator = true
 			break
 		}
 		if arg == "-" || !strings.HasPrefix(arg, "-") {
@@ -127,6 +129,9 @@ func reorderPublishArgs(args []string) (positional, flagsOut []string) {
 			i++
 			flagsOut = append(flagsOut, args[i])
 		}
+	}
+	if separator {
+		flagsOut = append(flagsOut, "--")
 	}
 	return positional, flagsOut
 }

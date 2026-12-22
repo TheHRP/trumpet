@@ -36,3 +36,14 @@ func (b *bytesBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *bytesBuffer) String() string { return string(b.data) }
+
+func TestReorderPublishArgsKeepsDoubleDash(t *testing.T) {
+	positional, flags := reorderPublishArgs([]string{"--work-dir", "work", "--", "--copy"})
+	if !reflect.DeepEqual(positional, []string{"--copy"}) {
+		t.Fatalf("positional = %v", positional)
+	}
+	want := []string{"--work-dir", "work", "--"}
+	if !reflect.DeepEqual(flags, want) {
+		t.Fatalf("flags = %v, want %v", flags, want)
+	}
+}
