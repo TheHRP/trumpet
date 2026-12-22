@@ -101,8 +101,3 @@ func BuildOrderedTorrent(ctx context.Context, dir, name string, pieceLength int6
 	copy(torrent.InfoHash[:], hash[:])
 	return torrent, nil
 }
-
-type readCloser interface {
-	Read(p []byte) (int, error)
-	Close() error
-}
