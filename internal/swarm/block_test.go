@@ -1,0 +1,121 @@
+package swarm
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestFakeRequestBlockReachesOnlyNamedPeer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fakeSwarm := NewFakeSwarm()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+	a := fakeSwarm.NewClient(FakeClientConfig{DataDir: dirA, Port: 4311, IP: "10.0.1.1"})
+	b := fakeSwarm.NewClient(FakeClientConfig{DataDir: dirB, Port: 4312, IP: "10.0.1.2"})
+	c := fakeSwarm.NewClient(FakeClientConfig{DataDir: dirC, Port: 4313, IP: "10.0.1.3"})
+	t.Cleanup(func() { a.Close(); b.Close(); c.Close() })
+
+	data := fakeTestBytes(fakeTestPieceLength+123, 21)
+	for _, dir := range []string{dirA, dirB, dirC} {
+		writeFakeFile(t, filepath.Join(dir, "payload"), "data.bin", data)
+	}
+	seeded, err := a.Seed(ctx, filepath.Join(dirA, "payload"), fakeTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed a: %v", err)
+	}
+	if _, err := b.Seed(ctx, filepath.Join(dirB, "payload"), fakeTestPieceLength); err != nil {
+		t.Fatalf("seed b: %v", err)
+	}
+	if _, err := c.Seed(ctx, filepath.Join(dirC, "payload"), fakeTestPieceLength); err != nil {
+		t.Fatalf("seed c: %v", err)
+	}
+
+	block, err := b.RequestBlock(ctx, seeded.InfoHash, "10.0.1.1:4311", 1, 0, 123)
+	if err != nil {
+		t.Fatalf("honest request: %v", err)
+	}
+	want := data[fakeTestPieceLength:]
+	if !bytes.Equal(block, want) {
+		t.Fatal("honest peer returned the wrong bytes")
+	}
+	if got := len(a.BlockRequests()); got != 1 {
+		t.Fatalf("named peer received %d requests, want 1", got)
+	}
+	if got := len(b.BlockRequests()); got != 0 {
+		t.Fatalf("requester received %d requests, want 0", got)
+	}
+	if got := len(c.BlockRequests()); got != 0 {
+		t.Fatalf("unrelated peer received %d requests, want 0", got)
+	}
+
+	a.SetBlockBehavior(FakeBlockWrongBytes)
+	block, err = b.RequestBlock(ctx, seeded.InfoHash, "10.0.1.1:4311", 1, 0, 123)
+	if err != nil {
+		t.Fatalf("wrong-bytes request: %v", err)
+	}
+	if bytes.Equal(block, want) {
+		t.Fatal("wrong-bytes peer returned the honest bytes")
+	}
+	if len(block) != len(want) {
+		t.Fatalf("wrong-bytes length = %d, want %d", len(block), len(want))
+	}
+
+	a.SetBlockBehavior(FakeBlockSilent)
+	if _, err := b.RequestBlock(ctx, seeded.InfoHash, "10.0.1.1:4311", 1, 0, 123); !errors.Is(err, ErrNoBlockAnswer) {
+		t.Fatalf("silent error = %v, want ErrNoBlockAnswer", err)
+	}
+
+	a.SetBlockBehavior(FakeBlockMissingPiece)
+	if _, err := b.RequestBlock(ctx, seeded.InfoHash, "10.0.1.1:4311", 1, 0, 123); !errors.Is(err, ErrPeerLacksPiece) {
+		t.Fatalf("missing-piece error = %v, want ErrPeerLacksPiece", err)
+	}
+
+	if _, err := b.RequestBlock(ctx, seeded.InfoHash, "10.0.1.1:4311", 0, fakeTestPieceLength-1, 2); !errors.Is(err, ErrInvalidBlock) {
+		t.Fatalf("out-of-range error = %v, want ErrInvalidBlock", err)
+	}
+}
+
+func TestRealRequestBlockFromOnePeer(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	a := newTestReal(t, dirA, nil)
+	b := newTestReal(t, dirB, nil)
+
+	data := fakeTestBytes(realTestPieceLength*2+321, 22)
+	writeFakeFile(t, filepath.Join(dirA, "payload"), "data.bin", data)
+	writeFakeFile(t, filepath.Join(dirB, "payload"), "data.bin", data)
+	seededA, err := a.Seed(ctx, filepath.Join(dirA, "payload"), realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed a: %v", err)
+	}
+	seededB, err := b.Seed(ctx, filepath.Join(dirB, "payload"), realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed b: %v", err)
+	}
+	if seededA.InfoHash != seededB.InfoHash {
+		t.Fatalf("info hashes differ: %x != %x", seededA.InfoHash, seededB.InfoHash)
+	}
+
+	peer := realPeerAddr(t, a)
+	block, err := b.RequestBlock(ctx, seededA.InfoHash, peer, 1, 100, 321)
+	if err != nil {
+		t.Fatalf("request block: %v", err)
+	}
+	start := realTestPieceLength + 100
+	want := data[start : start+321]
+	if !bytes.Equal(block, want) {
+		t.Fatal("requested block differs from the seeded bytes")
+	}
+
+	if _, err := b.RequestBlock(ctx, seededA.InfoHash, peer, 3, 0, 1); !errors.Is(err, ErrInvalidBlock) {
+		t.Fatalf("out-of-range error = %v, want ErrInvalidBlock", err)
+	}
+}

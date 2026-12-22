@@ -111,6 +111,9 @@ type FakeClient struct {
 	ip       string
 	closed   bool
 	torrents map[[20]byte]*fakeClientTorrent
+
+	blockBehavior FakeBlockBehavior
+	blockRequests []BlockRequest
 }
 
 type fakeClientTorrent struct {
