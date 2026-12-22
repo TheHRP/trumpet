@@ -396,6 +396,51 @@ func (r *Real) Fetch(ctx context.Context, infoHash [20]byte, dir string, files [
 	return waitForFiles(ctx, target, selected, progress)
 }
 
+// FetchMetadata downloads only the torrent metadata for infoHash. It opens
+// no data storage and writes no data file. A newly added torrent is dropped
+// before returning; an already open torrent is left alone.
+func (r *Real) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error) {
+	r.mu.Lock()
+	client := r.torrent
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return Torrent{}, errors.New("swarm: client is not running")
+	}
+
+	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
+		InfoHash:         metainfo.Hash(infoHash),
+		DeferStorageOpen: true,
+	})
+	if isNew {
+		defer tr.Drop()
+		tr.DisallowDataDownload()
+		lookupCtx, cancelLookup := context.WithCancel(ctx)
+		defer cancelLookup()
+		go r.addPeersFromDHT(lookupCtx, tr, infoHash)
+	}
+
+	select {
+	case <-tr.GotInfo():
+	case <-ctx.Done():
+		return Torrent{}, ctx.Err()
+	}
+	mi := tr.Metainfo()
+	if len(mi.InfoBytes) == 0 {
+		return Torrent{}, errors.New("swarm: torrent metadata is unavailable")
+	}
+	metadata, err := bencode.Marshal(mi)
+	if err != nil {
+		return Torrent{}, fmt.Errorf("swarm: encode torrent metadata: %w", err)
+	}
+	if err := VerifyMetadata(metadata, infoHash); err != nil {
+		return Torrent{}, err
+	}
+	result := Torrent{Metadata: metadata}
+	copy(result.InfoHash[:], infoHash[:])
+	return result, nil
+}
+
 // StopSeeding stops uploading a torrent but keeps its files.
 func (r *Real) StopSeeding(infoHash [20]byte) error {
 	tr, err := r.torrentFor(infoHash)
@@ -870,76 +915,6 @@ func (r *Real) Metadata(infoHash [20]byte) (Torrent, bool, error) {
 	copy(torrent.InfoHash[:], infoHash[:])
 	torrent.Metadata = metadata
 	return torrent, true, nil
-}
-
-// FetchMetadata obtains only the .torrent metadata for infoHash. It does
-// not open payload storage, so a caller can rebuild a metadata cache
-// without downloading the torrent's files.
-func (r *Real) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error) {
-	if err := ctx.Err(); err != nil {
-		return Torrent{}, err
-	}
-	r.mu.Lock()
-	client := r.torrent
-	dataDir := r.dataDir
-	closed := r.closed
-	r.mu.Unlock()
-	if closed || client == nil {
-		return Torrent{}, errors.New("swarm: client is not running")
-	}
-	if existing, ok := client.Torrent(metainfo.Hash(infoHash)); ok {
-		mi := existing.Metainfo()
-		if len(mi.InfoBytes) != 0 {
-			return metadataFromInfoBytes(infoHash, mi.InfoBytes)
-		}
-	}
-
-	torrentStorage := newFileStorage(dataDir)
-	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
-		InfoHash:         metainfo.Hash(infoHash),
-		Storage:          torrentStorage,
-		DeferStorageOpen: true,
-	})
-	if !isNew {
-		_ = torrentStorage.Close()
-	} else {
-		defer torrentStorage.Close()
-		lookupCtx, cancelLookup := context.WithCancel(ctx)
-		defer cancelLookup()
-		go func() {
-			r.addPeersFromDHT(lookupCtx, tr, infoHash)
-		}()
-	}
-	select {
-	case <-tr.GotInfo():
-	case <-ctx.Done():
-		if isNew {
-			tr.Drop()
-		}
-		return Torrent{}, ctx.Err()
-	}
-	mi := tr.Metainfo()
-	if len(mi.InfoBytes) == 0 {
-		if isNew {
-			tr.Drop()
-		}
-		return Torrent{}, errors.New("swarm: torrent metadata is unavailable")
-	}
-	result, err := metadataFromInfoBytes(infoHash, mi.InfoBytes)
-	if isNew {
-		tr.Drop()
-	}
-	return result, err
-}
-
-func metadataFromInfoBytes(infoHash [20]byte, infoBytes []byte) (Torrent, error) {
-	metadata, err := bencode.Marshal(metainfo.MetaInfo{InfoBytes: infoBytes})
-	if err != nil {
-		return Torrent{}, err
-	}
-	torrent := Torrent{Metadata: metadata}
-	copy(torrent.InfoHash[:], infoHash[:])
-	return torrent, nil
 }
 
 // SeedTorrent adds a torrent from its public .torrent metadata and seeds

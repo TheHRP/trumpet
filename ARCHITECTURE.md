@@ -67,7 +67,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
 | `trumpet publish --append <entry file>…` | Archive | Appends offline-signed retire, delete and void entries after checking the head |
 | `trumpet publish --export-head <file>` | Archive | Exports the head and targets for offline signing |
-| `trumpet retrieve <feed or dataset> <path regex> <dest>` | Anyone | Fetches matching files under their original names, joining split parts |
+| `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
 | `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`) |
@@ -490,7 +490,7 @@ The complete address is 120 characters and matches:
 
 `trumpet keys root` builds a root statement and its address offline. It takes five `--trustee <public key>` flags, `--operator <public key>`, `--class <class>`, `--policy <file>` and `--out <file>`, plus the required `--feed-key <public key>` that supplies the address's feed key hint; the root statement itself deliberately does not name that key. The command hashes the policy file's exact bytes, writes the root file without overwriting an existing one, and prints the address, class and policy hash. The same keys, class and policy bytes always produce a byte-identical root file and the same address.
 
-A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
+A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring. Only the dataset-ID form is implemented; a valid feed address prints `not implemented yet`.
 
 Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
 
@@ -1520,7 +1520,7 @@ Each client picks its own datasets with a private, repeatable dice roll, so copi
 3. **New data on a full disk.** New data changes the wanted set, with no separate swap rule. A new dataset can only displace a held dataset that ranks behind it. Removing the displaced dataset is eviction, not fill.
 4. **Rescue.** For each client and dataset, seven consecutive daily holder observations must have an arithmetic mean below 3. The rescue then has its own day one on that client. On day `n`, the client joins when `u <= n / 100`, up to day 100. A rescue ends on a valid seven-day mean of 3 or more; a missed observation also ends the epoch as unknown. A client that took the dataset keeps it under the ordinary rules. [Rescue timing](#4-rescue-timing-question-4--answered) gives the exact state machine.
 5. **Audit.** A holder checks another holder on a dedicated BitTorrent peer-protocol connection by requesting one random 16 KiB block, or the short final block when a dataset's tail is shorter than 16 KiB, and comparing it with its own copy. Only a passing audit run by this client creates a verified holder. The client counts one verified holder per IPv4 /24 or IPv6 /32 in the last 7 days. [The audit exchange](#6-the-audit-exchange-question-6) and [the audit schedule](#7-audit-schedule-question-7) give the wire exchange and the ledger.
-6. **Eviction.** A client evicts only to make room for a verified replacement that fill wants. It downloads and verifies the replacement into the reserve first, evicts the worst-scoring unwanted datasets that pass the audits, and only then returns the reserve to free headroom. Each victim needs 5 other verified holders, and every byte of the eviction batch passes the allowance rule. [Eviction allowance](#9-the-eviction-allowance-question-9--answered) and [order of an eviction](#10-order-of-an-eviction-question-10) give the exact gates.
+6. **Eviction.** A client evicts only to make room for a verified replacement that fill wants. It downloads and verifies the replacement into actual free headroom (the reserve plus any genuinely free ordinary space) first, evicts the worst-scoring unwanted datasets that pass the audits, and only then releases the reserve. Each victim needs 5 other verified holders, and every byte of the eviction batch passes the allowance rule. [Eviction allowance](#9-the-eviction-allowance-question-9--answered), [order of an eviction](#10-order-of-an-eviction-question-10) and [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82) give the exact gates.
 
 Holder counts come from DHT peer lookups. The DHT supplies addresses; a peer counts as a holder for rescue only when its piece set claims the complete dataset. These counts and those claims are rescue inputs only. Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
 
@@ -1801,7 +1801,7 @@ TOOT-25's retired rule keeps retired data on the ordinary eviction path, so the 
 
 #### 10. Order of an eviction (question 10)
 
-**Proposed answer: plan the whole batch, stage and verify the replacement in the reserve, recheck every gate, evict worst first, and only then release the reserve. A larger replacement needs a larger victim batch; it never justifies skipping a gate.**
+**Proposed answer: plan the whole batch, stage and verify the replacement in the reserve staging area, recheck every gate, evict worst first, and only then release the reserve. A larger replacement needs a larger victim batch; it never justifies skipping a gate.**
 
 Let `F = B - R - X`, where `X` is all non-reserve bytes currently charged to the feed, including held datasets and any rescue reservations from question 5. Let `H = B - X`, the unallocated headroom after rescue reservations, including whatever reserve remains. Let replacement D have logical size `s`. If `s <= F`, there is no eviction: fill downloads D into ordinary free space. If `s > F`, eviction needs to free at least `s - F` bytes. A negative `F` means rescue has borrowed the reserve; the batch must free enough to place D and restore `H >= R`, not merely enough for D.
 
@@ -1809,7 +1809,7 @@ The sequence is:
 
 1. **Plan.** Choose held datasets that are absent from the current wanted set, worst score first, with equal scores ordered by the higher dataset ID first. Take enough that their logical sizes sum to at least `s - F`. If there are not enough unwanted held datasets, stop; do not evict a wanted dataset. Add every chosen victim to the priority audit set.
 2. **Precheck.** Every victim must already have five fresh verified groups, and the whole batch must pass the allowance rule. If not, wait for audits or credit. Do not download the replacement merely to discover that it cannot be placed.
-3. **Stage.** Require `s <= H`, then reserve D's final size before downloading so concurrent rescues and evictions cannot spend it. That reservation is visible to other operations but is not part of this section's `X` until D becomes held. Download D entirely into the free headroom as the reserve staging area. The reserve is inside `B`, so the temporary peak is `X + s <= B`, not `B + s`. If a rescue has borrowed the reserve, D may still fit in the remaining headroom, but the victim batch must restore `H >= R`. While D is partial it is not a holder and no victim is touched.
+3. **Stage.** Require `s <= H`, then reserve D's final size before downloading so concurrent rescues and evictions cannot spend it. That reservation is visible to other operations but is not part of this section's `X` until D becomes held. Download D entirely into the free headroom as the reserve staging area. The reserve is inside `B`, so the temporary peak is `X + s <= B`, not `B + s`. If a rescue has borrowed the reserve, D may still fit in the remaining headroom, but the victim batch must restore `H >= R`. While D is partial it is not a holder and no victim is touched. Question 10a fixes exactly which free bytes may be used and what happens when `s > H`.
 4. **Verify.** Require every piece of D to be complete and piece-hash verified, and its logical size to match the add entry. `VerifyDataContext` alone is not enough: inspect every `PieceState`, as decision 0006 result 7 requires.
 5. **Recheck.** Recompute `F`, the wanted set and the victim order. D must still be wanted, and the same worst-first unwanted victims must still be needed. Recheck every victim's five groups and the allowance for the whole batch. If the plan changed, evict nothing and leave D in the reserve while a new plan is made.
 6. **Evict.** Recheck each victim immediately before its removal, then evict in the planned worst-first order. Stop at the first failed recheck. An already completed eviction is not undone; an unchecked dataset is never removed.
@@ -1831,6 +1831,44 @@ If the process stops partway, D remains complete in the reserve and can seed, bu
 | Day 7, 10:12:01 | The day-0 entry is now more than 7 days old; enough credit has accrued. | `U = 0` for a new batch. The new replacement can proceed only if its own audits and all other gates still pass. |
 
 For a larger replacement, change the example to `B = 100 GB`, `W = 5 GB`, reserve `R = 10 GB` (10% of the budget), an 8 GB replacement and two 4 GB victims. The batch is `S = 8 GB`, not two independent 4 GB evictions. From zero credit it must wait until credit reaches 8 GB (11 days 4 hours 48 minutes at 5 GB/week) and `U = 0`. It then fits the 8 GB replacement into the 10 GB reserve, verifies it, evicts both victims after their audits pass, and releases the reserve. The rolling 5 GB line is exceeded only through the large-batch exception in question 9.
+
+#### 10a. Reserve staging: which free space may hold the replacement (TOOT-82)
+
+**Decided: a replacement may be staged in the reserve and in any other space that is actually free. Unused fill space is staging space only when it is free on disk. Fill capacity occupied by held datasets is not staging space. A replacement that does not fit the actual free headroom is not downloaded for eviction, and no victim is evicted.**
+
+For one replacement D, define:
+
+```text
+X = every non-reserve byte charged to the feed or reserved for another
+    planned download: held datasets, index, metadata, quarantine, partial
+    downloads, and other rescue or eviction reservations; measured before
+    D's own staging reservation
+F = B - R - X    actual free space outside the reserve; may be negative
+H = B - X        actual free headroom, including the reserve that remains
+                 H = F + R
+s = D's logical size from its add entry
+```
+
+`X` includes other operations' reservations so two downloads cannot spend the same bytes. D's own new reservation is the `s` being tested; it is not also subtracted from `X`. The staging check is exactly:
+
+1. **`s <= F`: no eviction.** Download D into ordinary free space through the normal fill path.
+2. **`F < s <= H`: stage, then evict.** Reserve D's final size before downloading. The download uses `min(s, max(0, F))` bytes of ordinary free space and the rest from the reserve. The whole temporary peak stays inside the budget: `X + s <= B`. Let `v` be the logical-size sum of the selected victims. The victim batch must satisfy `v >= s - F`, which both makes room for D and restores `H >= R` after D becomes held. No victim is touched until every piece of D is complete and piece-hash verified, its logical size matches the add entry, and every eviction gate has been rechecked. If `F` is negative because rescue borrowed the reserve, the same inequality also restores the reserve.
+3. **`s > H`: refuse staging.** Do not start the eviction download and do not evict anything. Report D's size `s`, the available headroom `H`, its split into `F` outside the reserve and `R` of reserve, and the shortfall `s - H`. Keep D wanted and every victim held and seeding. A later ordinary plan may retry after actual headroom grows, for example through a local drop, a quarantine erase or a larger budget. Eviction must never create staging room by erasing first.
+
+A client whose non-reserve area is full has `F = 0`, so `H = R`. A replacement larger than the reserve is then refused even when fill reports unused fill space. That unused capacity is not free: it is occupied by held datasets awaiting eviction. Evicting one of them before D is verified would break the rule this design exists to keep.
+
+The options considered were:
+
+| Option | Safety rule | Budget cap | Fill behaviour | Eviction and small-budget effect | Decision |
+| --- | --- | --- | --- | --- | --- |
+| Stage only in the reserve: require `s <= R` | Safe: victims wait for verification | Stays inside `B` | Leaves genuinely free ordinary space idle | Blocks even when `H >= s`; at the 10 GB minimum budget no replacement larger than 1 GB can be staged | Rejected: unnecessary stalls, worst for small volunteers |
+| Stage in the reserve plus actual free headroom: require `s <= H` | Safe: no victim is touched before verification | `X + s <= B` at the peak | May use ordinary free space that fill left unused, but never capacity occupied by held data | Victim batch frees `s - F` and restores the reserve; a full client with `s > H` evicts nothing and reports the shortfall | **Accepted** |
+| Use fill capacity by erasing or moving planned victims before D is verified | Breaks the rule that eviction waits | May stay inside `B` | Makes occupied fill capacity available | Lets a full client evict when no staging headroom exists | Rejected: an unverified replacement can be lost while real data is already gone |
+| Enlarge the reserve to the 10 GB size cap | Safe | Stays inside `B` but leaves no fill space at the minimum budget | A minimum-budget volunteer cannot hold any dataset | Reduces the frequency of staging refusals but does not remove them when rescue has borrowed the reserve | Rejected by TOOT-43; the minimum budget exists to let small volunteers take part |
+
+**Worked staging example.** Use `B = 30 GB`, `R = 3 GB` and `A = 0`. The candidates in score order are P (12 GB), D (8 GB), Q (14 GB), V1 (4 GB) and V2 (4 GB). Fill takes P and D, then stops at Q because only 7 GB remains. The wanted set is `{P, D}`; 7 GB of fill capacity stays unused. The client holds P, V1 and V2 from an earlier index, so `X = 20 GB`, `F = 7 GB` and `H = 10 GB`. D is 8 GB, larger than the 3 GB reserve, but it fits `H`. The client reserves 8 GB, downloads D using 7 GB of ordinary free space and 1 GB of reserve, and verifies it. One 4 GB victim is enough because `v = 4 GB >= s - F = 1 GB`. The client evicts V1, the worse-scoring of V1 and V2, after the rechecks. Peak use is 28 GB. Afterwards `X = 24 GB` and `H = 6 GB >= R`, so the reserve is free again and V2 remains an ordinary held dataset.
+
+**Worked full-client refusal.** Use the minimum `B = 10 GB`, so `R = 1 GB`, and `A = 0`. The score order is D (3 GB), Q (7 GB), V (9 GB). Fill takes D, stops at Q with 6 GB unused, and does not want V. V is held from an earlier index, so the non-reserve area is full: `X = 9 GB`, `F = 0`, `H = 1 GB`. D is 3 GB, so `s > H` by 2 GB. The client does not download D for eviction and does not evict V. It reports that 3 GB of staging headroom is needed, 1 GB is available (0 outside the reserve and 1 GB of reserve), and the plan is 2 GB short. The 6 GB of unused fill capacity is occupied by V and is not staging space. The plan waits for a local drop, a quarantine erase, a larger budget or another real increase in headroom.
 
 #### 11. Placement parameters and their starting values
 
@@ -1873,7 +1911,7 @@ Every number used above is collected here. “Existing” means it was already i
 | Eviction allowance | 5% of budget per rolling 7 days | Ordinary batch limit and credit accrual rate; existing |
 | Eviction rolling window | 7 days | `U` uses entries newer than `now - 7 days`; existing |
 | Eviction credit cap | `max(5% weekly allowance, 20 GB)` | 20 GB is two size caps; new |
-| Reserve | 10% of the budget, rounded up to a whole byte | Replacement staging; decided by TOOT-43 |
+| Reserve | 10% of the budget, rounded up to a whole byte | Stages a replacement in the reserve plus actual free headroom; decided by TOOT-43 and TOOT-82 |
 | Minimum budget | 10 GB (10,000,000,000 bytes) | Decided by TOOT-43 |
 | Automatic-eviction block after a new client ID | 30 days | Existing TOOT-40 safety rule |
 | Automatic-eviction block after eviction-ledger loss | 7 days | Existing TOOT-40 safety rule |
@@ -2017,7 +2055,7 @@ Under the rejected skip alternative, fill would take d1 and d2, skip d3, take d4
 
 #### 3a. What fill reports alongside wanted
 
-Fill also reports three caller-facing lists. The caller supplies the budget `B`, the reserve `R` and every non-dataset charge in `A`: the index, metadata, quarantine, partial downloads and control files. Fill adds the on-disk sizes of held datasets outside the candidate set to `A`. Candidate folders are not in `A`, because the wanted set accounts for them; this lets a wanted replacement use the space of a held candidate that eviction may later remove.
+Fill also reports three caller-facing lists. The caller supplies the budget `B`, the reserve `R` and every non-dataset charge in `A`: the index, metadata, quarantine, partial downloads and control files. Fill adds the on-disk sizes of held datasets outside the candidate set to `A`. Candidate folders are not in `A`, because the wanted set accounts for them; this lets a wanted replacement use the space of a held candidate that eviction may later remove. That is target-set accounting only: it is not permission to stage the replacement in occupied space. Eviction staging needs actual free headroom under [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82), and the held candidate is not evicted until the replacement is verified.
 
 - **To fetch now** is the wanted datasets that are not held and fit in the space free right now without touching the reserve, in score order. That free space is `B - R - A` minus the on-disk sizes of held candidates, which are the only dataset charges not already in `A`. Each fetched dataset takes its logical size from the space left for the next. A dataset that does not fit is skipped while later datasets are still considered; this is not the stop rule, which belongs to the wanted set. Fetching is a later ticket.
 - **Waiting for eviction** is the unheld wanted datasets that did not fit in that free space. They stay wanted and are reported; fill does not fetch them and does not start an eviction.
@@ -2041,7 +2079,7 @@ This replaces the earlier recommendation of a fixed size-cap reserve and a minim
 
 If `--space` is below 10,000,000,000 bytes, `follow` refuses to add the feed and explains the minimum. It performs no fill, dataset download or eviction for it, and leaves existing data alone. A budget equal to the minimum is accepted. For an accepted feed, a dataset larger than `S` is simply not wanted; this is not an error.
 
-The reserve never permits erasing before the replacement is safe. If a replacement cannot be downloaded into the space available for it under the eviction rules, eviction waits. TOOT-54 owns the exact staging check, including the consequence that a replacement larger than the reserve and any other free space cannot be staged by a full client.
+The reserve never permits erasing before the replacement is safe. A replacement may stage in the reserve and in any other space that is actually free, but not in unused fill capacity occupied by held datasets. If it does not fit the actual free headroom, eviction waits: a full client downloads nothing for the eviction, evicts nothing and reports the shortfall. [Reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82) gives the exact check, the options and worked examples.
 
 #### 5. What the budget counts
 
@@ -2065,7 +2103,7 @@ A dataset is a candidate only when all three conditions hold:
 2. Its dataset ID is not in the volunteer's durable local-drop list.
 3. Its collection passes `--only` and `--skip`. Apply `--only` first and `--skip` second, so a collection named by both is excluded. These flags filter collections, never popularity.
 
-Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. `retrieve` can fetch catalogs from other peers, and `rebuild` continues to ignore them.
+Catalogs are datasets, not special always-held objects. TOOT-30 already says that catalogs are “placed, audited, rescued and evicted like any other dataset”. They are therefore scored, filled and rescued like any other dataset. The reserved name `catalog` does not exempt them: `--skip catalog` excludes them, and `--only` excludes them unless `catalog` is one of the named collections. A catalog left unwanted by a filter change stays on disk until eviction, like any other dataset. The feed form of `retrieve` will fetch catalogs from other peers, and `rebuild` continues to ignore them.
 
 #### 7. The index is outside scoring
 
@@ -2077,7 +2115,7 @@ Fill always computes a complete new wanted set from the current inputs; it does 
 
 With every other input unchanged, a newly added dataset can make a held dataset leave the wanted set only when the new dataset ranks ahead of it: a lower score, or an equal score and a lower dataset ID. This is the precise meaning of Placement item 3. There is no separate score test in code; the set difference is authoritative.
 
-Fill does not download the new dataset, stop the old one or erase it. Downloading and removal are governed by rescue and by the eviction rules in TOOT-11's epic: space is needed, 5 other holders were verified that week, at most 5% of the budget is evicted per week, and the replacement is downloaded first into the reserve. Which dataset is actually evicted, and when, is TOOT-11's decision, not fill's.
+Fill does not download the new dataset, stop the old one or erase it. Downloading and removal are governed by rescue and by the eviction rules in TOOT-11's epic: space is needed, 5 other holders were verified that week, at most 5% of the budget is evicted per week, and the replacement is downloaded first into actual free headroom. Which dataset is actually evicted, and when, is TOOT-11's decision, not fill's.
 
 #### 9. Held but no longer wanted
 
@@ -2104,14 +2142,42 @@ The archive's work ends at step 2; everything after runs without it.
 
 ## Retrieving one file
 
-`trumpet retrieve <feed or dataset> <path regex> <dest folder>` fetches matching files without following the feed or storing anything else.
+`trumpet retrieve <dataset ID> <path regex> <dest folder>` fetches matching
+files from one dataset without following the feed or storing anything else.
+The feed-address form is not implemented yet; until it lands, a valid feed
+address prints `not implemented yet`. It opens no data directory and takes no
+lock; `--port` chooses the BitTorrent and DHT port, so it can run beside a
+following client.
 
-1. **Find.** Given a dataset, it downloads only that dataset's manifest. Given a feed, it searches the catalog. A feed path is `<collection>/<path>`; where the same collection and path appear in several datasets, the latest wins. The regex is matched against that full path.
-2. **Fetch.** It downloads only the pieces that cover the matching files. For a split file it fetches every part, each from its own dataset.
-3. **Assemble.** It writes each file into `<dest folder>/<collection>/<path>`, joining parts in order. For a single dataset, the collection comes from the torrent name.
-4. **Verify.** It checks every file's SHA-256, and the whole-file hash for split files.
+1. **Find.** It downloads only the dataset's torrent metadata and accepts it
+   only when its info hash equals the dataset ID. It then downloads only the
+   `manifest` file and, when the dataset has one, the `wholes` file.
+2. **Match.** The expression is Go's RE2 syntax, matched against each
+   original path. For a split file the original path is the path before
+   `.partNNNNofMMMM`, and a part path also selects that part. The expression
+   is unanchored unless the caller anchors it with `^` or `$`. `--list`
+   prints the matching paths and sizes and stops. No match exits with a
+   distinct non-zero code.
+3. **Fetch.** It downloads only the stored files the matches need. Two paths
+   with the same content share one stored file and therefore one download.
+   A stored data file lives at `<first two hex>/<full SHA-256>` in the
+   torrent.
+4. **Assemble.** It writes each file into `<dest folder>/<original path>`
+   with the manifest path-safety rules, creating folders as needed. When
+   every part of a split file is in this dataset it joins the parts in part
+   order into `<dest folder>/<original path>`; when the other parts are in
+   other datasets, this dataset-only form writes each available part under
+   its part name and says the full file needs the feed form. An existing
+   destination file is never replaced unless `--overwrite` is given.
+5. **Verify.** It checks every written file's SHA-256 against its manifest
+   line, and the whole-file hash from `wholes` for a joined split file. A
+   mismatch deletes that output file. Temporary download data lives in a
+   temporary folder inside the destination and is removed on success,
+   failure and interrupt.
 
-For example, `trumpet retrieve <address> 'xyz\.pdf$' ./out` pulls one PDF out of a feed. The requester is an ordinary peer, so its IP address is visible to the holders it downloads from.
+For example, `trumpet retrieve <dataset ID> 'xyz\.pdf$' ./out` pulls one PDF
+out of a dataset. The requester is an ordinary peer, so its IP address is
+visible to the holders it downloads from.
 
 ## Survey
 
@@ -2439,7 +2505,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Automatic-eviction block after a new client ID | 30 days |
 | Automatic-eviction block after eviction-ledger loss | 7 days |
 | Automatic-eviction block after a credit-epoch reset | 7 days |
-| Reserve | 10% of the budget, rounded up to a whole byte (decided by TOOT-43) |
+| Reserve | 10% of the budget, rounded up to a whole byte (decided by TOOT-43); staging uses actual free headroom (TOOT-82) |
 | Minimum budget | 10 GB (10,000,000,000 bytes) (decided by TOOT-43) |
 | Audit block | 16 KiB; a final block shorter than 16 KiB uses its exact length |
 | Priority audit set | 8 worst-scoring held datasets, plus pending eviction victims |
