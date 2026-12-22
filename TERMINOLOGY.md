@@ -8,7 +8,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | --- | --- |
 | **Archive** | The party that has files to preserve and publishes a feed. |
 | **Operator** | The archive in its role as holder of the operator key. |
-| **Trustee** | One of five independent parties, each holding an ordinary key of their own, who together can freeze or replace a key. |
+| **Trustee** | One of the independent parties, five to start with, who each hold an ordinary key of their own and together can freeze or replace a key. A trustee may be a person or an institution. |
 | **Volunteer** | A person who runs the Trumpet client and donates disk space. |
 | **Follower** | A client that follows a given feed. |
 | **Holder** | A client that holds a given dataset in full. |
@@ -19,24 +19,34 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | Term | Meaning |
 | --- | --- |
 | **Feed** | One archive's signed stream of datasets. A client follows feeds. |
-| **Root statement** | The unsigned file that lists a feed's five trustee keys, its operator key, its class and the hash of its content policy. Its Statement ID is the hash in the feed address. |
+| **Root statement** | The unsigned file that lists a feed's trustee keys, its operator key, its class and the hash of its content policy. A fork's root statement also names what it adopts. Its Statement ID is the hash in the feed address. |
 | **Root item** | The feed key hint's BEP 44 mutable item whose value is the exact root statement file. The address hash authenticates the root; the item's BEP 44 signature only locates it. |
 | **Feed address** | The text a volunteer obtains. It carries the root Statement ID and a feed key hint. The hash is the feed's identity and the only trust root; the hint finds the root item. |
 | **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses any class other than `open` without `--accept-class`. |
 | **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
 | **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
-| **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession. |
+| **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession or a delayed trustee replacement. |
 | **Trustee key** | One trustee's key. Thresholds are counted in trustee keys. |
-| **Key statement** | A signed statement that names a new feed key, operator key or trustee. It carries a feed hash, sequence number, previous Statement ID, kind and one or more signatures. |
+| **Majority** | More than half of a feed's trustees: `floor(n/2) + 1`, which is 3 of 5. |
+| **Four fifths** | At least four fifths of a feed's trustees, rounded up: `ceil(4n/5)`, which is 4 of 5. |
+| **Key statement** | A signed statement that names a new feed key, operator key or trustee, or that freezes a key or vetoes a replacement. It carries a feed hash, sequence number, previous Statement ID, kind and one or more signatures. |
 | **Statement body** | The exact bytes of a statement from its version line through the LF ending its body line. Signatures sign these bytes. A root statement's body is its whole file. |
 | **Statement ID** | SHA-256 of a statement body, written in base32. Signature lines are not included, so adding a signature does not change the ID. |
-| **Key history** | The gapless, hash-linked sequence of key statements that starts at the root statement and fixes the keys in force for a feed. |
+| **Key history** | The gapless, hash-linked sequence of chain statements that starts at the root statement and fixes the keys in force for a feed. |
+| **Chain statement** | A key statement that takes the next place in key history: `new-feed-key`, `new-trustee` or `new-operator-key`. |
+| **Side statement** | A key statement that hangs from a place in key history without taking one: `freeze` or `veto`. |
 | **Feed key hint** | The feed key public key carried in a feed address to locate the feed's root item. It is not trusted until the root hash and key history confirm it. |
-| **Succession** | Replacement of the operator key by 3 trustees. It takes effect 30 days after a client first sees it, unless vetoed. |
-| **Veto** | A statement signed by the current operator key that cancels a succession. |
-| **Freeze** | A notice signed by any 3 trustees that a key was compromised at entry N. Clients ignore that key's entries from N on. Immediate, and cannot be vetoed. |
+| **Succession** | Replacement of the operator key by a majority of the trustees. It takes effect 30 days after a client first sees it, unless vetoed. |
+| **Immediate replacement** | Replacement of the operator key or a trustee key by four fifths of the trustees. It takes effect at once and cannot be vetoed. |
+| **Trustee replacement** | One trustee key taking another's seat, delayed or immediate on the same terms as the operator key. |
+| **Confirmation** | An immediate replacement that repeats a delayed one, so that new clients need not wait. |
+| **Pending** | Said of a delayed replacement whose 30 days are still running on this client. |
+| **In force** | Said of the key that counts now on this client, and of the statement that named it. |
+| **Veto** | A statement signed by the operator key in force that cancels a succession or a delayed trustee replacement. |
+| **Freeze** | A notice signed by a majority of the trustees that a feed key or operator key was compromised after entry N. Clients ignore everything that key signed after N. Immediate, permanent, and cannot be vetoed. |
 | **Fork** | A new feed, with its own keys, that adopts another feed's log up to a pinned entry. |
-| **Cutoff** | The entry N, quoted by its hash, up to which a freeze or fork accepts the old log. |
+| **Adopted log** | The part of the old feed's log, up to the cutoff, that a fork carries as its own beginning. |
+| **Cutoff** | The entry N, quoted by its hash, that is the last one a freeze or fork accepts. |
 
 ## Data
 
@@ -76,7 +86,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Audit** | A holder requesting one random block from another holder on a dedicated BitTorrent connection and comparing it with its own copy. The block is 16 KiB, or the exact shorter length of a final tail block. |
 | **Eviction** | A client removing its worst-scoring unwanted dataset to make room, under the eviction rules, after the verified replacement has been downloaded into the reserve staging area. That area is the reserve plus any genuinely free space outside it; a replacement too large for it is not downloaded for eviction and no victim is evicted. |
 | **Quarantine** | The 30 days between a signed delete, when seeding stops, and erasure. |
-| **Emergency erase** | A delete co-signed by the operator key and any 3 trustees. It skips the quarantine. |
+| **Emergency erase** | A delete co-signed by the operator key and a majority of the trustees. It skips the quarantine. |
 | **Local drop** | A volunteer erasing a dataset from their own disk with `trumpet drop`, at once and for good. |
 | **Seed and leave** | The archive seeding a new dataset until the seed-and-leave report in `trumpet publish` shows 5 verified holders from its own audits, then going offline. `survey` can display the ledger but is not that report. |
 | **Survey** | A read-only crawl that reports peers seen, full-claim peers, piece-checked peers and verified holders from a local audit ledger, per dataset and per split file. Anyone can run one. It never combines those evidence levels into one count. |
