@@ -1,0 +1,139 @@
+# Provenance: this log predates the final test-only harness hardening. The production code, fixture bytes and timed benchmark calls are unchanged; ARCHITECTURE.md section 10 documents the byte-for-byte fixture comparison and the ARMv7 1,000,000 exception.
+
+TOOT-78 benchmark fixtures and results: /tmp/trumpet-toot78-final-fixtures
+=== fixture N=10000 ===
+=== RUN   TestScaleFixture
+    scale_fixture_test.go:378: fixture N=10000 entries=10005 segments=2 index=3670016 bytes (3686400 allocated) datasets=49794128417605 bytes
+--- PASS: TestScaleFixture (1.38s)
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	1.844s
+=== verify N=10000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/verify/N=10000-11         	       1	 797435791 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        70.44 peak_rss_MiB	117361904 B/op	  520694 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	1.060s
+=== fold N=10000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fold/N=10000-11         	       1	   6681250 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        72.03 peak_rss_MiB	14736496 B/op	   80296 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	0.688s
+=== fill N=10000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fill/N=10000-11         	       1	  10083000 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	        71.84 peak_rss_MiB	20743280 B/op	   30370 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	0.707s
+=== incremental N=10000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/incremental/N=10000-11         	       1	 790159666 ns/op	         3.500 index_MiB	         3.516 index_disk_MiB	       118.0 peak_rss_MiB	161608208 B/op	  657687 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	1.488s
+=== fixture N=100000 ===
+=== RUN   TestScaleFixture
+    scale_fixture_test.go:378: fixture N=100000 entries=100005 segments=11 index=36651008 bytes (36687872 allocated) datasets=500128424038233 bytes
+--- PASS: TestScaleFixture (13.79s)
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	14.306s
+=== verify N=100000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/verify/N=100000-11         	       1	8321177500 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       484.2 peak_rss_MiB	1197418080 B/op	 5201370 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	9.124s
+=== fold N=100000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fold/N=100000-11         	       1	  82805958 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       485.4 peak_rss_MiB	144018240 B/op	  801660 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	4.536s
+=== fill N=100000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fill/N=100000-11         	       1	 125345250 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	       521.2 peak_rss_MiB	216984944 B/op	  302182 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	4.670s
+=== incremental N=100000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/incremental/N=100000-11         	       1	7937049209 ns/op	        34.95 index_MiB	        34.99 index_disk_MiB	      1038 peak_rss_MiB	1636316192 B/op	 6511537 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	12.262s
+=== fixture N=1000000 ===
+=== RUN   TestScaleFixture
+    scale_fixture_test.go:378: fixture N=1000000 entries=1000005 segments=101 index=366395392 bytes (366612480 allocated) datasets=5003564308252573 bytes
+--- PASS: TestScaleFixture (143.11s)
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	143.513s
+=== verify N=1000000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/verify/N=1000000-11         	       1	80168389084 ns/op	       349.4 index_MiB	       349.6 index_disk_MiB	      3691 peak_rss_MiB	11917913712 B/op	52009468 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	80.741s
+=== fold N=1000000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fold/N=1000000-11         	       1	1427231458 ns/op	       349.4 index_MiB	       349.6 index_disk_MiB	      4559 peak_rss_MiB	1551770512 B/op	 8024681 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	42.249s
+=== fill N=1000000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/fill/N=1000000-11         	       1	2282026958 ns/op	       349.4 index_MiB	       349.6 index_disk_MiB	      4243 peak_rss_MiB	2285402688 B/op	 3032875 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	46.444s
+=== incremental N=1000000 ===
+goos: darwin
+goarch: arm64
+pkg: github.com/TheHRP/trumpet/internal/index
+cpu: Apple M3 Pro
+BenchmarkIndexScale/incremental/N=1000000-11         	       1	112514396208 ns/op	       349.4 index_MiB	       349.6 index_disk_MiB	      5381 peak_rss_MiB	16524015744 B/op	65073334 allocs/op
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	153.165s
+=== RUN   TestScaleReport
+
+TOOT-78 summary: hardware Apple M3 Pro, native arm64, darwin/arm64, go1.26.0
+Sizes: wall = benchmark time per operation; alloc = allocated bytes per operation; peak RSS = process high-water mark (includes fixture setup); index disk = allocated directory bytes.
+
+| datasets | operation | wall | allocated | allocs | peak RSS | index files | index disk |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10000 | verify | 797.435416ms | 111.9 MiB | 520694 | 70.4 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | fold | 6.681167ms | 14.1 MiB | 80296 | 72.0 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | score+fill | 10.082791ms | 19.8 MiB | 30370 | 71.8 MiB | 3.5 MiB | 3.5 MiB |
+| 10000 | incremental full | 790.159542ms | 154.1 MiB | 657687 | 118.0 MiB | 3.5 MiB | 3.5 MiB |
+| 100000 | verify | 8.321177209s | 1141.9 MiB | 5201370 | 484.2 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | fold | 82.80575ms | 137.3 MiB | 801660 | 485.4 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | score+fill | 125.345166ms | 206.9 MiB | 302182 | 521.2 MiB | 35.0 MiB | 35.0 MiB |
+| 100000 | incremental full | 7.937048959s | 1560.5 MiB | 6511537 | 1037.7 MiB | 35.0 MiB | 35.0 MiB |
+| 1000000 | verify | 1m20.168388916s | 11365.8 MiB | 52009468 | 3690.6 MiB | 349.4 MiB | 349.6 MiB |
+| 1000000 | fold | 1.42723125s | 1479.9 MiB | 8024681 | 4558.7 MiB | 349.4 MiB | 349.6 MiB |
+| 1000000 | score+fill | 2.282026792s | 2179.5 MiB | 3032875 | 4243.3 MiB | 349.4 MiB | 349.6 MiB |
+| 1000000 | incremental full | 1m52.514395208s | 15758.5 MiB | 65073334 | 5381.0 MiB | 349.4 MiB | 349.6 MiB |
+--- PASS: TestScaleReport (0.00s)
+PASS
+ok  	github.com/TheHRP/trumpet/internal/index	0.494s
