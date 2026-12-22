@@ -156,7 +156,11 @@ func atomicWriteFile(work *WorkDir, name string, data []byte, mode os.FileMode) 
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(work.Root, ".publish-*")
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(managed, ".publish-*")
 	if err != nil {
 		return err
 	}

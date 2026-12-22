@@ -211,7 +211,7 @@ A state file with an unsupported version, bad syntax or an unreadable body is tr
 
 Every write is replace-and-rename in the same directory: write `state.tmp` (or the per-feed `state.tmp`), flush it, rename it over `state`, then flush the directory. A crash leaves either the old complete file or the new complete file. Temporary files are never read as state.
 
-The durable files also have versioned headers: `trumpet-client-id 1`, `trumpet-first-seen 1`, `trumpet-drops 1`, `trumpet-drops-blocked 1` and `trumpet-evictions 1`. A durable file with an unknown header is treated as lost under its loss rule, never as empty. `client-id` holds its header, 32 random bytes as 64 hex characters, and `created=<unix seconds>`. `first-seen` and `evictions` are append-only lines with the same tab-separated `name=value` style: `seen=<unix seconds>` with `entry=<entry hash>` or `statement=<statement hash>`, and `time=<unix seconds>` with `feed=<feed address>`, `dataset=<dataset ID>` and `bytes=<n>`. [Compromise and fork](#compromise-and-fork) adds two forms to `first-seen`: `in-force=<statement hash>` for the end of a succession wait, and a `signer=<operator key>` field on the line of an operator entry. An eviction-loss record is `blocked-until=<unix seconds>`. `drops` has its header and one `dataset=<dataset ID>` line per drop. `drops.blocked` holds `created=<unix seconds>` and `reason=drops-missing`. Each append is one flushed write. A torn final line in `first-seen` is ignored; any other invalid line means that durable file is lost and its loss rule applies. A torn line in `drops` or `evictions` is treated as loss, because ignoring it could fetch a dropped dataset or permit too much eviction.
+The durable files also have versioned headers: `trumpet-client-id 1`, `trumpet-first-seen 1`, `trumpet-drops 1`, `trumpet-drops-blocked 1` and `trumpet-evictions 1`. A durable file with an unknown header is treated as lost under its loss rule, never as empty. `client-id` holds its header, 32 random bytes as 64 hex characters, and `created=<unix seconds>`. `first-seen` and `evictions` are append-only lines with the same tab-separated `name=value` style: `seen=<unix seconds>` with `entry=<entry hash>` or `statement=<statement hash>`, and `time=<unix seconds>` with `feed=<feed address>`, `dataset=<dataset ID>` and `bytes=<n>`. [Compromise and fork](#compromise-and-fork) adds two forms to `first-seen`: `in-force=<statement hash>` for the end of a succession wait, and a `signer=<operator key>` field on the line of an operator entry. An eviction-loss record is `blocked-until=<unix seconds>`. `drops` has its header and one `dataset=<dataset ID>` line per drop. `drops.blocked` holds `created=<unix seconds>` and `reason=drops-missing`. Each append is one flushed write. A torn final line in `first-seen` is ignored; any other invalid line means that durable file is lost and its loss rule applies. A torn line in `drops` or `evictions` is treated as loss, because ignoring it could fetch a dropped dataset or permit too much eviction. Eviction safety timestamps (`time`, `blocked-until` and `client-id` `created`) are nonnegative Unix seconds no greater than 9223371974719179007. A larger value is invalid and triggers the containing file's loss rule; safety-window checks use raw Unix seconds so an out-of-range `time.Time` cannot wrap and look old.
 
 ### Rescan (question 9)
 
@@ -1416,7 +1416,20 @@ A missing or empty directory gets the marker. A non-empty directory with that ex
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
+  .publish-tmp/                staging and commit files, present only during a run
+    TRUMPET-TMP                temporary-directory ownership marker
 ```
+
+Publish's recovery-managed staging and commit files live in `.publish-tmp/`. The directory is created with mode 0700 and its `TRUMPET-TMP` marker is a regular file containing exactly these two lines and a final newline:
+
+```
+trumpet publish temporary directory
+format 1
+```
+
+Publish builds the marked directory under a unique `.publish-tmp-init-*` name and renames it to `.publish-tmp`, so a crash cannot leave a markerless `.publish-tmp`. Cleanup renames it to a unique `.publish-tmp-old-*` name before removing it. Recovery removes those init and old siblings only when they carry the exact marker.
+
+Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
 

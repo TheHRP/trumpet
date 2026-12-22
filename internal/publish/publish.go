@@ -188,6 +188,9 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		if run.stagingDatasets != "" {
 			_ = os.RemoveAll(run.stagingDatasets)
 		}
+		if run.work != nil {
+			removeManagedTempDirIfEmpty(run.work.Root)
+		}
 	}()
 	if err := run.packNew(); err != nil {
 		return Result{}, err
@@ -651,7 +654,11 @@ func (r *publishRun) collectPublished() error {
 }
 
 func (r *publishRun) packNew() error {
-	staging, err := os.MkdirTemp(r.work.Root, ".publish-datasets-*")
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(managed, datasetStagingPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("publish: create packing directory: %w", err)
 	}
@@ -847,7 +854,11 @@ func (r *publishRun) finish() (Result, error) {
 	allSegments = append(allSegments, r.newDataSegs...)
 	allSegments = append(allSegments, r.newCatSegs...)
 
-	stage, err := os.MkdirTemp(r.work.Root, ".index-tmp-*")
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return result, err
+	}
+	stage, err := os.MkdirTemp(managed, indexStagingPrefix+"*")
 	if err != nil {
 		return result, fmt.Errorf("publish: create index staging directory: %w", err)
 	}
@@ -1169,6 +1180,7 @@ func (r *publishRun) commit() error {
 		_ = os.RemoveAll(oldTorrentBackup)
 	}
 	_ = os.RemoveAll(r.stagingDatasets)
+	_ = retireManagedTempDir(r.work.Root)
 	return nil
 }
 
@@ -1184,7 +1196,11 @@ func segmentForEntry(segments [][]index.Entry, wanted index.Entry) int {
 }
 
 func reserveTempPath(work *WorkDir, pattern string) (string, error) {
-	file, err := os.CreateTemp(work.Root, pattern)
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(managed, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -1200,7 +1216,11 @@ func reserveTempPath(work *WorkDir, pattern string) (string, error) {
 }
 
 func writeTempInWork(work *WorkDir, data []byte, mode os.FileMode) (string, error) {
-	file, err := os.CreateTemp(work.Root, ".publish-torrent-*")
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(managed, ".publish-torrent-*")
 	if err != nil {
 		return "", err
 	}
