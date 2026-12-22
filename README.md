@@ -56,6 +56,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - [ARCHITECTURE.md](ARCHITECTURE.md): the full design.
 - [TERMINOLOGY.md](TERMINOLOGY.md): the words this project uses, and what each one means.
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository. `CLAUDE.md` is a symlink to it.
+- [docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md): the advisory Ergo/Ponytail pull-request review, its local entry point, and the GitHub/AWS permissions, secrets and setup it needs.
 
 ## Credit
 
