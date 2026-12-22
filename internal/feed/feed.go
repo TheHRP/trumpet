@@ -1,14 +1,18 @@
 // Package feed builds, signs, verifies, puts and gets the feed's DHT items.
 //
-// A DHT record is the feed key's BEP 44 mutable item. Its value is BEP 46's
-// "ih" dictionary, which names the current index torrent, and its BEP 44
-// sequence number counts index versions under that feed key. A key statement
-// item is a BEP 44 mutable item whose value is one bencoded byte string
-// holding the complete statement file.
+// A root item is the feed key hint's BEP 44 mutable item. Its value is one
+// bencoded byte string holding the exact root statement file. The address's
+// root hash authenticates those bytes; the item's BEP 44 signature only
+// locates them. A DHT record is the feed key's BEP 44 mutable item. Its value
+// is BEP 46's "ih" dictionary, which names the current index torrent, and its
+// BEP 44 sequence number counts index versions under that feed key. A key
+// statement item is a BEP 44 mutable item whose value is one bencoded byte
+// string holding the complete statement file.
 //
 // A follower holds complete signed items and re-puts them without a private
-// key. Only SignRecord needs a private key, and only a publisher calls it.
-// No function here starts a timer or a goroutine that outlives its call.
+// key. Only SignRecord and SignRootItem need a private key, and only a
+// publisher calls them. No function here starts a timer or a goroutine that
+// outlives its call.
 package feed
 
 import (
