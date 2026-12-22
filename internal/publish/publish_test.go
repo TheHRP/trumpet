@@ -1467,3 +1467,47 @@ func TestInterruptedPublishKeepsOldOrderAndAdvances(t *testing.T) {
 		})
 	}
 }
+
+func TestUnusableIndexOrderDoesNotBlockPublish(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderPath := filepath.Join(work, IndexOrderFile)
+	if err := os.Remove(orderPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(orderPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	before := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	noop, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("no-op with unusable index-order: %v", err)
+	}
+	if !noop.NothingNew {
+		t.Fatal("no-op reported new content")
+	}
+	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(before, after) {
+		t.Fatal("index.torrent changed while the order cache was unusable")
+	}
+
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+	second, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("publish with unusable index-order: %v", err)
+	}
+	if second.NothingNew {
+		t.Fatal("publish with new content reported nothing new")
+	}
+	if second.IndexInfoText == first.IndexInfoText {
+		t.Fatal("index did not advance")
+	}
+}

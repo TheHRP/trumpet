@@ -56,14 +56,13 @@ func parseIndexOrder(data []byte) ([]string, error) {
 func readIndexOrder(work *WorkDir) ([]string, bool, error) {
 	path, err := work.Resolve(IndexOrderFile)
 	if err != nil {
-		return nil, false, err
-	}
-	data, err := readFileIfRegular(path)
-	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
+	data, err := readFileIfRegular(path)
 	if err != nil {
-		return nil, false, fmt.Errorf("publish: read %s: %w", IndexOrderFile, err)
+		// The order log is a repair cache. An unreadable one must not
+		// stop a publish that the torrent and publish-state can serve.
+		return nil, false, nil
 	}
 	order, err := parseIndexOrder(data)
 	if err != nil {

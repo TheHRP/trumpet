@@ -1013,9 +1013,9 @@ func (r *publishRun) repairMetadata() error {
 		}
 	}
 
-	if err := writeIndexOrder(r.work, order); err != nil {
-		return fmt.Errorf("publish: write index order: %w", err)
-	}
+	// The order log is only a repair cache; the torrent and publish-state
+	// remain authoritative. A cache write failure must not fail the run.
+	_ = writeIndexOrder(r.work, order)
 
 	addressText, err := r.address.Text()
 	if err != nil {
@@ -1408,9 +1408,7 @@ func (r *publishRun) commit() error {
 	if err := r.commitHook("torrent-replaced"); err != nil {
 		return err
 	}
-	if err := writeIndexOrder(r.work, r.indexOrder); err != nil {
-		return fmt.Errorf("publish: write index order: %w", err)
-	}
+	_ = writeIndexOrder(r.work, r.indexOrder)
 
 	addressText, err := r.address.Text()
 	if err != nil {
