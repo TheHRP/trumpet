@@ -229,7 +229,7 @@ Expect these datasets, because files are packed in path order and each part stan
 | A license problem, a refused format, or a wrong file | Signed delete: seeding stops at the next feed read, erasure follows 30 days later |
 | Customer material, private data, or anything no holder should keep | Emergency erase, signed by the operator and three trustees, and tell the people affected |
 
-None of these confirms that every copy is gone. They act on this feed only: a volunteer who also follows another feed that lists the same dataset, such as a fork, keeps holding and seeding it for that feed.
+None of these confirms that every copy is gone. A signed delete acts on this feed only: a volunteer who also follows another feed that lists the same dataset, such as a fork, keeps holding and seeding it for that feed.
 
 ## Findings for TOOT-76: verifying a Trumpet release through a feed
 
