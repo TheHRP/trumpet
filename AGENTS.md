@@ -58,6 +58,7 @@ cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, reb
 internal/archive/fs/  confined destructive operations for the archive work directory
 internal/dataset/   manifests, wholes files, split parts, packing, and path-safe recovery
 internal/keys/      key pairs, private key files, signing and verification
+internal/place/     score and the rescue join test
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items behind the DHT interface, with a real and a fake implementation
 docs/decisions/     one short note per cross-cutting choice
@@ -70,7 +71,6 @@ These are proposed, and each is created by the change that first needs it:
 ```
 internal/index/     entries, hash chain, segments, catalog
 internal/feed/      DHT record: fetch, verify, republish
-internal/place/     score, fill, rescue, eviction
 internal/audit/     block audits, verified-holder counts
 ```
 
