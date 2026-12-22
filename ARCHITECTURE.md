@@ -2009,6 +2009,16 @@ The wanted set is `{d1, d2}`, using 20 GB. The other 7 GB of fill space stays un
 
 Under the rejected skip alternative, fill would take d1 and d2, skip d3, take d4, skip d5 because only 3 GB would remain, then take d6: `{d1, d2, d4, d6}`, using 26 GB. That fits more data, but d4 and d6 are held while the better-scoring d3 is not, which is the small-dataset bias described above.
 
+#### 3a. What fill reports alongside wanted
+
+Fill also reports three caller-facing lists. The caller supplies the budget `B`, the reserve `R` and every non-dataset charge in `A`: the index, metadata, quarantine, partial downloads and control files. Fill adds the on-disk sizes of held datasets outside the candidate set to `A`. Candidate folders are not in `A`, because the wanted set accounts for them; this lets a wanted replacement use the space of a held candidate that eviction may later remove.
+
+- **To fetch now** is the wanted datasets that are not held and fit in the space free right now without touching the reserve, in score order. That free space is `B - R - A` minus the on-disk sizes of held candidates, which are the only dataset charges not already in `A`. Each fetched dataset takes its logical size from the space left for the next. A dataset that does not fit is skipped while later datasets are still considered; this is not the stop rule, which belongs to the wanted set. Fetching is a later ticket.
+- **Waiting for eviction** is the unheld wanted datasets that did not fit in that free space. They stay wanted and are reported; fill does not fetch them and does not start an eviction.
+- **Held but not wanted** is every held dataset outside the wanted set, worst score first, with equal scores ordered by the higher dataset ID first. It is a list of eviction candidates, not a decision. A held dataset that leaves wanted because of a new dataset, `--only` or `--skip` stays on disk and keeps seeding until the eviction rules allow removal.
+
+A dataset that is both wanted and held is in none of the last three lists. The index is always held, charged through `A` and never a candidate; catalogs are candidates like any other dataset.
+
 #### 4. The reserve (decided: 10 GB minimum budget, 10% reserve)
 
 **Decided: the minimum budget is 10,000,000,000 bytes, and the reserve is 10% of the budget.** The reserve is computed in whole bytes, rounded up so it is never less than 10%:
