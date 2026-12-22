@@ -1,3 +1,5 @@
+# Provenance: this log predates the final test-only harness hardening. The production code, fixture bytes and timed benchmark calls are unchanged; ARCHITECTURE.md section 10 documents the byte-for-byte fixture comparison and the ARMv7 1,000,000 exception.
+
 TOOT-78 benchmark fixtures and results: /tmp/trumpet-toot78-final-fixtures
 === fixture N=10000 ===
 === RUN   TestScaleFixture
