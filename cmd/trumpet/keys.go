@@ -19,6 +19,16 @@ commands:
       create a private key file and print its public key
   root --trustee <pub> --trustee <pub> --trustee <pub> --trustee <pub> --trustee <pub> --operator <pub> --feed-key <pub> --class <class> --policy <file> --out <file>
       create a root statement and print its feed address
+  statement feed-key --root <root file> --new <pub> --out <file> [--sequence <n>] [--previous <Statement ID>] [--after <entry hash>]
+      create an unsigned new-feed-key statement
+  statement trustee --root <root file> --replace <old pub> --new <pub> --out <file> [--sequence <n>] [--previous <Statement ID>]
+      create an unsigned new-trustee statement
+  statement operator --root <root file> --new <pub> --out <file> [--activation delayed|immediate] [--sequence <n>] [--previous <Statement ID>]
+      create an unsigned new-operator-key statement
+  sign --key <private key file> --in <statement> --out <statement> [--root <root file>] [--in-place]
+      add one signature to a key statement
+  show [--root <root file>] [--statement <earlier statement>]... [--feed-key <pub>] <file>
+      print a root statement or key statement in plain words
 `
 
 type repeatedFlag []string
@@ -43,6 +53,12 @@ func runKeys(args []string, stdout, stderr io.Writer) int {
 		return runKeysNew(args[1:], stdout, stderr)
 	case "root":
 		return runKeysRoot(args[1:], stdout, stderr)
+	case "statement":
+		return runKeysStatement(args[1:], stdout, stderr)
+	case "sign":
+		return runKeysSign(args[1:], stdout, stderr)
+	case "show":
+		return runKeysShow(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "trumpet keys: unknown command %q\n\n", args[0])
 		fmt.Fprint(stderr, keysUsage)

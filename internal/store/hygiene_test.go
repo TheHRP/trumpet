@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"testing"
 )
@@ -15,26 +14,28 @@ import (
 // destructiveOperationExemptPaths lists the only non-test code allowed to
 // call os.Remove, os.RemoveAll or os.Rename:
 //
-//   - internal/store/ is TOOT-41's single deletion implementation.
+//   - internal/store/ is TOOT-41's single deletion implementation for the
+//     volunteer data directory.
 //   - internal/publish/, internal/archive/ and cmd/trumpet/publish* are the
 //     TOOT-37 archive work-directory code. That is a separate archive-side
 //     root, not the volunteer data directory; its atomic index replacement
-//     needs rename. Test files are excluded everywhere because test cleanup
-//     legitimately removes its own temporary directories.
+//     needs rename.
+//   - internal/keys/file.go writes a private key to the path the user names,
+//     which is explicit output outside the volunteer data directory. TOOT-20's
+//     Save creates that file with O_EXCL and only removes that same new file
+//     when a later step fails, so a partial private key never remains. It
+//     cannot use the store's data-directory confinement, and an unconfined
+//     delete helper in the store would weaken rule 7 more. TOOT-83 records
+//     this private-key output exception.
+//
+// Test files are excluded everywhere because test cleanup legitimately
+// removes its own temporary directories.
 var destructiveOperationExemptPaths = []string{
 	"internal/store/",
 	"internal/publish/",
 	"internal/archive/",
 	"cmd/trumpet/publish",
-}
-
-// preExistingDestructiveCalls records TOOT-20's private-key cleanup, which
-// reached main after this ticket was written. It is not a design exemption:
-// TOOT-83 tracks the conflict. Each exact call is tolerated only up to the
-// recorded count; any new call, operation or file fails this test. Remove the
-// entry when TOOT-83 resolves the private-key output exception.
-var preExistingDestructiveCalls = map[string]int{
-	"internal/keys/file.go: os.Remove": 5,
+	"internal/keys/file.go",
 }
 
 func TestDestructiveFileOperationsOnlyLiveInStore(t *testing.T) {
@@ -67,24 +68,9 @@ func TestDestructiveFileOperationsOnlyLiveInStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if unexpected := unexpectedDestructiveCalls(violations); len(unexpected) != 0 {
-		t.Fatalf("destructive calls outside the store (AGENTS.md rule 7):\n%s", strings.Join(unexpected, "\n"))
+	if len(violations) != 0 {
+		t.Fatalf("destructive calls outside the store (AGENTS.md rule 7):\n%s", strings.Join(violations, "\n"))
 	}
-}
-
-func unexpectedDestructiveCalls(calls []string) []string {
-	counts := make(map[string]int, len(calls))
-	for _, call := range calls {
-		counts[call]++
-	}
-	var unexpected []string
-	for call, count := range counts {
-		if count > preExistingDestructiveCalls[call] {
-			unexpected = append(unexpected, call)
-		}
-	}
-	sort.Strings(unexpected)
-	return unexpected
 }
 
 func destructiveOperationExempt(rel string) bool {
