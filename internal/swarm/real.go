@@ -386,7 +386,7 @@ func (r *Real) Fetch(ctx context.Context, infoHash [20]byte, dir string, files [
 			file.Download()
 		}
 	}
-	return waitForFiles(ctx, selected, progress)
+	return waitForFiles(ctx, target, selected, progress)
 }
 
 // StopSeeding stops uploading a torrent but keeps its files.
@@ -636,7 +636,7 @@ func selectTorrentFiles(tr *torrent.Torrent, names []string) ([]*torrent.File, e
 	return selected, nil
 }
 
-func waitForFiles(ctx context.Context, files []*torrent.File, progress func(FetchProgress)) error {
+func waitForFiles(ctx context.Context, dir string, files []*torrent.File, progress func(FetchProgress)) error {
 	var total int64
 	for _, file := range files {
 		total += file.Length()
@@ -655,7 +655,7 @@ func waitForFiles(ctx context.Context, files []*torrent.File, progress func(Fetc
 				n = file.Length()
 			}
 			completed += n
-			if n < file.Length() {
+			if !fileReady(dir, file) {
 				done = false
 			}
 		}
@@ -671,6 +671,21 @@ func waitForFiles(ctx context.Context, files []*torrent.File, progress func(Fetc
 		case <-ticker.C:
 		}
 	}
+}
+
+// fileReady reports whether every piece covering file is complete and storage
+// has promoted the file from its .part name to the final path. BytesCompleted
+// also counts dirty chunks in incomplete pieces, so it can reach the file
+// length before that rename happens.
+func fileReady(dir string, file *torrent.File) bool {
+	for _, piece := range file.State() {
+		if !piece.Ok || !piece.Complete {
+			return false
+		}
+	}
+	path := filepath.Join(dir, filepath.FromSlash(file.DisplayPath()))
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() == file.Length()
 }
 
 func settlePieces(ctx context.Context, tr *torrent.Torrent) error {
