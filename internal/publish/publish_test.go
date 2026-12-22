@@ -952,9 +952,13 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 		t.Fatalf("index.torrent changed on a no-op publish\nbefore: %v\nafter:  %v", beforeInfo.Files, afterInfo.Files)
 	}
 
-	// Losing the torrent entirely falls back to the directory writer's
-	// sequence-ordered reconstruction, which must reproduce the same bytes.
+	// Losing the torrent and the order log falls back to the directory
+	// writer's sequence-ordered reconstruction, which must reproduce the
+	// same bytes.
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
 		t.Fatal(err)
 	}
 	result, err = Run(context.Background(), opts)
@@ -989,6 +993,9 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
+	if err := writeIndexOrder(mustOpenWork(t, work), legacyOrder); err != nil {
+		t.Fatal(err)
+	}
 
 	result, err = Run(context.Background(), opts)
 	if err != nil {
@@ -1041,6 +1048,9 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
@@ -1102,9 +1112,12 @@ func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
 		t.Fatalf("key statement order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantStatements, "\n"))
 	}
 
-	// A no-op with no index.torrent must rebuild it from the directory's
-	// sequence-ordered blocks, not from a lexical block sort.
+	// A no-op with no index.torrent or order log must rebuild it from the
+	// directory's sequence-ordered blocks, not from a lexical block sort.
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
 		t.Fatal(err)
 	}
 	opts = id.options(source, work)
@@ -1134,6 +1147,9 @@ func TestPublishAppendsNewKeyStatementsInSequenceOrder(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
 	workDir := mustOpenWork(t, work)
+	if err := writeIndexOrder(workDir, legacyOrder); err != nil {
+		t.Fatal(err)
+	}
 	state, ok, err := readPublishState(workDir)
 	if err != nil || !ok {
 		t.Fatalf("read publish state: %v %v", ok, err)
@@ -1255,6 +1271,9 @@ func TestLegacyLastAppendOrderSurvivesMissingTorrent(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
 	workDir := mustOpenWork(t, work)
+	if err := writeIndexOrder(workDir, legacyOrder); err != nil {
+		t.Fatal(err)
+	}
 	state, ok, err := readPublishState(workDir)
 	if err != nil || !ok {
 		t.Fatalf("read publish state: %v %v", ok, err)
@@ -1303,7 +1322,123 @@ func TestLegacyLastAppendOrderSurvivesMissingTorrent(t *testing.T) {
 	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
 		t.Fatalf("error = %v, want publish-state to take precedence over the DHT record", err)
+	}
+}
+
+func TestOutOfSequenceStatementsKeepPublishedOrder(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	// Sequence 3 is published before sequence 2. The final history is still
+	// gapless, but its file order is the order the publisher recorded, not a
+	// sequence sort.
+	sequence2 := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	sequence3 := testTrusteeStatementChain(t, id, 3, 3, sequence2)[0]
+	sequence3Path := filepath.Join(base, "sequence-3.txt")
+	writeTestFile(t, sequence3Path, sequence3.Encode(), 0o644)
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = []string{sequence3Path}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("publish sequence 3: %v", err)
+	}
+	sequence2Path := filepath.Join(base, "sequence-2.txt")
+	writeTestFile(t, sequence2Path, sequence2.Encode(), 0o644)
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = []string{sequence2Path}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("publish sequence 2: %v", err)
+	}
+
+	metadata := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		index.KeyStatementPath(id.statement),
+		index.KeyStatementPath(sequence3),
+		index.KeyStatementPath(sequence2),
+	}
+	if got := indexTorrentKeyStatements(info.Files); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("key statement order =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// The order log, not a sequence sort, rebuilds the same torrent when
+	// the torrent cache is lost.
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("repair with order log: %v", err)
+	}
+	if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(metadata, after) {
+		t.Fatal("out-of-sequence index.torrent was rebuilt in a different order")
+	}
+}
+
+func TestInterruptedPublishKeepsOldOrderAndAdvances(t *testing.T) {
+	for _, removeTorrent := range []bool{false, true} {
+		name := "old torrent present"
+		if removeTorrent {
+			name = "old torrent missing"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			source := filepath.Join(base, "demo")
+			work := filepath.Join(base, "work")
+			makeWorkedSource(t, source)
+			id := makeIdentity(t, base)
+
+			if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+				t.Fatal(err)
+			}
+			oldTorrent := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+			oldOrder := readTestPath(t, filepath.Join(work, IndexOrderFile))
+			oldState := readTestPath(t, filepath.Join(work, PublishStateFile))
+
+			writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+			second, err := Run(context.Background(), id.options(source, work))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if second.NothingNew {
+				t.Fatal("second publish found nothing new")
+			}
+
+			// A crash after the index directory swap leaves the new index
+			// beside the previous torrent/order/state.
+			writeTestFile(t, filepath.Join(work, IndexTorrentFile), oldTorrent, 0o644)
+			writeTestFile(t, filepath.Join(work, IndexOrderFile), oldOrder, 0o644)
+			writeTestFile(t, filepath.Join(work, PublishStateFile), oldState, 0o644)
+			if removeTorrent {
+				if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			result, err := Run(context.Background(), id.options(source, work))
+			if err != nil {
+				t.Fatalf("recovery publish: %v", err)
+			}
+			if !result.NothingNew {
+				t.Fatal("recovery reported new content")
+			}
+			if result.IndexInfoText != second.IndexInfoText {
+				t.Fatalf("recovered index info hash = %s, want %s", result.IndexInfoText, second.IndexInfoText)
+			}
+		})
 	}
 }

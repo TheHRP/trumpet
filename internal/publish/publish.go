@@ -135,6 +135,7 @@ type publishRun struct {
 	splitFiles   []string
 
 	indexTorrent     swarm.Torrent
+	indexOrder       []string
 	indexTorrentTemp string
 	indexInfoText    string
 	stagingDatasets  string
@@ -905,6 +906,7 @@ func (r *publishRun) finish() (Result, error) {
 	if hasPriorOrder {
 		order = append(append([]string(nil), priorOrder...), written.VersionFiles...)
 	}
+	r.indexOrder = append([]string(nil), order...)
 	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return result, fmt.Errorf("publish: create index torrent: %w", err)
@@ -995,6 +997,7 @@ func (r *publishRun) repairMetadata() error {
 	if len(order) == 0 {
 		return errors.New("publish: index directory has no payload files")
 	}
+	r.indexOrder = append([]string(nil), order...)
 	indexName := "trumpet-index-" + r.root.StatementID()
 	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
 	if err != nil {
@@ -1008,6 +1011,10 @@ func (r *publishRun) repairMetadata() error {
 		if err := atomicWriteFile(r.work, IndexTorrentFile, torrent.Metadata, 0o644); err != nil {
 			return fmt.Errorf("publish: repair index torrent: %w", err)
 		}
+	}
+
+	if err := writeIndexOrder(r.work, order); err != nil {
+		return fmt.Errorf("publish: write index order: %w", err)
 	}
 
 	addressText, err := r.address.Text()
@@ -1034,44 +1041,120 @@ func (r *publishRun) repairMetadata() error {
 	return nil
 }
 
-// currentIndexOrder reads the work directory's index torrent and returns
-// its file list when the torrent is a valid description of the verified
-// index directory. The list is the authoritative historical order: a
-// directory listing cannot recover an order that differs from the canonical
-// sequence order, for example one written by an older lexical sort.
-//
-// A missing, malformed or stale torrent is not authoritative, so the caller
-// falls back to the directory writer's reconstruction.
+// currentIndexOrder reads the work directory's index torrent and index-order
+// log. A complete valid list is authoritative. An earlier version's list is
+// also authoritative when it still matches the recorded index identity; the
+// files added since are then appended in canonical order. Complete lists
+// from either source take precedence over prefixes.
 func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
-	data, err := os.ReadFile(r.work.IndexTorrentPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+	var sources [][]string
+	if order, ok := r.torrentFileOrder(); ok {
+		sources = append(sources, order)
 	}
+	if order, ok, err := readIndexOrder(r.work); err != nil {
+		return nil, false, err
+	} else if ok {
+		sources = append(sources, order)
+	}
+	for _, order := range sources {
+		missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
+		if err == nil && len(missing) == 0 {
+			return append([]string(nil), order...), true, nil
+		}
+	}
+	for _, order := range sources {
+		full, authoritative, err := r.completePrefixOrder(order)
+		if err != nil {
+			return nil, false, err
+		}
+		if authoritative {
+			return full, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// torrentFileOrder reads the index torrent's file list and checks that every
+// listed file is present at the recorded size. It may be a prefix of the
+// current directory after an interrupted publish.
+func (r *publishRun) torrentFileOrder() ([]string, bool) {
+	data, err := os.ReadFile(r.work.IndexTorrentPath())
 	if err != nil {
-		return nil, false, fmt.Errorf("publish: read index torrent order: %w", err)
+		return nil, false
 	}
 	info, err := swarm.ReadMetadata(data)
 	if err != nil {
-		return nil, false, nil
+		return nil, false
 	}
 	indexName := "trumpet-index-" + r.root.StatementID()
 	if info.Name != indexName || info.PieceLength != index.IndexPieceSize || !info.V1 || info.V2 {
-		return nil, false, nil
+		return nil, false
 	}
 	if len(info.Files) == 0 || len(info.Files) != len(info.FileSizes) {
-		return nil, false, nil
+		return nil, false
 	}
-	if err := index.ValidateDirectoryFileOrder(r.work.IndexDir(), info.Files); err != nil {
-		return nil, false, nil
+	if _, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), info.Files); err != nil {
+		return nil, false
 	}
 	for i, name := range info.Files {
 		path := filepath.Join(r.work.IndexDir(), filepath.FromSlash(name))
 		fileInfo, err := os.Lstat(path)
 		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
-			return nil, false, nil
+			return nil, false
 		}
 	}
-	return append([]string(nil), info.Files...), true, nil
+	return append([]string(nil), info.Files...), true
+}
+
+// completePrefixOrder accepts a prefix that matches the index identity the
+// work directory recorded and appends the files added since, in canonical
+// order.
+func (r *publishRun) completePrefixOrder(order []string) ([]string, bool, error) {
+	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
+	if err != nil || len(missing) == 0 {
+		return nil, false, nil
+	}
+	matches, err := r.prefixMatchesRecorded(order)
+	if err != nil {
+		return nil, false, err
+	}
+	if !matches {
+		return nil, false, nil
+	}
+	canonical, _, _, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
+	if err != nil {
+		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	missingSet := make(map[string]bool, len(missing))
+	for _, name := range missing {
+		missingSet[name] = true
+	}
+	full := append([]string(nil), order...)
+	for _, name := range canonical {
+		if missingSet[name] {
+			full = append(full, name)
+		}
+	}
+	if err := index.ValidateDirectoryFileOrder(r.work.IndexDir(), full); err != nil {
+		return nil, false, nil
+	}
+	return full, true, nil
+}
+
+func (r *publishRun) prefixMatchesRecorded(prefix []string) (bool, error) {
+	recorded := r.recordedIndexHashes()
+	if !recorded.hasState && !recorded.hasRecord {
+		return false, nil
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, prefix)
+	if err != nil {
+		return false, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+	}
+	if recorded.hasState {
+		return torrent.InfoHash == recorded.state, nil
+	}
+	return torrent.InfoHash == recorded.record, nil
 }
 
 // reconstructedIndexOrder rebuilds the historical order when the index
@@ -1302,6 +1385,9 @@ func (r *publishRun) commit() error {
 	}
 	if err := r.commitHook("torrent-replaced"); err != nil {
 		return err
+	}
+	if err := writeIndexOrder(r.work, r.indexOrder); err != nil {
+		return fmt.Errorf("publish: write index order: %w", err)
 	}
 
 	addressText, err := r.address.Text()

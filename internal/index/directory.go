@@ -696,6 +696,43 @@ func validateFileOrderSet(expected map[string]bool, order []string) error {
 	return nil
 }
 
+// DirectoryFileOrderPrefix checks that order names distinct payload files
+// and returns the payload files it leaves out. It is for an index torrent or
+// order log that was authoritative for an earlier version of a directory
+// that has since gained files.
+func DirectoryFileOrderPrefix(dir string, order []string) ([]string, error) {
+	if dir == "" {
+		return nil, ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	expected, err := directoryPayloadNames(root)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(order))
+	for _, name := range order {
+		if !expected[name] {
+			return nil, fmt.Errorf("index: file order names %q, which is not an index payload file", name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("index: file order names %q twice", name)
+		}
+		seen[name] = true
+	}
+	var missing []string
+	for name := range expected {
+		if !seen[name] {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	return missing, nil
+}
+
 // VerifyDirectory verifies an index directory from a feed address alone. It
 // accepts, in any order, the feed address (keys.FeedAddress or its text), the
 // directory name, first-seen times and a clock reading. First-seen times may
