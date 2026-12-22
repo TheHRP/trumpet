@@ -52,7 +52,9 @@ type WorkDir struct {
 
 // OpenWorkDir opens path, creating it and its marker when create is true.
 // A non-empty directory without the exact marker is refused and left
-// untouched.
+// untouched, except for a marker write that a crash interrupted: when the
+// directory holds only a TRUMPET-WORK prefix of the current marker, the
+// marker is completed.
 func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 	if path == "" {
 		return nil, errors.New("publish: work directory is empty")
@@ -71,8 +73,8 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		if err := os.MkdirAll(absolute, 0o755); err != nil {
 			return nil, fmt.Errorf("publish: create work directory: %w", err)
 		}
-		if err := writeNewFile(filepath.Join(absolute, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
-			return nil, fmt.Errorf("publish: create work directory marker: %w", err)
+		if err := createWorkMarker(absolute); err != nil {
+			return nil, err
 		}
 	case err != nil:
 		return nil, fmt.Errorf("publish: inspect work directory: %w", err)
@@ -83,15 +85,28 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		if err != nil {
 			return nil, fmt.Errorf("publish: read work directory: %w", err)
 		}
-		if len(entries) == 0 {
+		switch {
+		case len(entries) == 0:
 			if !create {
 				return nil, fmt.Errorf("publish: work directory %s is empty", path)
 			}
-			if err := writeNewFile(filepath.Join(absolute, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
-				return nil, fmt.Errorf("publish: create work directory marker: %w", err)
+			if err := createWorkMarker(absolute); err != nil {
+				return nil, err
 			}
-		} else if err := checkMarker(absolute); err != nil {
-			return nil, err
+		case create:
+			recovered, err := recoverTruncatedWorkMarker(absolute, entries)
+			if err != nil {
+				return nil, err
+			}
+			if !recovered {
+				if err := checkMarker(absolute); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			if err := checkMarker(absolute); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -104,6 +119,55 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		return nil, fmt.Errorf("publish: open work directory: %w", err)
 	}
 	return &WorkDir{Root: resolved, dir: dir}, nil
+}
+
+func createWorkMarker(root string) error {
+	if err := writeNewFile(filepath.Join(root, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
+		return fmt.Errorf("publish: create work directory marker: %w", err)
+	}
+	return nil
+}
+
+// truncatedWorkMarker reports whether root holds nothing but a regular
+// TRUMPET-WORK whose contents are a strict prefix of the marker. An empty
+// file counts: a crash can happen after the file is created and before any
+// byte reaches it. Anything else, including a truncated marker next to an
+// unknown file, is not ours to complete.
+func truncatedWorkMarker(root string, entries []os.DirEntry) (bool, error) {
+	if len(entries) != 1 || entries[0].Name() != WorkMarker {
+		return false, nil
+	}
+	path := filepath.Join(root, WorkMarker)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, fmt.Errorf("publish: inspect work directory marker: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("publish: read work directory marker: %w", err)
+	}
+	return len(contents) < len(workMarkerContents) && string(contents) == workMarkerContents[:len(contents)], nil
+}
+
+// recoverTruncatedWorkMarker completes the interrupted first marker write
+// described by truncatedWorkMarker. Removing the prefix first keeps every
+// later crash recoverable: the directory is then empty, or holds a new
+// prefix, and both are recognized on the next run.
+func recoverTruncatedWorkMarker(root string, entries []os.DirEntry) (bool, error) {
+	truncated, err := truncatedWorkMarker(root, entries)
+	if err != nil || !truncated {
+		return false, err
+	}
+	if err := os.Remove(filepath.Join(root, WorkMarker)); err != nil {
+		return false, fmt.Errorf("publish: remove interrupted work directory marker: %w", err)
+	}
+	if err := createWorkMarker(root); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func checkMarker(root string) error {

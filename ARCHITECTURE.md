@@ -1396,7 +1396,7 @@ trumpet archive work directory
 format 1
 ```
 
-A missing or empty directory gets the marker. A non-empty directory with that exact marker is opened and unknown files are left alone. Any other non-empty directory is refused and left untouched. Publish writes only inside it:
+A missing or empty directory gets the marker. A directory whose only entry is a regular `TRUMPET-WORK` whose contents are a strict prefix of the marker is an interrupted first write: publish removes the prefix and completes the marker. An empty marker file is such a prefix. A truncated marker beside any other entry is not recognized and is refused with the rest of that directory left untouched. A non-empty directory with the exact marker is opened and unknown files are left alone. Any other non-empty directory is refused and left untouched. Publish writes only inside it:
 
 ```
 <work-dir>/
