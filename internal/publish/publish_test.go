@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -636,6 +637,73 @@ func TestNextRecordSequenceFollowsExistingRecord(t *testing.T) {
 	}
 	if state.NextRecordSequence != 6 {
 		t.Fatalf("stored next record sequence = %d, want 6", state.NextRecordSequence)
+	}
+}
+
+func TestNextRecordSequenceIgnoresAnotherRootsRecord(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same feed key can sign records under another root's salt. That
+	// record is another feed's BEP 44 item, so it must not advance this
+	// feed's sequence.
+	otherRoot := id.root.RootHash()
+	otherRoot[0] ^= 0xff
+	record, err := feed.SignRecord(otherRoot, first.IndexInfoHash, 5, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	result, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NextRecordSeq != 1 {
+		t.Fatalf("next record sequence = %d, want 1", result.NextRecordSeq)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	if state.NextRecordSequence != 1 {
+		t.Fatalf("stored next record sequence = %d, want 1", state.NextRecordSequence)
+	}
+}
+
+func TestNextRecordSequenceRejectsMaximumRecord(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), first.IndexInfoHash, math.MaxInt64, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	_, err = Run(context.Background(), id.options(source, work))
+	if err == nil || !strings.Contains(err.Error(), "no valid next sequence") {
+		t.Fatalf("error = %v, want maximum-sequence rejection", err)
 	}
 }
 
