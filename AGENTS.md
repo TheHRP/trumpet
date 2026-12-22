@@ -66,7 +66,9 @@ internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups 
 internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
 docs/decisions/     one short note per cross-cutting choice
-.github/workflows/  CI
+.github/workflows/  CI and advisory Ergo/Ponytail review
+.github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests
+test/advisory-review/  model-backed review fixtures (run only on request)
 Makefile            the build, test and lint commands
 ```
 
