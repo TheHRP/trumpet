@@ -188,6 +188,9 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		if run.stagingDatasets != "" {
 			_ = os.RemoveAll(run.stagingDatasets)
 		}
+		if run.work != nil {
+			removeManagedTempDirIfEmpty(run.work.Root)
+		}
 	}()
 	if err := run.packNew(); err != nil {
 		return Result{}, err
@@ -958,7 +961,6 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 	result.IndexInfoHash = r.indexTorrent.InfoHash
 	result.IndexInfoText = r.indexInfoText
 	result.NextRecordSeq = r.nextRecord
-	removeManagedTempDirIfEmpty(r.work.Root)
 	return result, nil
 }
 

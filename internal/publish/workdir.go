@@ -263,10 +263,13 @@ func (w *WorkDir) ManagedTempDir() (string, error) {
 }
 
 // removeManagedTempDirIfEmpty removes the managed temporary directory when
-// it holds nothing but its marker. It is used after a successful run that
-// wrote only metadata.
+// it holds nothing but its marker. It runs after the staging directories
+// have been removed, so a successful run leaves no temporary directory.
 func removeManagedTempDirIfEmpty(root string) {
 	path := managedTempPath(root)
+	if !validManagedTempDir(path) {
+		return
+	}
 	entries, err := os.ReadDir(path)
 	if err != nil || len(entries) != 1 || entries[0].Name() != managedTempMarkerName {
 		return

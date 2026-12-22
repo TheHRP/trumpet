@@ -275,6 +275,9 @@ func TestSecondRunNoChangesWritesNothing(t *testing.T) {
 	if !bytes.Equal(stateBefore, stateAfter) {
 		t.Fatal("publish-state changed on a no-op run")
 	}
+	if _, err := os.Stat(filepath.Join(work, managedTempDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived a no-op run: %v", err)
+	}
 }
 
 func TestSecondRunWithChangedAndNewFiles(t *testing.T) {
