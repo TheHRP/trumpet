@@ -56,6 +56,7 @@ These exist today:
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
 internal/archive/fs/  confined destructive operations for the archive work directory
+internal/publish/   the archive work directory and the offline publish pipeline
 internal/dataset/   manifests, wholes files, split parts, packing, and path-safe recovery
 internal/catalog/   catalog datasets for one segment: build, confined read, and log-order path search
 internal/keys/      key pairs, private key files, signing and verification

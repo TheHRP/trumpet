@@ -493,6 +493,26 @@ func PlanDirectory(args ...any) (DirectoryVerification, error) {
 	return writeDirectory(args...)
 }
 
+// DirectoryFileOrder returns the historical payload file order of an
+// existing index directory, exactly as the writer reconstructs it from the
+// padding files. It is the order an index torrent must use. The directory is
+// not modified.
+func DirectoryFileOrder(dir string) ([]string, error) {
+	if dir == "" {
+		return nil, ErrNoDirectory
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	existing, err := inspectDirectoryForWrite(root)
+	if err != nil {
+		return nil, err
+	}
+	return existing.fileOrder(), nil
+}
+
 // VerifyDirectory verifies an index directory from a feed address alone. It
 // accepts, in any order, the feed address (keys.FeedAddress or its text), the
 // directory name, first-seen times and a clock reading. First-seen times may

@@ -26,6 +26,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "keys":
 		return runKeys(args[1:], stdout, stderr)
+	case "publish":
+		return runPublish(args[1:], stdout, stderr)
 	case "retrieve":
 		return runRetrieve(args[1:], stdout, stderr)
 	default:

@@ -64,7 +64,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | --- | --- | --- |
 | `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
-| `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
+| `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT |
 | `trumpet publish --append <entry file>…` | Archive | Appends offline-signed retire, delete and void entries after checking the head |
 | `trumpet publish --export-head <file>` | Archive | Exports the head and targets for offline signing |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
@@ -1041,7 +1041,7 @@ This is BEP 49's append-at-the-end and pad-to-a-piece-boundary construction, ada
 
 The padding files are ordinary files, not BEP 47 pad-attribute files. Every stock client therefore downloads and verifies the same bytes without special support. They are part of the index, seeded and counted like the rest of it, and ignored by recovery. They are the price of never re-downloading an old piece: on average half a piece, 8 KiB, per version.
 
-The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new segment and key-statement files sorted by path bytes, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. Verification errors name the failed step: root, policy, key statements or log.
+The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new segment and key-statement files sorted by path bytes, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. The publisher creates the index torrent with the writer's historical file-order list; it does not use a lexical walk of the payload directory, because that would put later blocks before earlier ones. Verification errors name the failed step: root, policy, key statements or log.
 
 Readers locate files by their paths, not by position in the file list. A candidate with a different historical file order is still readable, but a publisher must use this order so followers get the reuse guarantee. The entry and key-history checks below decide whether the candidate is accepted.
 
@@ -1374,30 +1374,60 @@ The command is:
 ```
 trumpet publish <dir> [--collection <name>] [--weight <n>]
                       [--work-dir <path>] [--feed-key <file>]
-                      [--root <file>] [--key-statement <file>]...
-                      [--copy]
+                      [--policy <file>] [--root <file>] [--key-statement <file>]...
+                      [--copy] [--no-seed]
 ```
 
 - `<dir>` is the collection root. `--collection` defaults to the base name of `<dir>`. `--weight` defaults to 1 and must be in TOOT-25's range of 1 through 1,000,000.
 - `--work-dir` defaults to `./trumpet-work` in the current directory. Publish refuses a work directory inside `<dir>`, so the next run cannot ingest its own output.
 - `--feed-key` is required and names the online feed key that signs the add entries and the DHT record. The key is never copied into the work directory.
+- `--policy` names the content policy text. It is required on the first publish, because its exact bytes must hash to the root statement's `policy` field and become `index/policy.txt`; it is optional afterwards, and a supplied file must equal the policy already in the index.
 - `--root` names the root statement. It is required on the first publish and optional afterwards, because publish keeps it in the index. Every index version carries the root statement and all key statements so far.
-- `--key-statement` is repeatable and names pre-signed key statements to add to the index. Statements already carried by the index are kept. A new `new-feed-key` statement must have `after` equal to the head being extended, or publish refuses it and leaves the index unchanged.
+- `--key-statement` is repeatable and names pre-signed key statements to add to the index. Statements already carried by the index are kept. A new `new-feed-key` statement must have `after` equal to the head being extended, or publish refuses it and leaves the index unchanged. The key statements, including those already in the index, must name the `--feed-key` key as current.
 - `--copy` chooses copying instead of hard links, as described below.
+- `--no-seed` stops after the index directory and index torrent are written and opens no network connection. Without it, this version prints that seeding is not implemented yet and exits non-zero after the offline write.
 
 Two other modes share the same work directory. `trumpet publish --export-head <file>` writes the offline handoff defined in [Signing operator entries offline](#signing-operator-entries-offline-question-9), and `trumpet publish --append <entry file>…` appends the entries signed from that handoff. Both modes, and a normal publish, accept `--work-dir <path>` and `--no-seed`; `--no-seed` stops before any network operation.
 
-The work directory is the archive's equivalent of a volunteer's data directory. It is created with a marker and publish refuses a non-empty directory it did not create. Publish writes only inside it:
+The work directory is the archive's equivalent of a volunteer's data directory. It is created with a marker and publish refuses a non-empty directory it did not create. `TRUMPET-WORK` is a regular file containing exactly these two lines and a final newline:
+
+```
+trumpet archive work directory
+format 1
+```
+
+A missing or empty directory gets the marker. A non-empty directory with that exact marker is opened and unknown files are left alone. Any other non-empty directory is refused and left untouched. Publish writes only inside it:
 
 ```
 <work-dir>/
   TRUMPET-WORK                 marker file
-  index/                       index segments and index torrents
+  index/                       the current index torrent payload
+    root.txt
+    policy.txt
+    segments/
+    key-statements/
+    padding/
+  index.torrent                the current index torrent's metainfo
+  publish-state                online-half handoff, in the format below
   dht-record.item              current signed record item, ready to put
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
 ```
+
+`index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
+
+`publish-state` is versioned text written by replace-and-rename after `index.torrent`:
+
+```
+trumpet-publish-state 1
+address=<feed address>
+feed-key=<current feed public key>
+index=<40 lower-case hex index info hash>
+next-record-sequence=<n>
+```
+
+`next-record-sequence` is the sequence the online half must put next under the named feed key. It starts at 1 for each feed key, and is one above the sequence in `dht-record.item` when that file was signed by the same key; a lost state file never lowers it. The signed record itself belongs to the online half.
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 
@@ -2129,7 +2159,7 @@ This is not a benchmark result or a sampling threshold. TOOT-78 in TOOT-14's epi
 
 The archive's work ends at step 2; everything after runs without it.
 
-1. **Publish.** The archive runs `trumpet publish` on a directory. It hashes the files, skips those whose collection, path and hash are already in an active dataset, packs the rest into datasets, appends signed entries and updates the DHT record.
+1. **Publish.** The archive runs `trumpet publish <dir> --feed-key <feed key file> --no-seed` on a collection root, with `--root`, `--policy` and `--key-statement` on the first run and `--collection`, `--weight`, `--work-dir` and `--copy` as needed. It hashes the files, skips those whose collection, path and hash are already in an active dataset, packs the rest into datasets, creates their torrents, appends signed add entries and the catalog, and writes the new index directory and index torrent in the archive's working directory. `--no-seed` stops there and opens no network connection; the online half seeds and updates the DHT record.
 2. **Seed and leave.** The archive seeds each new dataset. The running `trumpet publish` (or `publish --seed-only`) audits other holders and prints the seed-and-leave report: the verified-holder count per dataset and the summary. `publish --seed-only --status` prints the current report once from the ledger. When every listed dataset it seeds has at least 5 verified holders from the archive's own audits in the last 7 days, it prints that the archive can stop seeding. The process keeps seeding until the operator stops it. A read-only `trumpet survey --data-dir <work-dir>` can display the same ledger counts, but it is not the seed-and-leave report. After that report, the archive can go offline for good.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
 4. **Measure.** Anyone can run `trumpet survey` to estimate availability per dataset and per split file from DHT peers, full piece claims and optional piece checks. With `--data-dir`, it also shows verified holders from that machine's audit ledger. A survey is a snapshot, not the seven-day rescue estimate, and none of its numbers makes a placement, rescue or eviction decision. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
