@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,8 +111,8 @@ func TestKeysNewRefusesToOverwrite(t *testing.T) {
 
 // TestKeysPackageDoesNotImportSwarm guards the offline promise: the keys
 // package must not carry the BitTorrent/DHT stack. The one binary also
-// contains retrieve now, so the check is on the keys package itself rather
-// than on the whole command.
+// contains publish and retrieve now, so the check is on the keys package
+// itself rather than on the whole command.
 func TestKeysPackageDoesNotImportSwarm(t *testing.T) {
 	command := exec.Command("go", "list", "-deps", "github.com/TheHRP/trumpet/internal/keys")
 	output, err := command.CombinedOutput()
@@ -121,6 +124,35 @@ func TestKeysPackageDoesNotImportSwarm(t *testing.T) {
 		if imported == "github.com/TheHRP/trumpet/internal/swarm" ||
 			strings.HasPrefix(imported, "github.com/TheHRP/trumpet/internal/swarm/") {
 			t.Fatalf("internal/keys imports %s; the keys command must not touch the swarm", imported)
+		}
+	}
+}
+
+// TestKeysFilesDoNotImportPublishOrSwarm guards the offline promise at the
+// command-source level: the keys command's own source must not reach the
+// publish pipeline or the BitTorrent/DHT stack. The binary as a whole now
+// carries them because publish and retrieve build torrents, but no keys
+// path calls them.
+func TestKeysFilesDoNotImportPublishOrSwarm(t *testing.T) {
+	files, err := filepath.Glob("keys*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range files {
+		parsed, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, imported := range parsed.Imports {
+			name, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "github.com/TheHRP/trumpet/internal/publish" ||
+				name == "github.com/TheHRP/trumpet/internal/swarm" ||
+				strings.HasPrefix(name, "github.com/TheHRP/trumpet/internal/swarm/") {
+				t.Fatalf("%s imports %s; the keys command must not touch publish or the swarm", path, name)
+			}
 		}
 	}
 }
