@@ -61,7 +61,7 @@ internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries and the hash chain
 internal/place/     score and the rescue join test
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
-internal/swarm/     BEP 44 items behind the DHT interface, with a real and a fake implementation
+internal/swarm/     BEP 44 items and BitTorrent clients, torrents and peer lookups behind interfaces, with real and fake implementations
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI

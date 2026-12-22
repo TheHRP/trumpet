@@ -3,11 +3,23 @@ package swarm
 import (
 	"context"
 	"crypto/sha1"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
 
 	"github.com/anacrolix/dht/v2"
 	"github.com/anacrolix/dht/v2/bep44"
 	"github.com/anacrolix/dht/v2/exts/getput"
+	peer_store "github.com/anacrolix/dht/v2/peer-store"
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 )
 
 var (
@@ -16,15 +28,40 @@ var (
 	getBEP44     = getput.Get
 )
 
-// Real is a DHT backed by an anacrolix/dht server.
-type Real struct {
-	server *dht.Server
+// Config configures a Client. Port 0 uses DefaultPort.
+type Config struct {
+	// DataDir is the client's one data directory. Every file the client
+	// writes is inside it.
+	DataDir string
+	// Port is the BitTorrent and DHT port. The same number is used for TCP
+	// and UDP.
+	Port int
 }
 
-var _ DHT = (*Real)(nil)
+// Real is a Client backed by anacrolix/dht and anacrolix/torrent.
+type Real struct {
+	server     *dht.Server
+	ownsServer bool
 
-// New starts a DHT node, bootstraps it from the public routers and returns a
-// Real backed by it. The caller closes it with Close.
+	mu             sync.Mutex
+	torrent        *torrent.Client
+	dataDir        string
+	defaultStorage storage.ClientImplCloser
+	dirs           map[[20]byte]string
+	storages       map[[20]byte]storage.ClientImplCloser
+	closed         bool
+}
+
+var (
+	_ Client = (*Real)(nil)
+	_ DHT    = (*Real)(nil)
+)
+
+// New starts a standalone DHT node, bootstraps it from the public routers and
+// returns a Real backed by it. The caller closes it with Close.
+//
+// New is the DHT-only path used by the network test. A full client, with
+// BitTorrent and DHT on one port, is NewClient.
 func New(ctx context.Context) (*Real, error) {
 	server, err := newDHTServer(nil)
 	if err != nil {
@@ -34,12 +71,634 @@ func New(ctx context.Context) (*Real, error) {
 		server.Close()
 		return nil, err
 	}
-	return &Real{server: server}, nil
+	return &Real{server: server, ownsServer: true}, nil
 }
 
-// Close shuts down the DHT node.
+// NewClient starts a client bound to one data directory and one port. The
+// BitTorrent TCP listener and the DHT UDP socket share the port number. The
+// client asks the router for a port mapping unless the library is configured
+// otherwise.
+func NewClient(cfg Config) (*Real, error) {
+	return newRealClient(cfg, nil)
+}
+
+// newRealClient is NewClient with a hook for the loopback tests. The hook may
+// adjust the library configuration after the production defaults are set.
+func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) {
+	if cfg.DataDir == "" {
+		return nil, errors.New("swarm: data directory is empty")
+	}
+	port := cfg.Port
+	if port == 0 {
+		port = DefaultPort
+	}
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("swarm: invalid port %d", port)
+	}
+	dataDir, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	torrentConfig := torrent.NewDefaultClientConfig()
+	torrentConfig.DataDir = dataDir
+	torrentConfig.ListenPort = port
+	torrentConfig.NoDHT = false
+	torrentConfig.DisableTrackers = true
+	torrentConfig.DisablePEX = true
+	torrentConfig.NoDefaultPortForwarding = false
+	torrentConfig.DisableUTP = false
+	torrentConfig.Seed = true
+	torrentConfig.DropMutuallyCompletePeers = false
+	// The library's DHT announcer performs get_peers and announces seeded
+	// torrents; Announce forces an immediate announce when the caller wants
+	// one.
+	torrentConfig.PeriodicallyAnnounceTorrentsToDht = true
+	defaultStorage := newFileStorage(dataDir)
+	torrentConfig.DefaultStorage = defaultStorage
+	if tune != nil {
+		tune(torrentConfig)
+	}
+	configureDHT := torrentConfig.ConfigureAnacrolixDhtServer
+	torrentConfig.ConfigureAnacrolixDhtServer = func(serverConfig *dht.ServerConfig) {
+		if configureDHT != nil {
+			configureDHT(serverConfig)
+		}
+		// anacrolix/dht has no default peer store. Without one, get_peers
+		// returns no token and no announce can be stored.
+		if serverConfig.PeerStore == nil {
+			serverConfig.PeerStore = &peer_store.InMemory{}
+		}
+	}
+
+	client, err := torrent.NewClient(torrentConfig)
+	if err != nil {
+		_ = defaultStorage.Close()
+		return nil, err
+	}
+	var server *dht.Server
+	for _, candidate := range client.DhtServers() {
+		switch wrapped := candidate.(type) {
+		case torrent.AnacrolixDhtServerWrapper:
+			server = wrapped.Server
+		case *torrent.AnacrolixDhtServerWrapper:
+			server = wrapped.Server
+		}
+		if server != nil {
+			break
+		}
+	}
+	if server == nil {
+		client.Close()
+		_ = defaultStorage.Close()
+		return nil, errors.New("swarm: the DHT did not start")
+	}
+	return &Real{
+		server:         server,
+		torrent:        client,
+		dataDir:        dataDir,
+		defaultStorage: defaultStorage,
+		dirs:           make(map[[20]byte]string),
+		storages:       make(map[[20]byte]storage.ClientImplCloser),
+	}, nil
+}
+
+// Close stops the client and releases its port. Files stay on disk.
 func (r *Real) Close() {
-	r.server.Close()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	client := r.torrent
+	ownsServer := r.ownsServer
+	server := r.server
+	storages := r.storages
+	defaultStorage := r.defaultStorage
+	r.mu.Unlock()
+
+	if client != nil {
+		client.Close()
+	}
+	if ownsServer && server != nil {
+		server.Close()
+	}
+	for _, storage := range storages {
+		if storage != nil {
+			_ = storage.Close()
+		}
+	}
+	if defaultStorage != nil {
+		_ = defaultStorage.Close()
+	}
+}
+
+// Create builds a public v1 torrent from dir. It does not add the torrent to
+// the client.
+func (r *Real) Create(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return Torrent{}, errors.New("swarm: client is not running")
+	}
+	t, _, err := buildTorrent(dir, pieceLength)
+	return t, err
+}
+
+// Seed builds a public v1 torrent from dir, adds it and seeds it.
+func (r *Real) Seed(ctx context.Context, dir string, pieceLength int64) (Torrent, error) {
+	r.mu.Lock()
+	client := r.torrent
+	dataDir := r.dataDir
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return Torrent{}, errors.New("swarm: client is not running")
+	}
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	t, info, err := buildTorrent(target, pieceLength)
+	if err != nil {
+		return Torrent{}, err
+	}
+	if _, err := newTorrentLayout(info); err != nil {
+		return Torrent{}, err
+	}
+	infoBytes, err := metadataInfoBytes(t.Metadata)
+	if err != nil {
+		return Torrent{}, err
+	}
+
+	torrentStorage := newFileStorage(target)
+	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
+		InfoHash:  metainfo.Hash(t.InfoHash),
+		InfoBytes: infoBytes,
+		Storage:   torrentStorage,
+	})
+	if !isNew {
+		_ = torrentStorage.Close()
+		r.mu.Lock()
+		existingDir := r.dirs[t.InfoHash]
+		r.mu.Unlock()
+		if existingDir != "" && existingDir != target {
+			return Torrent{}, fmt.Errorf("swarm: torrent is already open in %s", existingDir)
+		}
+		tr.AllowDataUpload()
+		return t, nil
+	}
+	r.track(t.InfoHash, target, torrentStorage)
+
+	if err := tr.VerifyDataContext(ctx); err != nil {
+		return t, err
+	}
+	if err := settlePieces(ctx, tr); err != nil {
+		return t, err
+	}
+	if !tr.Complete().Bool() {
+		return t, errors.New("swarm: seeded files do not match the torrent")
+	}
+	tr.AllowDataUpload()
+	return t, nil
+}
+
+// Fetch downloads a torrent by info hash into dir. The torrent's metadata is
+// checked before storage is opened, so a hostile file list cannot write
+// outside dir.
+func (r *Real) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(FetchProgress)) error {
+	r.mu.Lock()
+	client := r.torrent
+	dataDir := r.dataDir
+	closed := r.closed
+	existingDir := r.dirs[infoHash]
+	r.mu.Unlock()
+	if closed || client == nil {
+		return errors.New("swarm: client is not running")
+	}
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return err
+	}
+	if existingDir != "" && existingDir != target {
+		return fmt.Errorf("swarm: torrent is already open in %s", existingDir)
+	}
+
+	torrentStorage := newFileStorage(target)
+	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
+		InfoHash:         metainfo.Hash(infoHash),
+		Storage:          torrentStorage,
+		DeferStorageOpen: true,
+	})
+	if !isNew {
+		_ = torrentStorage.Close()
+	} else {
+		r.track(infoHash, target, torrentStorage)
+	}
+
+	if isNew {
+		// The library announces in the background, but a fetch needs peers
+		// before it can obtain metadata. Look them up now; a DHT error is
+		// not fatal because the library keeps trying in the background.
+		lookupCtx, cancelLookup := context.WithCancel(ctx)
+		defer cancelLookup()
+		go func() {
+			r.addPeersFromDHT(lookupCtx, tr, infoHash)
+		}()
+	}
+
+	select {
+	case <-tr.GotInfo():
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	info := tr.Info()
+	if info == nil {
+		return errors.New("swarm: torrent metadata is unavailable")
+	}
+	if _, err := newTorrentLayout(info); err != nil {
+		if isNew {
+			tr.Drop()
+			r.forget(infoHash)
+		}
+		return err
+	}
+	if isNew {
+		if err := tr.OpenStorage(ctx, torrentStorage); err != nil {
+			return err
+		}
+	}
+
+	selected, err := selectTorrentFiles(tr, files)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		tr.DownloadAll()
+	} else {
+		for _, file := range selected {
+			file.Download()
+		}
+	}
+	return waitForFiles(ctx, selected, progress)
+}
+
+// StopSeeding stops uploading a torrent but keeps its files.
+func (r *Real) StopSeeding(infoHash [20]byte) error {
+	tr, err := r.torrentFor(infoHash)
+	if err != nil {
+		return err
+	}
+	tr.DisallowDataUpload()
+	return nil
+}
+
+// Remove drops a torrent and deletes its files from the directory it was
+// seeded or fetched into.
+func (r *Real) Remove(infoHash [20]byte) error {
+	r.mu.Lock()
+	client := r.torrent
+	dir := r.dirs[infoHash]
+	r.mu.Unlock()
+	if client == nil {
+		return errors.New("swarm: client is not running")
+	}
+	tr, ok := client.Torrent(metainfo.Hash(infoHash))
+	if !ok {
+		return ErrTorrentNotFound
+	}
+	if dir == "" {
+		return errors.New("swarm: no directory is recorded for this torrent")
+	}
+	info := tr.Info()
+	if info == nil {
+		return errors.New("swarm: torrent metadata is unavailable")
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		return err
+	}
+	tr.Drop()
+	err = removeTorrentFiles(dir, layout)
+	r.forget(infoHash)
+	return err
+}
+
+// Peers lists the torrent's connected peers.
+func (r *Real) Peers(infoHash [20]byte) ([]Peer, error) {
+	tr, err := r.torrentFor(infoHash)
+	if err != nil {
+		return nil, err
+	}
+	claims := make(map[string]bool)
+	for _, peerConn := range tr.PeerConns() {
+		pieces := peerConn.PeerPieces()
+		all := pieces != nil && pieces.GetCardinality() == uint64(tr.NumPieces())
+		address := peerConn.RemoteAddr.String()
+		claims[address] = claims[address] || all
+	}
+	peers := make([]Peer, 0, len(claims))
+	for address, all := range claims {
+		peers = append(peers, Peer{Address: address, ClaimsAll: all})
+	}
+	sort.Slice(peers, func(i, j int) bool { return peers[i].Address < peers[j].Address })
+	return peers, nil
+}
+
+// FindPeers looks up peers for infoHash in the DHT.
+func (r *Real) FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error) {
+	r.mu.Lock()
+	server := r.server
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || server == nil {
+		return nil, errors.New("swarm: DHT is not running")
+	}
+	traversal, err := server.AnnounceTraversal(infoHash)
+	if err != nil {
+		return nil, err
+	}
+	defer traversal.Close()
+
+	addresses := make(map[string]bool)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case values, ok := <-traversal.Peers:
+			if !ok {
+				return sortedStrings(addresses), nil
+			}
+			for _, peer := range values.Peers {
+				addresses[peer.String()] = true
+			}
+		}
+	}
+}
+
+// Announce announces infoHash to the DHT.
+func (r *Real) Announce(ctx context.Context, infoHash [20]byte) error {
+	r.mu.Lock()
+	server := r.server
+	client := r.torrent
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || server == nil || client == nil {
+		return errors.New("swarm: client is not running")
+	}
+	port := client.LocalPort()
+	if port == 0 {
+		return errors.New("swarm: client has no listen port")
+	}
+	traversal, err := server.AnnounceTraversal(infoHash, dht.AnnouncePeer(dht.AnnouncePeerOpts{Port: port}))
+	if err != nil {
+		return err
+	}
+	defer traversal.Close()
+	// The traversal writes peer values to an unbuffered channel. Drain it
+	// so the traversal can finish and announce to the closest nodes.
+	go func() {
+		for range traversal.Peers {
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-traversal.Finished():
+		return nil
+	}
+}
+
+// Verify re-hashes every piece and returns the indexes that are incomplete or
+// failed their hash.
+func (r *Real) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	tr, err := r.torrentFor(infoHash)
+	if err != nil {
+		return nil, err
+	}
+	if tr.Info() == nil {
+		return nil, errors.New("swarm: torrent metadata is unavailable")
+	}
+	tr.DisallowDataDownload()
+	defer tr.AllowDataDownload()
+	if err := tr.VerifyDataContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := settlePieces(ctx, tr); err != nil {
+		return nil, err
+	}
+	var failed []int
+	for i := 0; i < tr.NumPieces(); i++ {
+		state := tr.PieceState(i)
+		if !state.Ok || !state.Complete {
+			failed = append(failed, i)
+		}
+	}
+	return failed, nil
+}
+
+func (r *Real) addPeersFromDHT(ctx context.Context, tr *torrent.Torrent, infoHash [20]byte) {
+	addresses, err := r.FindPeers(ctx, infoHash)
+	if err != nil {
+		return
+	}
+	peers := make([]torrent.PeerInfo, 0, len(addresses))
+	for _, address := range addresses {
+		addr, err := net.ResolveTCPAddr("tcp", address)
+		if err != nil {
+			continue
+		}
+		peers = append(peers, torrent.PeerInfo{Addr: addr})
+	}
+	tr.AddPeers(peers)
+}
+
+func (r *Real) torrentFor(infoHash [20]byte) (*torrent.Torrent, error) {
+	r.mu.Lock()
+	client := r.torrent
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return nil, errors.New("swarm: client is not running")
+	}
+	tr, ok := client.Torrent(metainfo.Hash(infoHash))
+	if !ok {
+		return nil, ErrTorrentNotFound
+	}
+	return tr, nil
+}
+
+func (r *Real) track(infoHash [20]byte, dir string, storage storage.ClientImplCloser) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dirs[infoHash] = dir
+	r.storages[infoHash] = storage
+}
+
+func (r *Real) forget(infoHash [20]byte) {
+	r.mu.Lock()
+	storage := r.storages[infoHash]
+	delete(r.dirs, infoHash)
+	delete(r.storages, infoHash)
+	r.mu.Unlock()
+	if storage != nil {
+		_ = storage.Close()
+	}
+}
+
+func newFileStorage(dir string) storage.ClientImplCloser {
+	return storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir: dir,
+		FilePathMaker: func(opts storage.FilePathMakerOpts) string {
+			if len(opts.Info.Files) == 0 {
+				return opts.Info.BestName()
+			}
+			return filepath.Join(opts.File.BestPath()...)
+		},
+	})
+}
+
+func selectTorrentFiles(tr *torrent.Torrent, names []string) ([]*torrent.File, error) {
+	all := tr.Files()
+	if len(names) == 0 {
+		return all, nil
+	}
+	byName := make(map[string]*torrent.File, len(all))
+	for _, file := range all {
+		byName[file.DisplayPath()] = file
+	}
+	if info := tr.Info(); info != nil && len(info.Files) > 0 {
+		for _, file := range all {
+			key := info.BestName() + "/" + file.DisplayPath()
+			if _, exists := byName[key]; !exists {
+				byName[key] = file
+			}
+		}
+	}
+	selected := make([]*torrent.File, 0, len(names))
+	seen := make(map[*torrent.File]bool, len(names))
+	for _, name := range names {
+		file := byName[name]
+		if file == nil {
+			return nil, fmt.Errorf("swarm: file %q is not in the torrent", name)
+		}
+		if !seen[file] {
+			selected = append(selected, file)
+			seen[file] = true
+		}
+	}
+	return selected, nil
+}
+
+func waitForFiles(ctx context.Context, files []*torrent.File, progress func(FetchProgress)) error {
+	var total int64
+	for _, file := range files {
+		total += file.Length()
+	}
+	if progress != nil {
+		progress(FetchProgress{BytesTotal: total})
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var completed int64
+		done := true
+		for _, file := range files {
+			n := file.BytesCompleted()
+			if n > file.Length() {
+				n = file.Length()
+			}
+			completed += n
+			if n < file.Length() {
+				done = false
+			}
+		}
+		if progress != nil {
+			progress(FetchProgress{BytesCompleted: completed, BytesTotal: total})
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func settlePieces(ctx context.Context, tr *torrent.Torrent) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	var quiet time.Time
+	for {
+		pending := false
+		for i := 0; i < tr.NumPieces(); i++ {
+			state := tr.PieceState(i)
+			if state.Checking || state.Hashing || state.QueuedForHash || state.Marking {
+				pending = true
+				break
+			}
+		}
+		if pending {
+			quiet = time.Time{}
+		} else {
+			if quiet.IsZero() {
+				quiet = time.Now()
+			}
+			if time.Since(quiet) >= 20*time.Millisecond {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func removeTorrentFiles(dir string, layout *torrentLayout) error {
+	var firstErr error
+	directories := make(map[string]bool)
+	for _, file := range layout.files {
+		path, err := resolveTorrentPath(dir, file.path)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+		if err := os.Remove(path + ".part"); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+		directories[filepath.Dir(path)] = true
+	}
+	list := make([]string, 0, len(directories))
+	for directory := range directories {
+		if directory != dir && pathInside(dir, directory) {
+			list = append(list, directory)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return len(list[i]) > len(list[j]) })
+	for _, directory := range list {
+		_ = os.Remove(directory)
+	}
+	return firstErr
+}
+
+func sortedStrings(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for value := range set {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // PutMutable stores a mutable item. The caller has signed
@@ -47,6 +706,9 @@ func (r *Real) Close() {
 func (r *Real) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, seq int64, value []byte, signature [64]byte) error {
 	if err := checkMutable(publicKey, salt, seq, value, signature); err != nil {
 		return err
+	}
+	if r.server == nil {
+		return errors.New("swarm: DHT is not running")
 	}
 	target := bep44.MakeMutableTarget(publicKey, salt)
 	p := bep44.Put{
@@ -63,6 +725,9 @@ func (r *Real) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, 
 // GetMutable returns the highest-sequence mutable item stored for publicKey
 // and salt. An item whose signature does not verify is not returned.
 func (r *Real) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	if r.server == nil {
+		return nil, 0, [64]byte{}, errors.New("swarm: DHT is not running")
+	}
 	target := bep44.MakeMutableTarget(publicKey, salt)
 	res, _, err := getBEP44(ctx, target, r.server, nil, salt)
 	if err != nil {
@@ -82,6 +747,9 @@ func (r *Real) PutImmutable(ctx context.Context, value []byte) ([20]byte, error)
 	if len(value) > MaxValueSize {
 		return [20]byte{}, ErrValueTooBig
 	}
+	if r.server == nil {
+		return [20]byte{}, errors.New("swarm: DHT is not running")
+	}
 	target := sha1.Sum(value)
 	p := bep44.Put{V: bencode.Bytes(value)}
 	_, err := putBEP44(ctx, target, r.server, nil, func(int64) bep44.Put { return p })
@@ -90,6 +758,9 @@ func (r *Real) PutImmutable(ctx context.Context, value []byte) ([20]byte, error)
 
 // GetImmutable returns the immutable item stored at target.
 func (r *Real) GetImmutable(ctx context.Context, target [20]byte) ([]byte, error) {
+	if r.server == nil {
+		return nil, errors.New("swarm: DHT is not running")
+	}
 	res, _, err := getBEP44(ctx, target, r.server, nil, nil)
 	if err != nil {
 		return nil, getError(err)

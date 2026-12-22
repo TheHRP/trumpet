@@ -54,3 +54,56 @@ type DHT interface {
 	// GetImmutable returns the immutable item stored at target.
 	GetImmutable(ctx context.Context, target [20]byte) (value []byte, err error)
 }
+
+// Client is one running swarm client: the BEP 44 DHT and BitTorrent on one
+// port, bound to one data directory. No library type appears in this
+// interface, so the BitTorrent library can be replaced.
+//
+// A peer is a BitTorrent peer. It is a holder only when it holds a whole
+// dataset; this interface reports piece claims, not holder status.
+type Client interface {
+	DHT
+
+	// Close stops the client and releases its port. It does not delete
+	// files.
+	Close()
+
+	// Create builds a public BitTorrent v1 torrent from dir with the given
+	// piece length and returns its info hash and .torrent metadata. It does
+	// not seed the torrent.
+	Create(ctx context.Context, dir string, pieceLength int64) (Torrent, error)
+
+	// Seed builds a public v1 torrent from dir, adds it to the client and
+	// seeds it. dir must be inside the client's data directory.
+	Seed(ctx context.Context, dir string, pieceLength int64) (Torrent, error)
+
+	// Fetch downloads the torrent named by infoHash into dir. If files is
+	// empty it fetches every file; otherwise it fetches only the named
+	// slash-separated file paths. File paths are relative to the torrent's
+	// root and are written directly under dir: the torrent name is not added
+	// as another directory. dir must be inside the client's data directory.
+	// The progress callback is called as bytes arrive and once more on
+	// completion.
+	Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(FetchProgress)) error
+
+	// StopSeeding stops uploading the torrent but keeps its files.
+	StopSeeding(infoHash [20]byte) error
+
+	// Remove stops the torrent and deletes its files from the directory it
+	// was seeded or fetched into.
+	Remove(infoHash [20]byte) error
+
+	// Peers lists the torrent's connected peers.
+	Peers(infoHash [20]byte) ([]Peer, error)
+
+	// FindPeers looks up peers for infoHash in the DHT and returns their
+	// IP:port addresses.
+	FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error)
+
+	// Announce announces infoHash to the DHT.
+	Announce(ctx context.Context, infoHash [20]byte) error
+
+	// Verify re-hashes the torrent's pieces and returns the indexes that
+	// are incomplete or failed their hash.
+	Verify(ctx context.Context, infoHash [20]byte) ([]int, error)
+}

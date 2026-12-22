@@ -25,6 +25,9 @@ type Fake struct {
 	mutable   map[[sha1.Size]byte]fakeMutableItem
 	immutable map[[sha1.Size]byte][]byte
 	fault     error
+
+	swarmOnce sync.Once
+	swarmNet  *FakeSwarm
 }
 
 // NewFake returns an empty Fake.
