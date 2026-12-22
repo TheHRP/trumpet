@@ -13,13 +13,14 @@ import (
 )
 
 const (
-	modulePath = "github.com/TheHRP/trumpet"
-	dhtModule  = "github.com/anacrolix/dht/v2"
+	modulePath    = "github.com/TheHRP/trumpet"
+	dhtModule     = "github.com/anacrolix/dht/v2"
+	torrentModule = "github.com/anacrolix/torrent"
 )
 
 // TestOnlySwarmImportsDHTLibrary fails if any package other than
-// internal/swarm imports the DHT library. Keeping the library behind the
-// swarm interface is what lets it be replaced.
+// internal/swarm imports the DHT or BitTorrent library. The name is kept
+// from TOOT-17; the check now covers both libraries.
 func TestOnlySwarmImportsDHTLibrary(t *testing.T) {
 	root := moduleRoot(t)
 	allowed := modulePath + "/internal/swarm"
@@ -58,8 +59,11 @@ func TestOnlySwarmImportsDHTLibrary(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if imported == dhtModule || strings.HasPrefix(imported, dhtModule+"/") {
+			if importsModule(imported, dhtModule) {
 				t.Errorf("%s imports %s; only %s may import the DHT library", pkg, imported, allowed)
+			}
+			if importsModule(imported, torrentModule) {
+				t.Errorf("%s imports %s; only %s may import the BitTorrent library", pkg, imported, allowed)
 			}
 		}
 		return nil
@@ -69,39 +73,52 @@ func TestOnlySwarmImportsDHTLibrary(t *testing.T) {
 	}
 }
 
+func importsModule(imported, module string) bool {
+	return imported == module || strings.HasPrefix(imported, module+"/")
+}
+
 // TestDHTInterfaceUsesNoLibraryType checks that the DHT interface can be
 // implemented without importing the DHT library.
 func TestDHTInterfaceUsesNoLibraryType(t *testing.T) {
-	iface := reflect.TypeOf((*DHT)(nil)).Elem()
+	checkInterfaceUsesNoLibraryType(t, reflect.TypeOf((*DHT)(nil)).Elem(), "DHT")
+}
+
+// TestClientInterfaceUsesNoLibraryType checks the same for the torrent half.
+func TestClientInterfaceUsesNoLibraryType(t *testing.T) {
+	checkInterfaceUsesNoLibraryType(t, reflect.TypeOf((*Client)(nil)).Elem(), "Client")
+}
+
+func checkInterfaceUsesNoLibraryType(t *testing.T, iface reflect.Type, name string) {
+	t.Helper()
 	for i := range iface.NumMethod() {
 		method := iface.Method(i)
 		for in := range method.Type.NumIn() {
-			checkNoLibraryType(t, method.Name, method.Type.In(in))
+			checkNoLibraryType(t, name+"."+method.Name, method.Type.In(in))
 		}
 		for out := range method.Type.NumOut() {
-			checkNoLibraryType(t, method.Name, method.Type.Out(out))
+			checkNoLibraryType(t, name+"."+method.Name, method.Type.Out(out))
 		}
 	}
 }
 
-func checkNoLibraryType(t *testing.T, method string, typ reflect.Type) {
+func checkNoLibraryType(t *testing.T, where string, typ reflect.Type) {
 	t.Helper()
-	if typ.PkgPath() == dhtModule || strings.HasPrefix(typ.PkgPath(), dhtModule+"/") {
-		t.Errorf("DHT.%s uses library type %s", method, typ)
+	if importsModule(typ.PkgPath(), dhtModule) || importsModule(typ.PkgPath(), torrentModule) {
+		t.Errorf("%s uses library type %s", where, typ)
 	}
 	switch typ.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map, reflect.Chan:
-		checkNoLibraryType(t, method, typ.Elem())
+		checkNoLibraryType(t, where, typ.Elem())
 	case reflect.Struct:
 		for i := range typ.NumField() {
-			checkNoLibraryType(t, method, typ.Field(i).Type)
+			checkNoLibraryType(t, where, typ.Field(i).Type)
 		}
 	case reflect.Func:
 		for i := range typ.NumIn() {
-			checkNoLibraryType(t, method, typ.In(i))
+			checkNoLibraryType(t, where, typ.In(i))
 		}
 		for i := range typ.NumOut() {
-			checkNoLibraryType(t, method, typ.Out(i))
+			checkNoLibraryType(t, where, typ.Out(i))
 		}
 	}
 }

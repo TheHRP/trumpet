@@ -16,6 +16,11 @@ import (
 // call os.Remove, os.RemoveAll or os.Rename:
 //
 //   - internal/store/ is TOOT-41's single deletion implementation.
+//   - internal/swarm/ is TOOT-18's BitTorrent client. It owns the files
+//     of the torrents it seeds and fetches inside the data directory, so
+//     removing a torrent also removes its files. It confines every path to
+//     the data directory it was given; its tests prove a hostile torrent
+//     cannot escape it.
 //   - internal/publish/, internal/archive/ and cmd/trumpet/publish* are the
 //     TOOT-37 archive work-directory code. That is a separate archive-side
 //     root, not the volunteer data directory; its atomic index replacement
@@ -23,6 +28,7 @@ import (
 //     legitimately removes its own temporary directories.
 var destructiveOperationExemptPaths = []string{
 	"internal/store/",
+	"internal/swarm/",
 	"internal/publish/",
 	"internal/archive/",
 	"cmd/trumpet/publish",
