@@ -124,16 +124,6 @@ func openVerifiedIndex(workDir string, now time.Time) (work *WorkDir, verified i
 		return nil, verified, fmt.Errorf("publish: parse existing root statement: %w", err)
 	}
 
-	// Export does not need the hint, but a state file that cannot be read is
-	// still an I/O error the operator should see. Parse failures are a lost
-	// cache and do not block a read-only export.
-	if _, _, err := readPublishState(work); err != nil {
-		var parseErr *publishStateParseError
-		if !errors.As(err, &parseErr) {
-			return nil, verified, err
-		}
-	}
-
 	verifyAddress, err := keys.NewFeedAddress(rootBytes, root.OperatorKey)
 	if err != nil {
 		return nil, verified, fmt.Errorf("publish: build feed address: %w", err)

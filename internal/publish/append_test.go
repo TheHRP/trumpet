@@ -438,6 +438,30 @@ func TestTOOT39FailedExportReleasesWorkDirLock(t *testing.T) {
 	}
 }
 
+func TestExportHeadWithUnreadablePublishState(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, FeedAddressFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, PublishStateFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	if head.Feed != id.root.StatementID() {
+		t.Fatalf("head feed = %s, want %s", head.Feed, id.root.StatementID())
+	}
+}
+
 func TestExportHeadWithoutAddressCopies(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")

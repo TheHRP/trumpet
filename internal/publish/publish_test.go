@@ -926,6 +926,52 @@ func TestPublishStateLossKeepsFeedAddressAfterKeyRotation(t *testing.T) {
 	}
 }
 
+func TestSameRootAddressHintConflictRefusesWrite(t *testing.T) {
+	id, source, work, newFeedPath, _ := makeRotatedPublish(t)
+	workDir := mustOpenWork(t, work)
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read state: ok=%v err=%v", ok, err)
+	}
+	newFeed := testKey(t, 8)
+	otherHint, err := keys.NewFeedAddress(id.rootBytes, newFeed.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Address, err = otherHint.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.FeedKey = newFeed.PublicKeyText()
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
+	torrentBefore := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	stateBefore := readTestPath(t, filepath.Join(work, PublishStateFile))
+	copyBefore := readTestPath(t, filepath.Join(work, FeedAddressFile))
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil ||
+		!strings.Contains(err.Error(), "different feed key hints") {
+		t.Fatalf("error = %v, want feed key hint conflict", err)
+	}
+	if got := treeSnapshot(t, filepath.Join(work, IndexDirectory)); !bytes.Equal(got, indexBefore) {
+		t.Fatal("index changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(got, torrentBefore) {
+		t.Fatal("index torrent changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, PublishStateFile)); !bytes.Equal(got, stateBefore) {
+		t.Fatal("publish-state changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, FeedAddressFile)); !bytes.Equal(got, copyBefore) {
+		t.Fatal("feed-address changed after address conflict")
+	}
+}
+
 func TestWrongRootPublishStateIsIgnored(t *testing.T) {
 	id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
 	newFeed := testKey(t, 8)
