@@ -1619,7 +1619,7 @@ The first check prints `OK` for the four whole-file paths and the two parts. The
 | The append-only test compares entries and key statements | It also compares envelopes |
 | `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
 | `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
-| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving and audits the others again, and only then erases or leaves |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving, audit answers included, and audits the others again, and only then erases or leaves |
 | Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
 
 Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.

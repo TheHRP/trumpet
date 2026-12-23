@@ -108,7 +108,7 @@ The text is printable ASCII with LF endings. `reader` lines are sorted. Each `da
 - **The reader list is the archive's statement, not proof.** An envelope does show how many keys it was encrypted to. If that differs from the number of `reader` lines, Trumpet warns.
 - **An envelope gives no authority.** A key counts for a dataset only if it opens that dataset's `manifest.age`. A wrong or forged envelope can only fail to open something.
 - **Position in the index.** New envelopes go after the new segments in a version block. A version may add only envelopes, which would repeat today's padding name, so in private feeds the padding file is `padding/<S>-<K>-<E>`, where `E` is the number of envelopes so far. Open feeds keep their layout.
-- **Append-only.** A new index version must carry every held envelope byte for byte, or the client keeps the held index, as for entries. After a freeze of the feed key, envelopes in version blocks after the one holding the cutoff may go, like the entries there. But a history envelope there can hold the only copy of a reader's keys to older datasets. So the archive must carry over, as new envelopes, every one it published itself that still serves a surviving dataset, including those a reader made for it. It leaves out the thief's. The `state` cache records which are its own.
+- **Append-only.** A new index version must carry every held envelope byte for byte, or the client keeps the held index, as for entries. After a freeze of the feed key, envelopes in version blocks after the one holding the cutoff may go, like the entries there. But a history envelope there can hold the only copy of a reader's keys to older datasets. So the archive must carry over, as new envelopes, every one it published itself that still serves a surviving dataset, including those a reader made for it. It leaves out the thief's. The `state` cache records which are its own. A rebuilt cache cannot tell, so it counts every envelope it finds as the archive's: that may keep junk, but it never loses a key.
 - **Forks.** A fork of a private feed is private too. Its `envelopes/` starts with the old ones up to the cutoff, plus any later ones that the same rule carries over. A `feed` line may name this feed or one it adopts.
 
 ## Why age
@@ -117,7 +117,7 @@ The text is printable ASCII with LF endings. `reader` lines are sorted. Each `da
 | --- | --- |
 | License | BSD-3-Clause for `filippo.io/age` v1.4.0 and the three modules it links: `filippo.io/hpke`, `golang.org/x/crypto` and, on amd64 only, `golang.org/x/sys`. The change that adds it repeats the check and keeps the notices |
 | Rule 1 | A test program using it built for all eight targets with `CGO_ENABLED=0` and Go 1.26.0. It linked neither `os/exec` nor `net` |
-| Stock tools | Two independent command-line tools, `age` and `rage` (MIT or Apache-2.0). Secure feeds need `age` 1.3.0 or `rage` 0.13.0, or later |
+| Stock tools | Two independent command-line tools, `age` (BSD-3-Clause) and `rage` (MIT or Apache-2.0). Secure feeds need `age` 1.3.0 or `rage` 0.13.0, or later |
 | Published format | [Specified outside either program](https://c2sp.org/age). It checks integrity, and it does not name the recipients |
 | Already here | Decision 0009 chose it for Trombone's stored files |
 
@@ -297,7 +297,7 @@ A fixed five can never be reached by three friends. So in a private feed two num
 
 - **What it decides.** A client may evict a dataset only when that many *others* hold it. `publish` says the archive may stop seeding once that many others hold every dataset it seeds.
 - **Stop serving, check again, then erase.** With so few copies, a week-old audit is not enough: three friends who all need space could each count the other two, and all evict. So the last steps of an eviction change:
-  1. Stop serving the dataset, but keep its bytes.
+  1. Stop serving the dataset, but keep its bytes. The client closes its connections for it and answers no block request, **audits included**.
   2. Audit the others again. Only audits started after step 1 count.
   3. Erase if the needed number passed. If not, serve it again, and wait a random 1 to 7 days before the next try.
 

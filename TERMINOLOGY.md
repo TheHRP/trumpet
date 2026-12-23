@@ -66,7 +66,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
 | **Index version** | One immutable index torrent, named by its info hash. A follower keeps it in `index/<info hash>/`; `index/current` names the one in use after verification. |
 | **Segment** | One file of the index, numbered from 1. A new index version adds a segment and never changes old ones. |
-| **Entry** | One signed body line of the index: add, retire, delete or void. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
+| **Entry** | One signed body line of the index: add, retire, delete or void, and `group` in a private feed. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
 | **Retire** | An operator entry that makes a dataset unwanted while holders keep seeding it. It is not a delete and gives no shortcut around the eviction rules. |
 | **Void** | An operator entry that cancels an earlier add, retire or delete by entry hash. Voiding the operative add makes the dataset voided and starts an ordinary quarantine; voiding a retire or delete restores the state that entry replaced. |
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
