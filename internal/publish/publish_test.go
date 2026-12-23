@@ -1143,6 +1143,67 @@ func TestRecoveryLeavesUnmarkedManagedLookalike(t *testing.T) {
 	}
 }
 
+func TestRecoveryRemovesDatasetTorrentTempFromManagedDir(t *testing.T) {
+	root := t.TempDir()
+	managed := managedTempPath(root)
+	writeTestFile(t, filepath.Join(managed, managedTempMarkerName), []byte(managedTempMarkerContent), 0o600)
+	writeTestFile(t, filepath.Join(managed, ".torrent-crashed"), []byte("partial torrent"), 0o600)
+	lookalike := filepath.Join(root, "torrents", ".torrent-unknown")
+	writeTestFile(t, lookalike, []byte("unknown"), 0o600)
+
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+	if _, err := os.Stat(lookalike); err != nil {
+		t.Fatalf("unknown .torrent-* file in torrents was not left alone: %v", err)
+	}
+}
+
+func TestPublishStagesDatasetTorrentsInManagedTempDir(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	original := createDatasetTorrentWithTempDir
+	var names []string
+	createDatasetTorrentWithTempDir = func(ctx context.Context, client swarm.Client, datasetDir, name, workDir, tempDir string) (swarm.Torrent, error) {
+		resolvedWork, err := filepath.EvalSymlinks(work)
+		if err != nil {
+			t.Errorf("resolve work directory: %v", err)
+		} else {
+			if workDir != resolvedWork {
+				t.Errorf("dataset %s work directory = %s, want %s", name, workDir, resolvedWork)
+			}
+			if want := managedTempPath(resolvedWork); tempDir != want {
+				t.Errorf("dataset %s staged its torrent in %s, want %s", name, tempDir, want)
+			}
+		}
+		names = append(names, name)
+		return original(ctx, client, datasetDir, name, workDir, tempDir)
+	}
+	t.Cleanup(func() { createDatasetTorrentWithTempDir = original })
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var data, catalogs int
+	for _, name := range names {
+		if strings.HasPrefix(name, "catalog-") {
+			catalogs++
+		} else {
+			data++
+		}
+	}
+	if data == 0 || catalogs == 0 {
+		t.Fatalf("dataset torrent calls = %q, want data and catalog datasets", names)
+	}
+}
+
 func TestDatasetsSymlinkIsRefused(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
