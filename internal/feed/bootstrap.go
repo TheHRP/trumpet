@@ -107,6 +107,20 @@ type IgnoredStatement struct {
 	FirstSeen time.Time
 	Sources   []StatementSource
 	Reason    string
+	// Authorized reports whether the statement's own signatures satisfy its
+	// signer rule. InKeyHistory reports whether it fits the gapless chain.
+	Authorized   bool
+	InKeyHistory bool
+}
+
+// StatementItem is one complete signed key-statement transport item found
+// in the DHT. A follower can re-put Item without a private key; Statement is
+// parsed so the caller can check that it belongs to this feed and kind.
+type StatementItem struct {
+	Item      Item
+	Statement keys.Statement
+	Signer    ed25519.PublicKey
+	Kind      keys.StatementKind
 }
 
 // BootstrapResult is the verified answer for one feed address.
@@ -124,6 +138,10 @@ type BootstrapResult struct {
 	KeySet     keys.KeySet
 	Class      string
 	PolicyHash []byte
+	// StatementItems holds the complete transport items whose statements are
+	// eligible for caching or keyless re-put after key-history resolution. It
+	// is empty when no fetched item is eligible.
+	StatementItems []StatementItem
 }
 
 // Bootstrap takes a volunteer from the text of a feed address to a verified
@@ -165,7 +183,83 @@ func Bootstrap(ctx context.Context, addressText string, dht swarm.DHT, held []ke
 	result.Class = root.Class
 	result.PolicyHash = append([]byte(nil), root.PolicyHash...)
 
-	observed, malformed, err := fetchBootstrapStatements(ctx, dht, address, root)
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+}
+
+// RefreshKeySet is the steady-state form of Bootstrap. A returning follower
+// already holds the verified root statement, so this skips the root-item
+// lookup and performs only the key-statement lookups. It uses the same merge
+// and resolver rules: a missing item never erases a held statement.
+func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	if !keys.VerifyRootStatement(address, root.Bytes()) {
+		return BootstrapResult{}, ErrRootMismatch
+	}
+	// Bytes commits the root, but a caller can mutate the exported parsed
+	// fields after parsing. Re-parse the committed bytes so the resolver uses
+	// exactly the operator and trustees the address authenticates.
+	parsed, err := keys.ParseRootStatement(root.Bytes())
+	if err != nil {
+		return BootstrapResult{}, fmt.Errorf("%w: %v", ErrRootMismatch, err)
+	}
+	result := BootstrapResult{
+		Address:    address,
+		Root:       parsed,
+		Class:      parsed.Class,
+		PolicyHash: append([]byte(nil), parsed.PolicyHash...),
+	}
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+}
+
+// Refresh is an alias for RefreshKeySet.
+func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	return RefreshKeySet(ctx, address, root, dht, held, firstSeen, now)
+}
+
+// eligibleStatementItems keeps only complete transport items that carry a
+// statement the resolver found valid, with a transport sequence the item-file
+// format accepts. Unauthorized statements and statements outside the valid
+// key history stay out of the follower's cache and re-put set.
+func eligibleStatementItems(address keys.FeedAddress, items []StatementItem, set keys.KeySet) []StatementItem {
+	if !set.OK() {
+		return nil
+	}
+	keyHistory := make(map[string]bool)
+	for _, statement := range set.KeyHistoryStatements {
+		if id := statement.StatementID(); id != "" {
+			keyHistory[id] = true
+		}
+	}
+	eligible := make([]StatementItem, 0, len(items))
+	for _, item := range items {
+		statement := item.Statement
+		id := statement.StatementID()
+		if id == "" || item.Item.Sequence < 1 || !item.Item.Verify() {
+			continue
+		}
+		if !statement.BelongsToFeed(address) || item.Kind != statement.Kind {
+			continue
+		}
+		if len(item.Signer) != 0 && !bytes.Equal(item.Signer, item.Item.Key[:]) {
+			continue
+		}
+		if !keyHistory[id] {
+			continue
+		}
+		switch statement.Kind {
+		case keys.KindNewFeedKey, keys.KindNewTrustee, keys.KindNewOperatorKey:
+		default:
+			continue
+		}
+		eligible = append(eligible, item)
+	}
+	return eligible
+}
+
+func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+	address := result.Address
+	root := result.Root
+
+	observed, malformed, items, err := fetchBootstrapStatements(ctx, dht, address, root)
 	if err != nil {
 		return result, err
 	}
@@ -190,6 +284,7 @@ func Bootstrap(ctx context.Context, addressText string, dht swarm.DHT, held []ke
 	if !set.OK() {
 		return result, set.Err
 	}
+	result.StatementItems = eligibleStatementItems(address, items, set)
 	result.Ignored = append(result.Ignored, bootstrapIgnored(set, order)...)
 
 	if !set.HasFeedKey() {
@@ -239,7 +334,7 @@ type bootstrapAggregate struct {
 // fetchBootstrapStatements asks the operator key for new-feed-key items and
 // each trustee key for the two trustee-kind items, exactly as the lookup
 // order names them.
-func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, root keys.RootStatement) ([]bootstrapObserved, []IgnoredStatement, error) {
+func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, root keys.RootStatement) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
 	type query struct {
 		signer ed25519.PublicKey
 		kind   keys.StatementKind
@@ -255,6 +350,7 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 
 	var observed []bootstrapObserved
 	var ignored []IgnoredStatement
+	var items []StatementItem
 	for _, query := range queries {
 		source := StatementSource{
 			Origin: StatementFromDHT,
@@ -273,7 +369,7 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 		copy(key[:], query.signer)
 		value, sequence, signature, found, err := getBootstrapStatementItem(ctx, dht, key, salt)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !found {
 			continue
@@ -303,8 +399,14 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 			continue
 		}
 		observed = append(observed, bootstrapObserved{statement: statement, source: source})
+		items = append(items, StatementItem{
+			Item:      item.Clone(),
+			Statement: statement,
+			Signer:    append(ed25519.PublicKey(nil), query.signer...),
+			Kind:      query.kind,
+		})
 	}
-	return observed, ignored, nil
+	return observed, ignored, items, nil
 }
 
 func getBootstrapStatementItem(ctx context.Context, dht swarm.DHT, key [keys.PublicKeySize]byte, salt []byte) ([]byte, int64, [keys.SignatureSize]byte, bool, error) {
@@ -421,23 +523,27 @@ func recordBootstrapFirstSeen(order []*bootstrapAggregate, recorder FirstSeenRec
 }
 
 func bootstrapIgnored(set keys.KeySet, order []*bootstrapAggregate) []IgnoredStatement {
+	byID := make(map[string]*bootstrapAggregate, len(order))
+	for _, candidate := range order {
+		id := candidate.statement.StatementID()
+		if id == "" {
+			id = "\x00" + string(candidate.statement.Encode())
+		}
+		byID[id] = candidate
+	}
 	ignored := make([]IgnoredStatement, 0, len(set.Ignored))
 	for _, item := range set.Ignored {
 		id := item.Statement.StatementID()
-		var aggregate *bootstrapAggregate
-		for _, candidate := range order {
-			if id != "" && candidate.statement.StatementID() == id {
-				aggregate = candidate
-				break
-			}
-			if id == "" && candidate.statement.StatementID() == "" && bytes.Equal(candidate.statement.Encode(), item.Statement.Encode()) {
-				aggregate = candidate
-				break
-			}
+		lookup := id
+		if lookup == "" {
+			lookup = "\x00" + string(item.Statement.Encode())
 		}
+		aggregate := byID[lookup]
 		entry := IgnoredStatement{
-			Statement: item.Statement,
-			Reason:    item.Reason,
+			Statement:    item.Statement,
+			Reason:       item.Reason,
+			Authorized:   item.Authorized,
+			InKeyHistory: item.InKeyHistory,
 		}
 		if aggregate != nil {
 			entry.FirstSeen = aggregate.firstSeen

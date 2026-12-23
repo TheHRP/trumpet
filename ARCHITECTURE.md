@@ -119,7 +119,7 @@ The marker is deliberately trivial to restore. Its loss is still fail-closed: a 
 
 ### Layout (question 3)
 
-Datasets sit directly under the data directory as `<data directory>/<dataset ID>/`, as in Elephant. A dataset ID is the 40-character lowercase hex BitTorrent v1 info hash. `<feed address>` is one path-safe component; its exact text form belongs to TOOT-19, and the store rejects an address that is not a single confined component. `<hash[0:2]>` is the first two hex characters of a file's SHA-256, and `<file hash>` is the whole hash.
+Datasets sit directly under the data directory as `<data directory>/<dataset ID>/`, as in Elephant. A dataset ID is the 40-character lowercase hex BitTorrent v1 info hash. `<feed address>` is the canonical lower-case feed-address text, one path-safe component; a typed upper-case address or surrounding whitespace is normalized before any path is built. The root Statement ID is the feed's identity in signed data. The store rejects an address that is not a single confined component. `<hash[0:2]>` is the first two hex characters of a file's SHA-256, and `<file hash>` is the whole hash.
 
 **D** means durable: a rescan reuses it and cannot recreate it, and losing it changes behaviour as the table below says. **R** means rebuilt by rescan: startup rediscovers or recreates it. Public data marked R is refetched if it is missing, so losing it costs time and bandwidth, not a volunteer's instruction. The quarantine payload is D because its location is the record that it must not be seeded and is waiting for erasure.
 
@@ -157,13 +157,19 @@ Datasets sit directly under the data directory as `<data directory>/<dataset ID>
         ├── index/                       R  index versions and the current pointer
         │   ├── current                  R  atomic pointer to the verified version in use
         │   ├── <index info hash>.torrent R cached metadata for one index version
-        │   └── <index info hash>/       R  one index torrent payload
+        │   ├── <index info hash>/       R  one index torrent payload
+        │   └── .scratch-<index info hash>/ R temporary candidate and one-shot staging
+        ├── root-item                    R  cached signed root item, when held
         ├── dht-record                   R  last verified DHT record item, ready to re-put
-        └── key-statements/              R
-            └── <statement hash>         R  verified key statements and their transport items
+        ├── key-statement-items/         R  complete signed statement transport items
+        │   └── <BEP 44 target>.dht-item R  one key-statement item ready to re-put
+        └── key-statements/              R  verified key-statement files by Statement ID
+            └── <statement hash>         R  one key statement
 ```
 
 `index/` holds one directory per index version, named by that version's 40-character lower-case info hash. Each `index/<info hash>/` is one index torrent's payload, including its root statement, segments and key statements; its internal names are specified with those formats in TOOT-19 and TOOT-25. A candidate is fetched into its own version directory while `index/current` still names the held version. The pointer is a `trumpet-index-pointer 1` line, the info hash line and a final newline. It is replaced atomically only after follow-side verification, and it is always treated as a locator rather than proof: the follow side verifies the named version's metadata and complete contents before using them. `index/<info hash>.torrent` caches the metadata of one version, so a candidate cannot corrupt the metadata of the version still in use; `index.torrent` remains the cache for the current version. Store cleanup removes only the exact version directory and its metadata sidecar, and leaves the pointer, other versions and unknown files alone. A dataset folder holds every file its torrent lists and no private staging files. Partial downloads never sit inside a complete dataset folder.
+
+`root-item` is a rebuildable cache of the complete signed root item. Its absence never blocks a returning follower's key refresh when the root in a verified index is already held. `key-statement-items/<BEP 44 target>.dht-item` holds complete transport items, while `key-statements/<statement hash>` holds the statement files themselves; neither is trusted until the root and key-history checks accept it.
 
 Deleting the state files loses nothing in the D rows. A D row is either a volunteer's instruction, a timer, or data that is deliberately not being seeded.
 
@@ -652,6 +658,16 @@ An existing follower's 30-minute feed check is:
 4. **Refresh and re-put.** Record the fetch time, schedule the hourly re-puts, and continue with the ordinary feed checks. A record and a swarm copy with the same item cause one index download, not two.
 
 The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. A cold bootstrap adds up to three root-item lookups and the eleven statement lookups. These counts, and every "five trustee keys" in the lookup steps, are for five trustees. When TOOT-69 adds the `freeze` and `veto` slots of TOOT-72, a check with `n` trustees makes `3n + 3` lookups: one record, two operator items and three per trustee. That is 18 for five trustees, or 864 per day, and 30 for nine, plus at most eight for keys that are pending or replaced. A cold bootstrap makes up to three root-item lookups and `3n + 2` statement lookups. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup.
+
+#### One-shot bootstrap and adoption
+
+`internal/follow` implements one bootstrap/adoption pass. It parses the address, loads the rebuildable root-item, DHT-record, key-statement and first-seen caches, and verifies the current pointer's directory before using it as the held log. A typed address is stored under its canonical lower-case text; the root Statement ID remains the feed's storage identity. When a verified root is already held, key refresh does not depend on the root-item cache. Otherwise the client performs the root-item bootstrap from TOOT-46. Missing metadata is refetched without re-downloading the payload. A pointer whose directory does not verify blocks adoption of a different history until that same version is repaired or verified; the failed load is retried on the next check.
+
+A record fetched under the resolved feed key names a candidate index. The follower downloads that candidate into a new version directory, reusing the held version's immutable files, and verifies the root, policy, key history, log and append-only extension before adopting it. A candidate must name a feed key, and its complete authorized key-statement history must extend the history already verified, including replacement statements and every fork alternative; a divergent or fork-settling history is not adopted. An index for another feed, a rewritten history, a truncated log, a malformed layout or an index over the configured size limit is rejected and the held version stays current. A deterministic rejection, including a deterministic torrent-layout error, is remembered in the follower so the same candidate is not downloaded again; network, timeout and local filesystem failures are not remembered. A record with the held sequence and a different value is reported as a conflict.
+
+After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
+
+`OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it. The periodic feed check, event loop and hourly re-put are separate work.
 
 #### What a client accepts
 
@@ -3021,6 +3037,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Dataset caps | 10 GB (10^10 bytes), 10,000 stored files |
 | Dataset piece size | 4 MiB (4,194,304 bytes); 256 full 16 KiB blocks per full piece |
 | Index piece size | 16 KiB (16,384 bytes); version blocks end on a piece boundary |
+| Maximum index download | 512 MiB (536,870,912 bytes), above the measured 1M-entry index; at most 250,000 files and 16 MiB of torrent metadata |
 | Trustees | 5 (3 to 9 allowed) |
 | Trustees needed to freeze a key | More than half: 3 of 5 |
 | Trustees needed to replace the operator key or a trustee key | More than half (3 of 5) with a 30-day delay and veto; at least four fifths (4 of 5) at once |

@@ -92,6 +92,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Seed and leave** | The archive seeding a new dataset until the seed-and-leave report in `trumpet publish` shows 5 verified holders from its own audits, then going offline. `survey` can display the ledger but is not that report. |
 | **Survey** | A read-only crawl that reports peers seen, full-claim peers, piece-checked peers and verified holders from a local audit ledger, per dataset and per split file. Anyone can run one. It never combines those evidence levels into one count. |
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
+| **One-shot check** | One bootstrap and adoption pass that returns a verified index without starting a feed loop. With no destination it adopts and seeds the verified index; with a destination it verifies there for retrieve, rebuild or survey without moving `index/current` or leaving the torrent seeding. |
 | **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
 
 ## Private feeds

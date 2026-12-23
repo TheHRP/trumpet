@@ -354,6 +354,80 @@ func (s *Store) IndexVersionNames(feedAddress string) ([]string, error) {
 	return names, nil
 }
 
+// RestoreIndexVersion recovers a version directory left missing by a crash
+// between ReplaceIndexVersion's two renames. It prefers the verified scratch
+// copy, then the previous copy. It never touches an existing final directory.
+func (s *Store) RestoreIndexVersion(feedAddress, infoHash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return false, err
+	}
+	if !validPathComponent(feedAddress) {
+		return false, fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(infoHash) {
+		return false, indexInfoHashError(infoHash)
+	}
+	final, err := s.confinedDirectory(indexVersionRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(final); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	for _, relative := range []string{indexScratchRelative(feedAddress, infoHash), indexBackupRelative(feedAddress, infoHash)} {
+		source, err := s.confinedDirectory(relative, false)
+		if err != nil {
+			return false, err
+		}
+		if _, err := os.Lstat(source); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return false, err
+		}
+		if err := os.Rename(source, final); err != nil {
+			return false, err
+		}
+		return true, syncDirectory(filepath.Dir(final))
+	}
+	return false, nil
+}
+
+// CleanupIndexVersion removes the temporary scratch and crash-backup
+// directories for one index version. It never touches the version itself or
+// the current pointer.
+func (s *Store) CleanupIndexVersion(feedAddress, infoHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !validPathComponent(feedAddress) {
+		return fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(infoHash) {
+		return indexInfoHashError(infoHash)
+	}
+	scratch, err := s.confinedDirectory(indexScratchRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	backup, err := s.confinedDirectory(indexBackupRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(scratch); err != nil {
+		return err
+	}
+	return os.RemoveAll(backup)
+}
+
 // RemoveIndexVersion removes one index version directory and its metadata
 // sidecar. It never touches the current pointer, another version, or an
 // unknown file or directory. The info hash must be exact, so the pointer and
@@ -387,5 +461,204 @@ func (s *Store) RemoveIndexVersion(feedAddress, infoHash string) error {
 	if err := os.Remove(torrent); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return nil
+	scratch, err := s.confinedDirectory(indexScratchRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	backup, err := s.confinedDirectory(indexBackupRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(scratch); err != nil {
+		return err
+	}
+	return os.RemoveAll(backup)
+}
+
+func indexScratchRelative(feedAddress, infoHash string) string {
+	return indexRelative(feedAddress, ".scratch-"+infoHash)
+}
+
+// IndexScratchDir returns a temporary index-version directory for a candidate
+// that is being fetched or verified. It is inside the feed's index area but is
+// never named by the current pointer.
+func (s *Store) IndexScratchDir(feedAddress, infoHash string) (string, error) {
+	if !validPathComponent(feedAddress) {
+		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(infoHash) {
+		return "", indexInfoHashError(infoHash)
+	}
+	return s.checkedDirectory(indexScratchRelative(feedAddress, infoHash), false)
+}
+
+// RemoveIndexScratch removes the temporary candidate directory for infoHash.
+// It never touches the current pointer or a version directory.
+func (s *Store) RemoveIndexScratch(feedAddress, infoHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !validPathComponent(feedAddress) {
+		return fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(infoHash) {
+		return indexInfoHashError(infoHash)
+	}
+	path, err := s.confinedDirectory(indexScratchRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(path)
+}
+
+func indexBackupRelative(feedAddress, infoHash string) string {
+	return indexRelative(feedAddress, ".previous-"+infoHash)
+}
+
+// ReplaceIndexVersion moves the verified scratch directory for infoHash into
+// the version directory. If a previous version directory exists, it is moved
+// aside first and restored if the replacement cannot be renamed into place.
+// It never deletes the previous copy before the new one is ready.
+func (s *Store) ReplaceIndexVersion(feedAddress, infoHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !validPathComponent(feedAddress) {
+		return fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(infoHash) {
+		return indexInfoHashError(infoHash)
+	}
+	final, err := s.confinedDirectory(indexVersionRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	scratch, err := s.confinedDirectory(indexScratchRelative(feedAddress, infoHash), true)
+	if err != nil {
+		return err
+	}
+	backup, err := s.confinedDirectory(indexBackupRelative(feedAddress, infoHash), false)
+	if err != nil {
+		return err
+	}
+	hadFinal := false
+	if _, err := os.Lstat(final); err == nil {
+		hadFinal = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	hadBackup := false
+	if _, err := os.Lstat(backup); err == nil {
+		hadBackup = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if hadFinal {
+		// The current final directory is the newest complete copy. Replace
+		// an older crash backup with it before moving it aside.
+		if hadBackup {
+			if err := os.RemoveAll(backup); err != nil {
+				return err
+			}
+		}
+		if err := os.Rename(final, backup); err != nil {
+			return err
+		}
+		hadBackup = true
+	}
+	if err := os.Rename(scratch, final); err != nil {
+		if hadBackup {
+			_ = os.Rename(backup, final)
+		}
+		return err
+	}
+	// Make the new final directory durable before dropping the backup.
+	// Otherwise a power loss could lose both copies.
+	if err := syncDirectory(filepath.Dir(final)); err != nil {
+		return err
+	}
+	if hadBackup {
+		if err := os.RemoveAll(backup); err != nil {
+			return err
+		}
+	}
+	return syncDirectory(filepath.Dir(final))
+}
+
+// SaveDHTRecord atomically writes the feed's cached DHT record. The path is
+// confined and an existing symbolic link is refused rather than followed.
+func (s *Store) SaveDHTRecord(feedAddress string, data []byte) error {
+	return s.saveFeedCacheFile(feedAddress, "dht-record", "dht-record.tmp", data)
+}
+
+// SaveRootItem atomically writes the feed's cached signed root item.
+func (s *Store) SaveRootItem(feedAddress string, data []byte) error {
+	return s.saveFeedCacheFile(feedAddress, "root-item", "root-item.tmp", data)
+}
+
+// SaveKeyStatement atomically writes one verified key-statement file.
+func (s *Store) SaveKeyStatement(feedAddress, statementHash string, data []byte) error {
+	if !validPathComponent(statementHash) {
+		return fmt.Errorf("%w: invalid statement hash", ErrInvalidPath)
+	}
+	return s.saveFeedCacheFile(feedAddress, filepath.Join("key-statements", statementHash), filepath.Join("key-statements", "."+statementHash+".tmp"), data)
+}
+
+func (s *Store) saveFeedCacheFile(feedAddress, relative, tempRelative string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !validPathComponent(feedAddress) {
+		return fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	relative = filepath.Join("feeds", feedAddress, relative)
+	tempRelative = filepath.Join("feeds", feedAddress, tempRelative)
+	if _, err := s.confinedFile(relative, false); err != nil {
+		return err
+	}
+	if err := s.ensureParentDirLocked(relative); err != nil {
+		return err
+	}
+	return s.replaceFileLocked(relative, tempRelative, data)
+}
+
+// RootItemPath returns the feed's cached complete signed root item. The
+// address hash, not this cache, authenticates the root; losing the file costs
+// one root-item lookup unless the verified root is already held.
+func (s *Store) RootItemPath(feedAddress string) (string, error) {
+	if !validPathComponent(feedAddress) {
+		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	return s.checkedFile(filepath.Join("feeds", feedAddress, "root-item"), false)
+}
+
+// KeyStatementItemsDir returns the feed's cached complete signed
+// key-statement transport items. A statement's text remains in the index and
+// in key-statements; these items make keyless re-puts possible.
+func (s *Store) KeyStatementItemsDir(feedAddress string) (string, error) {
+	if !validPathComponent(feedAddress) {
+		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	return s.checkedDirectory(filepath.Join("feeds", feedAddress, "key-statement-items"), false)
+}
+
+// KeyStatementItemPath returns one key-statement transport-item path. target
+// is the item's BEP 44 target: 40 lower-case hexadecimal characters.
+func (s *Store) KeyStatementItemPath(feedAddress, target string) (string, error) {
+	if !validPathComponent(feedAddress) {
+		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	if !validIndexInfoHash(target) {
+		return "", fmt.Errorf("%w: invalid BEP 44 target", ErrInvalidPath)
+	}
+	return s.checkedFile(filepath.Join("feeds", feedAddress, "key-statement-items", target+".dht-item"), false)
 }

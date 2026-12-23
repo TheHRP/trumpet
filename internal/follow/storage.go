@@ -1,0 +1,995 @@
+package follow
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/store"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+func (f *Follower) ensureParent(path string) error {
+	return os.MkdirAll(filepath.Dir(path), 0o700)
+}
+
+// load reads the rebuildable per-feed caches and, when possible, the index
+// named by the current pointer. A pointer is only a locator: its version is
+// used as the held log only after the directory, metadata, complete file set
+// and pieces all verify.
+func (f *Follower) load(ctx context.Context, now time.Time) error {
+	f.loadCaches(now)
+	f.loadErr = nil
+	f.loaded = f.loadCurrent(ctx, now)
+	return f.loadErr
+}
+
+// loadFirstSeen refreshes only the key-statement times this follower keeps.
+// Entry times are written through the batch API, which de-duplicates them in
+// the store, so a multi-feed process does not keep one full copy of the
+// global log per follower.
+func (f *Follower) loadFirstSeen(now time.Time) {
+	fresh := make(map[store.FirstSeenKey]time.Time)
+	if loader, ok := f.firstSeenSource().(firstSeenStatementsLoader); ok {
+		if records, _, err := loader.LoadFirstSeenStatementsSnapshot(now); err == nil {
+			for key, seen := range records {
+				fresh[key] = seen
+			}
+		}
+	} else if loader, ok := f.firstSeenSource().(firstSeenSnapshotLoader); ok {
+		if records, _, err := loader.LoadFirstSeenSnapshot(now); err == nil {
+			for key, seen := range records {
+				if key.Kind == store.FirstSeenStatement {
+					fresh[key] = seen
+				}
+			}
+		}
+	} else if loader, ok := f.firstSeenSource().(firstSeenLoader); ok {
+		if records, _, err := loader.LoadFirstSeen(now); err == nil {
+			for key, seen := range records {
+				if key.Kind == store.FirstSeenStatement {
+					fresh[key] = seen
+				}
+			}
+		}
+	}
+	f.firstSeen = fresh
+}
+
+func (f *Follower) loadCaches(now time.Time) {
+	f.loadFirstSeen(now)
+	if f.firstSeen == nil {
+		f.firstSeen = make(map[store.FirstSeenKey]time.Time)
+	}
+
+	if path, err := f.opts.Store.RootItemPath(f.storeAddress); err == nil {
+		if item, err := feed.LoadItem(path); err == nil {
+			if root, err := feed.VerifyRootItem(item, f.address); err == nil {
+				f.root = root
+				f.haveRoot = true
+				f.rootItem = item
+				f.haveRootItem = true
+			}
+		}
+	}
+
+	if path, err := f.opts.Store.DHTRecordPath(f.storeAddress); err == nil {
+		if record, err := feed.LoadRecord(path); err == nil {
+			f.record = &record
+		}
+	}
+
+	f.loadStatementItems()
+	f.loadStatementFiles()
+}
+
+// loadCurrent verifies the directory named by index/current before it becomes
+// the held log. If any step fails, the pointer is left alone for the restart
+// repair path, and the directory is not used for extension checks.
+func (f *Follower) loadCurrent(ctx context.Context, now time.Time) bool {
+	infoHash, found, err := f.opts.Store.ReadCurrentIndex(f.storeAddress)
+	if err != nil {
+		// A pointer that cannot be read is not proof that no index is held.
+		// Keep the follower from adopting a different history until a load
+		// succeeds.
+		f.pointerUnverified = true
+		f.pointerHash = ""
+		return false
+	}
+	if !found {
+		f.pointerUnverified = false
+		f.pointerHash = ""
+		return true
+	}
+	f.pointerHash = infoHash
+	f.pointerUnverified = true
+	if _, err := f.opts.Store.RestoreIndexVersion(f.storeAddress, infoHash); err != nil {
+		return false
+	}
+	dir, err := f.opts.Store.IndexVersionDir(f.storeAddress, infoHash)
+	if err != nil {
+		return false
+	}
+	verification, err := f.verifyDirectory(dir, now, false)
+	// The root is authenticated by the address even if a later verification
+	// step or the metadata cache fails. Keeping it lets key refresh continue
+	// without the root item.
+	if len(verification.Root.Bytes()) > 0 && keys.VerifyRootStatement(f.address, verification.Root.Bytes()) {
+		f.root = verification.Root
+		f.haveRoot = true
+	}
+	if err != nil {
+		return false
+	}
+	if !verification.KeySet.OK() || !verification.KeySet.HasFeedKey() {
+		return false
+	}
+	for _, statement := range verification.KeyStatements {
+		if statement.BelongsToFeed(f.address) {
+			f.rememberStatement(statement)
+		}
+	}
+	var hash [20]byte
+	copy(hash[:], mustInfoHash(infoHash))
+	metadata, ok := f.cachedMetadata(infoHash, hash)
+	if !ok {
+		// The sidecars are rebuildable caches. A missing or damaged cache is
+		// not a reason to leave a valid index unusable: fetch only the
+		// metadata, verify it against the pointer's info hash, and continue.
+		torrent, err := f.fetchMetadata(ctx, hash)
+		if err != nil || swarm.VerifyMetadata(torrent.Metadata, hash) != nil {
+			return false
+		}
+		metadata = torrent.Metadata
+		_ = f.opts.Store.SaveIndexVersionTorrent(f.storeAddress, infoHash, metadata)
+	}
+	if err := verifyIndexFileSet(dir, metadata); err != nil {
+		return false
+	}
+	if err := f.verifyAndSeed(ctx, hash, metadata, dir); err != nil {
+		return false
+	}
+	f.setHeld(&verification, dir, infoHash)
+	f.seeded = true
+	f.seededHash = hash
+	f.pointerUnverified = false
+	if err := f.recordCandidateFirstSeen(&verification, now); err != nil {
+		f.loadErr = err
+		return false
+	}
+	_ = f.opts.Store.CleanupIndexVersion(f.storeAddress, infoHash)
+	return true
+}
+
+// loadVerifiedRoot reads the root and key statements from the index named by
+// the current pointer without seeding it or making its log the held log. The
+// root hash is authenticated by the address, so this is safe even when the
+// rest of the directory or the metadata cache is unavailable.
+func (f *Follower) invalidateHeld() {
+	if f.hasHeld && f.heldDir != "" {
+		_ = f.release(f.heldInfoHash, f.heldDir)
+	}
+	f.hasHeld = false
+	f.held = nil
+	f.seeded = false
+	f.loaded = false
+}
+
+func (f *Follower) invalidateHeldVersion(infoHash string) {
+	if f.hasHeld && infoHashText(f.heldInfoHash) == infoHash {
+		f.invalidateHeld()
+	}
+}
+
+func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, metadata []byte, now time.Time) (index.DirectoryVerification, error) {
+	scratch, err := f.opts.Store.IndexScratchDir(f.storeAddress, infoHash)
+	if err != nil {
+		return index.DirectoryVerification{}, err
+	}
+	_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash)
+	defer func() { _ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash) }()
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return index.DirectoryVerification{}, err
+	}
+	if err := copyMatchingIndexFiles(dir, scratch, metadata); err != nil {
+		return index.DirectoryVerification{}, err
+	}
+	if err := verifyIndexFileSet(scratch, metadata); err != nil {
+		return index.DirectoryVerification{}, err
+	}
+	verification, err := f.verifyDirectory(scratch, now, false)
+	if err != nil {
+		return index.DirectoryVerification{}, err
+	}
+	if len(verification.IgnoredFiles) > 0 || !verification.KeySet.HasFeedKey() {
+		return index.DirectoryVerification{}, ErrUnverifiedIndex
+	}
+	if f.hasHeld && f.held != nil {
+		if err := index.CheckAppendOnly(f.held.Log, verification.Log); err != nil {
+			return index.DirectoryVerification{}, err
+		}
+	}
+	return verification, nil
+}
+
+func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
+	f.oneShotBaseline = nil
+	f.oneShotAnchor = nil
+	f.oneShotBaselineMetadata = nil
+	f.oneShotPointerUnverified = false
+	infoHash, found, err := f.opts.Store.ReadCurrentIndex(f.storeAddress)
+	if err != nil {
+		f.oneShotPointerUnverified = true
+		return
+	}
+	if !found {
+		return
+	}
+	if _, err := f.opts.Store.RestoreIndexVersion(f.storeAddress, infoHash); err != nil {
+		f.oneShotPointerUnverified = true
+		return
+	}
+	dir, err := f.opts.Store.IndexVersionDir(f.storeAddress, infoHash)
+	if err != nil {
+		f.oneShotPointerUnverified = true
+		return
+	}
+	if f.hasHeld && f.held != nil && infoHash == infoHashText(f.heldInfoHash) {
+		hash := [20]byte{}
+		copy(hash[:], mustInfoHash(infoHash))
+		if metadata, err := f.metadataForInfoHash(ctx, hash); err == nil {
+			if verifyIndexFileSet(dir, metadata) == nil {
+				f.root = f.held.Root
+				f.haveRoot = true
+				f.oneShotAnchor = f.held
+				f.oneShotBaseline = f.held
+				f.oneShotBaselineHash = f.heldInfoHash
+				f.oneShotBaselineMetadata = metadata
+				return
+			}
+		}
+	}
+	verification, verifyErr := f.verifyDirectory(dir, now, false)
+	if len(verification.Root.Bytes()) == 0 || !keys.VerifyRootStatement(f.address, verification.Root.Bytes()) {
+		f.oneShotPointerUnverified = true
+		f.invalidateHeldVersion(infoHash)
+		return
+	}
+	f.root = verification.Root
+	f.haveRoot = true
+	if verifyErr != nil {
+		f.oneShotPointerUnverified = true
+		f.invalidateHeldVersion(infoHash)
+		return
+	}
+	if !verification.KeySet.HasFeedKey() {
+		f.oneShotPointerUnverified = true
+		f.invalidateHeldVersion(infoHash)
+		return
+	}
+	// The log is a valid append-only anchor even if the directory has a
+	// stray file or its metadata cache is unavailable. Keep it for the
+	// extension check; only the exact, verified file set is an offline
+	// copy baseline. A pointer that rewrites the in-memory held log is
+	// not accepted as the anchor.
+	if f.hasHeld && f.held != nil {
+		if err := index.CheckAppendOnly(f.held.Log, verification.Log); err != nil {
+			f.oneShotPointerUnverified = true
+			return
+		}
+	}
+	hash := [20]byte{}
+	copy(hash[:], mustInfoHash(infoHash))
+	metadata, err := f.metadataForInfoHash(ctx, hash)
+	if err != nil {
+		return
+	}
+	if err := verifyIndexFileSet(dir, metadata); err != nil {
+		// The directory is not an exact torrent file set, but a clean
+		// copy of the metadata-named files may still be a valid anchor.
+		clean, cleanErr := f.verifyCleanAnchor(ctx, infoHash, dir, metadata, now)
+		if cleanErr != nil {
+			return
+		}
+		f.oneShotAnchor = &clean
+		for _, statement := range clean.KeyStatements {
+			if statement.BelongsToFeed(f.address) {
+				f.rememberStatement(statement)
+			}
+		}
+		return
+	}
+	f.oneShotAnchor = &verification
+	for _, statement := range verification.KeyStatements {
+		if statement.BelongsToFeed(f.address) {
+			f.rememberStatement(statement)
+		}
+	}
+	copy(f.oneShotBaselineHash[:], hash[:])
+	f.oneShotBaseline = &verification
+	f.oneShotBaselineMetadata = metadata
+}
+
+func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoHash string) {
+	f.held = verification
+	f.heldDir = dir
+	f.hasHeld = true
+	f.pointerHash = infoHash
+	copy(f.heldInfoHash[:], mustInfoHash(infoHash))
+	if verification.Root.StatementID() != "" {
+		f.root = verification.Root
+		f.haveRoot = true
+	}
+	for _, statement := range verification.KeyStatements {
+		if statement.BelongsToFeed(f.address) {
+			f.rememberStatement(statement)
+		}
+	}
+	if verification.KeySet.OK() && verification.KeySet.HasFeedKey() {
+		switch {
+		case !f.haveKeySet:
+			f.keySet = verification.KeySet
+			f.haveKeySet = true
+		case verification.KeySet.Forked && f.keySet.HasFeedKey():
+			// A candidate that carries the fork must not roll the
+			// follower back to the key that was current before the fork.
+			// Keep the newer key and merge the candidate's history so every
+			// fork alternative is retained.
+			f.keySet = mergeForkedKeySet(f.keySet, verification.KeySet)
+		case keySetContains(verification.KeySet, f.keySet):
+			// Keep the longer compatible history, including replacement
+			// statements this version does not apply yet.
+			f.keySet = verification.KeySet
+		}
+	}
+}
+
+func (f *Follower) verifyDirectory(dir string, now time.Time, extend bool) (index.DirectoryVerification, error) {
+	options := index.VerifyDirectoryOptions{Now: now, Extend: extend}
+	if extend {
+		switch {
+		case f.oneShotAnchor != nil:
+			heldLog := f.oneShotAnchor.Log
+			options.HeldLog = &heldLog
+			options.Extend = true
+		case f.hasHeld && f.held != nil:
+			heldLog := f.held.Log
+			options.HeldLog = &heldLog
+			options.Extend = true
+		}
+	}
+	seen := func(statement keys.Statement) time.Time {
+		return f.firstSeen[store.FirstSeenKey{
+			Kind: store.FirstSeenStatement,
+			Hash: statement.StatementID(),
+		}]
+	}
+	return index.VerifyDirectory(f.address, dir, options, seen)
+}
+
+func statementFirstSeenKey(id string) store.FirstSeenKey {
+	return store.FirstSeenKey{Kind: store.FirstSeenStatement, Hash: id}
+}
+
+func entryFirstSeenKey(hash string) store.FirstSeenKey {
+	return store.FirstSeenKey{Kind: store.FirstSeenEntry, Hash: hash}
+}
+
+// stagedFirstSeen lets feed bootstrap resolve key history without writing the
+// durable log once per statement. flushStaged writes every new time in one
+// batch.
+type stagedFirstSeen struct {
+	follower *Follower
+	times    map[store.FirstSeenKey]time.Time
+}
+
+func newStagedFirstSeen(f *Follower) *stagedFirstSeen {
+	return &stagedFirstSeen{
+		follower: f,
+		times:    make(map[store.FirstSeenKey]time.Time),
+	}
+}
+
+func (s *stagedFirstSeen) observe(key store.FirstSeenKey, now time.Time) (time.Time, error) {
+	if seen, ok := s.follower.firstSeen[key]; ok {
+		return seen, nil
+	}
+	if seen, ok := s.times[key]; ok {
+		return seen, nil
+	}
+	seen := time.Unix(now.Unix(), 0)
+	s.times[key] = seen
+	return seen, nil
+}
+
+func (s *stagedFirstSeen) RecordEntryFirstSeen(hash string, now time.Time) (time.Time, error) {
+	return s.observe(entryFirstSeenKey(hash), now)
+}
+
+func (s *stagedFirstSeen) RecordKeyStatementFirstSeen(hash string, now time.Time) (time.Time, error) {
+	return s.observe(statementFirstSeenKey(hash), now)
+}
+
+func sortedFirstSeenKeys(set map[store.FirstSeenKey]time.Time) []store.FirstSeenKey {
+	keys := make([]store.FirstSeenKey, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Kind != keys[j].Kind {
+			return keys[i].Kind < keys[j].Kind
+		}
+		return keys[i].Hash < keys[j].Hash
+	})
+	return keys
+}
+
+func (f *Follower) recordFirstSeenKeys(keys []store.FirstSeenKey, now time.Time) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if batch, ok := f.firstSeenSource().(batchFirstSeenRecorder); ok {
+		records, err := batch.RecordFirstSeenBatch(keys, now)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if key.Kind != store.FirstSeenStatement {
+				continue
+			}
+			if seen, ok := records[key]; ok {
+				f.firstSeen[key] = seen
+			}
+		}
+		return nil
+	}
+	recorder := f.recorder()
+	if recorder == nil {
+		return errors.New("follow: first-seen recorder has no write method")
+	}
+	for _, key := range keys {
+		var (
+			seen time.Time
+			err  error
+		)
+		switch key.Kind {
+		case store.FirstSeenEntry:
+			seen, err = recorder.RecordEntryFirstSeen(key.Hash, now)
+		case store.FirstSeenStatement:
+			seen, err = recorder.RecordKeyStatementFirstSeen(key.Hash, now)
+		default:
+			return fmt.Errorf("follow: unknown first-seen kind %q", key.Kind)
+		}
+		if err != nil {
+			return err
+		}
+		if key.Kind == store.FirstSeenStatement {
+			f.firstSeen[key] = seen
+		}
+	}
+	return nil
+}
+
+func (f *Follower) flushStagedFirstSeen(staged *stagedFirstSeen, now time.Time) error {
+	if staged == nil || len(staged.times) == 0 {
+		return nil
+	}
+	keys := sortedFirstSeenKeys(staged.times)
+	if err := f.recordFirstSeenKeys(keys, now); err != nil {
+		return err
+	}
+	for key, seen := range staged.times {
+		if _, ok := f.firstSeen[key]; !ok {
+			f.firstSeen[key] = seen
+		}
+	}
+	return nil
+}
+
+func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerification, now time.Time) error {
+	if verification == nil {
+		return nil
+	}
+	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(verification.Log.Entries))
+	seen := make(map[store.FirstSeenKey]bool)
+	for _, statement := range verification.KeyStatements {
+		if !statement.BelongsToFeed(f.address) {
+			continue
+		}
+		id := statement.StatementID()
+		if id == "" {
+			continue
+		}
+		key := statementFirstSeenKey(id)
+		if _, exists := f.firstSeen[key]; exists || seen[key] {
+			continue
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	for i, entry := range verification.Log.Entries {
+		hash := entry.Hash()
+		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
+			hash = verification.Log.EntryInfo[i].Hash
+		}
+		if hash == "" {
+			continue
+		}
+		keys = append(keys, entryFirstSeenKey(hash))
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return f.recordFirstSeenKeys(keys, now)
+}
+
+func (f *Follower) heldObserved() []keys.ObservedStatement {
+	merged := make(map[string]keys.Statement)
+	var order []string
+	add := func(statement keys.Statement) {
+		id := statement.StatementID()
+		if id == "" || !statement.BelongsToFeed(f.address) {
+			return
+		}
+		if existing, ok := merged[id]; ok {
+			merged[id] = mergeStatementCopies(existing, statement)
+			return
+		}
+		merged[id] = statement
+		order = append(order, id)
+	}
+	if f.hasHeld && f.held != nil {
+		for _, statement := range f.held.KeyStatements {
+			add(statement)
+		}
+	}
+	for _, statement := range f.statements {
+		add(statement)
+	}
+	for _, item := range f.statementItems {
+		add(item.Statement)
+	}
+	observed := make([]keys.ObservedStatement, 0, len(order))
+	for _, id := range order {
+		statement := merged[id]
+		observed = append(observed, keys.ObservedStatement{
+			Statement: statement,
+			FirstSeen: f.firstSeen[statementFirstSeenKey(id)],
+		})
+	}
+	return observed
+}
+
+func (f *Follower) saveRootItem() {
+	if !f.haveRootItem {
+		return
+	}
+	data, err := feed.MarshalItem(f.rootItem)
+	if err != nil {
+		return
+	}
+	_ = f.opts.Store.SaveRootItem(f.storeAddress, data)
+}
+
+func (f *Follower) saveRecord() {
+	if f.record == nil {
+		return
+	}
+	data, err := feed.MarshalItem(f.record.Item)
+	if err != nil {
+		return
+	}
+	_ = f.opts.Store.SaveDHTRecord(f.storeAddress, data)
+}
+
+// mergeStatementCopies unions two copies of one Statement ID without
+// changing the signed body. Signature lines are not part of the ID, so
+// different signers' copies must be combined before key-history resolution
+// or before the statement is written back to disk.
+func mergeStatementCopies(a, b keys.Statement) keys.Statement {
+	if len(a.SignedBytes()) == 0 {
+		return b
+	}
+	if len(b.SignedBytes()) == 0 {
+		return a
+	}
+	if !bytes.Equal(a.SignedBytes(), b.SignedBytes()) {
+		return a
+	}
+	seen := make(map[string]bool, len(a.Signatures))
+	signatureKey := func(signature keys.Signature) string {
+		errText := ""
+		if signature.Err != nil {
+			errText = signature.Err.Error()
+		}
+		return string(signature.Signer) + "\x00" + string(signature.Bytes) + "\x00" + errText
+	}
+	for _, signature := range a.Signatures {
+		seen[signatureKey(signature)] = true
+	}
+	merged := a
+	merged.Signatures = append([]keys.Signature(nil), a.Signatures...)
+	for _, signature := range b.Signatures {
+		key := signatureKey(signature)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		merged.Signatures = append(merged.Signatures, signature)
+	}
+	return merged
+}
+
+func (f *Follower) rememberStatement(statement keys.Statement) keys.Statement {
+	id := statement.StatementID()
+	if id == "" {
+		return statement
+	}
+	if held, ok := f.statements[id]; ok {
+		statement = mergeStatementCopies(held, statement)
+	}
+	f.statements[id] = statement
+	return statement
+}
+
+func (f *Follower) loadStatementItems() {
+	dir, err := f.opts.Store.KeyStatementItemsDir(f.storeAddress)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".dht-item" {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		item, err := feed.LoadItem(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		statementBytes, err := feed.ParseStatementValue(item.Value)
+		if err != nil {
+			continue
+		}
+		statement, err := keys.ParseStatement(statementBytes)
+		if err != nil || !statement.BelongsToFeed(f.address) {
+			continue
+		}
+		f.statementItems[statementItemKey(item)] = feed.StatementItem{
+			Item:      item,
+			Statement: statement,
+			Signer:    append([]byte(nil), item.Key[:]...),
+			Kind:      statement.Kind,
+		}
+		f.rememberStatement(statement)
+	}
+}
+
+func validStatementIDText(id string) bool {
+	if len(id) != 52 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if (id[i] < 'a' || id[i] > 'z') && (id[i] < '2' || id[i] > '7') {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *Follower) loadStatementFiles() {
+	dir, err := f.opts.Store.KeyStatementsDir(f.storeAddress)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if !validStatementIDText(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		statement, err := keys.ParseStatement(data)
+		if err != nil || !statement.BelongsToFeed(f.address) {
+			continue
+		}
+		f.rememberStatement(statement)
+	}
+}
+
+func (f *Follower) saveStatementText(statement keys.Statement) {
+	id := statement.StatementID()
+	if id == "" || !statement.BelongsToFeed(f.address) {
+		return
+	}
+	_ = f.opts.Store.SaveKeyStatement(f.storeAddress, id, statement.Encode())
+}
+
+func (f *Follower) saveStatementItems(items []feed.StatementItem) {
+	if len(items) == 0 {
+		return
+	}
+	dir, err := f.opts.Store.KeyStatementItemsDir(f.storeAddress)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	for _, item := range items {
+		if !item.Statement.BelongsToFeed(f.address) {
+			continue
+		}
+		if item.Kind != "" && item.Statement.Kind != item.Kind {
+			continue
+		}
+		if !item.Item.Verify() {
+			continue
+		}
+		id := item.Statement.StatementID()
+		if id == "" {
+			continue
+		}
+		key := statementItemKey(item.Item)
+		path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key)
+		if err != nil {
+			continue
+		}
+		// Keep the verified transport item unless the new one is newer.
+		// Equal sequences must carry the same value; a conflict never
+		// replaces the held item by arrival order.
+		writeTransport := true
+		if existing, loadErr := feed.LoadItem(path); loadErr == nil {
+			switch {
+			case existing.Sequence > item.Item.Sequence:
+				writeTransport = false
+			case existing.Sequence == item.Item.Sequence:
+				if !bytes.Equal(existing.Value, item.Item.Value) {
+					// Keep the verified transport item, but still remember
+					// the statement: it may be a valid replacement or a
+					// fork alternative that must survive a restart.
+					writeTransport = false
+				} else {
+					writeTransport = false
+				}
+			}
+		}
+		if writeTransport {
+			f.statementItems[key] = item
+			if err := f.ensureParent(path); err == nil {
+				_ = feed.SaveItem(path, item.Item)
+			}
+		}
+		merged := f.rememberStatement(item.Statement)
+		f.saveStatementText(merged)
+	}
+}
+
+type metadataClient interface {
+	Metadata(infoHash [20]byte) (swarm.Torrent, bool, error)
+}
+
+type seedTorrentClient interface {
+	SeedTorrent(ctx context.Context, metadata []byte, dir string) (swarm.Torrent, error)
+}
+
+type removeFromClient interface {
+	RemoveFrom(infoHash [20]byte, dir string) error
+}
+
+type stopSeedingFromClient interface {
+	StopSeedingFrom(infoHash [20]byte, dir string) error
+}
+
+type releaseClient interface {
+	Release(infoHash [20]byte, dir string) error
+}
+
+// knownMetadata asks a follower-capable client for metadata it already has.
+// Wrappers around a Client may omit this optional method, so callers that can
+// afford a metadata lookup fall back to FetchMetadata.
+func (f *Follower) knownMetadata(infoHash [20]byte) (swarm.Torrent, bool, error) {
+	if client, ok := f.opts.Client.(metadataClient); ok {
+		return client.Metadata(infoHash)
+	}
+	return swarm.Torrent{}, false, nil
+}
+
+func (f *Follower) seedTorrent(ctx context.Context, metadata []byte, dir string) (swarm.Torrent, error) {
+	client, ok := f.opts.Client.(seedTorrentClient)
+	if !ok {
+		return swarm.Torrent{}, errors.New("follow: swarm client cannot seed an index from metadata")
+	}
+	return client.SeedTorrent(ctx, metadata, dir)
+}
+
+func (f *Follower) removeFrom(infoHash [20]byte, dir string) error {
+	if client, ok := f.opts.Client.(removeFromClient); ok {
+		return client.RemoveFrom(infoHash, dir)
+	}
+	// Never fall back to Client.Remove or StopSeeding: both act on
+	// whichever directory holds infoHash, which may be an unrelated
+	// dataset. The candidate directory is removed separately by the store.
+	return nil
+}
+
+func (f *Follower) stopSeedingFrom(infoHash [20]byte, dir string) error {
+	if client, ok := f.opts.Client.(stopSeedingFromClient); ok {
+		return client.StopSeedingFrom(infoHash, dir)
+	}
+	// Directory-scoped stopping is required. A global stop could affect an
+	// unrelated dataset that happens to share the info hash.
+	return nil
+}
+
+func (f *Follower) release(infoHash [20]byte, dir string) error {
+	if client, ok := f.opts.Client.(releaseClient); ok {
+		return client.Release(infoHash, dir)
+	}
+	// As above: never stop an unrelated torrent through the global method.
+	return nil
+}
+
+// copyMatchingIndexFiles copies only files the candidate torrent names and
+// whose length matches the held copy. Extra held files are left behind, so a
+// valid candidate with different segment boundaries or key statements is not
+// rejected for borrowing an unrelated old file.
+func copyMatchingIndexFiles(from, to string, metadata []byte) error {
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		return err
+	}
+	if len(info.Files) != len(info.FileSizes) {
+		return fmt.Errorf("%w: file sizes are inconsistent", errUnsafeIndexMetadata)
+	}
+	for i, name := range info.Files {
+		if name == "" || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || len(name) >= 3 && name[:3] == "../" {
+			return fmt.Errorf("%w: unsafe path %q", errUnsafeIndexMetadata, name)
+		}
+		source := filepath.Join(from, filepath.FromSlash(name))
+		fileInfo, err := os.Lstat(source)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
+			continue
+		}
+		destination := filepath.Join(to, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+			return err
+		}
+		in, err := os.Open(source)
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		_ = in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
+}
+
+func (f *Follower) cachedMetadata(infoHashText string, infoHash [20]byte) ([]byte, bool) {
+	if metadata, err := f.opts.Store.LoadIndexVersionTorrent(f.storeAddress, infoHashText); err == nil {
+		if swarm.VerifyMetadata(metadata, infoHash) == nil {
+			return metadata, true
+		}
+	}
+	if metadata, err := f.opts.Store.LoadIndexTorrent(f.storeAddress); err == nil {
+		if swarm.VerifyMetadata(metadata, infoHash) == nil {
+			return metadata, true
+		}
+	}
+	if torrent, found, err := f.knownMetadata(infoHash); err == nil && found {
+		if swarm.VerifyMetadata(torrent.Metadata, infoHash) == nil {
+			return torrent.Metadata, true
+		}
+	}
+	return nil, false
+}
+
+// ensureSeeding makes the held index a source again after a restart. It never
+// treats a transient client or network error as proof that the held bytes are
+// damaged.
+func (f *Follower) ensureSeeding(ctx context.Context) error {
+	if !f.hasHeld || f.held == nil {
+		return nil
+	}
+	if f.seeded && f.seededHash == f.heldInfoHash {
+		return nil
+	}
+	metadata, ok := f.cachedMetadata(infoHashText(f.heldInfoHash), f.heldInfoHash)
+	if !ok {
+		torrent, err := f.fetchMetadata(ctx, f.heldInfoHash)
+		if err != nil {
+			return err
+		}
+		if err := swarm.VerifyMetadata(torrent.Metadata, f.heldInfoHash); err != nil {
+			return err
+		}
+		metadata = torrent.Metadata
+	}
+	if err := f.verifyAndSeed(ctx, f.heldInfoHash, metadata, f.heldDir); err != nil {
+		return err
+	}
+	_ = f.opts.Store.SaveIndexTorrent(f.storeAddress, metadata)
+	f.seeded = true
+	f.seededHash = f.heldInfoHash
+	return nil
+}
+
+func (f *Follower) removeCandidate(infoHash [20]byte, dir string) {
+	_ = f.removeFrom(infoHash, dir)
+	_ = f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHashText(infoHash))
+}
+
+// samePath compares two existing paths without following a final symlink.
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ab, err := filepath.Abs(a)
+	if err != nil {
+		return false
+	}
+	bb, err := filepath.Abs(b)
+	if err != nil {
+		return false
+	}
+	if filepath.Clean(ab) == filepath.Clean(bb) {
+		return true
+	}
+	aInfo, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bInfo, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(aInfo, bInfo)
+}

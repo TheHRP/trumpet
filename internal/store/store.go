@@ -43,10 +43,11 @@ var (
 type Store struct {
 	root string
 
-	mu           sync.RWMutex
-	lock         *fileLock
-	closed       bool
-	durableReady bool
+	mu             sync.RWMutex
+	lock           *fileLock
+	closed         bool
+	durableReady   bool
+	firstSeenCache firstSeenCacheEntry
 }
 
 type fileLock struct {
