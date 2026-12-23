@@ -1618,8 +1618,10 @@ The first check prints `OK` for the four whole-file paths and the two parts. The
 | The index payload is the list under [The index torrent layout](#the-index-torrent-layout-question-7), with `padding/<S>-<K>` | It also has `envelopes/<NNNNNN>.age`, and padding is `padding/<S>-<K>-<E>` |
 | The append-only test compares entries and key statements | It also compares envelopes |
 | `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more |
+| Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the feed key signs it |
 
-Trust, key statements, placement, audits, eviction and quarantine do not differ.
+Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.
 
 ## Placement
 
@@ -3092,7 +3094,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 ## Open questions
 
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
-- TOOT-101: private feeds are proposed in [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). Its seven questions need the maintainer's written answer on the pull request before merge.
+- TOOT-101: private feeds are proposed in [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). The maintainer has answered its questions; the finished text needs written approval before merge.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.

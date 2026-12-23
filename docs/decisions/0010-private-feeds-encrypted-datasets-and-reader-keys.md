@@ -7,7 +7,7 @@ areas: ["private feeds","encryption","keys","class","index layout","recovery"]
 
 # Private feeds: encrypted datasets and reader keys
 
-This is the TOOT-101 design. It contains no production code and starts none. It is a proposal until the maintainer approves it in writing on the pull request; the [questions](#questions-for-the-maintainer) are at the end.
+This is the TOOT-101 design. It contains no production code and starts none. The maintainer answered its questions on 2026-12-23, and the [answers](#answers-from-the-maintainer) are worked in below. It stays a proposal until the maintainer approves the finished text in writing.
 
 ## Two things to know first
 
@@ -25,11 +25,12 @@ The design has to fit what exists. Holders compare blocks with each other, so ev
 ## Decision
 
 1. `private` becomes the second defined class. Every dataset in a private feed is **encrypted** before it is packed.
-2. Files are encrypted with [age](https://c2sp.org/age), one age file per original file, using age's post-quantum keys.
+2. Files are encrypted with [age](https://c2sp.org/age), one age file per original file. The archive picks one of age's two key types for the whole feed: **secure** (post-quantum) or **compat** (works with older `age` versions).
 3. Each dataset has its own random **dataset key**. All holders store the same encrypted bytes, whoever can read them.
 4. Dataset keys reach people in **key envelopes**, small age files in the index, encrypted to the **reader keys** of the people who may open them. Adding a reader adds an envelope and changes no dataset.
 5. File names, hashes and real collection names are encrypted. The index itself stays readable, with random labels in place of names. Sizes, counts and timing stay visible.
-6. Placement, audits, rescue, eviction, quarantine and every key rule stay exactly as they are. They work on encrypted bytes and never need a key.
+6. Evicting a dataset, and telling the archive it may stop seeding, need verified copies on **two thirds of the group** instead of a fixed five.
+7. Placement, audits, rescue, quarantine and every key rule stay exactly as they are. Nothing that decides what to store or erase ever needs a key.
 
 ## What a private feed is
 
@@ -50,12 +51,12 @@ The design has to fit what exists. Holders compare blocks with each other, so ev
 | **Reader key** | Reader | By that person, with an offline copy | The envelopes encrypted to it |
 | **Dataset key** | Dataset | Only inside envelopes. Trumpet never writes one to disk unencrypted | Every file in that dataset |
 
-- Both are ordinary age post-quantum identities, as made by `age-keygen -pq`.
+- Both are ordinary age identities of the feed's [key type](#two-key-types), as made by `age-keygen -pq` (secure) or `age-keygen` (compat).
 - A reader key is not a feed, operator, trustee, family or module key, and must never double as one. It signs nothing and gives no authority.
 - **Reading and authority are separate.** An operator or trustee cannot read the feed unless they are also a reader. A reader cannot publish, delete or freeze anything.
 - `publish` needs only the readers' public keys. Someone who steals the ingest machine still sees whatever plain files are on it.
 
-**A public key must be checked in person.** An age post-quantum public key is 1,959 characters, too long to compare by eye. Its **fingerprint** is the SHA-256 of that text without a newline, in hex, so `printf %s "$key" | sha256sum` gives the same answer without Trumpet.
+**A public key must be checked in person.** A secure public key is 1,959 characters, too long to compare by eye; a compat one is 62. The **fingerprint** of either is the SHA-256 of that text without a newline, in hex, so `printf %s "$key" | sha256sum` gives the same answer without Trumpet.
 
 ## Encrypting a dataset
 
@@ -79,8 +80,8 @@ The outer `manifest` therefore says nothing about the originals:
 
 The two lists join by path: the name list says which stored file to decrypt, and the manifest checks the result. Paths in both obey today's path-safety rules, checked again after decryption. Because all of this is inside the dataset, the signed dataset ID covers it.
 
-- **Size.** For an original of `p` bytes the encrypted file is `1,627 + 16 + p + 16 × max(1, ceil(p / 65,536))` bytes. That is about 1.7 KB for each file plus 0.02%, or 16.6 MB for 10,000 tiny files. Both caps, the add entry's `size` and every budget count encrypted bytes. The metadata files count toward the file cap, so a dataset holds at most 9,997 originals.
-- **Split files.** The original is split first and each part is encrypted in its own dataset, under that dataset's key. Decrypt the parts, join them with `cat`, and check the result against `wholes`. `publish` must choose parts that still fit the size cap once encrypted.
+- **Size.** For an original of `p` bytes the encrypted file is `H + 16 + p + 16 × max(1, ceil(p / 65,536))` bytes, where `H` is 1,627 for secure keys and 168 for compat keys. For 10,000 tiny files that adds 16.6 MB or 2 MB. Both caps, the add entry's `size` and every budget count encrypted bytes. The metadata files count toward the file cap, so a dataset holds at most 9,997 originals.
+- **Split files.** The original is split first and each part is encrypted in its own dataset, under that dataset's key. Decrypt the parts, join them with `cat`, and check the result against the opened `wholes`. `publish` must choose parts that still fit the size cap once encrypted.
 - **Not repeatable.** Keys are random, so encrypting the same files twice gives different dataset IDs. If `publish` is interrupted before its index is written, it throws the staged datasets away and encrypts again.
 - **More disk.** The archive cannot hard-link the originals. Its work directory holds a full encrypted copy.
 - **Knowing what is already published.** Publish skips a file by collection, path and original hash. For a private feed that list lives in the `state` cache, which is as private as the originals beside it. Rebuilding a lost cache needs a reader key, which should not be on the ingest machine. So `publish` stops when the cache is lost, rather than encrypting everything again under new IDs and labels. A reader rebuilds the cache on another machine from the index and the datasets, and carries the file back.
@@ -100,29 +101,42 @@ AGE-SECRET-KEY-PQ-1...
 AGE-SECRET-KEY-PQ-1...
 ```
 
-The text is printable ASCII with LF endings. `reader` lines are sorted. Each `dataset` line is followed by exactly one key line. Unknown comment lines are ignored. Trumpet takes no key from an envelope whose version it does not know, and says so. One envelope holds at most 10,000 datasets.
+The text is printable ASCII with LF endings. `reader` lines are sorted. Each `dataset` line is followed by exactly one key line, which starts `AGE-SECRET-KEY-1` in a compat feed. Unknown comment lines are ignored. Trumpet takes no key from an envelope whose version it does not know, and says so. One envelope holds at most 10,000 datasets.
 
 - **Written before it is needed.** The envelope is on disk before the add entries it serves, and the same index version carries both.
 - **Never encrypted to a newcomer alone.** An ordinary envelope goes to all current readers. One that shares older keys goes to the newcomer and to every current reader who can already open those datasets, so they see who has joined them. It never goes to a reader who was added without the history. Datasets with different readers therefore need separate envelopes; the `reader` lines of the old ones say who has what.
 - **The reader list is the archive's statement, not proof.** An envelope does show how many keys it was encrypted to. If that differs from the number of `reader` lines, Trumpet warns.
 - **An envelope gives no authority.** A key counts for a dataset only if it opens that dataset's `manifest.age`. A wrong or forged envelope can only fail to open something.
 - **Position in the index.** New envelopes go after the new segments in a version block. A version may add only envelopes, which would repeat today's padding name, so in private feeds the padding file is `padding/<S>-<K>-<E>`, where `E` is the number of envelopes so far. Open feeds keep their layout.
-- **Append-only.** A new index version must carry every held envelope byte for byte, or the client keeps the held index, as for entries. After a freeze of the feed key, envelopes in version blocks after the one holding the cutoff may go, like the entries there.
-- **Forks.** A fork of a private feed is private too. Its `envelopes/` starts with the old ones up to the cutoff. A `feed` line may name this feed or one it adopts.
+- **Append-only.** A new index version must carry every held envelope byte for byte, or the client keeps the held index, as for entries. After a freeze of the feed key, envelopes in version blocks after the one holding the cutoff may go, like the entries there. But a history envelope there can hold the only copy of a reader's keys to older datasets. So the archive must carry over, as new envelopes, every one it wrote itself that still serves a surviving dataset. It leaves out the thief's. The `state` cache records which are its own.
+- **Forks.** A fork of a private feed is private too. Its `envelopes/` starts with the old ones up to the cutoff, plus any later ones that the same rule carries over. A `feed` line may name this feed or one it adopts.
 
 ## Why age
 
 | Check | Result |
 | --- | --- |
-| License | BSD-3-Clause for `filippo.io/age` v1.4.0 and the three modules it links: `filippo.io/hpke`, `golang.org/x/crypto` and `golang.org/x/sys`. The change that adds it repeats the check and keeps the notices |
+| License | BSD-3-Clause for `filippo.io/age` v1.4.0 and the three modules it links: `filippo.io/hpke`, `golang.org/x/crypto` and, on amd64 only, `golang.org/x/sys`. The change that adds it repeats the check and keeps the notices |
 | Rule 1 | A test program using it built for all eight targets with `CGO_ENABLED=0` and Go 1.26.0. It linked neither `os/exec` nor `net` |
-| Stock tools | Two independent command-line tools: `age` 1.3.0 or later, and `rage` 0.13.0 or later (MIT or Apache-2.0) |
+| Stock tools | Two independent command-line tools, `age` and `rage` (MIT or Apache-2.0). Secure feeds need `age` 1.3.0 or `rage` 0.13.0, or later |
 | Published format | [Specified outside either program](https://c2sp.org/age). It checks integrity, and it does not name the recipients |
 | Already here | Decision 0009 chose it for Trombone's stored files |
 
-**Post-quantum keys, and only those.** Anyone may copy the encrypted data and the envelopes today and wait for better computers. age's older X25519 keys do not protect against that. The cost is long public keys, 1.6 KB per file, and newer tools: Debian 13 ships age 1.2.1, which cannot open these files without [an extra plugin](https://github.com/FiloSottile/age/tree/main/extra/age-plugin-pq). A dataset never mixes the two kinds.
-
 **Rule 8** says recovery works with stock tools, and bans new container and archive formats. This note reads age as a stock tool, and one age file per original as neither a container nor an archive. The outer layer stays a plain torrent with a `sha256sum` manifest, and split files still join with `cat`. The rule's text does not change.
+
+### Two key types
+
+| | **Secure** | **Compat** |
+| --- | --- | --- |
+| Keys | Post-quantum (`age1pq1...`) | X25519 (`age1...`) |
+| Opens with | `age` 1.3.0 or `rage` 0.13.0, or later. Debian 13 ships `age` 1.2.1, which needs [an extra plugin](https://github.com/FiloSottile/age/tree/main/extra/age-plugin-pq) | Any of those, and older ones |
+| Someone copies the data now and gets a quantum computer later | Protected | **Not protected** |
+| Added to each file | About 1.7 KB | About 0.2 KB |
+| Length of a public key | 1,959 characters | 62 characters |
+
+- **The archive picks once per feed,** before the first publish. Trumpet explains the difference and suggests secure. It never picks compat by itself.
+- **All reader keys and dataset keys in a feed have that type.** `age` itself refuses to encrypt one file to both, because the weaker key would undo the stronger. `publish` refuses a reader file with the wrong type in it and says whose key to replace.
+- **No new field records it.** The key text and every envelope's header show the type, and the `state` cache remembers it.
+- **Changing it takes a new feed.** What was published with compat keys can be copied and kept, so switching could not protect it.
 
 ### Recovery without Trumpet
 
@@ -131,31 +145,43 @@ With the index and the datasets from any BitTorrent client, a reader needs `age`
 ```sh
 umask 077
 id=<dataset ID>                           # its folder holds the outer manifest
+fail() { echo "stopped: $1" >&2; exit 1; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 for e in envelopes/*.age; do age -d -i reader.key "$e" 2>/dev/null; done |
   grep -A1 "^# dataset $id\$" | grep '^AGE-SECRET-KEY-' | sort -u > "$work/key"
-[ -s "$work/key" ] || { echo "no key for $id" >&2; exit 1; }
+[ -s "$work/key" ] || fail "no key for $id"
 unlock() { age -d -i "$work/key" "$id/$(echo "$1" | cut -c1-2)/$1"; }
 stored() { grep "  $1\$" "$id/manifest" | cut -c1-64; }
-unlock "$(stored manifest.age)" > "$work/manifest"
-unlock "$(stored names.age)"    > "$work/names"
+unlock "$(stored manifest.age)" > "$work/manifest" || fail "manifest"
+unlock "$(stored names.age)"    > "$work/names"    || fail "names"
+mkdir -p out
 while IFS= read -r line; do
   name=$(printf %s "$line" | cut -c67- | sed 's/\.age$//')
   mkdir -p "out/$(dirname "$name")"
-  unlock "$(printf %s "$line" | cut -c1-64)" > "out/$name"
+  unlock "$(printf %s "$line" | cut -c1-64)" > out/.partial || { rm out/.partial; fail "$name"; }
+  mv out/.partial "out/$name"
 done < "$work/names"
+whole=$(stored wholes.age)                # only a part of a split file has one
+[ -z "$whole" ] || unlock "$whole" > "wholes-$id" || fail "wholes"
 cd out && sha256sum -c "$work/manifest"
 ```
 
-It tries every envelope, because each publish adds a new one. It writes only this dataset's key to disk, in a private temporary folder that it removes at the end. It runs in `bash`, `sh` and `zsh`. It does not check paths for safety or handle names with escaped characters, so use it only on a feed whose archive you trust.
+For a split file, run it once for each part, then join the parts in order and check the result:
 
-**What was tried.** On 2026-12-23, with `age` 1.3.1 on macOS and generated files:
+```sh
+cd out && cat big.mov.part* > big.mov && sha256sum -c ../wholes-<dataset ID>
+```
 
-- Three files, one of them empty and one in a folder with a space, were encrypted by hand. Today's unchanged `trumpet publish --no-seed` packed them under a `class=private` root.
-- A second reader's key opened a three-reader envelope, and the originals came back identical and passed `sha256sum -c`. A key that was not in the envelope was refused.
-- Two parts encrypted under different dataset keys decrypted and joined correctly.
+The script tries every envelope, because each publish adds a new one. It stops at the first file that does not decrypt, and keeps no part of that file. Do not trust a file that the last line marks `FAILED`. It writes only this dataset's key to disk, in a private temporary folder that it removes at the end. It runs in `bash`, `sh` and `zsh`. It does not check paths for safety or handle names with escaped characters, so use it only on a feed whose archive you trust.
 
-**What was not tried:** `rage`, a full-size dataset, the network, or envelopes inside an index torrent.
+**What was tried.** On 2026-12-23, on macOS, with generated files:
+
+- An empty file, a file in a folder with a space, a third file and a split file were encrypted by hand, once with secure keys and once with compat keys. Today's unchanged `trumpet publish --no-seed` packed them as three datasets under a `class=private` root.
+- A second reader's key opened the three-reader envelopes. Both commands above were run as printed, in `bash`, `sh`, `zsh` and `dash`, with `age` 1.3.1. Every file came back identical, the split one included.
+- With `age` 1.2.1, the version in Debian 13, the compat feed came back identical too, and the secure one was refused.
+- With one byte damaged in a data file or in the manifest, the script stopped and kept nothing of that file. A key that was not in the envelope was refused.
+
+**What was not tried:** `rage`, a full-size dataset, the network, envelopes inside an index torrent, or `group` entries.
 
 ## What others can see
 
@@ -172,7 +198,8 @@ Assume the index, the envelopes and the encrypted datasets are public. DHT nodes
 | Content policy | Yes | Write a neutral one. It must not describe the contents or name anyone |
 | When things are published, retired or deleted | Yes | Batching blurs it; nothing hides it |
 | That the feed is private, and its public feed, operator and trustee keys | Yes | They are what clients verify |
-| Number of reader keys, and when it changes | Yes | An envelope shows how many keys it was encrypted to, but not which |
+| Number of reader keys, the key type, and when they change | Yes | An envelope shows how many keys it was encrypted to and their type, but not which keys |
+| Size of the group | Yes | It is a plain number in the index, because clients without a key need it |
 | IP addresses of everyone who holds or fetches | Yes | Unchanged from open feeds. For three friends, this is close to a list of who they are |
 
 Trumpet's own log and errors must not print original names or keys, because people paste them into bug reports.
@@ -222,12 +249,12 @@ The archive decides who reads. It keeps a text file of public keys, one per line
 | **rebuild** | Needs `--identity`. Restores to `<dir>/<real collection>/<path>`. It lists every dataset it could not open and exits with an error, because one of those may hold a newer version of a file. Datasets with one label must agree on the real name, or it stops |
 | **Output of both** | The restored files are plain files on that disk. Temporary downloads stay encrypted. A failed decryption or hash check deletes that output file |
 | **Catalog search** | A catalog is an encrypted dataset in the `catalog` collection, with its own key. For each dataset it covers it holds copies of the opened `manifest`, name list, `collection` and `wholes`, under `<segment>/<torrent name>/`. Search downloads and opens it locally, and no search term leaves the machine |
-| **survey** | Every number works without a key. Split files need catalogs, so without `--identity` their rows are unknown |
+| **survey** | Every number works without a key. "Below 5" becomes below the two-thirds number. Split files need catalogs, so without `--identity` their rows are unknown |
 | **Audits** | Unchanged. Holders have identical bytes, so one block still compares with another |
-| **Holder counts and rescue** | Unchanged. Any client with all the encrypted bytes is a holder, reader or not |
-| **Eviction** | Unchanged: five other verified holders, the weekly allowance, and a replacement first |
+| **Holder counts and rescue** | Unchanged, including the floor of three holders. Any client with all the encrypted bytes is a holder, reader or not |
+| **Eviction** | Needs [two thirds of the group](#copies) as other verified holders, instead of five. The weekly allowance and a replacement first still apply |
 | **Delete and quarantine** | Unchanged: 30 days, unseeded. A delete does not take back the key, which stays in the append-only index. Emergency erase and local drop also work as today, and only on copies held by clients that obey them |
-| **Seed and leave** | Unchanged: five verified holders. The report counts encrypted copies and says nothing about keys |
+| **Seed and leave** | The same two-thirds number, instead of five. The report counts encrypted copies and says nothing about keys |
 
 ## Small groups
 
@@ -254,30 +281,52 @@ In a group of three, one person usually holds the operator key and a trustee key
 
 ### Copies
 
-The safety numbers do not shrink for small groups. What follows from that:
+A fixed five can never be reached by three friends. So in a private feed two numbers follow the size of the group:
 
-| Number | With three friends | What to do |
-| --- | --- | --- |
-| Five other verified holders to evict | Never reached, so **nothing is ever evicted**. Data a client no longer wants stays, still using its budget. Only a delete, an emergency erase or a local drop frees space | Give the feed a budget larger than it will ever need, with room for the 10% reserve |
-| Five verified holders to seed and leave | Never reached, so `publish` never says the archive may stop | The archive keeps seeding. `publish` shows the real count and does not suggest leaving |
-| Fewer than three holders starts a rescue | With three copies, quiet. With two, a rescue that never ends, so every client takes whatever fits | This is the wanted result: everyone holds everything |
-| One verified holder per network | Friends in one house, or on a private overlay network, do not count for each other | Keep copies in different places |
+> **needed = two thirds of the group, rounded up, and never less than 2.**
 
-Lowering these numbers for private feeds was considered and rejected. They protect the last copies of a dataset, and a small group has the fewest to lose.
+| Group | 3 | 4 | 5 | 6 | 9 | 12 | 30 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Other verified holders needed | 2 | 3 | 4 | 4 | 6 | 8 | 20 |
+
+- **What it decides.** A client may evict a dataset only when that many *others* hold it. `publish` says the archive may stop seeding once that many others hold every dataset it seeds.
+- **What the group is.** The number of machines that people have agreed will keep copies, counting the archive's own if it will stay. The archive states it, because a reader may hold two keys or no copy. Recovery keys do not count.
+- **Where it is.** In a new kind of index entry, signed by the feed key like an `add`, so that clients without a key can read it:
+
+  ```text
+  previous=<entry hash> kind=group machines=<n>
+  ```
+
+  `n` is a decimal integer from 1 through 1,000,000 with no leading zero. The latest valid entry counts. An older client carries and ignores the unknown kind, and keeps to five.
+- **A larger number applies at once. A smaller one waits 30 days** on each client's own clock, because it makes eviction easier. This also gives trustees time to freeze a stolen feed key. Until then the client uses the largest number in force. An entry that a freeze cuts off no longer counts.
+- **No number, no change.** Until a client has a `group` entry it uses five. `publish` asks for the number at the first publish.
+- **It is a requirement, never evidence.** Each client still proves every copy with its own audits from the last 7 days, as rule 6 demands. Counts from anyone else still cannot cause an eviction. The audit target becomes the needed number plus one.
+
+What follows for a small group:
+
+| Situation | Result |
+| --- | --- |
+| Three friends, all holding a dataset | One may evict it when they need the space, or the archive may stop seeding it. **Two copies are then left** |
+| Two copies left | Rescue still starts below three holders. The third machine takes the dataset back when it has room. A rescue never evicts anything, so the two rules cannot chase each other |
+| Two friends in one house | They count as one, because audits count one holder per network. A group of three where two share a network never evicts |
+| A group of two | Never evicts and never gets the "you can stop" report |
+| A group of eight or more | Needs more than five, so it is stricter than an open feed. If the feed is much bigger than the members' disks, most datasets will never reach two thirds, and nothing is evicted |
+
+**The cost.** With a group of three, two false or relayed audits are enough to talk a client out of a copy, where an open feed needs five. The 5% weekly allowance and the replacement-first rule still limit the damage.
 
 ## Threats
 
 | Who | What stops them | What remains |
 | --- | --- | --- |
 | **A stranger or crawler** with the encrypted data | age, with a separate key per dataset | Everything marked visible above, and a copy kept until a key leaks |
-| **Someone with a future quantum computer** | Post-quantum keys for files and envelopes | A break in age or its algorithms |
+| **Someone with a future quantum computer** | Post-quantum keys, in a secure feed only | **In a compat feed, everything.** In a secure one, a break in age or its algorithms |
 | **A network provider** | Contents are encrypted | Which addresses share which torrents, when and how much |
 | **A follower who is not a reader** | They hold no key | The same as a stranger, and their own legal exposure for data they cannot check |
 | **A current reader** | Nothing but trust | They can copy and share everything they can open |
 | **A removed reader** | New dataset keys | Everything they could already read, for good |
 | **A thief with a holder's disk** | Encrypted data, and no key in the data directory | The feed address, sizes, and any files restored there |
 | **A trustee or operator** who is not a reader | They hold no reader key | Their usual powers over the feed |
-| **A thief with the feed key** | They cannot open old data or make a stranger's key work | Junk, and envelopes that open nothing, until a freeze |
+| **A thief with the feed key** | They cannot open old data or make a stranger's key work. A smaller group number waits 30 days | Junk, and envelopes that open nothing, until a freeze |
 | **An archive that adds a reader in secret** | The key count shows in the envelope | The archive can hand over the files directly. Readers must trust it |
 | **A lying client that says it erased a copy** | Nothing here | TOOT-102 designs what can honestly be said about that |
 
@@ -298,23 +347,26 @@ A private feed protects contents. It does not make anyone anonymous, and it is n
 
 ## Consequences
 
+- The number of verified holders that eviction needs becomes an input instead of a constant.
 - The non-goal "Access control or encryption" becomes a non-goal of the `open` class only.
-- A private feed is mostly work in `publish`, `retrieve`, `rebuild` and the index layout. The parts that decide what to store or erase do not change.
+- A private feed is mostly work in `publish`, `retrieve`, `rebuild` and the index layout. Of the parts that decide what to store or erase, only that number changes.
 - Trumpet gains one direct dependency when this is built.
 - An archive needs disk space for a second copy of everything.
-- Recovering a private feed needs a recent `age` and a key, on top of the usual tools.
+- Recovering a private feed needs `age` and a key, on top of the usual tools. A secure feed needs a recent `age`.
 - Nothing here may delay `follow`, audit, rescue, eviction, `retrieve` or a release. Building it needs its own plan and tickets.
 
-ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-proposed). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope and encrypted-dataset formats.
+ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-proposed). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope, `group` entry and encrypted-dataset formats.
 
-## Questions for the maintainer
+## Answers from the maintainer
 
-Each has a recommendation, which is what the note above says.
+Given on 2026-12-23.
 
-1. **Format.** Use age with post-quantum keys only, and read rule 8 as allowing it? The cost is that Debian 13's own `age` package is too old to open the files.
-2. **Metadata.** Leave the index readable, with random labels, and leave exact file sizes and counts visible in the first version?
-3. **Following.** Let `follow` work without a key, so that only the warning keeps non-readers away? The alternative is to demand a reader key at each start, which puts keys on machines that run all day.
-4. **Trustees.** Change nothing, and let private feeds with three or four trustees wait for `trumpet-root 2`?
-5. **Copies.** Keep five verified holders for eviction and for seed and leave, so that a small group never evicts and never gets the "you can leave" report?
-6. **Backup.** Refuse to publish a private feed with fewer than two reader keys?
-7. **Word.** Use "reader" for a person with a key, because "member" is taken?
+1. **Format.** `age`, with either key type. The archive picks secure or compat.
+2. **Metadata.** The index stays readable, with random labels. Exact sizes and counts stay visible in the first version.
+3. **Following.** `follow` works without a key.
+4. **Trustees.** The rules stay as they are. Private feeds with three or four trustees wait for `trumpet-root 2`.
+5. **Copies.** Two thirds of the group, not a fixed five.
+6. **Backup.** `publish` refuses a private feed with fewer than two reader keys.
+7. **Word.** "Reader".
+
+These details follow from the answers and were chosen here: one key type per feed, secure as the suggestion, the `group` entry, rounding up with a least value of 2, the 30-day wait for a smaller number, and leaving the rescue floor at three.

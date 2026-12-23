@@ -107,6 +107,8 @@ Proposed by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets
 | **Recovery key** | A reader key kept offline as a backup. |
 | **Dataset key** | The random key that opens one encrypted dataset. It is stored only in key envelopes. |
 | **Key envelope** | A file in a private feed's index that holds dataset keys, encrypted to the readers who may open those datasets. |
+| **Secure, compat** | The two key types an archive can pick for a private feed: post-quantum keys, or older keys that more versions of `age` can open. |
+| **Group size** | The number of machines that are meant to keep copies of a private feed, as the archive states it in the index. Two thirds of it replaces the usual five verified holders. |
 | **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
 | **Collection label** | The random name that stands for a collection in a private feed's index. |
 
