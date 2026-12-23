@@ -20,13 +20,13 @@ With 6, 7, 12 and 30 holders, both the ordinary-allowance and large-batch cases 
 Open-feed eviction and seed-and-leave both use **stop-and-check**:
 
 1. Stop serving the dataset, including all audit answers, but keep its bytes.
-2. Audit the others again. Only audits started after the stop count for this check. The priority target is six groups; five post-stop passes are required.
+2. Audit the others again. Only audits started after the stop count for this check, and the seven-day freshness limit still applies. The priority target is six groups; five post-stop passes are required.
 3. If at least five distinct public network groups pass, the client may erase the victim, or the archive may report that dataset safe to leave. A client must not resume serving between a passing check and the erasure.
 4. If fewer pass, resume serving at once. Wait a random 1 to 7 days before another stop-and-check for that dataset.
 
 For eviction, the replacement is already downloaded and verified first, and the allowance and victim order are rechecked after the post-stop audits. A multi-victim batch checks each victim immediately before its removal; the first failed check stops the batch, and earlier evictions are not undone.
 
-For seed-and-leave, the archive performs this check for every dataset in one leaving attempt. It keeps passed datasets stopped during that attempt. If any dataset has fewer than five post-stop verified holders, the archive resumes every dataset and retries the whole attempt after the random wait; a resumed dataset needs a new check. Only when every dataset passes in the same attempt may it leave them stopped and report that it is safe to go.
+For seed-and-leave, the archive performs this check for every dataset in one leaving attempt. It keeps passed datasets stopped during that attempt. Only post-stop passes count, and each must still be younger than seven days when the archive leaves. If an attempt runs long enough that a pass would reach seven days, the archive re-audits that dataset while it is still stopped; a failed refresh fails the attempt. If any dataset has fewer than five post-stop verified holders, the archive resumes every dataset and retries the whole attempt after the random wait; a resumed dataset needs a new check. Only when every dataset passes in the same attempt with fresh post-stop audits may it leave them stopped and report that it is safe to go.
 
 The two changes are inseparable. The model leaves zero serving copies when only the report changes, and four when only eviction changes. With both, the eviction model leaves at least five copies for every tested population, and seed-and-leave leaves five when the archive starts with five volunteers.
 
@@ -34,7 +34,7 @@ The two changes are inseparable. The model leaves zero serving copies when only 
 
 Each eviction attempt adds one post-stop audit round. Five passes are required; with a sixth group available, up to six may answer so one can fail. That is normally **5-6 block audits, 80-96 KiB of block payload**, plus handshake, bitfield, request and connection overhead. An answered audit has up to 60 seconds of existing timeout budget. A no-answer peer has one retry after 60 seconds, so a fully serial 12-peer round is bounded at about 36 minutes by the existing timeouts. A failed check resumes service and delays that eviction by 1-7 days.
 
-Seed-and-leave pays the same per dataset before the archive can leave: normally 80-96 KiB of block payload per dataset, plus overhead, with the same retry wait when a dataset has fewer than five serving holders.
+Seed-and-leave pays the same per dataset before the archive can leave: normally 80-96 KiB of block payload per dataset, plus overhead, with the same retry wait when a dataset has fewer than five serving holders. Attempts that last longer than seven days also refresh each dataset's passes before they expire.
 
 ## Alternatives
 
