@@ -765,10 +765,29 @@ func feedKeyAtLogPosition(terms []logPositionedFeedKey, position int) ed25519.Pu
 	return selected
 }
 
+// DeleteSignersAuthorized reports whether signers are the authorized
+// ordinary-delete set (the operator alone) or the emergency-erase set (the
+// operator and three distinct current trustees). It does not decide which
+// entries are otherwise valid.
+func DeleteSignersAuthorized(signers []ed25519.PublicKey, operator ed25519.PublicKey, trustees []ed25519.PublicKey) bool {
+	return deleteSignersAuthorizedForLog(signers, operator, trustees)
+}
+
 func deleteSignersAuthorizedForLog(signers []ed25519.PublicKey, operator ed25519.PublicKey, trustees []ed25519.PublicKey) bool {
 	if len(operator) != keys.PublicKeySize {
 		return false
 	}
+	unique := make([]ed25519.PublicKey, 0, len(signers))
+	seen := make(map[string]bool, len(signers))
+	for _, signer := range signers {
+		id := string(signer)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, signer)
+	}
+	signers = unique
 	if len(signers) == 1 {
 		return publicKeyBytesEqual(signers[0], operator)
 	}
