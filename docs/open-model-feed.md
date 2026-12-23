@@ -9,7 +9,9 @@ The idea is an ordinary Trumpet feed that carries openly licensed AI models. It 
 
 One word needs care. TERMINOLOGY.md reserves "dataset" for one torrent and rules out "bundle" and "shard" for it, and "weight" already means placement weight. This document says **model folder** for everything needed to use one version of one model, and **model file** for a file of model parameters. A model folder usually spans several datasets.
 
-## Draft `policy.txt`
+## `policy.txt`
+
+**The maintainer accepted this text on 2026-12-23 as the final, permanent text for the first feed.** It is still not approval to publish a model or a feed; see [What must be true before anything is published](#what-must-be-true-before-anything-is-published).
 
 The feed's class is `open`. `follow` shows this text to every volunteer before it starts, so it is short and in plain words.
 
@@ -47,7 +49,7 @@ If something here breaks this policy, the archive will ask every client to
 delete it. No one can promise that every copy is gone.
 ```
 
-The exact bytes are fixed only when a root statement is made from the file. Until then this text is a draft with no hash.
+The exact bytes are fixed only when a root statement is made from the file. Until then it has no hash in any feed.
 
 ## Rules behind the policy
 
@@ -175,18 +177,27 @@ Joining parts from several datasets, starting from a feed address, is TOOT-63. T
 
 Writing this policy is separate from publishing under it. This document can be approved now. Publication waits for all of these.
 
-| Needed | Why | State on 2026-12-22 |
+| Needed | Why | State on 2026-12-23 |
 | --- | --- | --- |
 | TOOT-38, `publish` online half | Trumpet cannot seed a feed, and nobody can find one by its address, without it. `publish` works only with `--no-seed` today | Not started |
 | TOOT-62, `retrieve` from a dataset | Fetching and checking files from one dataset | Merged |
 | TOOT-63, `retrieve` from a feed | Finding a model folder by feed address and joining parts across datasets | Not started |
-| TOOT-39, signing and appending retire, delete and void entries (proposed addition) | Without it the archive cannot ask anyone to delete a mistake, which the policy promises to do | In progress |
-| TOOT-51 and TOOT-73, clients obeying a delete and an emergency erase (proposed addition) | Without them the request has no effect on volunteers' disks | Not started |
-| The maintainer's approval of the exact `policy.txt` | Its hash is permanent | Text accepted; see the answers below |
+| The maintainer's approval of the exact `policy.txt` | Its hash is permanent | Accepted 2026-12-23 as final text; see the answers below |
 | Keys: one operator key, one feed key and five independent trustees | The root statement names the operator and trustees | Not arranged |
 | The maintainer's written go-ahead for the first model | Publication cannot be undone | Not given |
 
 One rehearsal is possible before TOOT-38: pack generated files with `--no-seed`, seed a dataset with a stock BitTorrent client, and fetch it elsewhere with `trumpet retrieve <dataset ID> '<path regex>' <dest folder>`. That dataset is public too, so the rule on customer material applies.
+
+### Recommended before the first publication
+
+These are **recommended, not required**. Publication does not wait for them: the maintainer decided on 2026-12-23 that takedown support is not a prerequisite. In practice the first publication probably will wait for them, because without them the policy's promise to ask for deletion cannot be carried out.
+
+| Recommended | Why | State on 2026-12-23 |
+| --- | --- | --- |
+| TOOT-39, signing and appending retire, delete and void entries | Without it the archive cannot ask anyone to delete a mistake, which the policy promises to do | Verifying, pull request open |
+| TOOT-51 and TOOT-73, clients obeying a delete and an emergency erase | Without them the request has no effect on volunteers' disks | Not started |
+
+If the first model is published before these land, the archive has no way to ask clients to delete it yet. A kill switch is not a substitute: an emergency erase also needs the trustee signatures and client support.
 
 `follow` is not implemented either. Until volunteers can run it, the archive's machine may hold the only copy and must keep seeding.
 
@@ -267,8 +278,9 @@ The same mechanism could carry signed Trumpet releases. TOOT-76 decides how a vo
 1. **A license elsewhere in the feed is enough.** Each part of a split file is alone in its dataset, and packing can also separate a whole model file from its license. So a volunteer can seed model data without holding the license. Every model folder still carries the full license and notices. This is the maintainer's judgment, made without legal advice, and it is revisited if a rights holder objects. An objection is handled as a license problem, in the table above.
 2. **The short license list is right for the first feed.** It keeps the risk to volunteers low. The other families belong to later rings.
 3. **The engine source goes in every model folder.**
-4. **The draft `policy.txt` is accepted as the permanent text for the first feed.**
+4. **The `policy.txt` is accepted as the permanent text for the first feed.**
 
-## Still open
+## Maintainer's answers, 2026-12-23
 
-**Should publication also wait for takedowns to work?** TOOT-38 leaves them out, so TOOT-39, TOOT-51 and TOOT-73 are proposed prerequisites above. Recommendation: yes.
+5. **Publication does not need to wait for takedown support.** TOOT-39, TOOT-51 and TOOT-73 are recommended, not required, although in practice the first publication probably will wait for them. The required prerequisites above are unchanged otherwise.
+6. **Accepting the policy text does not approve publication.** The `policy.txt` above is confirmed, accepted and final, but no model or feed may be published without the separate written go-ahead below.
