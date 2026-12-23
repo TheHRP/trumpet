@@ -1102,14 +1102,21 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 			}
 		}
 	}
-	canonical, _, _, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
+	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
 	if err != nil {
 		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
 	}
-	canonicalPaddingOK := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), canonical) == nil
+	candidates := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		candidates = append(candidates, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		candidates = append(candidates, legacyReconstruction)
+	}
 	if !recorded.hasState && !recorded.hasRecord {
 		// With no recorded identity, an older writer's reorder is still
 		// usable when the canonical padding proves the directory intact.
+		canonicalPaddingOK := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), canonical) == nil
 		for _, order := range sources {
 			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) == nil && canonicalPaddingOK {
 				return append([]string(nil), order...), true, nil
@@ -1117,7 +1124,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		}
 	}
 	for _, order := range sources {
-		full, authoritative, err := r.completePrefixOrder(order, canonical, canonicalPaddingOK, cache)
+		full, authoritative, err := r.completePrefixOrder(order, candidates, cache)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1160,11 +1167,11 @@ func (r *publishRun) torrentFileOrder() ([]string, bool) {
 	return append([]string(nil), info.Files...), true
 }
 
-// completePrefixOrder accepts a prefix that matches the index identity the
-// work directory recorded and appends the files added since, in canonical
-// order.
-func (r *publishRun) completePrefixOrder(order []string, canonical []string, canonicalPaddingOK bool, cache *orderMatchCache) ([]string, bool, error) {
-	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
+// completePrefixOrder tries the candidate full orders that extend the
+// recorded prefix. The completed hash decides first; otherwise the prefix
+// hash plus a valid appended suffix decides.
+func (r *publishRun) completePrefixOrder(prefix []string, candidates [][]string, cache *orderMatchCache) ([]string, bool, error) {
+	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), prefix)
 	if err != nil || len(missing) == 0 {
 		return nil, false, nil
 	}
@@ -1172,30 +1179,44 @@ func (r *publishRun) completePrefixOrder(order []string, canonical []string, can
 	for _, name := range missing {
 		missingSet[name] = true
 	}
-	full := append([]string(nil), order...)
-	for _, name := range canonical {
-		if missingSet[name] {
-			full = append(full, name)
+	var completions [][]string
+	seen := make(map[string]bool)
+	for _, candidate := range candidates {
+		suffix := make([]string, 0, len(missing))
+		for _, name := range candidate {
+			if missingSet[name] {
+				suffix = append(suffix, name)
+			}
+		}
+		if len(suffix) != len(missing) {
+			continue
+		}
+		full := append(append([]string(nil), prefix...), suffix...)
+		if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full) != nil {
+			continue
+		}
+		key := strings.Join(full, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		completions = append(completions, full)
+	}
+	for _, full := range completions {
+		matches, err := cache.matchesOrder(r, full)
+		if err != nil {
+			return nil, false, err
+		}
+		if matches {
+			return full, true, nil
 		}
 	}
-	if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full) != nil {
-		return nil, false, nil
-	}
-	// The recorded identity may be the completed index, after a publish
-	// advanced it, or the prefix itself, after an interrupted publish. The
-	// info hash commits the padding bytes, so it decides even when an old
-	// order put different files in a version block.
-	if matches, err := cache.matchesOrder(r, full); err != nil {
+	matches, err := cache.matchesOrder(r, prefix)
+	if err != nil || !matches {
 		return nil, false, err
-	} else if matches {
-		return full, true, nil
 	}
-	if matches, err := cache.matchesOrder(r, order); err != nil {
-		return nil, false, err
-	} else if matches {
-		// The prefix is the recorded identity. The new blocks are in
-		// canonical order, so their padding must also be canonical.
-		if canonicalPaddingOK {
+	for _, full := range completions {
+		if index.ValidateDirectoryFileOrderSuffix(r.work.IndexDir(), full, len(prefix)) == nil {
 			return full, true, nil
 		}
 	}
@@ -1303,7 +1324,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			prefixOrders = append(prefixOrders, prefixReconstruction)
 		}
 		for _, order := range prefixOrders {
-			full, ok, err := r.completePrefixOrder(order, canonical, canonicalValid, cache)
+			full, ok, err := r.completePrefixOrder(order, orders, cache)
 			if err != nil {
 				return nil, err
 			}
@@ -1336,7 +1357,8 @@ func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
 			recorded.hasState = true
 		}
 	}
-	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil {
+	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil &&
+		bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
 		recorded.record = record.IndexInfoHash
 		recorded.hasRecord = true
 	}

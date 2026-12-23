@@ -2041,7 +2041,7 @@ func TestCacheLossWithoutRecordedIdentityIsRefused(t *testing.T) {
 	}
 }
 
-func TestPrefixRecoveryRefusesOutOfSequenceSuffix(t *testing.T) {
+func TestPrefixRecoveryUsesLegacySuffixOrder(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
@@ -2075,13 +2075,14 @@ func TestPrefixRecoveryRefusesOutOfSequenceSuffix(t *testing.T) {
 	writeTestFile(t, sequence9Path, sequence9.Encode(), 0o644)
 	opts = id.options(source, work)
 	opts.KeyStatementPaths = []string{sequence9Path}
-	if _, err := Run(context.Background(), opts); err != nil {
+	third, err := Run(context.Background(), opts)
+	if err != nil {
 		t.Fatalf("publish sequence 9: %v", err)
 	}
 
-	// The surviving state names the first version. Appending sequences 9
-	// and 10 in canonical order would put 9 in the block whose padding was
-	// sized for 10, so recovery must refuse.
+	// The surviving state names the first version. The suffix arrived as
+	// sequence 10 then 9, so recovery must use the legacy suffix order
+	// rather than the canonical 9,10 order.
 	writeTestFile(t, filepath.Join(work, PublishStateFile), oldState, 0o644)
 	for _, name := range []string{IndexTorrentFile, IndexOrderFile} {
 		if err := os.Remove(filepath.Join(work, name)); err != nil {
@@ -2090,7 +2091,54 @@ func TestPrefixRecoveryRefusesOutOfSequenceSuffix(t *testing.T) {
 	}
 	opts = id.options(source, work)
 	opts.KeyStatementPaths = nil
-	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
-		t.Fatalf("error = %v, want an out-of-sequence prefix refusal", err)
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("recovery with legacy suffix: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("recovery reported new content")
+	}
+	if result.IndexInfoText != third.IndexInfoText {
+		t.Fatalf("recovered index info hash = %s, want %s", result.IndexInfoText, third.IndexInfoText)
+	}
+}
+
+func TestRecordForAnotherFeedDoesNotBlockRepair(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRoot, err := keys.NewRootStatement(id.root.TrusteeKeys, id.root.OperatorKey, "open", bytes.Repeat([]byte{1}, keys.PolicyHashSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRecord, err := feed.SignRecord(otherRoot.RootHash(), [20]byte{1}, 1, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), otherRecord); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{IndexTorrentFile, IndexOrderFile, PublishStateFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("repair with another feed's record: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("repair reported new content")
+	}
+	if result.IndexInfoText != first.IndexInfoText {
+		t.Fatalf("repaired index info hash = %s, want %s", result.IndexInfoText, first.IndexInfoText)
 	}
 }
