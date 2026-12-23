@@ -78,7 +78,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 ### Other programs in this repository
 
-This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) proposes how other programs may be built beside it, and none exists yet. Three things hold whatever is added:
+This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. Three things hold whatever is added:
 
 - `trumpet` stays one static binary with the behaviour described here. It contains no **Trombone** package and never starts another process.
 - Nothing in a feed can make a machine run code.
@@ -3057,7 +3057,6 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 ## Open questions
 
-- TOOT-104: the Brass family's program, process and identity boundaries are proposed in [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). Its four questions need the maintainer's written answer on the pull request before merge.
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.

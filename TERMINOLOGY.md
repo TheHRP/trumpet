@@ -96,7 +96,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 
 ## The Brass family
 
-Proposed in [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). None of this is built.
+Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). None of this is built.
 
 | Term | Meaning |
 | --- | --- |

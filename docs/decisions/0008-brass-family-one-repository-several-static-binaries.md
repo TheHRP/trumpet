@@ -1,13 +1,13 @@
 ---
 title: "The Brass family: one repository, several static binaries"
-status: proposed
+status: accepted
 date: 2026-12-22
 areas: ["stack","module boundaries","processes","identity","keys","networking"]
 ---
 
 # The Brass family: one repository, several static binaries
 
-This is the TOOT-104 proposal. It contains no production code and starts none. It is accepted only when the maintainer approves it in writing on the pull request; green checks are not approval. The [questions](#questions-for-the-maintainer) are at the end.
+This is the TOOT-104 design. It contains no production code and starts none. The maintainer accepted it in writing on 2026-12-22; the [answers](#answers-from-the-maintainer) are at the end.
 
 ## Context
 
@@ -199,11 +199,11 @@ Baritone is a possible later module for community chat. If it is ever designed, 
 - A dataset used by both Trumpet and Trombone is stored twice.
 - New machines need one extra step: carrying a public key to the family key and a signed list back.
 
-## Questions for the maintainer
+## Answers from the maintainer
 
-Each has a recommended answer, which the note above already uses. Please answer in writing on the pull request.
+The maintainer accepted every recommendation in this note on 2026-12-22:
 
-1. **Do you confirm one repository with several static binaries,** with `trumpet` unchanged as a program of its own? Recommended: yes. You raised it as a "what if" and asked to confirm it before any restructuring.
-2. **Should module keys be random and signed by the family key, not derived from it?** Recommended: yes. The cost is a signing step for each new machine.
-3. **Is typing the worker command enough of an opt-in,** with no separate switch inside `brass`? Recommended: yes, since nothing else can start it.
-4. **Do you approve the new text of rules 1 and 2,** in force on merge? Recommended: yes. If you would rather wait for TOOT-105, the two rule edits can be taken out and kept here as proposals.
+1. One repository builds several static binaries, and `trumpet` stays an unchanged program of its own.
+2. Module keys are random and signed by the family key, not derived from it. The cost is a signing step for each new machine.
+3. Typing the worker command is the opt-in. `brass` has no separate switch.
+4. The new text of rules 1 and 2 is approved and takes effect on merge.
