@@ -116,10 +116,8 @@ is_segment_file() {
 }
 
 check_no_nul() {
-    if sed -n 'l' "$1" | grep -q '\\000'; then
-        return 1
-    fi
-    return 0
+    [ -s "$1" ] || return 0
+    grep -I -q '' "$1"
 }
 
 dir_known() {
@@ -177,7 +175,10 @@ entry_bodies() {
         [ -f "$segment" ] || continue
         is_segment_file "$segment" || continue
         check_no_nul "$segment" || die "NUL byte in $segment"
-        grep -h '^previous=' "$segment" || [ "$?" -eq 1 ] || exit 1
+        awk '
+            /^previous=/ { print previous "\t" $0; next }
+            { previous = $0 }
+        ' "$segment" || exit 1
     done
     printf 'END\n'
 }
@@ -197,7 +198,7 @@ entry_records() {
             esac
             hex=$(printf '%s\n%s\n' "$magic" "$body" | sha256sum | sed 's/^\([0-9a-f]\{64\}\).*$/\1/') || exit 1
             [ "${#hex}" -eq 64 ] || exit 1
-            printf '%s\t%s\n' "$hex" "$body"
+            printf '%s\t%s\t%s\n' "$hex" "$magic" "$body"
         done
         [ "$pairs_done" -eq 1 ] || exit 1
         printf 'END\n'
@@ -268,44 +269,115 @@ plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
         if (substr(n, 1, length(c)) != c) return 0
         if (substr(n, length(c) + 1, 1) != "-") return 0
         seq = substr(n, length(c) + 2)
+        if (seq == "000000") return 0
         return seq ~ /^[0-9][0-9][0-9][0-9][0-9][0-9]$/
     }
     {
         if ($0 == "END") { ended = 1; next }
         if (hash_entries) {
             hex = substr($0, 1, 64)
-            body = substr($0, 66)
+            rest = substr($0, 66)
             if (length(hex) != 64 || hex !~ /^[0-9a-f]+$/) next
+            split_at = index(rest, "\t")
+            if (split_at == 0) next
+            magic = substr(rest, 1, split_at - 1)
+            body = substr(rest, split_at + 1)
         } else {
-            body = $0
+            split_at = index($0, "\t")
+            if (split_at == 0) next
+            magic = substr($0, 1, split_at - 1)
+            body = substr($0, split_at + 1)
         }
+        if (magic != "trumpet-entry 1") next
+        if (body ~ /[^ -~]/ || body ~ /^ / || body ~ / $/ || body ~ /  /) next
         count = split(body, fields, " ")
-        kind = ""; dataset = ""; name = ""; collection = ""; target = ""
-        size = ""; weight = ""
+        field_count = 0
+        bad = 0
         for (i = 1; i <= count; i++) {
-            eq = index(fields[i], "=")
-            if (eq == 0) continue
-            key = substr(fields[i], 1, eq - 1)
-            value = substr(fields[i], eq + 1)
-            if (key == "kind") kind = value
-            else if (key == "dataset") dataset = value
-            else if (key == "name") name = value
-            else if (key == "collection") collection = value
-            else if (key == "entry") target = value
-            else if (key == "size") size = value
-            else if (key == "weight") weight = value
+            token = fields[i]
+            if (token == "") { bad = 1; break }
+            eq = index(token, "=")
+            if (eq == 0) { bad = 1; break }
+            key = substr(token, 1, eq - 1)
+            value = substr(token, eq + 1)
+            if (key == "" || index(value, "=") != 0) { bad = 1; break }
+            field_count++
+            keys[field_count] = key
+            values[field_count] = value
         }
+        if (bad || field_count == 0) next
+        if (keys[2] != "kind") next
+        kind = values[2]
         if (kind != "add" && kind != "retire" && kind != "delete" && kind != "void") next
-        if (kind == "void") {
-            if (target !~ /^[a-z2-7]+$/ || length(target) != 52) next
-        } else {
-            if (dataset !~ /^[0-9a-f]+$/ || length(dataset) != 40) next
-        }
+        expected_count = 0
         if (kind == "add") {
-            if (!safe_collection(collection)) next
-            if (!valid_name(collection, name)) next
-            if (size !~ /^[1-9][0-9]*$/ || size + 0 > 10000000000) next
-            if (weight !~ /^[1-9][0-9]*$/ || weight + 0 > 1000000) next
+            expected[++expected_count] = "previous"
+            expected[++expected_count] = "kind"
+            expected[++expected_count] = "dataset"
+            expected[++expected_count] = "name"
+            expected[++expected_count] = "size"
+            expected[++expected_count] = "collection"
+            expected[++expected_count] = "weight"
+        } else if (kind == "retire" || kind == "delete") {
+            expected[++expected_count] = "previous"
+            expected[++expected_count] = "kind"
+            expected[++expected_count] = "dataset"
+        } else {
+            expected[++expected_count] = "previous"
+            expected[++expected_count] = "kind"
+            expected[++expected_count] = "entry"
+        }
+        position = 1
+        for (i = 1; i <= field_count; i++) {
+            key = keys[i]
+            for (j = 1; j < i; j++) {
+                if (keys[j] == key) { bad = 1; break }
+            }
+            if (bad) break
+            known = 0
+            for (j = 1; j <= expected_count; j++) {
+                if (expected[j] == key) { known = 1; break }
+            }
+            if (known) {
+                if (position > expected_count || key != expected[position]) {
+                    bad = 1
+                    break
+                }
+                position++
+            } else if (position <= expected_count) {
+                bad = 1
+                break
+            }
+        }
+        if (bad || position != expected_count + 1) next
+        previous = values[1]
+        if (previous !~ /^[a-z2-7]+$/ || length(previous) != 52) next
+        if (kind == "void") {
+            target = values[3]
+            if (target !~ /^[a-z2-7]+$/ || length(target) != 52) next
+            dataset = ""
+            name = ""
+            collection = ""
+            size = ""
+            weight = ""
+        } else {
+            dataset = values[3]
+            if (dataset !~ /^[0-9a-f]+$/ || length(dataset) != 40) next
+            if (kind == "add") {
+                name = values[4]
+                size = values[5]
+                collection = values[6]
+                weight = values[7]
+                if (!safe_collection(collection)) next
+                if (!valid_name(collection, name)) next
+                if (size !~ /^[1-9][0-9]*$/ || size + 0 > 10000000000) next
+                if (weight !~ /^[1-9][0-9]*$/ || weight + 0 > 1000000) next
+            } else {
+                name = ""
+                collection = ""
+                size = ""
+                weight = ""
+            }
         }
         if (hash_entries) {
             hash = base32(hex)
@@ -562,6 +634,7 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         dir = $1; pos = $2 + 0; collection = $3; name = $4; hasWholes = $5
         if (dir == "") next
         wholeCount = 0
+        pathCount = 0
         if (hasWholes == "1") {
             file = dir "/wholes"
             rc = 1
@@ -583,6 +656,9 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         while ((rc = (getline line < file)) > 0) {
             parse_line(line, "manifest")
             path = parsedPath
+            if (path in seenPath) fail("duplicate manifest path: " path)
+            seenPath[path] = 1
+            pathKeys[++pathCount] = path
             if (match(path, /\.part[0-9][0-9][0-9][0-9]of[0-9][0-9][0-9][0-9]$/)) {
                 suffix = substr(path, RSTART, RLENGTH)
                 number = substr(suffix, 6, 4) + 0
@@ -623,6 +699,7 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         close(file)
         if (rc < 0) fail("cannot read " file)
         for (i = 1; i <= wholeCount; i++) delete whole[wholeKeys[i]]
+        for (i = 1; i <= pathCount; i++) delete seenPath[pathKeys[i]]
     }
     END {
         if (failed) exit 1

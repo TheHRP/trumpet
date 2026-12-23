@@ -7,8 +7,12 @@ server. The mechanical form is [`scripts/recover.sh`](../scripts/recover.sh);
 CI runs that script on a feed made by `publish` and compares the restored tree
 with the published one.
 
-The commands below are the same steps the script runs. They use only `sh`,
-`grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum`.
+The commands below are the manual form of the same procedure. They use only
+`sh`, `grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum`. One
+difference is cost: the manual loop copies every ordinary version and lets
+later copies overwrite it, while `scripts/recover.sh` resolves the winners
+first and writes each path once. Prefer the script for a feed with many
+replaced versions.
 
 ## What this does not check
 
@@ -115,10 +119,8 @@ is_segment_file() {
     [ "$name" != "000000" ]
 }
 check_no_nul() {
-    if sed -n 'l' "$1" | grep -q '\\000'; then
-        echo "NUL byte in $1" >&2
-        exit 1
-    fi
+    [ -s "$1" ] || return 0
+    grep -I -q '' "$1" || { echo "NUL byte in $1" >&2; exit 1; }
 }
 if [ -e "$OUT" ] || [ -h "$OUT" ]; then
     [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
@@ -150,11 +152,19 @@ including a `.bak` file. Segment names are zero-padded, so shell glob order is
 index order:
 
 ```
+: > "$WORK/entries.pairs"
 for s in "$INDEX"/segments/*; do
     [ -f "$s" ] || continue
     is_segment_file "$s" || continue
     check_no_nul "$s" || exit 1
-    grep -h '^previous=' "$s" || [ "$?" -eq 1 ] || exit 1
+    awk -v pairs="$WORK/entries.pairs" '
+        /^previous=/ {
+            print previous "\t" $0 >> pairs
+            print
+            next
+        }
+        { previous = $0 }
+    ' "$s" || exit 1
 done > "$WORK/entries.list"
 ```
 
@@ -168,7 +178,10 @@ grep ' kind=add ' "$WORK/entries.list" |
 ```
 
 The other entry kinds are found in the same stream, so their order relative
-to the adds is preserved:
+to the adds is preserved. The greps above show the body lines; the
+`active.list` command below also checks the `trumpet-entry 1` envelope, the
+field order and repeated fields. For an index that may carry invalid entries,
+use `scripts/recover.sh`, which rejects them in the same way:
 
 ```
 grep ' kind=retire ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
@@ -212,7 +225,9 @@ Download **every** dataset ID that the fold leaves listed, except the
 reserved `catalog` collection. This recovery is all-or-nothing: a missing
 listed dataset stops it, because a later dataset may replace an earlier
 path and a split file's parts live in separate datasets. To fetch one
-dataset or one file instead, use `trumpet retrieve`.
+ordinary file from one dataset, use `trumpet retrieve`. A split file needs
+all its part datasets and the future feed form of `retrieve`; the current
+dataset-ID form writes the part files only.
 
 For each listed dataset ID, add this magnet to the stock client:
 
@@ -260,6 +275,7 @@ exact command for that common case:
 
 ```
 awk '
+    BEGIN { FS = "\t" }
     function safe_collection(c) {
         if (c == "" || c == "." || c == ".." || length(c) > 248) return 0
         if (c ~ /[=\/\\]/) return 0
@@ -271,26 +287,71 @@ awk '
         if (substr(n, 1, length(c)) != c) return 0
         if (substr(n, length(c) + 1, 1) != "-") return 0
         seq = substr(n, length(c) + 2)
+        if (seq == "000000") return 0
         return seq ~ /^[0-9][0-9][0-9][0-9][0-9][0-9]$/
     }
     {
-        kind = ""; dataset = ""; name = ""; collection = ""
-        size = ""; weight = ""
-        count = split($0, fields, " ")
+        if (NF != 2) next
+        magic = $1
+        body = $2
+        if (magic != "trumpet-entry 1") next
+        if (body ~ /[^ -~]/ || body ~ /^ / || body ~ / $/ || body ~ /  /) next
+        count = split(body, fields, " ")
+        field_count = 0
+        bad = 0
         for (i = 1; i <= count; i++) {
-            eq = index(fields[i], "=")
-            if (eq == 0) continue
-            key = substr(fields[i], 1, eq - 1)
-            value = substr(fields[i], eq + 1)
-            if (key == "kind") kind = value
-            else if (key == "dataset") dataset = value
-            else if (key == "name") name = value
-            else if (key == "collection") collection = value
-            else if (key == "size") size = value
-            else if (key == "weight") weight = value
+            token = fields[i]
+            if (token == "") { bad = 1; break }
+            eq = index(token, "=")
+            if (eq == 0) { bad = 1; break }
+            key = substr(token, 1, eq - 1)
+            value = substr(token, eq + 1)
+            if (key == "" || index(value, "=") != 0) { bad = 1; break }
+            field_count++
+            keys[field_count] = key
+            values[field_count] = value
         }
-        if (kind != "add") next
+        if (bad || field_count == 0) next
+        if (keys[2] != "kind" || values[2] != "add") next
+        expected[1] = "previous"
+        expected[2] = "kind"
+        expected[3] = "dataset"
+        expected[4] = "name"
+        expected[5] = "size"
+        expected[6] = "collection"
+        expected[7] = "weight"
+        expected_count = 7
+        position = 1
+        for (i = 1; i <= field_count; i++) {
+            key = keys[i]
+            for (j = 1; j < i; j++) {
+                if (keys[j] == key) { bad = 1; break }
+            }
+            if (bad) break
+            known = 0
+            for (j = 1; j <= expected_count; j++) {
+                if (expected[j] == key) { known = 1; break }
+            }
+            if (known) {
+                if (position > expected_count || key != expected[position]) {
+                    bad = 1
+                    break
+                }
+                position++
+            } else if (position <= expected_count) {
+                bad = 1
+                break
+            }
+        }
+        if (bad || position != expected_count + 1) next
+        previous = values[1]
+        if (previous !~ /^[a-z2-7]+$/ || length(previous) != 52) next
+        dataset = values[3]
         if (dataset !~ /^[0-9a-f]+$/ || length(dataset) != 40) next
+        name = values[4]
+        size = values[5]
+        collection = values[6]
+        weight = values[7]
         if (!safe_collection(collection)) next
         if (!valid_name(collection, name)) next
         if (size !~ /^[1-9][0-9]*$/ || size + 0 > 10000000000) next
@@ -298,7 +359,7 @@ awk '
         if (seen[dataset]++) next
         print dataset, name, collection
     }
-' "$WORK/entries.list" > "$WORK/adds.list" || {
+' "$WORK/entries.pairs" > "$WORK/adds.list" || {
     echo "could not read adds" >&2; exit 1; }
 while read -r id name collection; do
     [ "$collection" = "catalog" ] && continue
@@ -511,9 +572,9 @@ Run `restore_split` once per distinct original path. The scratch lists stay in `
 split version is later than any ordinary version of that path. The function
 expects a split version's part datasets to appear in part-number order, as
 `publish` writes them; it stops rather than guess if a re-add breaks that
-order. It scans the active list once per split file, but a very large split
-file is better left to `scripts/recover.sh`, which builds its part map in
-one `awk` pass.
+order. It scans the active list once per split original path and starts an
+`awk` for each dataset in the collection. More than a handful of split files
+should use `scripts/recover.sh`, which builds its part map in one `awk` pass.
 
 ## 6. Check every restored file
 
@@ -553,6 +614,11 @@ The mechanical order is:
    winning `wholes` hash;
 4. check every restored file.
 
+`scripts/recover.sh` resolves the winner for every path first and writes it
+once. The manual loop above is simpler: it copies every ordinary version and
+then runs the same winner checks, which costs more local I/O on a feed with
+many replaced versions.
+
 `scripts/recover.sh` does exactly this, and its CI test publishes two runs
 with tiny caps, a changed file and a split file, downloads the resulting
 index and dataset folders, runs the script and compares the output tree with
@@ -561,8 +627,9 @@ torrent name, as a stock client would name them.
 
 ## The scripted form
 
-The same steps, including the log fold, "later wins" and split-version
-selection, are in `scripts/recover.sh`:
+The same procedure, including the log fold, "later wins" and split-version
+selection, is in `scripts/recover.sh`. It resolves winners before writing,
+so it does not copy superseded versions:
 
 ```
 sh scripts/recover.sh "$INDEX" "$DATASETS" "$OUT"

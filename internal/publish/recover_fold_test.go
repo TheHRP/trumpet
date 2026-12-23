@@ -718,3 +718,113 @@ func TestRecoverScriptReAddAfterRetire(t *testing.T) {
 		t.Fatalf("restored %q, want the re-added dataset", got)
 	}
 }
+
+func runRawSegmentRecovery(t *testing.T, segments map[string][]byte, datasets []recoveryFixtureDataset) (string, []byte, error) {
+	t.Helper()
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(filepath.Join(indexDir, "segments"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range segments {
+		if err := os.WriteFile(filepath.Join(indexDir, "segments", name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	if err := os.MkdirAll(datasetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dataset := range datasets {
+		writeRecoveryFiles(t, datasetsDir, dataset.id, map[string][]byte{dataset.path: dataset.contents})
+	}
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	return out, output, err
+}
+
+func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
+	root := strings.Repeat("a", 52)
+	ids := []string{
+		strings.Repeat("01", 20),
+		strings.Repeat("02", 20),
+		strings.Repeat("03", 20),
+		strings.Repeat("04", 20),
+		strings.Repeat("05", 20),
+		strings.Repeat("06", 20),
+		strings.Repeat("07", 20),
+	}
+	valid := []index.Entry{}
+	datasets := make([]recoveryFixtureDataset, 0, len(ids))
+	for i, id := range ids {
+		dataset := recoveryFixtureDataset{
+			id:         id,
+			name:       fmt.Sprintf("demo-%06d", i+1),
+			collection: "demo",
+			path:       fmt.Sprintf("f%d.txt", i+1),
+			contents:   []byte(fmt.Sprintf("file %d\n", i+1)),
+		}
+		entry, err := index.NewAdd(root, id, dataset.name, 1, "demo", 1, testKey(t, byte(60+i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		valid = append(valid, entry)
+		datasets = append(datasets, dataset)
+	}
+	validSegment, err := index.EncodeSegment(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := "trumpet-segment 1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[0] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " dataset=" + ids[1] + " kind=add name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add kind=add dataset=" + ids[2] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 2\n" +
+		"previous=" + root + " kind=add dataset=" + ids[3] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add future=x dataset=" + ids[4] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + "  kind=add dataset=" + ids[5] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[6] + " name=demo-000007 size=1 collection=demo weight=1 future=\\000\n"
+
+	out, output, err := runRawSegmentRecovery(t,
+		map[string][]byte{
+			"000001": []byte(invalid),
+			"000002": validSegment,
+		},
+		datasets)
+	if err != nil {
+		t.Fatalf("recover.sh rejected valid entries or accepted invalid ones: %v\n%s", err, output)
+	}
+	for i := range ids {
+		path := filepath.Join(out, "demo", fmt.Sprintf("f%d.txt", i+1))
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("valid dataset %d was not restored: %v", i+1, err)
+		}
+	}
+}
+
+func TestRecoverScriptRejectsDuplicateManifestPath(t *testing.T) {
+	manifest := []byte(strings.Repeat("11", 32) + "  same.txt\n" +
+		strings.Repeat("22", 32) + "  same.txt\n")
+	out, output, err := runRawManifestRecovery(t, manifest)
+	if err == nil {
+		t.Fatalf("recover.sh accepted a duplicate manifest path:\n%s", output)
+	}
+	if !strings.Contains(string(output), "duplicate manifest path") {
+		t.Fatalf("recover.sh error does not name the duplicate path:\n%s", output)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, "demo")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote output for a duplicate manifest path: %v", statErr)
+	}
+}

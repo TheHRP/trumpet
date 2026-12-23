@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/TheHRP/trumpet/internal/index"
 )
 
 const recoverScriptPath = "../../scripts/recover.sh"
@@ -200,7 +202,9 @@ func TestRecoverScriptUsesOnlyStockTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(script)
-	if strings.Contains(strings.ToLower(text), "trumpet") {
+	// The entry format's magic marker is data, not a call to the binary.
+	withoutMagic := strings.ReplaceAll(text, "trumpet-entry 1", "")
+	if strings.Contains(strings.ToLower(withoutMagic), "trumpet") {
 		t.Error("recover.sh names the trumpet binary; it must run without it")
 	}
 	// These are common tools outside the ticket's allowlist. The script may
@@ -260,5 +264,162 @@ func TestRecoverScriptRejectsEmptyOutput(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "output folder is empty") {
 		t.Fatalf("recover.sh error does not name the empty output folder:\n%s", output)
+	}
+}
+
+func publishOnce(t *testing.T, base string) (string, string, Result) {
+	t.Helper()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	result, err := Run(t.Context(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	return source, work, result
+}
+
+func TestRecoverScriptDetectsCorruptDataset(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	_, work, result := publishOnce(t, base)
+	downloaded := filepath.Join(base, "downloaded")
+	copyRecoveryTree(t, filepath.Join(work, IndexDirectory), filepath.Join(downloaded, "index"))
+	copyRecoveryTree(t, filepath.Join(work, "datasets"), filepath.Join(downloaded, "datasets"))
+
+	datasetDir := filepath.Join(downloaded, "datasets", result.Datasets[0].ID)
+	victim := ""
+	err := filepath.WalkDir(datasetDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if victim != "" || entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(datasetDir, path)
+		if err != nil {
+			return err
+		}
+		if strings.ContainsRune(filepath.ToSlash(rel), '/') {
+			victim = path
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim == "" {
+		t.Fatal("no stored file found to corrupt")
+	}
+	contents, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents[0] ^= 0xff
+	if err := os.Remove(victim); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(victim, contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath,
+		filepath.Join(downloaded, "index"),
+		filepath.Join(downloaded, "datasets"),
+		out)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted a corrupt dataset:\n%s", output)
+	}
+	if !strings.Contains(string(output), "FAILED") {
+		t.Fatalf("recover.sh error does not report a checksum failure:\n%s", output)
+	}
+}
+
+func TestRecoverScriptRefusesNonEmptyOutput(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	_, work, _ := publishOnce(t, base)
+	downloaded := filepath.Join(base, "downloaded")
+	copyRecoveryTree(t, filepath.Join(work, IndexDirectory), filepath.Join(downloaded, "index"))
+	copyRecoveryTree(t, filepath.Join(work, "datasets"), filepath.Join(downloaded, "datasets"))
+
+	out := filepath.Join(base, "out")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(out, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(sh, recoverScriptPath,
+		filepath.Join(downloaded, "index"),
+		filepath.Join(downloaded, "datasets"),
+		out)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted a non-empty output folder:\n%s", output)
+	}
+	if !strings.Contains(string(output), "not empty") {
+		t.Fatalf("recover.sh error does not name the non-empty output:\n%s", output)
+	}
+	contents, err := os.ReadFile(keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(contents) != "keep me\n" {
+		t.Fatalf("recover.sh changed an existing file: %q", contents)
+	}
+}
+
+func TestRecoverScriptRunsWithOnlyAllowedToolsOnPath(t *testing.T) {
+	tools := []string{"sh", "grep", "sed", "awk", "cat", "mkdir", "cp", "sha256sum"}
+	bin := t.TempDir()
+	for _, tool := range tools {
+		path, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("stock recovery tool %s is missing", tool)
+		}
+		if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+			t.Skipf("cannot build a restricted tool directory: %v", err)
+		}
+	}
+
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 52)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("77", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	writeRecoveryFiles(t, datasetsDir, id, map[string][]byte{"a.txt": []byte("contents\n")})
+
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(filepath.Join(bin, "sh"), recoverScriptPath, indexDir, datasetsDir, out)
+	cmd.Env = []string{"PATH=" + bin, "LC_ALL=C"}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("recover.sh needs a tool outside the allowlist: %v\n%s", err, output)
+	}
+	contents, err := os.ReadFile(filepath.Join(out, "demo", "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(contents) != "contents\n" {
+		t.Fatalf("restored %q, want the published file", contents)
 	}
 }
