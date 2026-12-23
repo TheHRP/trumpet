@@ -151,6 +151,11 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		now:     options.Now,
 		stderr:  options.Stderr,
 	}
+	defer func() {
+		if run.work != nil {
+			_ = run.work.Unlock()
+		}
+	}()
 	if run.now.IsZero() {
 		run.now = time.Now().UTC()
 	}
@@ -284,7 +289,7 @@ func (r *publishRun) prepare() error {
 		return fmt.Errorf("publish: collection root %s is inside work directory %s", source, workPath)
 	}
 
-	first, err := workDirIsFirst(workPath)
+	first, err := workDirIsFirstMode(workPath, false)
 	if err != nil {
 		return err
 	}
@@ -315,6 +320,14 @@ func resolvePathAllowMissing(path string) string {
 }
 
 func workDirIsFirst(path string) (bool, error) {
+	return workDirIsFirstMode(path, true)
+}
+
+// workDirIsFirstMode reports whether path is a first publish. With recover
+// false it is a read-only pre-lock check: an interrupted commit is reported
+// as an existing work directory so the caller reaches the locked recovery
+// path instead of racing another writer here.
+func workDirIsFirstMode(path string, recover bool) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
@@ -336,13 +349,26 @@ func workDirIsFirst(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !truncated {
-		if err := checkMarker(path); err != nil {
-			return false, err
+	if truncated {
+		if recover {
+			if err := recoverInterruptedCommit(path); err != nil {
+				return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+			}
 		}
+		return true, nil
 	}
-	if err := recoverInterruptedCommit(path); err != nil {
-		return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+	if err := checkMarker(path); err != nil {
+		return false, err
+	}
+	if recover {
+		if err := recoverInterruptedCommit(path); err != nil {
+			return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+		}
+	} else if hasManagedTempDirs(path) {
+		// An interrupted commit may have left the index in a managed
+		// temporary directory. Treat this as an existing work directory;
+		// the locked caller recovers it.
+		return false, nil
 	}
 	indexPath := filepath.Join(path, IndexDirectory)
 	indexEntries := 0
@@ -392,6 +418,25 @@ func (r *publishRun) loadIdentity() error {
 		return err
 	}
 	r.work = work
+	if err := work.Lock(); err != nil {
+		return err
+	}
+	first, err := workDirIsFirst(work.Root)
+	if err != nil {
+		return err
+	}
+	r.first = first
+	if first {
+		if r.options.RootPath == "" {
+			return errors.New("publish: --root is required on the first publish")
+		}
+		if r.options.PolicyPath == "" {
+			return errors.New("publish: --policy is required on the first publish")
+		}
+		if len(r.options.KeyStatementPaths) == 0 {
+			return errors.New("publish: --key-statement is required on the first publish")
+		}
+	}
 
 	var supplied []keys.Statement
 	seenStatements := make(map[string]bool)
@@ -1036,45 +1081,56 @@ func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 }
 
 func (r *publishRun) computeNextRecordSequence() error {
+	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash())
+	if err != nil {
+		return err
+	}
+	r.nextRecord = next
+	return nil
+}
+
+// nextRecordSequence returns the sequence the online half must put next under
+// feedKeyText. It is derived from the publish-state cache and the signed
+// record, so a lost or malformed state file never lowers it.
+func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
 	next := int64(1)
-	state, ok, err := readPublishState(r.work)
+	state, ok, err := readPublishState(work)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
 			// A path escape or an I/O failure is not a cache miss.
-			return err
+			return 0, err
 		}
-		// publish-state is a cache of facts the verified index and the
-		// signed DHT record can supply. Treat a malformed file as absent
-		// and let the repair path write a fresh one.
 		ok = false
 	}
-	currentKey := r.feedKey.PublicKeyText()
-	if ok && state.FeedKey == currentKey && state.NextRecordSequence >= 1 {
+	if ok && state.FeedKey == feedKeyText && state.NextRecordSequence >= 1 {
 		next = state.NextRecordSequence
 	}
-	recordPath := r.work.Path("dht-record.item")
+	feedKey, keyErr := keys.ParsePublicKey(feedKeyText)
+	if keyErr != nil {
+		return next, nil
+	}
+	recordPath := work.Path("dht-record.item")
 	if fileExists(recordPath) {
 		record, err := feed.LoadRecord(recordPath)
 		if err != nil {
-			return fmt.Errorf("publish: read existing dht record: %w", err)
+			return 0, fmt.Errorf("publish: read existing dht record: %w", err)
 		}
 		// A replacement feed key starts its own record sequence at 1. A
 		// record under another root's salt is another feed's record even when
 		// the same feed key signed it, so only this feed's own salt advances
 		// the sequence.
-		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) &&
-			bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+		if bytes.Equal(record.Item.Key[:], feedKey) &&
+			bytes.Equal(record.Item.Salt, feed.RecordSalt(rootHash)) {
 			if record.Sequence() == math.MaxInt64 {
-				return fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+				return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
 			}
 			if record.Sequence() >= next {
 				next = record.Sequence() + 1
 			}
 		}
 	}
-	r.nextRecord = next
-	return nil
+	return next, nil
 }
 
 func (r *publishRun) commitHook(point string) error {

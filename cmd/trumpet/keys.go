@@ -27,8 +27,12 @@ commands:
       create an unsigned new-operator-key statement
   sign --key <private key file> --in <statement> --out <statement> [--root <root file>] [--in-place]
       add one signature to a key statement
+  entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <file> [--previous <entry file>]...
+      sign an operator retire or delete entry offline
+  entry void --entry <entry hash> --head <file> --key <operator key file> --out <file> [--previous <entry file>]...
+      sign an operator void entry offline
   show [--root <root file>] [--statement <earlier statement>]... [--feed-key <pub>] <file>
-      print a root statement or key statement in plain words
+      print a root statement, key statement or entry in plain words
 `
 
 type repeatedFlag []string
@@ -57,6 +61,8 @@ func runKeys(args []string, stdout, stderr io.Writer) int {
 		return runKeysStatement(args[1:], stdout, stderr)
 	case "sign":
 		return runKeysSign(args[1:], stdout, stderr)
+	case "entry":
+		return runKeysEntry(args[1:], stdout, stderr)
 	case "show":
 		return runKeysShow(args[1:], stdout, stderr)
 	default:

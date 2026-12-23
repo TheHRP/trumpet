@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
 )
 
@@ -31,7 +32,7 @@ const keysSignUsage = `usage: trumpet keys sign --key <private key file> --in <s
 `
 
 const keysShowUsage = `usage: trumpet keys show [--root <root file>] [--statement <earlier statement>]... [--feed-key <public key>] <file>
-  print a root statement or key statement in plain words
+  print a root statement, key statement or entry in plain words
 `
 
 // runKeysStatement creates one unsigned key statement. The root statement
@@ -317,8 +318,9 @@ func runKeysShow(args []string, stdout, stderr io.Writer) int {
 	}
 	if feedKey != nil && root == nil {
 		// A root statement carries the root hash in its own bytes. A key
-		// statement needs the root file to reconstruct an address.
-		if !strings.HasPrefix(firstLine, "trumpet-root ") {
+		// statement needs the root file to reconstruct an address. An
+		// entry file needs neither.
+		if !strings.HasPrefix(firstLine, "trumpet-root ") && !strings.HasPrefix(firstLine, "trumpet-entry ") {
 			return keysOneLineError(stderr, "trumpet keys show", 2, "--feed-key requires --root for a key statement")
 		}
 	}
@@ -345,8 +347,15 @@ func runKeysShow(args []string, stdout, stderr io.Writer) int {
 		}
 		return showKeyStatement(statement, root, earlierPaths, feedKey, stdout, stderr)
 
+	case strings.HasPrefix(firstLine, "trumpet-entry "):
+		entry, err := index.ParseEntry(data)
+		if err != nil {
+			return keysOneLineError(stderr, "trumpet keys show", 1, "%v", err)
+		}
+		return showIndexEntry(entry, stdout)
+
 	default:
-		return keysOneLineError(stderr, "trumpet keys show", 1, "%q is neither a root statement nor a key statement", positional[0])
+		return keysOneLineError(stderr, "trumpet keys show", 1, "%q is neither a root statement nor a key statement nor an entry", positional[0])
 	}
 }
 

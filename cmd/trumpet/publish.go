@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/publish"
 )
 
@@ -17,6 +18,13 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
                       [--copy] [--no-seed]
   pack new files, append signed add entries, and write the new index
   version in the archive's working directory
+
+       trumpet publish --export-head <file> [--work-dir <path>]
+  write the current head and its targets for offline operator signing
+
+       trumpet publish --append <entry file>... [--work-dir <path>]
+                      [--feed-key <file>] [--no-seed]
+  verify and append offline-signed retire, delete and void entries
 `
 
 func runPublish(args []string, stdout, stderr io.Writer) int {
@@ -35,12 +43,69 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	root := flags.String("root", "", "root statement file (required on the first publish)")
 	var keyStatements repeatedFlag
 	flags.Var(&keyStatements, "key-statement", "pre-signed key statement file; may be repeated")
+	appendMode := flags.Bool("append", false, "append offline-signed entry files")
+	exportHead := flags.String("export-head", "", "write the head and targets for offline signing to this file")
 	copyMode := flags.Bool("copy", false, "copy bytes instead of hard-linking the originals")
 	noSeed := flags.Bool("no-seed", false, "stop after writing the index; do not seed or open the network")
 	positional, rest := reorderPublishArgs(args)
 	if err := flags.Parse(append(rest, positional...)); err != nil {
 		return 2
 	}
+
+	if *exportHead != "" && *appendMode {
+		fmt.Fprintln(stderr, "trumpet publish: --export-head and --append cannot be used together")
+		flags.Usage()
+		return 2
+	}
+	if *exportHead != "" {
+		if flags.NArg() != 0 {
+			fmt.Fprintf(stderr, "trumpet publish: unexpected argument %q\n", flags.Arg(0))
+			flags.Usage()
+			return 2
+		}
+		result, err := publish.ExportHead(publish.ExportHeadOptions{
+			WorkDir: *workDir,
+			OutPath: *exportHead,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "feed: %s\n", result.Head.Feed)
+		fmt.Fprintf(stdout, "head: %s\n", result.Head.Head)
+		fmt.Fprintf(stdout, "entries: %d\n", result.Head.Entries)
+		fmt.Fprintf(stdout, "next segment: %d\n", result.Head.NextSegment)
+		fmt.Fprintf(stdout, "operator key: %s\n", result.Head.Operator)
+		fmt.Fprintf(stdout, "wrote %s\n", result.Path)
+		return 0
+	}
+	if *appendMode {
+		entryPaths := flags.Args()
+		if len(entryPaths) == 0 {
+			fmt.Fprintln(stderr, "trumpet publish: --append requires at least one entry file")
+			flags.Usage()
+			return 2
+		}
+		result, err := publish.Append(context.Background(), publish.AppendOptions{
+			WorkDir:     *workDir,
+			EntryPaths:  entryPaths,
+			NoSeed:      *noSeed,
+			FeedKeyPath: *feedKey,
+			Stdout:      stdout,
+			Stderr:      stderr,
+		})
+		printAppendResult(stdout, result)
+		if err != nil {
+			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			return 1
+		}
+		if result.OnlinePending {
+			fmt.Fprintln(stderr, "trumpet publish: the online half did not run; use --no-seed for the offline half")
+			return 1
+		}
+		return 0
+	}
+
 	if flags.NArg() != 1 {
 		if flags.NArg() == 0 {
 			fmt.Fprintln(stderr, "trumpet publish: a collection directory is required")
@@ -105,6 +170,51 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func printAppendResult(stdout io.Writer, result publish.AppendResult) {
+	if len(result.Entries) == 0 && result.IndexInfoText == "" {
+		return
+	}
+	for _, entry := range result.Entries {
+		switch entry.Kind {
+		case index.KindRetire, index.KindDelete:
+			fmt.Fprintf(stdout, "appended %s: dataset %s (%s)\n", entry.Kind, entry.DatasetName, entry.DatasetID)
+		case index.KindVoid:
+			fmt.Fprintf(stdout, "appended void: %s entry %s\n", entry.TargetKind, entry.Target)
+		default:
+			fmt.Fprintf(stdout, "appended %s\n", entry.Kind)
+		}
+	}
+	for _, stop := range result.SeedStops {
+		if stop.SeedingStopped {
+			fmt.Fprintf(stdout, "dataset %s: the archive's seeding stopped\n", stop.DatasetID)
+		}
+	}
+	for _, resume := range result.SeedResumes {
+		if resume.SeedingResumed {
+			fmt.Fprintf(stdout, "dataset %s: the archive's seeding resumed\n", resume.DatasetID)
+		}
+	}
+	printedRetention := make(map[string]bool, len(result.SeedStops)+len(result.Deleted))
+	for _, stop := range result.SeedStops {
+		fmt.Fprintf(stdout, "dataset %s: files in %s were not erased\n", stop.DatasetID, stop.Directory)
+		printedRetention[stop.DatasetID] = true
+	}
+	for _, deleted := range result.Deleted {
+		if printedRetention[deleted.DatasetID] {
+			continue
+		}
+		fmt.Fprintf(stdout, "dataset %s: files in %s were not erased\n", deleted.DatasetID, deleted.Directory)
+		printedRetention[deleted.DatasetID] = true
+	}
+	if result.IndexInfoText != "" {
+		fmt.Fprintf(stdout, "index info hash: %s\n", result.IndexInfoText)
+	}
+	if result.RecordPut {
+		fmt.Fprintf(stdout, "record sequence: %d\n", result.RecordSequence)
+	}
+	fmt.Fprintf(stdout, "next record sequence: %d\n", result.NextRecordSeq)
+}
+
 // reorderPublishArgs moves the collection directory to the end so the
 // standard flag package sees every flag. Go's flag package stops at the first
 // positional argument, while the approved command line puts <dir> first.
@@ -142,7 +252,7 @@ func publishFlagTakesValue(arg string) bool {
 		name = name[:equals]
 	}
 	switch name {
-	case "copy", "no-seed", "h", "help":
+	case "copy", "no-seed", "append", "h", "help":
 		return false
 	}
 	return true
