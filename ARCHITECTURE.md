@@ -1495,7 +1495,7 @@ Version 1 readers ignore unknown fields. On a later run, publish uses a `publish
 
 A first publish stages its new address copy in `.publish-tmp/` before the index swap. Interrupted-commit recovery installs that staged copy only when a real index with `root.txt` is present, including an index restored from its backup, and discards it when no index survived. A crash can therefore leave either the old recoverable state or the new index with its address, never a new index with no way to recover the hint.
 
-The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
+The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002. (A [private feed](#private-feeds-proposed) would need a reader key for that rebuild.)
 
 By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. A split file's parts are always copied, because a part is a byte range rather than an existing file and cannot be hard-linked. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
 
@@ -1602,6 +1602,24 @@ cp demo-000002/wholes .
 ```
 
 The first check prints `OK` for the four whole-file paths and the two parts. The second prints `b.txt: OK`. No Trumpet code is involved.
+
+### Private feeds (proposed)
+
+[Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) proposes a `private` class. Nothing implements it. The rules above are written for `open` feeds, and these would differ in a private one:
+
+| Rule for an `open` feed | In a `private` feed |
+| --- | --- |
+| A stored file is named by the SHA-256 of the original, and `manifest` maps it to the original path | The hash is of the encrypted file, and `manifest` gives only encrypted names. The real manifest is an encrypted file inside the dataset |
+| An entry's collection is the collection's name | It is a random label. The real name is encrypted inside the dataset |
+| The same files give the same dataset ID everywhere | Keys are random, so they do not |
+| A dataset hard-links the originals | The work directory holds an encrypted copy |
+| Publish rebuilds a lost `state` cache alone | The rebuild needs a reader key. Without one, publish stops |
+| Catalogs hold readable manifests | Catalogs are encrypted too |
+| The index payload is the list under [The index torrent layout](#the-index-torrent-layout-question-7), with `padding/<S>-<K>` | It also has `envelopes/<NNNNNN>.age`, and padding is `padding/<S>-<K>-<E>` |
+| The append-only test compares entries and key statements | It also compares envelopes |
+| `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
+
+Trust, key statements, placement, audits, eviction and quarantine do not differ.
 
 ## Placement
 
@@ -3068,7 +3086,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
-- What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) proposes the encrypted dataset, the key envelope and its place in the index torrent.
+- What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) proposes the encrypted dataset, the key envelope and its place in the index torrent.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions

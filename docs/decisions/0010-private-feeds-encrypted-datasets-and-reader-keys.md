@@ -48,7 +48,7 @@ The design has to fit what exists. Holders compare blocks with each other, so ev
 | Key | One per | Kept | Opens |
 | --- | --- | --- | --- |
 | **Reader key** | Reader | By that person, with an offline copy | The envelopes encrypted to it |
-| **Dataset key** | Dataset | Only inside envelopes, never on disk unencrypted | Every file in that dataset |
+| **Dataset key** | Dataset | Only inside envelopes. Trumpet never writes one to disk unencrypted | Every file in that dataset |
 
 - Both are ordinary age post-quantum identities, as made by `age-keygen -pq`.
 - A reader key is not a feed, operator, trustee, family or module key, and must never double as one. It signs nothing and gives no authority.
@@ -83,7 +83,7 @@ The two lists join by path: the name list says which stored file to decrypt, and
 - **Split files.** The original is split first and each part is encrypted in its own dataset, under that dataset's key. Decrypt the parts, join them with `cat`, and check the result against `wholes`. `publish` must choose parts that still fit the size cap once encrypted.
 - **Not repeatable.** Keys are random, so encrypting the same files twice gives different dataset IDs. If `publish` is interrupted before its index is written, it throws the staged datasets away and encrypts again.
 - **More disk.** The archive cannot hard-link the originals. Its work directory holds a full encrypted copy.
-- **Knowing what is already published.** Publish skips a file by collection, path and original hash. For a private feed that list lives in the `state` cache, which is as private as the originals beside it. Rebuilding a lost cache needs a reader key.
+- **Knowing what is already published.** Publish skips a file by collection, path and original hash. For a private feed that list lives in the `state` cache, which is as private as the originals beside it. Rebuilding a lost cache needs a reader key, which should not be on the ingest machine. So `publish` stops when the cache is lost, rather than encrypting everything again under new IDs and labels. A reader rebuilds the cache on another machine from the index and the datasets, and carries the file back.
 
 ## Key envelopes
 
@@ -126,25 +126,28 @@ The text is printable ASCII with LF endings. `reader` lines are sorted. Each `da
 
 ### Recovery without Trumpet
 
-With the index and the datasets from any BitTorrent client, a reader needs `age`, `sha256sum` and a shell:
+With the index and the datasets from any BitTorrent client, a reader needs `age`, `sha256sum` and a shell. Saved as a script and run in a folder that holds `envelopes/`, the dataset's folder and `reader.key`, this restores one dataset into `out/`:
 
 ```sh
-age -d -i reader.key envelopes/000001.age > dataset.keys
-cd <dataset folder>                       # holds the outer manifest
-open() { h=$(grep "  $1\$" manifest | cut -c1-64)
-         age -d -i ../dataset.keys "$(echo "$h" | cut -c1-2)/$h"; }
-open manifest.age > ../real-manifest
-open names.age    > ../name-list
+umask 077
+id=<dataset ID>                           # its folder holds the outer manifest
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+for e in envelopes/*.age; do age -d -i reader.key "$e" 2>/dev/null; done |
+  grep -A1 "^# dataset $id\$" | grep '^AGE-SECRET-KEY-' | sort -u > "$work/key"
+[ -s "$work/key" ] || { echo "no key for $id" >&2; exit 1; }
+unlock() { age -d -i "$work/key" "$id/$(echo "$1" | cut -c1-2)/$1"; }
+stored() { grep "  $1\$" "$id/manifest" | cut -c1-64; }
+unlock "$(stored manifest.age)" > "$work/manifest"
+unlock "$(stored names.age)"    > "$work/names"
 while IFS= read -r line; do
-  h=$(printf %s "$line" | cut -c1-64)
   name=$(printf %s "$line" | cut -c67- | sed 's/\.age$//')
-  mkdir -p "../out/$(dirname "$name")"
-  age -d -i ../dataset.keys -o "../out/$name" "$(echo "$h" | cut -c1-2)/$h"
-done < ../name-list
-cd ../out && sha256sum -c ../real-manifest
+  mkdir -p "out/$(dirname "$name")"
+  unlock "$(printf %s "$line" | cut -c1-64)" > "out/$name"
+done < "$work/names"
+cd out && sha256sum -c "$work/manifest"
 ```
 
-The sample runs in `bash`, `sh` and `zsh`. It does not check paths for safety or handle names with escaped characters, so use it only on a feed whose archive you trust.
+It tries every envelope, because each publish adds a new one. It writes only this dataset's key to disk, in a private temporary folder that it removes at the end. It runs in `bash`, `sh` and `zsh`. It does not check paths for safety or handle names with escaped characters, so use it only on a feed whose archive you trust.
 
 **What was tried.** On 2026-12-23, with `age` 1.3.1 on macOS and generated files:
 
@@ -302,7 +305,7 @@ A private feed protects contents. It does not make anyone anonymous, and it is n
 - Recovering a private feed needs a recent `age` and a key, on top of the usual tools.
 - Nothing here may delay `follow`, audit, rescue, eviction, `retrieve` or a release. Building it needs its own plan and tickets.
 
-That plan must first add these to ARCHITECTURE.md: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline command that makes a history envelope. The names in this note are suggestions, except the envelope and encrypted-dataset formats.
+ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-proposed). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope and encrypted-dataset formats.
 
 ## Questions for the maintainer
 
