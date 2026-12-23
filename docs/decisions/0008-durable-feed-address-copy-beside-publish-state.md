@@ -42,9 +42,10 @@ An existing work directory without `feed-address` gains it on the next
 successful publish while `publish-state` is usable.
 
 The first publish stages its address copy in the managed temporary directory
-before the index swap. Interrupted-commit recovery installs it only when the
-index is present or restored, and discards it when no index survived. This
-keeps a crash from leaving a new index whose hint cannot be recovered.
+before the index swap. Interrupted-commit recovery installs it only when a real
+index with `root.txt` is present or restored, and discards it when no index
+survived. This keeps a crash from leaving a new index whose hint cannot be
+recovered.
 
 ## Alternatives considered
 

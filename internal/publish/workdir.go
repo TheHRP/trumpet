@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	archivefs "github.com/TheHRP/trumpet/internal/archive/fs"
+	"github.com/TheHRP/trumpet/internal/index"
 )
 
 const (
@@ -541,8 +542,15 @@ func recoverInterruptedCommit(root string) error {
 		indexExists = true
 	}
 	if indexExists {
-		if err := recoverStagedFeedAddress(root, tempDirs); err != nil {
+		rootInfo, err := os.Lstat(filepath.Join(indexPath, index.IndexRootFile))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
+		}
+		indexReady := err == nil && rootInfo.Mode().IsRegular()
+		if indexReady {
+			if err := recoverStagedFeedAddress(root, tempDirs); err != nil {
+				return err
+			}
 		}
 	}
 	for _, dir := range tempDirs {

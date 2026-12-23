@@ -1132,6 +1132,36 @@ func TestRecoveryDiscardsStagedAddressWithoutIndex(t *testing.T) {
 	}
 }
 
+func TestRecoveryDiscardsStagedAddressWithEmptyIndex(t *testing.T) {
+	base := t.TempDir()
+	id := makeIdentity(t, base)
+	address, err := mustAddress(t, id).Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "work")
+	if _, err := OpenWorkDir(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, IndexDirectory), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := ensureManagedTempDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(address), 0o644)
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address installed with an empty index: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
 func TestFailedFirstPublishRemovesNewAddressCopy(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
