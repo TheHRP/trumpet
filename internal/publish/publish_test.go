@@ -1549,3 +1549,138 @@ func TestReversedIndexOrderDoesNotChangeIndex(t *testing.T) {
 		t.Fatal("reversed index-order was not replaced with the canonical order")
 	}
 }
+
+func TestPaddingDamageIsRefusedWithoutChangingIndex(t *testing.T) {
+	for _, mode := range []string{"length", "nonzero"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			source := filepath.Join(base, "demo")
+			work := filepath.Join(base, "work")
+			makeWorkedSource(t, source)
+			id := makeIdentity(t, base)
+
+			if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+				t.Fatal(err)
+			}
+			paddingPath := filepath.Join(work, IndexDirectory, "padding", "2-1")
+			padding := readTestPath(t, paddingPath)
+			switch mode {
+			case "length":
+				padding = padding[:len(padding)-1]
+			case "nonzero":
+				padding[0] = 1
+			}
+			writeTestFile(t, paddingPath, padding, 0o644)
+			torrentBefore := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+			stateBefore := readTestPath(t, filepath.Join(work, PublishStateFile))
+
+			if _, err := Run(context.Background(), id.options(source, work)); err == nil {
+				t.Fatal("no-op publish accepted damaged padding")
+			}
+			if after := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(torrentBefore, after) {
+				t.Fatal("index.torrent changed despite damaged padding")
+			}
+			if after := readTestPath(t, filepath.Join(work, PublishStateFile)); !bytes.Equal(stateBefore, after) {
+				t.Fatal("publish-state changed despite damaged padding")
+			}
+		})
+	}
+}
+
+func TestLegacyOrderAdvancesThroughNewPublishBeforeCacheLoss(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := id.statement
+	for sequence := uint64(2); sequence <= 11; sequence++ {
+		statement, err := keys.NewFeedKeyStatement(id.root.StatementID(), sequence, previous.StatementID(), id.feed.PublicKey(), first.HeadEntryHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement, err = statement.AddSignatureChecked(id.operator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(base, fmt.Sprintf("statement-%02d.txt", sequence))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		opts := id.options(source, work)
+		opts.KeyStatementPaths = []string{path}
+		if _, err := Run(context.Background(), opts); err != nil {
+			t.Fatalf("publish sequence %d: %v", sequence, err)
+		}
+		previous = statement
+	}
+
+	// Put the old writer's last-append order and identity in place, then let
+	// the current publisher append one new version to it.
+	legacyOrder, err := index.DirectoryFileOrderLegacy(filepath.Join(work, IndexDirectory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexName := "trumpet-index-" + id.root.StatementID()
+	legacy, err := swarm.BuildOrderedTorrent(context.Background(), filepath.Join(work, IndexDirectory), indexName, index.IndexPieceSize, legacyOrder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := mustOpenWork(t, work)
+	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
+	if err := writeIndexOrder(workDir, legacyOrder); err != nil {
+		t.Fatal(err)
+	}
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = dataset.FormatDatasetID(legacy.InfoHash)
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+
+	sequence12, err := keys.NewFeedKeyStatement(id.root.StatementID(), 12, previous.StatementID(), id.feed.PublicKey(), first.HeadEntryHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequence12, err = sequence12.AddSignatureChecked(id.operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequence12Path := filepath.Join(base, "statement-12.txt")
+	writeTestFile(t, sequence12Path, sequence12.Encode(), 0o644)
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = []string{sequence12Path}
+	second, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("publish after legacy order: %v", err)
+	}
+	if second.NothingNew {
+		t.Fatal("sequence 12 publish found nothing new")
+	}
+
+	// Lose both order files. The completed prefix must still reproduce the
+	// advanced index identity.
+	if err := os.Remove(filepath.Join(work, IndexTorrentFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
+		t.Fatal(err)
+	}
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("recovery after legacy advance: %v", err)
+	}
+	if !result.NothingNew {
+		t.Fatal("recovery reported new content")
+	}
+	if result.IndexInfoText != second.IndexInfoText {
+		t.Fatalf("recovered index info hash = %s, want %s", result.IndexInfoText, second.IndexInfoText)
+	}
+}

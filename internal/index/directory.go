@@ -846,6 +846,53 @@ func ValidateDirectoryFileOrderStructure(dir string, order []string) error {
 	return nil
 }
 
+// ValidateDirectoryFileOrderContents checks the bytes the structure rules
+// cannot see: every padding file must be zero-filled and exactly the length
+// its version block requires. The order must already have a valid structure.
+func ValidateDirectoryFileOrderContents(dir string, order []string) error {
+	if dir == "" {
+		return ErrNoDirectory
+	}
+	if err := ValidateDirectoryFileOrderStructure(dir, order); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	blockBytes := int64(0)
+	for _, name := range order {
+		if path.Dir(name) != IndexPaddingDirectory {
+			info, err := fs.Stat(root.FS(), name)
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, name)
+			}
+			blockBytes += info.Size()
+			continue
+		}
+		want := IndexPieceSize - int(blockBytes%IndexPieceSize)
+		data, err := fs.ReadFile(root.FS(), name)
+		if err != nil {
+			return err
+		}
+		if len(data) != want {
+			return fmt.Errorf("index: %s has length %d, want %d", name, len(data), want)
+		}
+		for _, b := range data {
+			if b != 0 {
+				return fmt.Errorf("index: %s is not zero-filled", name)
+			}
+		}
+		blockBytes = 0
+	}
+	return nil
+}
+
 func validateVersionBlock(block []string, segments, statements int, segmentTotal, statementTotal *int) error {
 	segmentCount, statementCount := 0, 0
 	seenSegment := false
