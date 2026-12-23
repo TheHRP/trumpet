@@ -136,6 +136,7 @@ type publishRun struct {
 	splitFiles   []string
 
 	indexTorrent     swarm.Torrent
+	indexOrder       []string
 	indexTorrentTemp string
 	indexInfoText    string
 	stagingDatasets  string
@@ -901,6 +902,26 @@ func (r *publishRun) finish() (Result, error) {
 		return r.noNewResult(result)
 	}
 
+	// The existing index torrent records the historical file order, including
+	// any order that directory reconstruction cannot infer unambiguously.
+	// Preserve that list and append the new version block to it.
+	var priorOrder []string
+	hasPriorOrder := false
+	if !r.first {
+		var err error
+		priorOrder, hasPriorOrder, err = r.currentIndexOrder()
+		if err != nil {
+			return result, err
+		}
+		if !hasPriorOrder {
+			priorOrder, err = r.reconstructedIndexOrder()
+			if err != nil {
+				return result, err
+			}
+			hasPriorOrder = len(priorOrder) > 0
+		}
+	}
+
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
 	allSegments = append(allSegments, r.existingSegs...)
 	allSegments = append(allSegments, r.newDataSegs...)
@@ -944,7 +965,12 @@ func (r *publishRun) finish() (Result, error) {
 	// The index torrent's file order is the historical version-block
 	// order the directory writer reports, not a lexical sort of the
 	// staging directory. Dataset torrents use the ordinary sorted order.
-	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	order := written.Files
+	if hasPriorOrder {
+		order = append(append([]string(nil), priorOrder...), written.VersionFiles...)
+	}
+	r.indexOrder = append([]string(nil), order...)
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return result, fmt.Errorf("publish: create index torrent: %w", err)
 	}
@@ -1021,13 +1047,20 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 // harmless on a run that has nothing new to publish: unchanged files are
 // left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
-	order, err := index.DirectoryFileOrder(r.work.IndexDir())
+	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
-		return fmt.Errorf("publish: read index file order: %w", err)
+		return err
+	}
+	if !authoritative {
+		order, err = r.reconstructedIndexOrder()
+		if err != nil {
+			return err
+		}
 	}
 	if len(order) == 0 {
 		return errors.New("publish: index directory has no payload files")
 	}
+	r.indexOrder = append([]string(nil), order...)
 	indexName := "trumpet-index-" + r.root.StatementID()
 	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
 	if err != nil {
@@ -1042,6 +1075,10 @@ func (r *publishRun) repairMetadata() error {
 			return fmt.Errorf("publish: repair index torrent: %w", err)
 		}
 	}
+
+	// The order log is only a repair cache; the torrent and publish-state
+	// remain authoritative. A cache write failure must not fail the run.
+	_ = writeIndexOrder(r.work, order)
 
 	addressText, err := r.address.Text()
 	if err != nil {
@@ -1065,6 +1102,324 @@ func (r *publishRun) repairMetadata() error {
 		}
 	}
 	return nil
+}
+
+// currentIndexOrder reads the work directory's index torrent and index-order
+// log. A complete valid list is authoritative. An earlier version's list is
+// also authoritative when it still matches the recorded index identity; the
+// files added since are then appended in canonical order. Complete lists
+// from either source take precedence over prefixes.
+func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
+	var sources [][]string
+	if order, ok := r.torrentFileOrder(); ok {
+		sources = append(sources, order)
+	}
+	if order, ok, err := readIndexOrder(r.work); err != nil {
+		return nil, false, err
+	} else if ok {
+		sources = append(sources, order)
+	}
+	// A current order has padding computed from its own version blocks.
+	for _, order := range sources {
+		if err := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), order); err == nil {
+			return append([]string(nil), order...), true, nil
+		}
+	}
+	if len(sources) == 0 {
+		return nil, false, nil
+	}
+	recorded := r.recordedIndexHashes()
+	cache := newOrderMatchCache(recorded)
+	if recorded.hasState || recorded.hasRecord {
+		// A legacy order can put different statements in a version block
+		// than its padding was written for. The recorded info hash commits
+		// those padding bytes, so it is the authoritative check.
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) != nil {
+				continue
+			}
+			matches, err := cache.matchesOrder(r, order)
+			if err != nil {
+				return nil, false, err
+			}
+			if matches {
+				return append([]string(nil), order...), true, nil
+			}
+		}
+	}
+	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
+	if err != nil {
+		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	candidates := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		candidates = append(candidates, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		candidates = append(candidates, legacyReconstruction)
+	}
+	if !recorded.hasState && !recorded.hasRecord {
+		// With no recorded identity, an older writer's reorder is still
+		// usable when the canonical padding proves the directory intact.
+		canonicalPaddingOK := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), canonical) == nil
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) == nil && canonicalPaddingOK {
+				return append([]string(nil), order...), true, nil
+			}
+		}
+	}
+	for _, order := range sources {
+		full, authoritative, err := r.completePrefixOrder(order, candidates, cache)
+		if err != nil {
+			return nil, false, err
+		}
+		if authoritative {
+			return full, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// torrentFileOrder reads the index torrent's file list and checks that every
+// listed file is present at the recorded size. It may be a prefix of the
+// current directory after an interrupted publish.
+func (r *publishRun) torrentFileOrder() ([]string, bool) {
+	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	if err != nil {
+		return nil, false
+	}
+	info, err := swarm.ReadMetadata(data)
+	if err != nil {
+		return nil, false
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	if info.Name != indexName || info.PieceLength != index.IndexPieceSize || !info.V1 || info.V2 {
+		return nil, false
+	}
+	if len(info.Files) == 0 || len(info.Files) != len(info.FileSizes) {
+		return nil, false
+	}
+	if _, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), info.Files); err != nil {
+		return nil, false
+	}
+	for i, name := range info.Files {
+		path := filepath.Join(r.work.IndexDir(), filepath.FromSlash(name))
+		fileInfo, err := os.Lstat(path)
+		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
+			return nil, false
+		}
+	}
+	return append([]string(nil), info.Files...), true
+}
+
+// completePrefixOrder tries the candidate full orders that extend the
+// recorded prefix. The completed hash decides first; otherwise the prefix
+// hash plus a valid appended suffix decides.
+func (r *publishRun) completePrefixOrder(prefix []string, candidates [][]string, cache *orderMatchCache) ([]string, bool, error) {
+	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), prefix)
+	if err != nil || len(missing) == 0 {
+		return nil, false, nil
+	}
+	missingSet := make(map[string]bool, len(missing))
+	for _, name := range missing {
+		missingSet[name] = true
+	}
+	var completions [][]string
+	seen := make(map[string]bool)
+	for _, candidate := range candidates {
+		suffix := make([]string, 0, len(missing))
+		for _, name := range candidate {
+			if missingSet[name] {
+				suffix = append(suffix, name)
+			}
+		}
+		if len(suffix) != len(missing) {
+			continue
+		}
+		full := append(append([]string(nil), prefix...), suffix...)
+		if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full) != nil {
+			continue
+		}
+		key := strings.Join(full, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		completions = append(completions, full)
+	}
+	for _, full := range completions {
+		matches, err := cache.matchesOrder(r, full)
+		if err != nil {
+			return nil, false, err
+		}
+		if matches {
+			return full, true, nil
+		}
+	}
+	matches, err := cache.matchesOrder(r, prefix)
+	if err != nil || !matches {
+		return nil, false, err
+	}
+	for _, full := range completions {
+		if index.ValidateDirectoryFileOrderSuffix(r.work.IndexDir(), full, len(prefix)) == nil {
+			return full, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+type orderMatchCache struct {
+	recorded recordedIndexHashes
+	tested   map[string]bool
+	matches  map[string]bool
+}
+
+func newOrderMatchCache(recorded recordedIndexHashes) *orderMatchCache {
+	return &orderMatchCache{
+		recorded: recorded,
+		tested:   make(map[string]bool),
+		matches:  make(map[string]bool),
+	}
+}
+
+func (cache *orderMatchCache) matchesOrder(r *publishRun, order []string) (bool, error) {
+	if !cache.recorded.hasState && !cache.recorded.hasRecord {
+		return false, nil
+	}
+	key := strings.Join(order, "\x00")
+	if cache.tested[key] {
+		return cache.matches[key], nil
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
+	if err != nil {
+		return false, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+	}
+	matched := false
+	if cache.recorded.hasState {
+		matched = torrent.InfoHash == cache.recorded.state
+	} else {
+		matched = torrent.InfoHash == cache.recorded.record
+	}
+	cache.tested[key] = true
+	cache.matches[key] = matched
+	return matched, nil
+}
+
+// reconstructedIndexOrder rebuilds the historical order when the index
+// torrent is unavailable. The current writer uses key-history sequence
+// order, but a work directory written before that fix can hold path-byte
+// order inside a version block. When publish-state or the DHT record names
+// an old info hash, try the legacy orders too; publish-state wins, and a
+// mismatch there is an error rather than a silent identity change.
+func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
+	dir := r.work.IndexDir()
+	candidates, err := index.InspectDirectoryOrderCandidates(dir)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	canonical, legacy, legacyReconstruction, versions := candidates.Canonical, candidates.Legacy, candidates.LegacyReconstruction, candidates.Versions
+	if len(canonical) == 0 {
+		return nil, nil
+	}
+	recorded := r.recordedIndexHashes()
+	canonicalValid := index.ValidateDirectoryFileOrderContents(dir, canonical) == nil
+	if !recorded.hasState && !recorded.hasRecord {
+		unambiguous := sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction) &&
+			candidates.KeyStatementVersions() <= 1
+		if !unambiguous {
+			return nil, errors.New("publish: cannot reconstruct index order without a recorded index identity")
+		}
+		if canonicalValid {
+			return canonical, nil
+		}
+		return nil, errors.New("publish: index padding does not match its version blocks")
+	}
+	cache := newOrderMatchCache(recorded)
+
+	orders := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		orders = append(orders, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		orders = append(orders, legacyReconstruction)
+	}
+	for _, order := range orders {
+		if index.ValidateDirectoryFileOrderStructure(dir, order) != nil {
+			continue
+		}
+		matches, err := cache.matchesOrder(r, order)
+		if err != nil {
+			return nil, err
+		}
+		if matches {
+			return order, nil
+		}
+	}
+	for count := versions - 1; count >= 1; count-- {
+		prefixCanonical, prefixLegacy, prefixReconstruction, err := candidates.Prefix(count)
+		if err != nil {
+			return nil, fmt.Errorf("publish: read index order prefix: %w", err)
+		}
+		prefixOrders := [][]string{prefixCanonical}
+		if !sameStringSlices(prefixCanonical, prefixLegacy) {
+			prefixOrders = append(prefixOrders, prefixLegacy)
+		}
+		if !sameStringSlices(prefixCanonical, prefixReconstruction) && !sameStringSlices(prefixLegacy, prefixReconstruction) {
+			prefixOrders = append(prefixOrders, prefixReconstruction)
+		}
+		for _, order := range prefixOrders {
+			full, ok, err := r.completePrefixOrder(order, orders, cache)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return full, nil
+			}
+		}
+	}
+	if recorded.hasState {
+		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(recorded.state))
+	}
+	return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded DHT index %s", dataset.FormatDatasetID(recorded.record))
+}
+
+type recordedIndexHashes struct {
+	state     [20]byte
+	hasState  bool
+	record    [20]byte
+	hasRecord bool
+}
+
+// recordedIndexHashes returns the index identities the work directory
+// already records. publish-state is the current-index authority; the DHT
+// record is only a fallback because it can lag behind the index on disk.
+func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
+	var recorded recordedIndexHashes
+	if state, ok, err := readPublishState(r.work); err == nil && ok {
+		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
+			recorded.state = [20]byte(id)
+			recorded.hasState = true
+		}
+	}
+	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil &&
+		bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+		recorded.record = record.IndexInfoHash
+		recorded.hasRecord = true
+	}
+	return recorded
+}
+
+func sameStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {
@@ -1238,6 +1593,7 @@ func (r *publishRun) commit() error {
 	if err := r.commitHook("torrent-replaced"); err != nil {
 		return err
 	}
+	_ = writeIndexOrder(r.work, r.indexOrder)
 
 	addressText, err := r.address.Text()
 	if err != nil {

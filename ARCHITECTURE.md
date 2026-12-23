@@ -1029,7 +1029,7 @@ padding/<S>-<K>
 Files are appended in **version blocks**. A version is one new index torrent: one `publish`, one `publish --append`, or one publish carrying new key statements. A version block contains, in this order:
 
 1. On the first version only, `root.txt` and `policy.txt`.
-2. Every segment and key statement file new in this version, sorted by path bytes.
+2. Every key-statement file new in this version in key-history sequence order, then every segment file new in this version in numeric order. Segment names are six digits, so their numeric order is also their path-byte order. Key statements use sequence order so 9 comes before 10; a lexical path sort would put `key-statements/10-…` first.
 3. One padding file, `padding/<S>-<K>`, where `<S>` and `<K>` are the totals after this version.
 
 The padding file is zero-filled and has length:
@@ -1051,7 +1051,7 @@ This is BEP 49's append-at-the-end and pad-to-a-piece-boundary construction, ada
 
 The padding files are ordinary files, not BEP 47 pad-attribute files. Every stock client therefore downloads and verifies the same bytes without special support. They are part of the index, seeded and counted like the rest of it, and ignored by recovery. They are the price of never re-downloading an old piece: on average half a piece, 8 KiB, per version.
 
-The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new segment and key-statement files sorted by path bytes, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. The publisher creates the index torrent with the writer's historical file-order list; it does not use a lexical walk of the payload directory, because that would put later blocks before earlier ones. Verification errors name the failed step: root, policy, key statements or log.
+The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new key-statement files in key-history sequence order and the new segment files in numeric order, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. The publisher creates the index torrent with the writer's historical file-order list; it does not use a lexical walk of the payload directory, because that would put later blocks before earlier ones. When a valid existing `index.torrent` or `index-order` describes the index directory, its file list is authoritative and the publisher appends the new block to it; the list is checked against the directory's payload files, not trusted blindly. Directory reconstruction is the fallback when neither file survives, and key statements are reconstructed in sequence order so the result does not depend on lexical name order. A work directory written by an older publisher may have used path-byte order inside a version block, so the fallback also tries the legacy block order and the older lexical reconstruction. When `publish-state` or the DHT record names an info hash, the candidate that reproduces it wins; otherwise a cache repair could change the index identity. If `publish-state` names an index and no candidate reproduces it, publish refuses to rewrite the torrent. Verification errors name the failed step: root, policy, key statements or log.
 
 Readers locate files by their paths, not by position in the file list. A candidate with a different historical file order is still readable, but a publisher must use this order so followers get the reuse guarantee. The entry and key-history checks below decide whether the candidate is accepted.
 
@@ -1420,6 +1420,7 @@ A missing or empty directory gets the marker. A directory whose only entry is a 
     key-statements/
     padding/
   index.torrent                the current index torrent's metainfo
+  index-order                  exact index file order, a repair cache
   publish-state                online-half handoff, in the format below
   publish.lock                 the writer lock, present while a command runs
   dht-record.item              current signed record item, ready to put
@@ -1450,6 +1451,15 @@ before they verify the index.
 Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
+
+`index-order` is a versioned cache of that exact file order, written by replace-and-rename with the index version:
+
+```
+trumpet-index-order 1
+<one payload path per line, in index.torrent order>
+```
+
+It exists so that losing `index.torrent` does not require guessing a historical order. A complete `index-order` (or `index.torrent` file list) is authoritative. An earlier version's list is also authoritative when the info hash computed from it matches `publish-state` or the DHT record; the files added since are appended in canonical order. If neither file survives, publish tries the canonical order and the legacy orders, and refuses to rewrite when `publish-state` names an index that none of them reproduces. A legacy index whose statements arrived out of sequence has no unambiguous directory-only reconstruction, so it also requires one of the two order files.
 
 `publish-state` is versioned text written by replace-and-rename after `index.torrent`:
 
