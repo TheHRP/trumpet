@@ -993,7 +993,16 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(work, IndexTorrentFile), legacy.Metadata, 0o644)
-	if err := writeIndexOrder(mustOpenWork(t, work), legacyOrder); err != nil {
+	workDir := mustOpenWork(t, work)
+	if err := writeIndexOrder(workDir, legacyOrder); err != nil {
+		t.Fatal(err)
+	}
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	state.IndexInfoHash = dataset.FormatDatasetID(legacy.InfoHash)
+	if err := writePublishState(workDir, state); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1011,8 +1020,7 @@ func TestNoopPublishKeepsIndexTorrentAfterSequenceTen(t *testing.T) {
 	// The same legacy order may already be the one recorded in
 	// publish-state. With the torrent gone, repair must find that order
 	// instead of silently returning to canonical sequence order.
-	workDir := mustOpenWork(t, work)
-	state, ok, err := readPublishState(workDir)
+	state, ok, err = readPublishState(workDir)
 	if err != nil || !ok {
 		t.Fatalf("read publish state: %v %v", ok, err)
 	}

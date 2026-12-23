@@ -1065,21 +1065,40 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 	if len(sources) == 0 {
 		return nil, false, nil
 	}
+	recorded := r.recordedIndexHashes()
+	if recorded.hasState || recorded.hasRecord {
+		// A legacy order can put different statements in a version block
+		// than its padding was written for. The recorded info hash commits
+		// those padding bytes, so it is the authoritative check.
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) != nil {
+				continue
+			}
+			matches, err := r.orderMatchesRecorded(order, recorded)
+			if err != nil {
+				return nil, false, err
+			}
+			if matches {
+				return append([]string(nil), order...), true, nil
+			}
+		}
+	}
 	canonical, _, _, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
 	if err != nil {
 		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
 	}
 	canonicalPaddingOK := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), canonical) == nil
-	// An older writer may have reordered files across version blocks, so its
-	// padding is checked against the canonical membership instead.
-	for _, order := range sources {
-		if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) == nil && canonicalPaddingOK {
-			return append([]string(nil), order...), true, nil
+	if !recorded.hasState && !recorded.hasRecord {
+		// With no recorded identity, an older writer's reorder is still
+		// usable when the canonical padding proves the directory intact.
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) == nil && canonicalPaddingOK {
+				return append([]string(nil), order...), true, nil
+			}
 		}
 	}
-	recorded := r.recordedIndexHashes()
 	for _, order := range sources {
-		full, authoritative, err := r.completePrefixOrder(order, canonical, canonicalPaddingOK, recorded)
+		full, authoritative, err := r.completePrefixOrder(order, canonical, recorded)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1125,7 +1144,7 @@ func (r *publishRun) torrentFileOrder() ([]string, bool) {
 // completePrefixOrder accepts a prefix that matches the index identity the
 // work directory recorded and appends the files added since, in canonical
 // order.
-func (r *publishRun) completePrefixOrder(order []string, canonical []string, canonicalPaddingOK bool, recorded recordedIndexHashes) ([]string, bool, error) {
+func (r *publishRun) completePrefixOrder(order []string, canonical []string, recorded recordedIndexHashes) ([]string, bool, error) {
 	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
 	if err != nil || len(missing) == 0 {
 		return nil, false, nil
@@ -1143,11 +1162,10 @@ func (r *publishRun) completePrefixOrder(order []string, canonical []string, can
 	if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full) != nil {
 		return nil, false, nil
 	}
-	if !canonicalPaddingOK && index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), full) != nil {
-		return nil, false, nil
-	}
 	// The recorded identity may be the completed index, after a publish
-	// advanced it, or the prefix itself, after an interrupted publish.
+	// advanced it, or the prefix itself, after an interrupted publish. The
+	// info hash commits the padding bytes, so it decides even when an old
+	// order put different files in a version block.
 	if matches, err := r.orderMatchesRecorded(full, recorded); err != nil {
 		return nil, false, err
 	} else if matches {
@@ -1213,9 +1231,6 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 		if index.ValidateDirectoryFileOrderStructure(dir, order) != nil {
 			continue
 		}
-		if !canonicalValid && index.ValidateDirectoryFileOrderContents(dir, order) != nil {
-			continue
-		}
 		torrent, err := swarm.BuildOrderedTorrent(r.ctx, dir, indexName, index.IndexPieceSize, order)
 		if err != nil {
 			return nil, fmt.Errorf("publish: rebuild index torrent order: %w", err)
@@ -1243,7 +1258,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			prefixOrders = append(prefixOrders, prefixReconstruction)
 		}
 		for _, order := range prefixOrders {
-			full, ok, err := r.completePrefixOrder(order, canonical, canonicalValid, recorded)
+			full, ok, err := r.completePrefixOrder(order, canonical, recorded)
 			if err != nil {
 				return nil, err
 			}

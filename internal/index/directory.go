@@ -876,12 +876,19 @@ func ValidateDirectoryFileOrderContents(dir string, order []string) error {
 			continue
 		}
 		want := IndexPieceSize - int(blockBytes%IndexPieceSize)
-		data, err := fs.ReadFile(root.FS(), name)
+		info, err := fs.Stat(root.FS(), name)
 		if err != nil {
 			return err
 		}
-		if len(data) != want {
-			return fmt.Errorf("index: %s has length %d, want %d", name, len(data), want)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrUnsafeDirectoryPath, name)
+		}
+		if info.Size() != int64(want) {
+			return fmt.Errorf("index: %s has length %d, want %d", name, info.Size(), want)
+		}
+		data, err := fs.ReadFile(root.FS(), name)
+		if err != nil {
+			return err
 		}
 		for _, b := range data {
 			if b != 0 {
