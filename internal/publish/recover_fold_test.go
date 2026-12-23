@@ -764,7 +764,7 @@ func runRawSegmentRecovery(t *testing.T, segments map[string][]byte, datasets []
 
 func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 	root := strings.Repeat("a", 52)
-	ids := make([]string, 17)
+	ids := make([]string, 19)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%040x", i+1)
 	}
@@ -804,7 +804,7 @@ func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 
 	// Each malformed entry has otherwise valid fields and its own dataset,
 	// so accepting it would put a file in the evil collection.
-	for i := 7; i < len(ids); i++ {
+	for i := 7; i < 17; i++ {
 		datasets = append(datasets, recoveryFixtureDataset{
 			id:         ids[i],
 			name:       fmt.Sprintf("evil-%06d", i-6),
@@ -813,6 +813,31 @@ func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 			contents:   []byte("invalid\n"),
 		})
 	}
+	datasets = append(datasets,
+		recoveryFixtureDataset{
+			id:         ids[17],
+			name:       "demo-000018",
+			collection: "demo",
+			path:       "boundary.txt",
+			contents:   []byte("boundary\n"),
+		},
+		recoveryFixtureDataset{
+			id:         ids[18],
+			name:       "evil-000019",
+			collection: "evil",
+			path:       "boundary.txt",
+			contents:   []byte("invalid\n"),
+		})
+	boundaryBase := "previous=" + root + " kind=add dataset=" + ids[17] + " name=demo-000018 size=1 collection=demo weight=1"
+	boundaryPad := 4095 - len(boundaryBase) - len(" future=")
+	boundaryValid := "trumpet-segment 1\n" +
+		"trumpet-entry 1\n" +
+		boundaryBase + " future=" + strings.Repeat("x", boundaryPad) + "\n"
+	boundaryInvalidBase := "previous=" + root + " kind=add dataset=" + ids[18] + " name=evil-000019 size=1 collection=evil weight=1"
+	boundaryInvalidPad := 4096 - len(boundaryInvalidBase) - len(" future=")
+	boundaryInvalid := "trumpet-segment 1\n" +
+		"trumpet-entry 1\n" +
+		boundaryInvalidBase + " future=" + strings.Repeat("x", boundaryInvalidPad) + "\n"
 	invalid := "trumpet-segment 1\n" +
 		"trumpet-entry 1\n" +
 		"previous=" + root + " kind=add dataset=" + ids[7] + " name=evil-000000 size=1 collection=evil weight=1\n" +
@@ -836,29 +861,50 @@ func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 		"previous=" + root + " kind=add dataset=" + ids[0] + " name=demo-000001 size=1 collection=demo weight=1\n" +
 		"previous=" + root + " kind=add dataset=" + ids[16] + " name=evil-000010 size=1 collection=evil weight=1\n"
 
-	out, output, err := runRawSegmentRecovery(t,
-		map[string][]byte{
-			"000001": []byte(invalid),
-			"000002": validSegment,
-			"000003": []byte(validUnknown),
-		},
-		datasets)
-	if err != nil {
-		t.Fatalf("recover.sh rejected valid entries or accepted invalid ones: %v\n%s", err, output)
+	segments := map[string][]byte{
+		"000001": []byte(invalid),
+		"000002": validSegment,
+		"000003": []byte(validUnknown),
+		"000004": []byte(boundaryValid),
+		"000005": []byte(boundaryInvalid),
 	}
-	entries, err := os.ReadDir(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "demo" {
-		t.Fatalf("output contains more than the demo collection: %v", entries)
-	}
-	for i := 1; i <= 7; i++ {
-		path := filepath.Join(out, "demo", fmt.Sprintf("f%d.txt", i))
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("valid dataset %d was not restored: %v", i, err)
+	assertResult := func(out string, output []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("recover.sh rejected valid entries or accepted invalid ones: %v\n%s", err, output)
+		}
+		entries, err := os.ReadDir(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "demo" {
+			t.Fatalf("output contains more than the demo collection: %v", entries)
+		}
+		want := []string{"boundary.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt", "f7.txt"}
+		entries, err = os.ReadDir(filepath.Join(out, "demo"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != len(want) {
+			t.Fatalf("restored demo files = %v, want %v", entries, want)
+		}
+		for i, entry := range entries {
+			if entry.Name() != want[i] {
+				t.Fatalf("restored demo files = %v, want %v", entries, want)
+			}
 		}
 	}
+
+	out, output, err := runRawSegmentRecovery(t, segments, datasets)
+	assertResult(out, output, err)
+
+	// The same malformed segment must be rejected when a void makes the
+	// script use the hashing entry reader.
+	segments["000006"] = []byte("trumpet-segment 1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=void entry=" + strings.Repeat("a", 52) + "\n")
+	out, output, err = runRawSegmentRecovery(t, segments, datasets)
+	assertResult(out, output, err)
 }
 
 func TestRecoverScriptRejectsDuplicateManifestPath(t *testing.T) {
