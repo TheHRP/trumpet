@@ -151,7 +151,7 @@ Every dataset is public and there is no private test mode. A signed delete is be
 
 A dataset holds at most 10,000,000,000 bytes, including its manifest. A file stays whole only if it and its own manifest line fit under that cap; otherwise `publish` splits it into parts, each in its own dataset. A file just short of 10 GB can therefore still be split. **A part is not a model file. No engine can load one.** Join the parts and check the whole file before use.
 
-If upstream already offers the same model in several files of 9.9 GB or less, publish those. Engines read such sets directly and nobody needs to join anything. Upstream names like `-00001-of-00003.gguf` are complete files in a set; Trumpet's `.part0001of0003` names are raw slices.
+If upstream already offers the same model in several files of 9.9 GB or less, publish those. Files under about 8.9 GB are better still: a volunteer with the smallest budget, 10 GB, has at most 9 GB to fill, so a larger dataset never reaches them. Engines read such sets directly and nobody needs to join anything. Upstream names like `-00001-of-00003.gguf` are complete files in a set; Trumpet's `.part0001of0003` names are raw slices.
 
 To join by hand, with every part in one folder:
 
@@ -238,12 +238,12 @@ Expect these datasets, because files are packed in path order and each part stan
 
 **10. Keep seeding** until the seed-and-leave report shows 5 verified holders for every dataset.
 
-**When something is wrong after publication:**
+**When something is wrong after publication,** use the strongest action that applies:
 
 | Problem | Action |
 | --- | --- |
 | A newer version exists | Publish `r2`; retire `r1` if new copies are no longer wanted |
-| A mistake only in the documents | Publish `r1-docs1` |
+| A harmless mistake only in the documents | Publish `r1-docs1`. The old documents stay in the feed, so a secret or private data in them needs the last row instead |
 | A license problem, a refused format, or a wrong file | Signed delete: seeding stops at the next feed read, erasure follows 30 days later |
 | Customer material, private data, or anything no holder should keep | Emergency erase, signed by the operator and three trustees, and tell the people affected |
 
