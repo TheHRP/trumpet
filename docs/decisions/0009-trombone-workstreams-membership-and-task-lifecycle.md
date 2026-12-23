@@ -37,20 +37,22 @@ The rest of this note is a proposal.
 | Role | Who | What they do |
 | --- | --- | --- |
 | **Owner** | The person who starts a workstream | Admits and removes members, adds tasks, keeps the log, decides what counts as a good result |
-| **Member** | A person the owner has admitted | Runs one or more workers, and may vouch for others |
+| **Member** | The owner, and each person they admitted | Runs one or more workers, and may vouch for others |
 | **Worker** | A Trombone process on a member's machine | Runs jobs for one owner, within its person's limits |
 
 The owner is always a member, from the moment the workstream is created, and needs no vouch. An owner can run a workstream with nobody else in it.
 
 A workstream is named by the owner's family key and a random ID. A **workstream file** holds both, plus the owner machine's module key and an address to connect to. The file is not signed, and nothing in it is trusted because the file says so:
 
-- **The family key** is the one thing a person must check. They compare it with the owner's key as shown to them **face to face**, by the owner or by the member who invited them. A key that arrived with the file, or in a message, does not count. `trombone` asks for this before it accepts a file, because someone who swapped the family key could swap everything else to match.
-- **The module key** must be on a key list signed by that family key, and the connection must prove that the machine holds it.
-- **The address** only locates the machine.
+- **The workstream fingerprint** is what a person checks. It is a hash of the family key, the owner machine's module key and the workstream's ID. They compare it with the one shown to them **face to face**, by the owner or by the member who invited them. A fingerprint that arrived with the file, or in a message, does not count. `trombone` asks for this before it accepts a file. Checking the family key alone would not be enough: the owner's key list also names their workers, so a thief with one of those keys could put it in the file.
+- **The module key** must also be on a key list signed by the family key, and the connection must prove that the machine holds it.
+- **The address** is outside the fingerprint. It only locates the machine and may change.
 
 **The owner's process and a worker are always separate**, even on one machine. Each has its own process, data directory, lock and module key, and both keys are on the person's Trombone key list. This narrows decision 0008, which speaks of one data directory per module and one key per machine: for Trombone it is one of each per role on a machine. Otherwise the owner's lock would shut out their own worker, and stealing a worker's key would steal the owner machine's key too. Separate directories do not stop a broken worker reading the other one, so the owner should run them under separate accounts.
 
-A worker accepts one owner machine, the one in the file. Another of the owner's keys, such as one stolen from their own worker, cannot pose as the owner's machine. The owner machine's key therefore changes only by hand. If the workstream moves to a new machine, or that key is lost or stolen, the owner creates a new key, signs a key list without the old one, and hands out a new workstream file that each worker's person accepts. Until a worker has it, a thief with the old key can still pose as the owner to that worker, so the owner tells people directly.
+A worker accepts one owner machine, the one in the file. Another of the owner's keys, such as one stolen from their own worker, cannot pose as the owner's machine. The owner machine's key therefore changes only by hand. If the workstream moves to a new machine, or that key is lost or stolen, the owner creates a new key, signs a key list without the old one, and hands out a new workstream file. Each worker's person checks its fingerprint and accepts it. Until a worker has it, a thief with the old key can still pose as the owner to that worker, so the owner tells people directly.
+
+**If the owner's family key is lost or stolen, the workstream ends.** Nobody else can sign the owner's key lists or admit the owner again. The owner makes a new family key and a new workstream, and admits people afresh. A lost key does not stop the running machine, so current work can finish and be exported first.
 
 ## Membership
 
@@ -59,7 +61,7 @@ A worker accepts one owner machine, the one in the file. Another of the owner's 
 1. Two people meet. The inviter compares the invitee's family key and signs the [invite](0008-brass-family-one-repository-several-static-binaries.md#one-identity-separate-keys).
 2. The invitee creates a module key on each worker machine and signs a key list with their family key.
 3. The owner receives the invite and key list, sees who vouched, and admits the person or does not. A valid invite never admits anyone by itself.
-4. The invitee gets the workstream file, and checks the owner's family key in person with whoever invited them. If they have not met the owner, `trombone` tells them that they are trusting someone they have not met.
+4. The invitee gets the workstream file, and checks its fingerprint in person with whoever invited them. If they have not met the owner, `trombone` tells them that they are trusting someone they have not met.
 5. The invitee starts the worker. Before the first connection it shows the owner's key, the task types allowed, the limits, and what the owner will be able to see.
 
 There is one family key per person and no shared credential, so one person can be removed without disturbing anyone else.
@@ -118,6 +120,7 @@ The worker connects to the owner. The owner's machine listens, and workers never
 
 - **Encryption.** TLS 1.3 from Go's standard library. Each side presents a certificate made from its Ed25519 module key. Only the key matters: names, dates and certificate authorities are ignored, and session resumption is off, so every connection proves both keys afresh.
 - **Order.** The worker checks that the owner's module key is the one in the workstream file, then sends its key list. The owner replies only if the list is signed by a member's family key, is not older than the one on record, and contains the key just proved. The owner then sends its own key list and the worker checks it the same way. Nothing else is sent before both checks pass.
+- **A newer key list applies at once.** When either side accepts one, it closes every open connection whose key is no longer listed. The owner also checks membership and the key list before each lease and each result.
 - **Strangers get nothing.** The owner's machine limits unproven connections and closes them quickly.
 - **No relay and no lookup.** The address is a local network address or a port the owner opened. Trombone never puts it in the DHT. An overlay network such as Yggdrasil works if people set one up, but Trombone does not require one.
 
@@ -146,7 +149,7 @@ What encryption does protect is data on the wire, and data on a disk that is los
 
 The **storage key** that opens these files is an age identity file. The person names it each time the owner's machine starts, and `trombone` refuses one inside the data directory, so copying the directory does not copy the key. If both are on the same stolen disk, the encryption does nothing. The documentation must say so and suggest a removable drive or full-disk encryption. Losing the key loses the stored inputs and results.
 
-The log stays readable, so someone holding the owner's disk can learn which keys took part, what kinds of task ran, and when. Hibernation and the worker's own memory are also outside this protection; full-disk encryption is the answer to both.
+The log stays readable, so someone holding the owner's disk can learn which keys took part, what kinds of task ran, and when. **Swap and hibernation can defeat all of this**, by writing the memory of the owner's process or the worker to disk, storage key included. Only the job's own swap can be turned off. So both processes look for swap on disk when they start and, if they find it, handle nothing private until their person confirms that the disk is encrypted. They cannot see every hibernation setting, so the documentation must recommend full-disk encryption to everyone.
 
 ## Tasks
 
@@ -187,7 +190,7 @@ Two cautions for the first types:
 - A video tool can follow references inside its input to other files and to the network. The type must turn those features off, and the sandbox must hold if it does not.
 - A Blender project can contain scripts. Rendering one is running someone's program, so it is not suitable as a first type.
 
-Public inputs carry a risk of their own: fetching a dataset shows the worker's IP address to that swarm. So the worker's person approves each dataset ID before its first fetch. An owner cannot make a machine download something its person has not agreed to.
+Public inputs carry a risk of their own: fetching a dataset shows the worker's IP address to that swarm. So the worker's person approves each dataset ID before its first fetch. An owner cannot make a machine download something its person has not agreed to. The approval shows the dataset's size. The person also sets a disk budget for public inputs, which is zero until they do. A fetch that would exceed it does not start, and the worker erases the least recently used public inputs first to make room.
 
 ### Lifecycle
 
@@ -195,7 +198,7 @@ Public inputs carry a risk of their own: fetching a dataset shows the worker's I
 waiting ──lease──▶ leased ──result──▶ checking ──passes──▶ done
    ▲                  │                   │
    └── expired, ──────┴────── fails ──────┘
-       handed back or failed       5 failed attempts ──▶ stuck, shown to the owner
+       handed back or failed       5 attempts, or 3 crashed checks ──▶ stuck, shown to the owner
 ```
 
 - **Leases, not locks.** A lease lets one worker work on one task until a deadline. The worker renews it while the job runs. If it stops renewing, the task is offered to someone else.
@@ -203,8 +206,8 @@ waiting ──lease──▶ leased ──result──▶ checking ──passes�
 - **Two workers may do the same task.** This happens when a slow worker comes back after its lease ended. Its result is still welcome if the task is not done yet and the person is still a member, paused or not.
 - **A result must name its lease.** The owner accepts a result only from the worker that was granted that lease for that task, once per lease. The lease may have expired. Anything else is refused unchecked and counts against no task, so a member cannot use up attempts on work they were never given.
 - **The first result that passes the check wins.** It is recorded once. Later ones are thrown away.
-- **Failures are counted.** An expired lease, a crashed job, a broken limit and a `fail` verdict each count as one attempt, and the next one goes to a different worker where possible. After five, the task stops and waits for the owner's person, so one bad task cannot work its way through every machine. A job ended by Glissando or by the machine's person never counts.
-- **A broken checker is not a failed result.** If a check crashes or its lease expires, the check is run again and neither the task nor its worker is blamed. After three tries the result is set aside and shown to the owner, because the result itself may be what crashes the checker.
+- **Failures are counted.** An expired lease, a crashed job, a broken limit and a `fail` verdict each count as one attempt, but one lease never counts twice: a late result that fails adds nothing to a lease already counted as expired. The next attempt goes to a different worker where possible. After five, the task stops and waits for the owner's person, so one bad task cannot work its way through every machine. A job ended by Glissando or by the machine's person never counts.
+- **A broken checker is not a failed result.** If a check crashes or its lease expires, the check is run again and neither the task nor its worker is blamed. After three tries the result is set aside and the task becomes stuck, because the result itself may be what crashes the checker. The owner's person decides whether to reopen the task or block the worker.
 - **A machine that keeps failing** is offered nothing more after three `fail` verdicts in a row, and the owner's person is told. They can clear the block once the cause is fixed, and the log records it. The program never removes anyone; people do.
 
 ### Checking a result
@@ -314,8 +317,8 @@ The price is that work pauses while the owner's machine is down. For a circle of
 | **Malicious task input**, such as a file that attacks a decoder | The sandbox on the worker, no network, no keys in reach, hard limits | A kernel bug, or a GPU driver bug once GPU types exist |
 | **Malicious result** aimed at the owner | Checks run only in the sandbox on the owner's own worker. The owner's process never decodes results | The owner's person may open an exported file in an ordinary program. Export says the file came from another machine |
 | **Someone on the network** | TLS 1.3 with both keys proved. An address is never trusted | They can see that two addresses talk, when and how much. They can block or flood the owner's port |
-| **Stolen worker disk** | No private bytes on it | Its module key, until the person signs a new key list, and a short history |
-| **Stolen owner disk** | Encrypted inputs and results, storage key kept elsewhere | The log, the labels and the owner's module key |
+| **Stolen worker disk** | No private bytes on it, if swap and hibernation are off or the disk is encrypted | Its module key, until the person signs a new key list, and a short history |
+| **Stolen owner disk** | Encrypted inputs and results, storage key kept elsewhere, under the same condition | The log, the labels and the owner's module key |
 | **A member who invites bad people** | The owner admits each person. Every vouch is on record. Removal flags everyone they vouched for | Trust between people can be misplaced |
 
 Text in an input is data. Nothing in an input, a result or a parameter is ever treated as an instruction to `trombone`.
@@ -332,7 +335,7 @@ These are guesses to begin with. The implementation plan may change them after m
 | Tries at a check before its result is set aside | 3 |
 | Vouches a member is prompted to have | 2 |
 | Jobs at once per worker | 1 |
-| Default limits | Half the processor cores, a quarter of the memory, no GPU |
+| Default limits | Half the processor cores, a quarter of the memory, no GPU, no disk for public inputs |
 | Hold before handing off | 10 minutes |
 | Idle time before sliding back up | 5 minutes |
 | Time from `stop` to the job being gone | Under 1 second |
@@ -351,7 +354,7 @@ Decision 0008 left three rules for this note. This pull request adds the sentenc
 
 **Rule 7, stay inside the data directory**, gains:
 
-> Each Trombone process follows the same rule with its own data directory, and a job can write only to its in-memory job folder. Two exceptions, for output: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file. A worker may also write the operating system's own control files, such as cgroups, to set up and remove a job's sandbox; that is never a place to keep data.
+> Each Trombone process follows the same rule with its own data directory, and a job can write only to its in-memory job folder. Two exceptions, for output: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file. A worker may also create, write and remove the operating system's own control files and directories for a job's sandbox, such as its cgroup, but only the ones it made; that is never a place to keep data.
 
 Rules 1 and 2 already have their Trombone exceptions and need no change.
 

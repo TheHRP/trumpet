@@ -111,7 +111,8 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | **Owner** | The person who starts a workstream, and the one machine of theirs that keeps its log. Never the owner of a worker's machine: say "the machine's person". |
 | **Member** | The owner, or a person the owner has admitted to a workstream. |
 | **Worker** | A Trombone process that runs jobs for a workstream on a member's machine. |
-| **Workstream file** | The file a worker's person accepts to join. It names the owner's family key, the owner machine's module key, the workstream and an address. The person checks the family key face to face; the file itself proves nothing. |
+| **Workstream file** | The file a worker's person accepts to join. It names the owner's family key, the owner machine's module key, the workstream and an address. The person checks its fingerprint face to face; the file itself proves nothing. |
+| **Workstream fingerprint** | A hash of the owner's family key, the owner machine's module key and the workstream's ID, compared face to face before a workstream file is accepted. |
 | **Vouch** | An invite counted inside one workstream. It counts while it traces back to the owner through current members. |
 | **Cross-signing** | A second vouch for a member, from someone else who has met them. |
 | **Removal** | The owner ending one person's membership, with a recorded reason. It takes back nothing the person already received. |
