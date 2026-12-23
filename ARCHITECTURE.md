@@ -367,7 +367,7 @@ signature ... ...
 
 The first line is the magic and format version. Version 1 fixes SHA-256, Ed25519 and the encodings here; it is not a negotiation field. A reader that does not support a version rejects it rather than guessing.
 
-The second line is the body line. Fields are `name=value`, separated by one space. A name matches `[a-z][a-z0-9-]*`. A value is one or more printable ASCII characters other than space and `=`. Known fields appear in the order given below; unknown fields may only be appended after them. Apart from the `trustee` fields in a root statement, a name occurs at most once. Unknown fields are still part of the signed and hashed bytes, but version-1 readers give them no meaning. A new meaning that changes authorization requires a new format version. (TOOT-72 asks for one exception before the first release, as point J in [Decisions and answers](#decisions-and-answers).)
+The second line is the body line. Fields are `name=value`, separated by one space. A name matches `[a-z][a-z0-9-]*`. A value is one or more printable ASCII characters other than space and `=`. Known fields appear in the order given below; unknown fields may only be appended after them. Apart from the `trustee` fields in a root statement, a name occurs at most once. Unknown fields are still part of the signed and hashed bytes, but version-1 readers give them no meaning. A new meaning that changes authorization requires a new format version. (TOOT-72 makes one exception before the first release, as point J in [Decisions and answers](#decisions-and-answers).)
 
 The **Statement body** is the exact bytes from the start of the file through the LF ending the body line. A signature covers those bytes directly, with no JSON, bencode or other re-encoding and no Ed25519 pre-hash. Appending a signature therefore does not change the bytes already signed. The **Statement ID** is SHA-256 over the Statement body, written as 52 base32 characters. It is not a hash of the signature lines, so adding a signature does not change a statement's ID or the file name derived from it.
 
@@ -2492,13 +2492,13 @@ A new client has no history to check, so it judges a fork by where the address c
 
 The rule behind all of this: **destructive actions are slow and can be vetoed; protective actions are immediate.**
 
-The rest of this section is the TOOT-72 design proposal. It becomes settled when the maintainer approves the pull request in writing and it is merged. No code implements it yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
+The rest of this section is the TOOT-72 design. The maintainer accepted every recommended option on 2026-12-22, and it is settled once the pull request is merged. No code implements it yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
 
 ### Decisions and answers
 
-The maintainer decided the trustee thresholds and the trustee-replacement rule on 2026-12-21. These points still need an explicit answer on the pull request. The text below is written as if each recommendation were accepted.
+The maintainer decided the trustee thresholds and the trustee-replacement rule on 2026-12-21, and accepted the recommended option for points A to J on 2026-12-22. That includes the change to a TOOT-40 rule in H and the one-time exception in J. The alternatives stay on record.
 
-| Point | Recommended | Alternatives |
+| Point | Decided | Alternatives not chosen |
 | --- | --- | --- |
 | **A. Question 4:** a client that arrives after a succession finished | It runs its own 30 days before the new key can add or take away anything. Meanwhile it uses the pending keys only to find the index and to hold back downloads. A four-fifths confirmation ends the wait. | (i) Wait 30 days for everything: a new follower may find no index at all for that time. (ii) A majority statement that the wait is over: a new client could then be captured at once by three colluding trustees. |
 | **B. Question 8:** a fork whose history differs from the held log | Refuse, unless `--accept-fork-history` is given. Warn and continue in the other cases. | Always warn and continue; or always refuse unless the cutoff is in the held log. |
@@ -3024,7 +3024,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 ## Open questions
 
-- TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are proposed under [Compromise and fork](#compromise-and-fork). Points A to J in [Decisions and answers](#decisions-and-answers) need the maintainer's explicit written answer on the pull request. The thresholds and the trustee-replacement rule are decided. The section becomes settled only when it is approved and merged.
+- TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.
