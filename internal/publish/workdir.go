@@ -30,6 +30,9 @@ const (
 	// PublishStateFile records the index info hash and the next DHT record
 	// sequence number for the online half.
 	PublishStateFile = "publish-state"
+	// FeedAddressFile is the durable second copy of the feed address. It
+	// preserves the feed key hint when publish-state is lost or damaged.
+	FeedAddressFile = "feed-address"
 
 	workMarkerContents = "trumpet archive work directory\nformat 1\n"
 )
@@ -247,6 +250,9 @@ func (w *WorkDir) IndexTorrentPath() string { return w.Path(IndexTorrentFile) }
 
 // PublishStatePath returns the online-half handoff state path.
 func (w *WorkDir) PublishStatePath() string { return w.Path(PublishStateFile) }
+
+// FeedAddressPath is the durable feed-address copy beside publish-state.
+func (w *WorkDir) FeedAddressPath() string { return w.Path(FeedAddressFile) }
 
 func writeNewFile(path string, data []byte, mode os.FileMode) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)

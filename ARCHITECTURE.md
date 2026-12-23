@@ -1422,6 +1422,7 @@ A missing or empty directory gets the marker. A directory whose only entry is a 
   index.torrent                the current index torrent's metainfo
   index-order                  exact index file order, a repair cache
   publish-state                online-half handoff, in the format below
+  feed-address                 durable feed address copy, in the format below
   publish.lock                 the writer lock, present while a command runs
   dht-record.item              current signed record item, ready to put
   torrents/<dataset ID>.torrent
@@ -1472,6 +1473,15 @@ next-record-sequence=<n>
 ```
 
 `next-record-sequence` is the sequence the online half must put next under the named feed key and this feed's root-derived record salt. It starts at 1, and is one above the sequence in `dht-record.item` only when that file was signed by the same key under this feed's record salt; a record under another root's salt is another feed's item and is ignored. A lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. A record at the largest BEP 44 sequence has no valid next sequence, so publish refuses to advance instead of overflowing. The online append reserves its sequence by writing this field before it puts the record, so a local save failure cannot make a later append reuse a sequence; a failed put may leave a gap. The signed record itself belongs to the online half.
+
+The feed key hint in `address` is not derivable from the verified index after a key rotation. `feed-address` is its durable second copy, written by replace-and-rename with `publish-state`:
+
+```
+trumpet-feed-address 1
+address=<feed address>
+```
+
+Version 1 readers ignore unknown fields. On a later run, publish uses a `publish-state` address that matches the index root; a missing or unparseable state file falls back to this copy, and a no-op repair restores both files. A copy for another root is ignored when the other file matches the index, but two matching copies with different feed key hints are an error rather than a silent address change. If neither file yields an address for the existing index, a normal publish or `publish --append` fails before writing a new index, torrent or state, and the operator must restore one of the files. `publish --export-head` is read-only and can still export the verified head without a hint. An existing work directory without `feed-address` gains it on the next successful publish while `publish-state` is usable.
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 

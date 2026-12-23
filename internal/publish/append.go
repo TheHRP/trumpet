@@ -188,7 +188,7 @@ func Append(args ...any) (AppendResult, error) {
 		return AppendResult{}, ErrAppendOnlinePending
 	}
 
-	work, verified, address, err := openVerifiedIndex(options.WorkDir, run.now)
+	work, verified, err := openVerifiedIndex(options.WorkDir, run.now)
 	if err != nil {
 		return AppendResult{}, err
 	}
@@ -196,11 +196,15 @@ func Append(args ...any) (AppendResult, error) {
 	defer removeManagedTempDirIfEmpty(work.Root)
 	run.work = work
 	run.verified = verified
-	run.address = address
 	run.rootBytes, err = readFileIfRegular(filepath.Join(work.IndexDir(), index.IndexRootFile))
 	if err != nil {
 		return AppendResult{}, fmt.Errorf("publish: read existing root statement: %w", err)
 	}
+	address, err := requireDurableFeedAddress(work, verified.Root.RootHash())
+	if err != nil {
+		return AppendResult{}, err
+	}
+	run.address = address
 	if !options.NoSeed && options.FeedKeyPath == "" {
 		return AppendResult{}, errors.New("publish: --feed-key is required for an online append; use --no-seed for the offline half")
 	}
@@ -484,9 +488,8 @@ func (r *appendRun) stage() error {
 	if len(r.verified.KeySet.FeedKey) != keys.PublicKeySize {
 		// Operator entries do not need a feed key, but the online-half cache
 		// does. Keep an existing cache usable rather than writing an empty
-		// feed key.
+		// feed key. The address itself always comes from the durable copy.
 		if state, ok, stateErr := readPublishState(r.work); stateErr == nil && ok {
-			addressText = state.Address
 			feedKeyText = state.FeedKey
 		} else {
 			return errors.New("publish: the verified key set names no feed key for publish state")
@@ -557,6 +560,9 @@ func (r *appendRun) commit() error {
 	}
 	if err := os.Rename(r.indexTorrentTemp, r.work.IndexTorrentPath()); err != nil {
 		return fmt.Errorf("publish: install index torrent: %w", err)
+	}
+	if err := repairFeedAddress(r.work, r.state.Address); err != nil {
+		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, r.state); err != nil {
 		return fmt.Errorf("publish: write publish state: %w", err)

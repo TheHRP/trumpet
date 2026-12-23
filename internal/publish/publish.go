@@ -386,10 +386,13 @@ func workDirIsFirstMode(path string, recover bool) (bool, error) {
 		return false, err
 	}
 	if indexEntries == 0 {
-		// A publish-state or signed record names a feed whose index must
-		// exist. Refuse to replace that history with a fresh first run.
-		if fileExists(filepath.Join(path, PublishStateFile)) || fileExists(filepath.Join(path, "dht-record.item")) {
-			return false, fmt.Errorf("publish: work directory has publish state but no index directory")
+		// A publish-state, feed-address or signed record names a feed
+		// whose index must exist. Refuse to replace that history with a
+		// fresh first run.
+		if fileExists(filepath.Join(path, PublishStateFile)) ||
+			fileExists(filepath.Join(path, FeedAddressFile)) ||
+			fileExists(filepath.Join(path, "dht-record.item")) {
+			return false, fmt.Errorf("publish: work directory has publish state or a feed address but no index directory")
 		}
 		return true, nil
 	}
@@ -492,29 +495,16 @@ func (r *publishRun) loadIdentity() error {
 
 	// Later runs take the root and policy from the verified index. The
 	// flags may repeat them, but must not change them.
-	state, haveState, stateErr := readPublishState(r.work)
-	if stateErr != nil {
-		// publish-state is a cache: the verified index can rebuild it.
-		haveState = false
+	rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read existing root statement: %w", err)
 	}
-	address := keys.FeedAddress{}
-	if haveState {
-		address, err = keys.ParseFeedAddress(state.Address)
-		if err != nil {
-			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
-		}
-	} else {
-		rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
-		if err != nil {
-			return fmt.Errorf("publish: read existing root statement: %w", err)
-		}
-		if _, err := keys.ParseRootStatement(rootBytes); err != nil {
-			return fmt.Errorf("publish: parse existing root statement: %w", err)
-		}
-		address, err = keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
-		if err != nil {
-			return fmt.Errorf("publish: build feed address: %w", err)
-		}
+	if _, err := keys.ParseRootStatement(rootBytes); err != nil {
+		return fmt.Errorf("publish: parse existing root statement: %w", err)
+	}
+	address, err := requireDurableFeedAddress(r.work, sha256.Sum256(rootBytes))
+	if err != nil {
+		return err
 	}
 	r.address = address
 	r.supplied = supplied
@@ -1042,10 +1032,10 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 	return result, nil
 }
 
-// repairMetadata makes the index torrent and publish-state agree with the
-// verified index. It is what makes an interrupted commit or a deleted cache
-// harmless on a run that has nothing new to publish: unchanged files are
-// left byte-for-byte alone, and a missing or stale one is rewritten.
+// repairMetadata makes the index torrent, feed-address copy and publish-state
+// agree with the verified index. It is what makes an interrupted commit or a
+// deleted cache harmless on a run that has nothing new to publish: unchanged
+// files are left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
 	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
@@ -1083,6 +1073,9 @@ func (r *publishRun) repairMetadata() error {
 	addressText, err := r.address.Text()
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	if err := repairFeedAddress(r.work, addressText); err != nil {
+		return fmt.Errorf("publish: repair feed address: %w", err)
 	}
 	desired := publishState{
 		Address:            addressText,
@@ -1598,6 +1591,9 @@ func (r *publishRun) commit() error {
 	addressText, err := r.address.Text()
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	if err := repairFeedAddress(r.work, addressText); err != nil {
+		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, publishState{
 		Address:            addressText,
