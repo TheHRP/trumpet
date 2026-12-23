@@ -41,7 +41,7 @@ Non-goals:
 - Anonymity for volunteers.
 - Erasure coding.
 - Proof that a volunteer really stores the data.
-- Access control or encryption. Every dataset is public.
+- Access control or encryption in an `open` feed, the only class that works today. Every dataset there is public. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) (TOOT-101) defines a `private` class; nothing implements it yet.
 - An exact, authoritative count of copies.
 
 ## One binary
@@ -65,16 +65,24 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT |
-| `trumpet publish --append <entry file>…` | Archive | Appends offline-signed retire, delete and void entries after checking the head |
-| `trumpet publish --export-head <file>` | Archive | Exports the head and targets for offline signing |
+| `trumpet publish --append <entry file>... [--work-dir <path>] [--feed-key <file>] [--no-seed]` | Archive | Verifies offline-signed retire, delete and void entries against the current head, operator key and targets, appends them as a new segment and writes the new index version. `--no-seed` stops before the DHT record; the online form waits for TOOT-38's seeding client and is refused in this build |
+| `trumpet publish --export-head <file> [--work-dir <path>]` | Archive | Exports the head, operator key and targets for offline signing; reads no private key and opens no network connection |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
 | `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`). [Commands](#commands) lists the ones for a lost or stolen key |
 
-`trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
+`trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <file>` and `keys entry void --entry <entry hash> --head <file> --key <operator key file> --out <file>` sign one operator entry offline; `--previous <entry file>` chains a batch. Each prints the feed, head, kind and dataset, or the entry being voided, before it writes, and refuses a key that is not the operator named in the handoff. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. It also displays an entry file: kind, entry hash, previous hash, target and signature validity. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
+
+### Other programs in this repository
+
+This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) (TOOT-105) designs Trombone. Three things hold whatever is added:
+
+- `trumpet` stays one static binary with the behaviour described here. It contains no **Trombone** package and never starts another process.
+- Nothing in a feed can make a machine run code.
+- Another module never opens Trumpet's data directory, and Trumpet never opens another module's.
 
 ## Data directory
 
@@ -331,7 +339,7 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 **Getting the address.** The hash in the feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
 
-**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
+**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a second class, `private`, whose datasets are encrypted before they are packed. It changes no key rule and no root format.
 
 **Succession.** If the operator is gone, more than half of the trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first holds the statement with enough valid signatures, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession, or long after, runs its own full 30 days as well before the new key can add or take away anything. Slow is the accepted price of caution. [Compromise and fork](#compromise-and-fork) has the exact rules.
 
@@ -403,7 +411,7 @@ trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<
 
 The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity. TOOT-72 proposes `trumpet-root 2` for forks and for 3 to 9 trustees, under [Thresholds](#thresholds).
 
-The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` has meaning today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
+The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` is implemented today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
 
 The root Statement ID is SHA-256 over the complete root file. It is the feed's identity and the hash part of its feed address. The root needs no signature: possessing a root file whose ID equals that hash is the proof. A different line ending, field order or spelling is a different feed.
 
@@ -917,7 +925,7 @@ The eleven questions have these answers. The later subsections give the byte rul
 | 6. Segments | A segment is one publish or append batch, split at 10,000 entries. Files are `segments/000001` through `segments/999999`. The chain crosses a segment boundary exactly as it crosses an entry boundary: the first entry of the next segment names the last entry hash of the previous one. Empty segments are not written. |
 | 7. Index torrent | Version 1, 16 KiB pieces, torrent name `trumpet-index-<root Statement ID>`. Files are appended in per-version blocks at the end of the file list, with a zero-filled padding file at the end of each block. The block starts and ends on a piece boundary, so adding a segment or key statement changes no earlier piece. `root.txt`, `policy.txt` and `key-statements/<sequence>-<Statement ID>.txt` keep the paths fixed by TOOT-19. |
 | 8. Key positions | `new-feed-key` gains `after=<entry hash>` for sequence 2 and later. The new feed key signs entries strictly after that anchor; the old key remains valid for entries up to and including it. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition. The anchor must be the head when the statement is first published, before any further add. |
-| 9. Offline operator entries | **Recommended, needs the maintainer's answer:** `trumpet publish --export-head <file>` writes the head and targets; `trumpet keys entry retire|delete|void` signs offline; `trumpet publish --append <entry file>…` appends. If the head moved, the append is refused and nothing is written. |
+| 9. Offline operator entries | Approved in TOOT-25 and implemented by TOOT-39: `trumpet publish --export-head <file>` writes the head and targets; `trumpet keys entry retire|delete|void` signs offline; `trumpet publish --append <entry file>...` appends. If the head moved, the append is refused and nothing is written. In this build `--no-seed` is required; the online half waits for TOOT-38's seeding client. |
 | 10. A new index version | **Recommended, needs the maintainer's answer:** accept only a candidate whose entry bytes and key history extend the held ones. On a valid but divergent or truncated candidate, keep the held log, warn, and keep seeding the held index and datasets. |
 | 11. Limits | A body line is at most 4096 bytes including LF; an entry has at most four signature lines, which TOOT-73 raises to ten; a segment has 1 to 10,000 entries. A dataset ID may be added again after it is no longer listed, but not while it is already listed. |
 
@@ -927,7 +935,7 @@ The four behaviour-changing choices are listed here with their options. The reco
 
 - **Question 3, retired data.** Option A (recommended): keep seeding, keep charging the budget, and allow removal only through the ordinary eviction gates. Option B: let retired data leave without the 5-holder and 5% checks, either at once or when space is needed. Option B is rejected because it would be a new one-signature erase path, contrary to rule 5, and because a retired dataset may still have no other holders.
 - **Question 4, voided adds.** Option A (recommended): treat the operative voided add as an ordinary delete with a 30-day quarantine. Option B: treat it as retired. Option B is rejected because junk from a stolen feed key would keep seeding and could never meet the 5-holder eviction gate. Voiding a delete restores the prior state in either option.
-- **Question 9, operator commands and head race.** Option A (recommended): `publish --export-head`, `keys entry`, and `publish --append`, with append refusing a moved head and writing nothing. Option B: use a separate top-level `trumpet index` command family for the same three operations; the head rule and offline keys stay the same. TOOT-39 uses the names chosen here.
+- **Question 9, operator commands and head race.** Option A was approved in TOOT-25 and is implemented by TOOT-39: `publish --export-head`, `keys entry`, and `publish --append`, with append refusing a moved head and writing nothing. Option B was a separate top-level `trumpet index` command family for the same three operations; the head rule and offline keys stay the same.
 - **Question 10, a valid candidate that does not extend the held log.** Option A (recommended): keep the held log, warn, and keep seeding the held index and datasets. Option B: adopt the candidate because it is internally valid. Option B is rejected because it lets a thief rewrite the history this client already verified.
 
 #### Entry encoding: one signed line (questions 1, 2 and 11)
@@ -1045,7 +1053,7 @@ padding/<S>-<K>
 Files are appended in **version blocks**. A version is one new index torrent: one `publish`, one `publish --append`, or one publish carrying new key statements. A version block contains, in this order:
 
 1. On the first version only, `root.txt` and `policy.txt`.
-2. Every segment and key statement file new in this version, sorted by path bytes.
+2. Every key-statement file new in this version in key-history sequence order, then every segment file new in this version in numeric order. Segment names are six digits, so their numeric order is also their path-byte order. Key statements use sequence order so 9 comes before 10; a lexical path sort would put `key-statements/10-…` first.
 3. One padding file, `padding/<S>-<K>`, where `<S>` and `<K>` are the totals after this version.
 
 The padding file is zero-filled and has length:
@@ -1067,7 +1075,7 @@ This is BEP 49's append-at-the-end and pad-to-a-piece-boundary construction, ada
 
 The padding files are ordinary files, not BEP 47 pad-attribute files. Every stock client therefore downloads and verifies the same bytes without special support. They are part of the index, seeded and counted like the rest of it, and ignored by recovery. They are the price of never re-downloading an old piece: on average half a piece, 8 KiB, per version.
 
-The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new segment and key-statement files sorted by path bytes, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. The publisher creates the index torrent with the writer's historical file-order list; it does not use a lexical walk of the payload directory, because that would put later blocks before earlier ones. Verification errors name the failed step: root, policy, key statements or log.
+The directory writer adds one block per version: `root.txt` and `policy.txt` in the first block, then the new key-statement files in key-history sequence order and the new segment files in numeric order, then the padding file. It creates new files with exclusive create and never rewrites an earlier segment, statement or padding file. The verifier confines every read to the directory it was given, rejects a layout path that is a symbolic link rather than following it, and reports unknown names without touching them. The publisher creates the index torrent with the writer's historical file-order list; it does not use a lexical walk of the payload directory, because that would put later blocks before earlier ones. When a valid existing `index.torrent` or `index-order` describes the index directory, its file list is authoritative and the publisher appends the new block to it; the list is checked against the directory's payload files, not trusted blindly. Directory reconstruction is the fallback when neither file survives, and key statements are reconstructed in sequence order so the result does not depend on lexical name order. A work directory written by an older publisher may have used path-byte order inside a version block, so the fallback also tries the legacy block order and the older lexical reconstruction. When `publish-state` or the DHT record names an info hash, the candidate that reproduces it wins; otherwise a cache repair could change the index identity. If `publish-state` names an index and no candidate reproduces it, publish refuses to rewrite the torrent. Verification errors name the failed step: root, policy, key statements or log.
 
 Readers locate files by their paths, not by position in the file list. A candidate with a different historical file order is still readable, but a publisher must use this order so followers get the reuse guarantee. The entry and key-history checks below decide whether the candidate is accepted.
 
@@ -1144,13 +1152,15 @@ A later add after `retired`, `deleted` or `voided` makes the dataset `listed` ag
 
 #### Signing operator entries offline (question 9)
 
-**Recommended procedure, needing the maintainer's answer.** The operator key never reaches the ingest machine.
+**The approved two-machine procedure.** The operator key never reaches the ingest machine, and `publish` never reads it.
 
-1. On the ingest machine, `trumpet publish --export-head <file>` reads the work directory and writes a versioned text handoff. It needs no network and no private key.
-2. Carry that file to the offline machine. Sign with `trumpet keys entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <entry file>`, or `trumpet keys entry void --entry <entry hash> ...`. The command prints the feed, the head, and the dataset name and ID, or the target entry's kind and dataset, before it writes. It refuses an unknown target and a key that is not the operator key named in the handoff.
-3. For several entries in one batch, give `--previous <entry file>` for each entry after the first. The first uses the exported head; each later one chains from the previous output. The entries must be appended in that order.
-4. Carry the entry files to the ingest machine. `trumpet publish --append <entry file>…` checks the current head, the chain, the operator signature, the target and the entry count, writes the new segment or segments and the new index torrent, and puts the DHT record unless `--no-seed` is given. It never reads the operator private key.
-5. If the head moved, if a target is unknown, or if any entry is not signed by the current operator key, the append is refused and nothing is written. Export the head and sign again. This is the only safe answer to the race between an offline signature and a moving head.
+1. On the ingest machine, `trumpet publish --export-head <file> [--work-dir <path>]` reads the work directory and writes a versioned text handoff. It needs no network and no private key.
+2. Carry that file to the offline machine. Sign with `trumpet keys entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <entry file>`, or `trumpet keys entry void --entry <entry hash> ...`. The command prints the feed, the head, and the dataset name and ID, or the target entry's kind and dataset, before it writes. It refuses an unknown target and a key that is not the operator key named in the handoff. `trumpet keys show <entry file>` displays the signed entry.
+3. For several entries in one batch, give `--previous <entry file>` for each entry after the first. The first uses the exported head; each later one chains from the previous output. Repeat `--previous` to make every earlier batch entry available as a void target, with the last `--previous` naming the immediately preceding entry. The entries must be appended in that order.
+4. Carry the entry files to the ingest machine. `trumpet publish --append <entry file>... [--work-dir <path>] [--feed-key <file>] [--no-seed]` checks the current head, the chain, the operator signature, the target and the entry count, writes the new segment or segments and the new index torrent. `--no-seed` stops there and opens no network connection. It never reads the operator private key. `--feed-key` is the online half's feed key. The online half belongs to TOOT-38: until its long-lived seeding client exists, the command requires `--no-seed` and refuses an online append rather than pointing a record at an index no seeder serves.
+5. If the head moved, if a target is unknown, or if any entry is not signed by the current operator key, the append is refused and nothing is written. The error says to export again with `--export-head` and re-sign the entries. This is the only safe answer to the race between an offline signature and a moving head.
+
+When the online half lands, it reconciles the final log state: every deleted or voided dataset stops seeding, and every listed or retired dataset the archive holds is seeded again. This also picks up takedowns and restorations that an earlier `--no-seed` append left pending. The online append takes a seeding callback from TOOT-38's long-lived client that seeds the exact new index before the DHT record; without it, the append is refused. It does not erase the dataset's files from the archive's working directory, and it says so.
 
 Emergency-erase co-signatures follow the same head procedure: every signer signs the identical delete body before append, and the signature lines are gathered into one entry. The trustee command is `keys entry cosign`, and [Emergency erase and local drop](#emergency-erase-and-local-drop) gives the order of steps. Once appended, an entry's signature lines cannot be changed, because the append-only rule compares entry bytes.
 
@@ -1163,7 +1173,7 @@ dataset <dataset ID> <torrent name> <listed|retired|deleted|voided>
 entry <position> <entry hash> <kind> <dataset ID, target entry hash, or ->
 ```
 
-`head` is the root Statement ID when the log is empty. `entries` is the number of entries and `next-segment` is the next free segment number. `operator` is the operator key the ingest machine believes is current; it is a cross-check for the offline command, not authority. Dataset rows are sorted by dataset ID. Entry rows are sorted by position, which starts at 1; for add, retire and delete the last field is the dataset ID, for void it is the target entry hash, and for an unknown kind it is `-`. The handoff is not signed and grants no authority: the append checks every entry against the log and key history it actually holds.
+`head` is the root Statement ID when the log is empty. `entries` is the number of entries and `next-segment` is the next free segment number. `operator` is the operator key the ingest machine believes is current; it is a cross-check for the offline command, not authority. Dataset rows are sorted by dataset ID. Entry rows are sorted by position, which starts at 1; for add, retire and delete the last field is the dataset ID, for void it is the target entry hash, and for an unknown kind it is `-`. A known kind whose target field is not a valid dataset ID or entry hash, as can happen for an invalid entry that is still carried in the chain, also uses `-`; that row is only a chain reference, not a target an offline command can name. An entry with no usable kind uses `-` as its kind for the same reason. The handoff is not signed and grants no authority: the append checks every entry against the log and key history it actually holds.
 
 #### Accepting a new index version (question 10)
 
@@ -1434,12 +1444,15 @@ A missing or empty directory gets the marker. A directory whose only entry is a 
     key-statements/
     padding/
   index.torrent                the current index torrent's metainfo
+  index-order                  exact index file order, a repair cache
   publish-state                online-half handoff, in the format below
+  feed-address                 durable feed address copy, in the format below
+  publish.lock                 the writer lock, present while a command runs
   dht-record.item              current signed record item, ready to put
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
-  .publish-tmp/                staging and commit files, present only during a run
+  .publish-tmp/                staging, commit and dataset-torrent temporary files, present only during a run
     TRUMPET-TMP                temporary-directory ownership marker
 ```
 
@@ -1452,9 +1465,28 @@ format 1
 
 Publish builds the marked directory under a unique `.publish-tmp-init-*` name and renames it to `.publish-tmp`, so a crash cannot leave a markerless `.publish-tmp`. Cleanup renames it to a unique `.publish-tmp-old-*` name before removing it. Recovery removes those init and old siblings only when they carry the exact marker.
 
-Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
+Dataset `.torrent` writes stage their temporary `.torrent-*` file in `.publish-tmp/` and rename it into `torrents/`, so a crash during the write leaves it in the recovery-managed directory rather than in `torrents/`. A `.torrent-*` file that an older publisher left directly in `torrents/` is unknown data: recovery leaves it alone.
+
+One `publish`, `publish --export-head` or `publish --append` runs at a time
+in a work directory. Each takes the kernel lock on `publish.lock` before it
+reads the index for a run, holds it through the index replacement, and
+releases it on exit, including a crash. A second writer is refused rather
+than allowed to overwrite a concurrent append or publish. `--export-head`
+and `--append` also run the interrupted-commit recovery under that lock
+before they verify the index.
+
+Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/` or a `.torrent-*` file in `torrents/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
+
+`index-order` is a versioned cache of that exact file order, written by replace-and-rename with the index version:
+
+```
+trumpet-index-order 1
+<one payload path per line, in index.torrent order>
+```
+
+It exists so that losing `index.torrent` does not require guessing a historical order. A complete `index-order` (or `index.torrent` file list) is authoritative. An earlier version's list is also authoritative when the info hash computed from it matches `publish-state` or the DHT record; the files added since are appended in canonical order. If neither file survives, publish tries the canonical order and the legacy orders, and refuses to rewrite when `publish-state` names an index that none of them reproduces. A legacy index whose statements arrived out of sequence has no unambiguous directory-only reconstruction, so it also requires one of the two order files.
 
 `publish-state` is versioned text written by replace-and-rename after `index.torrent`:
 
@@ -1466,9 +1498,20 @@ index=<40 lower-case hex index info hash>
 next-record-sequence=<n>
 ```
 
-`next-record-sequence` is the sequence the online half must put next under the named feed key and this feed's root-derived record salt. It starts at 1, and is one above the sequence in `dht-record.item` only when that file was signed by the same key under this feed's record salt; a record under another root's salt is another feed's item and is ignored. A lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. A record at the largest BEP 44 sequence has no valid next sequence, so publish refuses to advance instead of overflowing. The signed record itself belongs to the online half.
+`next-record-sequence` is the sequence the online half must put next under the named feed key and this feed's root-derived record salt. It starts at 1, and is one above the sequence in `dht-record.item` only when that file was signed by the same key under this feed's record salt; a record under another root's salt is another feed's item and is ignored. A lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. A record at the largest BEP 44 sequence has no valid next sequence, so publish refuses to advance instead of overflowing. The online append reserves its sequence by writing this field before it puts the record, so a local save failure cannot make a later append reuse a sequence; a failed put may leave a gap. The signed record itself belongs to the online half.
 
-The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
+The feed key hint in `address` is not derivable from the verified index after a key rotation. `feed-address` is its durable second copy, written by replace-and-rename with `publish-state`:
+
+```
+trumpet-feed-address 1
+address=<feed address>
+```
+
+Version 1 readers ignore unknown fields. On a later run, publish uses a `publish-state` address that matches the index root; a missing or unparseable state file falls back to this copy, and a no-op repair restores both files. A copy for another root is ignored when the other file matches the index, but two matching copies with different feed key hints are an error rather than a silent address change. If neither file yields an address for the existing index, a normal publish or `publish --append` fails before writing a new index, torrent or state, and the operator must restore one of the files. `publish --export-head` is read-only and can still export the verified head without a hint. An existing work directory without `feed-address` gains it on the next successful publish while `publish-state` is usable.
+
+A first publish stages its new address copy in `.publish-tmp/` before the index swap. Interrupted-commit recovery installs that staged copy only when a real index with `root.txt` is present, including an index restored from its backup, and discards it when no index survived. A crash can therefore leave either the old recoverable state or the new index with its address, never a new index with no way to recover the hint.
+
+The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002. (A [private feed](#private-feeds-not-built) would need a reader key for that rebuild.)
 
 By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. A split file's parts are always copied, because a part is a byte range rather than an existing file and cannot be hard-linked. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
 
@@ -1575,6 +1618,27 @@ cp demo-000002/wholes .
 ```
 
 The first check prints `OK` for the four whole-file paths and the two parts. The second prints `b.txt: OK`. No Trumpet code is involved.
+
+### Private feeds (not built)
+
+[Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a `private` class. Nothing implements it yet. The rules above are written for `open` feeds, and these would differ in a private one:
+
+| Rule for an `open` feed | In a `private` feed |
+| --- | --- |
+| A stored file is named by the SHA-256 of the original, and `manifest` maps it to the original path | The hash is of the encrypted file, and `manifest` gives only encrypted names. The real manifest is an encrypted file inside the dataset |
+| An entry's collection is the collection's name | It is a random label, and the real name is encrypted inside the dataset. Catalogs keep `catalog` |
+| The same files give the same dataset ID everywhere | Keys are random, so they do not |
+| A dataset hard-links the originals | The work directory holds an encrypted copy |
+| Publish rebuilds a lost `state` cache alone | The rebuild needs a reader key. Without one, publish stops |
+| Catalogs hold readable manifests | Catalogs are encrypted too |
+| The index payload is the list under [The index torrent layout](#the-index-torrent-layout-question-7), with `padding/<S>-<K>` | It also has `envelopes/<NNNNNN>.age`, and padding is `padding/<S>-<K>-<E>` |
+| The append-only test compares entries and key statements | It also compares envelopes |
+| `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
+| `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving, audit answers included, and audits the others again, and only then erases or leaves |
+| Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
+
+Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.
 
 ## Placement
 
@@ -2225,7 +2289,7 @@ The archive's work ends at step 2; everything after runs without it.
 2. **Seed and leave.** The archive seeds each new dataset. The running `trumpet publish` (or `publish --seed-only`) audits other holders and prints the seed-and-leave report: the verified-holder count per dataset and the summary. `publish --seed-only --status` prints the current report once from the ledger. When every listed dataset it seeds has at least 5 verified holders from the archive's own audits in the last 7 days, it prints that the archive can stop seeding. The process keeps seeding until the operator stops it. A read-only `trumpet survey --data-dir <work-dir>` can display the same ledger counts, but it is not the seed-and-leave report. After that report, the archive can go offline for good.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
 4. **Measure.** Anyone can run `trumpet survey` to estimate availability per dataset and per split file from DHT peers, full piece claims and optional piece checks. With `--data-dir`, it also shows verified holders from that machine's audit ledger. A survey is a snapshot, not the seven-day rescue estimate, and none of its numbers makes a placement, rescue or eviction decision. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
-5. **Take down.** The operator exports the head with `trumpet publish --export-head`, signs a delete entry offline with `trumpet keys entry delete`, and appends it with `trumpet publish --append`. Each client stops seeding the dataset when it next reads the feed and erases it 30 days later. The append is refused if the head moved between export and signing. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
+5. **Take down.** On the ingest machine the operator runs `trumpet publish --export-head <file>`. It writes the head, the operator key and the dataset and entry targets without a private key or network. The operator carries that file to the offline machine and signs `trumpet keys entry retire --dataset <dataset ID> ...`, `trumpet keys entry delete --dataset <dataset ID> ...` or `trumpet keys entry void --entry <entry hash> ...`, each with `--head`, `--key` and `--out`; `--previous <entry file>` chains several entries for one append. The command prints what it will sign and refuses an unknown target or a key other than the handoff's operator. The signed entry files go back to the ingest machine, where `trumpet publish --append <entry file>... [--no-seed]` verifies the chain from the current head, the current operator signature and every target, appends a new segment and writes the new index version. It never reads the operator key. If the head moved, the append is refused with an instruction to export again with `--export-head` and re-sign the entries, and nothing is written. In this build the append is the offline half: use `--no-seed`; an online append is refused until TOOT-38 supplies the archive's long-lived seeding client, so no record points at an index no seeder serves. The online half will reconcile the final log state: stop seeding every dataset that is deleted or voided, seed every listed or retired dataset the archive holds, seed the exact new index before the DHT record, and leave the dataset's files in the working directory while saying so. Each client then applies retire, delete or void when it next reads the feed: a delete stops seeding and erases 30 days later, a retire leaves held copies seeding, and a void of an operative add starts an ordinary quarantine. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
 6. **Recover.** `trumpet rebuild` restores original names under `<dir>/<collection>/<path>`. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to `<collection>/<path>`, join split parts with `cat`, and check each SHA-256. "Later wins" applies within one collection only. The reserved `catalog` collection is metadata and is not restored.
 
 ## Retrieving one file
@@ -3040,6 +3104,9 @@ Every number below is a first guess to be tuned against a real swarm.
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
+- The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
+- Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
+- What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions

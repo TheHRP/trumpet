@@ -66,7 +66,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
 | **Index version** | One immutable index torrent, named by its info hash. A follower keeps it in `index/<info hash>/`; `index/current` names the one in use after verification. |
 | **Segment** | One file of the index, numbered from 1. A new index version adds a segment and never changes old ones. |
-| **Entry** | One signed body line of the index: add, retire, delete or void. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
+| **Entry** | One signed body line of the index: add, retire, delete or void, and `group` in a private feed. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
 | **Retire** | An operator entry that makes a dataset unwanted while holders keep seeding it. It is not a delete and gives no shortcut around the eviction rules. |
 | **Void** | An operator entry that cancels an earlier add, retire or delete by entry hash. Voiding the operative add makes the dataset voided and starts an ordinary quarantine; voiding a retire or delete restores the state that entry replaced. |
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
@@ -95,6 +95,65 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **One-shot check** | One bootstrap and adoption pass that returns a verified index without starting a feed loop. With no destination it adopts and seeds the verified index; with a destination it verifies there for retrieve, rebuild or survey without moving `index/current` or leaving the torrent seeding. |
 | **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
 
+## Private feeds
+
+Defined by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Private feed** | A feed of class `private`. Every dataset in it is encrypted. Its index stays readable. |
+| **Encrypted dataset** | A dataset whose files and metadata were encrypted before packing. Every holder stores the same encrypted bytes. Do not say "sealed": sealing means finishing any dataset. |
+| **Reader** | A person the archive has given access to a private feed. A reader need not be a holder, and a holder need not be a reader. |
+| **Reader key** | One reader's own key. It opens key envelopes, signs nothing and gives no authority. |
+| **Recovery key** | A reader key kept offline as a backup. |
+| **Dataset key** | The random key that opens one encrypted dataset. It is stored only in key envelopes. |
+| **Key envelope** | A file in a private feed's index that holds dataset keys, encrypted to the readers who may open those datasets. |
+| **Secure, compat** | The two key types an archive can pick for a private feed: post-quantum keys, or older keys that more versions of `age` can open. |
+| **Group size** | The number of machines that are meant to keep copies of a private feed, as the archive states it in the index. Two thirds of it replaces the usual five verified holders. |
+| **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
+| **Collection label** | The random name that stands for a collection in a private feed's index. |
+
+## The Brass family
+
+Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and, for Trombone's own terms, [decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Brass** | The family of programs built from this repository, and the planned `brass` binary that holds all of them. |
+| **Trombone** | The planned module that runs trusted batch jobs. |
+| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys; Trombone has a separate set for a conductor's process and for each worker. Say "Go module" for the other meaning. |
+| **Family key** | A person's own key, one for the whole family. It signs key lists and invites and is never held by a module. |
+| **Module key** | A key one module uses on one machine. A Trombone conductor's process and a worker on the same machine have one each. It counts only while it is on its person's current key list. |
+| **Key list** | A file signed by a family key that names every module key that person uses for one module now. |
+| **Invite** | A file in which one person's family key vouches for another's after they meet. It grants no access by itself. |
+| **Workstream** | One conductor's sheet music and the people admitted to work on it. |
+| **Conductor** | The person who runs a workstream, and the one machine of theirs that keeps its log. |
+| **Sheet music** | The conductor's list of tasks for a workstream. |
+| **Section** | A circle of people who trust each other and share workstreams. |
+| **Ensemble** | Sections joined together. The word is adopted; how they join is not designed. |
+| **The machine's person** | The person whose machine a worker runs on. |
+| **Member** | The conductor, or a person the conductor has admitted to a workstream. |
+| **Worker** | A Trombone process that runs jobs for a workstream on a member's machine. |
+| **Workstream file** | The file a worker's person accepts to join. It names the conductor's family key, the conductor machine's module key, the workstream and an address. The person checks its fingerprint face to face; the file itself proves nothing. |
+| **Workstream fingerprint** | A hash of the conductor's family key, the conductor machine's module key and the workstream's ID, compared face to face before a workstream file is accepted. |
+| **Vouch** | An invite counted inside one workstream. It counts while it traces back to the conductor through current members. |
+| **Cross-signing** | A second vouch for a member, from someone else who has met them. |
+| **Mute** | To end one person's membership, with a recorded reason. Only the conductor does it, and it lasts until the person is admitted again. It takes back nothing the person already received. |
+| **Review** | A neutral person looking at whether a member should stay, after the only person who vouched for them was muted for bad conduct. |
+| **Task** | A fixed specification of a task type, its parameters and its inputs. It is pure: inputs in, outputs out, no other effect. |
+| **Task ID** | SHA-256 of a task's specification, which includes the hashes of its inputs and fetched dependencies, and its dataset IDs. |
+| **Task type** | A kind of work compiled into Trombone, with its own arguments, limits and check. A conductor cannot send commands. |
+| **Dependency** | A program, library or data file a task needs, installed or approved by the machine's person. |
+| **Public task** | A task whose inputs and results the conductor would not mind anyone seeing. Every other task is private. |
+| **Job** | One run of a task on one worker, inside the sandbox its machine can enforce. |
+| **Job folder** | The folder a job is given to write in. It is in memory when the worker is sandboxed. |
+| **Sandboxed** | Said of a worker that passed every test of its own sandbox. |
+| **Untrusted mode** | How a worker runs when its machine cannot enforce the whole sandbox. It describes the machine's protection, not its person. |
+| **Lease** | Permission for one worker to work on one task until a deadline it can renew. It is not a lock. |
+| **Check** | A task type's own test of a result. It shows that a result is plausible, not that it is right. |
+| **Storage key** | The key that opens the inputs and results stored on a conductor's machine. It is kept outside the data directory. |
+| **Glissando** | A worker giving its machine back to the machine's person: ease, hold, hand off, and slide back up when idle. The person can stop it at once at any point. |
+
 ## Which word wins
 
 | Say | Not | Why |
@@ -112,4 +171,11 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
 | succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
+| reader | member, subscriber | A member belongs to a Trombone workstream. Software that reads a format is also called a reader in ARCHITECTURE.md; for a private feed, a reader is a person. |
 | freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
+| conductor | owner, operator (for a workstream) | "Owner" reads as the machine's owner. The operator holds an archive's operator key. |
+| lease | claim, lock | A claim is what a peer says about its pieces. A lease expires and does not stop a second worker. |
+| check | audit (of a result) | An audit tests another holder's stored copy. |
+| mute | remove, delete, revoke (for a person) | A delete is a signed index entry. |
+| sheet music | score, task list | A score decides placement. |
+| hold (Glissando) | freeze, pause a lease | A freeze is a trustee notice. Outside Glissando, "hold" means having a dataset. |

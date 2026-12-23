@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	archivefs "github.com/TheHRP/trumpet/internal/archive/fs"
+	"github.com/TheHRP/trumpet/internal/index"
 )
 
 const (
@@ -30,6 +31,9 @@ const (
 	// PublishStateFile records the index info hash and the next DHT record
 	// sequence number for the online half.
 	PublishStateFile = "publish-state"
+	// FeedAddressFile is the durable second copy of the feed address. It
+	// preserves the feed key hint when publish-state is lost or damaged.
+	FeedAddressFile = "feed-address"
 
 	workMarkerContents = "trumpet archive work directory\nformat 1\n"
 )
@@ -48,6 +52,7 @@ var (
 type WorkDir struct {
 	Root string
 	dir  *archivefs.Dir
+	lock *archivefs.Lock
 }
 
 // OpenWorkDir opens path, creating it and its marker when create is true.
@@ -192,6 +197,35 @@ func checkMarker(root string) error {
 	return nil
 }
 
+// Lock takes the archive work directory's writer lock. It is held for the
+// whole publish, append or export run, so a head check and the index
+// replacement cannot interleave with another writer.
+func (w *WorkDir) Lock() error {
+	if w == nil || w.dir == nil {
+		return errors.New("publish: work directory is not open")
+	}
+	if w.lock != nil {
+		return nil
+	}
+	lock, err := w.dir.Lock()
+	if err != nil {
+		return fmt.Errorf("publish: lock work directory: %w", err)
+	}
+	w.lock = lock
+	return nil
+}
+
+// Unlock releases the work directory's writer lock. It is safe to call more
+// than once.
+func (w *WorkDir) Unlock() error {
+	if w == nil || w.lock == nil {
+		return nil
+	}
+	err := w.lock.Release()
+	w.lock = nil
+	return err
+}
+
 // Path returns the absolute path of a layout name inside the work
 // directory. Callers must still avoid following symbolic links.
 func (w *WorkDir) Path(name string) string {
@@ -217,6 +251,9 @@ func (w *WorkDir) IndexTorrentPath() string { return w.Path(IndexTorrentFile) }
 
 // PublishStatePath returns the online-half handoff state path.
 func (w *WorkDir) PublishStatePath() string { return w.Path(PublishStateFile) }
+
+// FeedAddressPath is the durable feed-address copy beside publish-state.
+func (w *WorkDir) FeedAddressPath() string { return w.Path(FeedAddressFile) }
 
 func writeNewFile(path string, data []byte, mode os.FileMode) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
@@ -279,6 +316,11 @@ const (
 	managedTempMarkerContent = "trumpet publish temporary directory\nformat 1\n"
 	managedTempInitPrefix    = ".publish-tmp-init-"
 	managedTempRetiredPrefix = ".publish-tmp-old-"
+
+	// stagedFeedAddressName is the first-publish address copy waiting in
+	// the managed temporary directory. Recovery installs it only when the
+	// index it belongs to is present.
+	stagedFeedAddressName = ".feed-address-next"
 )
 
 func managedTempPath(root string) string {
@@ -406,6 +448,29 @@ func removeManagedTempDirIfEmpty(root string) {
 // never-installed siblings that carry the same ownership marker. Entries
 // outside the marked directories are unknown files and are never touched,
 // even when their names look like temporary names.
+// hasManagedTempDirs reports whether root holds any directory that
+// recovery owns: the fixed .publish-tmp or an init/old sibling with the same
+// marker. It is read-only, for the pre-lock first-run check.
+func hasManagedTempDirs(root string) bool {
+	if validManagedTempDir(managedTempPath(root)) {
+		return true
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, managedTempInitPrefix) && !strings.HasPrefix(name, managedTempRetiredPrefix) {
+			continue
+		}
+		if validManagedTempDir(filepath.Join(root, name)) {
+			return true
+		}
+	}
+	return false
+}
+
 func recoverInterruptedCommit(root string) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -473,6 +538,19 @@ func recoverInterruptedCommit(root string) error {
 		}
 		if err := os.Rename(backups[newest], indexPath); err != nil {
 			return fmt.Errorf("publish: restore interrupted index: %w", err)
+		}
+		indexExists = true
+	}
+	if indexExists {
+		rootInfo, err := os.Lstat(filepath.Join(indexPath, index.IndexRootFile))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		indexReady := err == nil && rootInfo.Mode().IsRegular()
+		if indexReady {
+			if err := recoverStagedFeedAddress(root, tempDirs); err != nil {
+				return err
+			}
 		}
 	}
 	for _, dir := range tempDirs {

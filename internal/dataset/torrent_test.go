@@ -70,6 +70,221 @@ func TestDatasetTorrentWorkDirFromArchiveLayout(t *testing.T) {
 	}
 }
 
+func TestDatasetTorrentTempDirStagesAndLeavesNoTempFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	tempDir := filepath.Join(work, ".publish-tmp")
+	if err := os.Mkdir(tempDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalTemp, err := filepath.EvalSymlinks(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stagedDirs []string
+	originalCreateTemp := createTemp
+	createTemp = func(dir, pattern string) (*os.File, error) {
+		stagedDirs = append(stagedDirs, dir)
+		return originalCreateTemp(dir, pattern)
+	}
+	t.Cleanup(func() { createTemp = originalCreateTemp })
+
+	created, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, tempDir)
+	if err != nil {
+		t.Fatalf("CreateDatasetTorrentWithTempDir: %v", err)
+	}
+	staged := false
+	for _, dir := range stagedDirs {
+		if dir == canonicalTemp {
+			staged = true
+		}
+	}
+	if !staged {
+		t.Fatalf("temporary torrent staged in %q, want %s", stagedDirs, canonicalTemp)
+	}
+	saved := DatasetTorrentPath(work, created.InfoHash)
+	contents, err := os.ReadFile(saved)
+	if err != nil {
+		t.Fatalf("read saved torrent: %v", err)
+	}
+	if !bytes.Equal(contents, created.Metadata) {
+		t.Fatal("saved .torrent differs from returned metadata")
+	}
+	assertNoTorrentTemp(t, tempDir)
+	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
+	entries, err := os.ReadDir(filepath.Join(work, "torrents"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != FormatDatasetID(created.InfoHash)+".torrent" {
+		t.Fatalf("torrents directory = %v, want only the dataset .torrent", entries)
+	}
+}
+
+func TestDatasetTorrentTempDirMustBeUsable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	notADirectory := filepath.Join(work, "not-a-directory")
+	if err := os.WriteFile(notADirectory, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, notADirectory)
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("error = %v, want temporary directory refusal", err)
+	}
+	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
+}
+
+func TestDatasetTorrentTempDirIsValidatedWhenTorrentAlreadyExists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	validTemp := filepath.Join(work, ".publish-tmp")
+	if err := os.Mkdir(validTemp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, validTemp); err != nil {
+		t.Fatalf("CreateDatasetTorrentWithTempDir: %v", err)
+	}
+
+	notADirectory := filepath.Join(work, "not-a-directory")
+	if err := os.WriteFile(notADirectory, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, notADirectory)
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("error = %v, want temporary directory refusal", err)
+	}
+
+	outside := t.TempDir()
+	_, err = CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, outside)
+	if err == nil || !strings.Contains(err.Error(), "outside work directory") {
+		t.Fatalf("error = %v, want outside-work-directory refusal", err)
+	}
+}
+
+func TestDatasetTorrentTempDirMustBeInsideWorkDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	outside := t.TempDir()
+
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, outside)
+	if err == nil || !strings.Contains(err.Error(), "outside work directory") {
+		t.Fatalf("error = %v, want outside-work-directory refusal", err)
+	}
+	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
+}
+
+func TestDatasetTorrentTempDirSymlinkOutsideWorkDirIsRefused(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	outside := t.TempDir()
+	escape := filepath.Join(work, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Skipf("cannot create a symbolic link: %v", err)
+	}
+
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, escape)
+	if err == nil || !strings.Contains(err.Error(), "outside work directory") {
+		t.Fatalf("error = %v, want outside-work-directory refusal", err)
+	}
+	assertNoTorrentTemp(t, outside)
+	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
+}
+
+func TestDatasetTorrentWorkDirMayBeSymlinkOutsideDataset(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "dataset")
+	writeFixedDataset(t, dir)
+	outside := t.TempDir()
+	work := filepath.Join(base, "work-link")
+	if err := os.Symlink(outside, work); err != nil {
+		t.Skipf("cannot create a symbolic link: %v", err)
+	}
+
+	created, err := CreateDatasetTorrent(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work)
+	if err != nil {
+		t.Fatalf("CreateDatasetTorrent with a symlinked work directory: %v", err)
+	}
+	saved := DatasetTorrentPath(outside, created.InfoHash)
+	if _, err := os.Stat(saved); err != nil {
+		t.Fatalf("torrent not saved through the work-directory link: %v", err)
+	}
+}
+
+func TestDatasetTorrentTempDirMustBeOutsideDataset(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, dir)
+	if err == nil || !strings.Contains(err.Error(), "inside dataset directory") {
+		t.Fatalf("error = %v, want inside-dataset refusal", err)
+	}
+}
+
+func assertNoTorrentTemp(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".torrent-") {
+			t.Fatalf("temporary torrent file %s left in %s", entry.Name(), dir)
+		}
+	}
+}
+
+func TestRelativeInside(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sibling := t.TempDir()
+
+	if rel, ok := relativeInside(root, root); !ok || rel != "." {
+		t.Fatalf("relativeInside(root, root) = %q, %v, want . and true", rel, ok)
+	}
+	if rel, ok := relativeInside(root, child); !ok || rel != "child" {
+		t.Fatalf("relativeInside(root, child) = %q, %v, want child and true", rel, ok)
+	}
+	if rel, ok := relativeInside(root, sibling); ok {
+		t.Fatalf("relativeInside(root, sibling) = %q, %v, want false", rel, ok)
+	}
+}
+
+func TestRelativeInsideCaseInsensitive(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "CaseRoot")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	varied := filepath.Join(parent, "caseroot")
+	if _, err := os.Stat(varied); err != nil {
+		t.Skip("case-sensitive filesystem")
+	}
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rel, ok := relativeInside(root, filepath.Join(varied, "child"))
+	if !ok || rel != "child" {
+		t.Fatalf("relativeInside(case-varied child) = %q, %v, want child and true", rel, ok)
+	}
+}
+
 func TestDatasetIDChangesWithBytesAndName(t *testing.T) {
 	t.Run("one byte", func(t *testing.T) {
 		first := filepath.Join(t.TempDir(), "dataset")

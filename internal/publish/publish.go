@@ -22,6 +22,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
+// createDatasetTorrentWithTempDir is the dataset writer publish uses. It is
+// indirected so tests can verify that every dataset torrent is staged in
+// the managed temporary directory.
+var createDatasetTorrentWithTempDir = dataset.CreateDatasetTorrentWithTempDir
+
 // Options are the inputs of one offline publish run. File paths are read
 // exactly as the command-line flags name them.
 type Options struct {
@@ -136,6 +141,7 @@ type publishRun struct {
 	splitFiles   []string
 
 	indexTorrent     swarm.Torrent
+	indexOrder       []string
 	indexTorrentTemp string
 	indexInfoText    string
 	stagingDatasets  string
@@ -151,6 +157,11 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		now:     options.Now,
 		stderr:  options.Stderr,
 	}
+	defer func() {
+		if run.work != nil {
+			_ = run.work.Unlock()
+		}
+	}()
 	if run.now.IsZero() {
 		run.now = time.Now().UTC()
 	}
@@ -284,7 +295,7 @@ func (r *publishRun) prepare() error {
 		return fmt.Errorf("publish: collection root %s is inside work directory %s", source, workPath)
 	}
 
-	first, err := workDirIsFirst(workPath)
+	first, err := workDirIsFirstMode(workPath, false)
 	if err != nil {
 		return err
 	}
@@ -315,6 +326,14 @@ func resolvePathAllowMissing(path string) string {
 }
 
 func workDirIsFirst(path string) (bool, error) {
+	return workDirIsFirstMode(path, true)
+}
+
+// workDirIsFirstMode reports whether path is a first publish. With recover
+// false it is a read-only pre-lock check: an interrupted commit is reported
+// as an existing work directory so the caller reaches the locked recovery
+// path instead of racing another writer here.
+func workDirIsFirstMode(path string, recover bool) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
@@ -336,13 +355,26 @@ func workDirIsFirst(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !truncated {
-		if err := checkMarker(path); err != nil {
-			return false, err
+	if truncated {
+		if recover {
+			if err := recoverInterruptedCommit(path); err != nil {
+				return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+			}
 		}
+		return true, nil
 	}
-	if err := recoverInterruptedCommit(path); err != nil {
-		return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+	if err := checkMarker(path); err != nil {
+		return false, err
+	}
+	if recover {
+		if err := recoverInterruptedCommit(path); err != nil {
+			return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
+		}
+	} else if hasManagedTempDirs(path) {
+		// An interrupted commit may have left the index in a managed
+		// temporary directory. Treat this as an existing work directory;
+		// the locked caller recovers it.
+		return false, nil
 	}
 	indexPath := filepath.Join(path, IndexDirectory)
 	indexEntries := 0
@@ -359,10 +391,13 @@ func workDirIsFirst(path string) (bool, error) {
 		return false, err
 	}
 	if indexEntries == 0 {
-		// A publish-state or signed record names a feed whose index must
-		// exist. Refuse to replace that history with a fresh first run.
-		if fileExists(filepath.Join(path, PublishStateFile)) || fileExists(filepath.Join(path, "dht-record.item")) {
-			return false, fmt.Errorf("publish: work directory has publish state but no index directory")
+		// A publish-state, feed-address or signed record names a feed
+		// whose index must exist. Refuse to replace that history with a
+		// fresh first run.
+		if fileExists(filepath.Join(path, PublishStateFile)) ||
+			fileExists(filepath.Join(path, FeedAddressFile)) ||
+			fileExists(filepath.Join(path, "dht-record.item")) {
+			return false, fmt.Errorf("publish: work directory has publish state or a feed address but no index directory")
 		}
 		return true, nil
 	}
@@ -392,6 +427,25 @@ func (r *publishRun) loadIdentity() error {
 		return err
 	}
 	r.work = work
+	if err := work.Lock(); err != nil {
+		return err
+	}
+	first, err := workDirIsFirst(work.Root)
+	if err != nil {
+		return err
+	}
+	r.first = first
+	if first {
+		if r.options.RootPath == "" {
+			return errors.New("publish: --root is required on the first publish")
+		}
+		if r.options.PolicyPath == "" {
+			return errors.New("publish: --policy is required on the first publish")
+		}
+		if len(r.options.KeyStatementPaths) == 0 {
+			return errors.New("publish: --key-statement is required on the first publish")
+		}
+	}
 
 	var supplied []keys.Statement
 	seenStatements := make(map[string]bool)
@@ -446,29 +500,16 @@ func (r *publishRun) loadIdentity() error {
 
 	// Later runs take the root and policy from the verified index. The
 	// flags may repeat them, but must not change them.
-	state, haveState, stateErr := readPublishState(r.work)
-	if stateErr != nil {
-		// publish-state is a cache: the verified index can rebuild it.
-		haveState = false
+	rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read existing root statement: %w", err)
 	}
-	address := keys.FeedAddress{}
-	if haveState {
-		address, err = keys.ParseFeedAddress(state.Address)
-		if err != nil {
-			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
-		}
-	} else {
-		rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
-		if err != nil {
-			return fmt.Errorf("publish: read existing root statement: %w", err)
-		}
-		if _, err := keys.ParseRootStatement(rootBytes); err != nil {
-			return fmt.Errorf("publish: parse existing root statement: %w", err)
-		}
-		address, err = keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
-		if err != nil {
-			return fmt.Errorf("publish: build feed address: %w", err)
-		}
+	if _, err := keys.ParseRootStatement(rootBytes); err != nil {
+		return fmt.Errorf("publish: parse existing root statement: %w", err)
+	}
+	address, err := requireDurableFeedAddress(r.work, sha256.Sum256(rootBytes))
+	if err != nil {
+		return err
 	}
 	r.address = address
 	r.supplied = supplied
@@ -695,7 +736,7 @@ func (r *publishRun) packNew() error {
 	r.skipped = append([]dataset.Entry(nil), packed.Skipped...)
 
 	for _, description := range packed.Datasets {
-		torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+		torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 		if err != nil {
 			return fmt.Errorf("publish: create torrent for %s: %w", description.Name, err)
 		}
@@ -750,6 +791,10 @@ func (r *publishRun) appendCatalogEntries() error {
 	}
 
 	catalogSequence := r.nextSeq[catalog.Collection]
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
 	for chunkIndex, chunk := range r.newDataSegs {
 		segmentNumber := r.oldSegments + chunkIndex + 1
 		sources := make([]catalog.Dataset, 0, len(chunk))
@@ -781,7 +826,7 @@ func (r *publishRun) appendCatalogEntries() error {
 		}
 		catalogSequence += len(built.Datasets)
 		for _, description := range built.Datasets {
-			torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+			torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 			if err != nil {
 				return fmt.Errorf("publish: create catalog torrent for %s: %w", description.Name, err)
 			}
@@ -856,6 +901,26 @@ func (r *publishRun) finish() (Result, error) {
 		return r.noNewResult(result)
 	}
 
+	// The existing index torrent records the historical file order, including
+	// any order that directory reconstruction cannot infer unambiguously.
+	// Preserve that list and append the new version block to it.
+	var priorOrder []string
+	hasPriorOrder := false
+	if !r.first {
+		var err error
+		priorOrder, hasPriorOrder, err = r.currentIndexOrder()
+		if err != nil {
+			return result, err
+		}
+		if !hasPriorOrder {
+			priorOrder, err = r.reconstructedIndexOrder()
+			if err != nil {
+				return result, err
+			}
+			hasPriorOrder = len(priorOrder) > 0
+		}
+	}
+
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
 	allSegments = append(allSegments, r.existingSegs...)
 	allSegments = append(allSegments, r.newDataSegs...)
@@ -899,7 +964,12 @@ func (r *publishRun) finish() (Result, error) {
 	// The index torrent's file order is the historical version-block
 	// order the directory writer reports, not a lexical sort of the
 	// staging directory. Dataset torrents use the ordinary sorted order.
-	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	order := written.Files
+	if hasPriorOrder {
+		order = append(append([]string(nil), priorOrder...), written.VersionFiles...)
+	}
+	r.indexOrder = append([]string(nil), order...)
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return result, fmt.Errorf("publish: create index torrent: %w", err)
 	}
@@ -971,18 +1041,25 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 	return result, nil
 }
 
-// repairMetadata makes the index torrent and publish-state agree with the
-// verified index. It is what makes an interrupted commit or a deleted cache
-// harmless on a run that has nothing new to publish: unchanged files are
-// left byte-for-byte alone, and a missing or stale one is rewritten.
+// repairMetadata makes the index torrent, feed-address copy and publish-state
+// agree with the verified index. It is what makes an interrupted commit or a
+// deleted cache harmless on a run that has nothing new to publish: unchanged
+// files are left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
-	order, err := index.DirectoryFileOrder(r.work.IndexDir())
+	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
-		return fmt.Errorf("publish: read index file order: %w", err)
+		return err
+	}
+	if !authoritative {
+		order, err = r.reconstructedIndexOrder()
+		if err != nil {
+			return err
+		}
 	}
 	if len(order) == 0 {
 		return errors.New("publish: index directory has no payload files")
 	}
+	r.indexOrder = append([]string(nil), order...)
 	indexName := "trumpet-index-" + r.root.StatementID()
 	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
 	if err != nil {
@@ -998,9 +1075,16 @@ func (r *publishRun) repairMetadata() error {
 		}
 	}
 
+	// The order log is only a repair cache; the torrent and publish-state
+	// remain authoritative. A cache write failure must not fail the run.
+	_ = writeIndexOrder(r.work, order)
+
 	addressText, err := r.address.Text()
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	if err := repairFeedAddress(r.work, addressText); err != nil {
+		return fmt.Errorf("publish: repair feed address: %w", err)
 	}
 	desired := publishState{
 		Address:            addressText,
@@ -1022,6 +1106,324 @@ func (r *publishRun) repairMetadata() error {
 	return nil
 }
 
+// currentIndexOrder reads the work directory's index torrent and index-order
+// log. A complete valid list is authoritative. An earlier version's list is
+// also authoritative when it still matches the recorded index identity; the
+// files added since are then appended in canonical order. Complete lists
+// from either source take precedence over prefixes.
+func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
+	var sources [][]string
+	if order, ok := r.torrentFileOrder(); ok {
+		sources = append(sources, order)
+	}
+	if order, ok, err := readIndexOrder(r.work); err != nil {
+		return nil, false, err
+	} else if ok {
+		sources = append(sources, order)
+	}
+	// A current order has padding computed from its own version blocks.
+	for _, order := range sources {
+		if err := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), order); err == nil {
+			return append([]string(nil), order...), true, nil
+		}
+	}
+	if len(sources) == 0 {
+		return nil, false, nil
+	}
+	recorded := r.recordedIndexHashes()
+	cache := newOrderMatchCache(recorded)
+	if recorded.hasState || recorded.hasRecord {
+		// A legacy order can put different statements in a version block
+		// than its padding was written for. The recorded info hash commits
+		// those padding bytes, so it is the authoritative check.
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) != nil {
+				continue
+			}
+			matches, err := cache.matchesOrder(r, order)
+			if err != nil {
+				return nil, false, err
+			}
+			if matches {
+				return append([]string(nil), order...), true, nil
+			}
+		}
+	}
+	canonical, legacy, legacyReconstruction, err := index.DirectoryFileOrderCandidates(r.work.IndexDir())
+	if err != nil {
+		return nil, false, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	candidates := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		candidates = append(candidates, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		candidates = append(candidates, legacyReconstruction)
+	}
+	if !recorded.hasState && !recorded.hasRecord {
+		// With no recorded identity, an older writer's reorder is still
+		// usable when the canonical padding proves the directory intact.
+		canonicalPaddingOK := index.ValidateDirectoryFileOrderContents(r.work.IndexDir(), canonical) == nil
+		for _, order := range sources {
+			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) == nil && canonicalPaddingOK {
+				return append([]string(nil), order...), true, nil
+			}
+		}
+	}
+	for _, order := range sources {
+		full, authoritative, err := r.completePrefixOrder(order, candidates, cache)
+		if err != nil {
+			return nil, false, err
+		}
+		if authoritative {
+			return full, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// torrentFileOrder reads the index torrent's file list and checks that every
+// listed file is present at the recorded size. It may be a prefix of the
+// current directory after an interrupted publish.
+func (r *publishRun) torrentFileOrder() ([]string, bool) {
+	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	if err != nil {
+		return nil, false
+	}
+	info, err := swarm.ReadMetadata(data)
+	if err != nil {
+		return nil, false
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	if info.Name != indexName || info.PieceLength != index.IndexPieceSize || !info.V1 || info.V2 {
+		return nil, false
+	}
+	if len(info.Files) == 0 || len(info.Files) != len(info.FileSizes) {
+		return nil, false
+	}
+	if _, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), info.Files); err != nil {
+		return nil, false
+	}
+	for i, name := range info.Files {
+		path := filepath.Join(r.work.IndexDir(), filepath.FromSlash(name))
+		fileInfo, err := os.Lstat(path)
+		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
+			return nil, false
+		}
+	}
+	return append([]string(nil), info.Files...), true
+}
+
+// completePrefixOrder tries the candidate full orders that extend the
+// recorded prefix. The completed hash decides first; otherwise the prefix
+// hash plus a valid appended suffix decides.
+func (r *publishRun) completePrefixOrder(prefix []string, candidates [][]string, cache *orderMatchCache) ([]string, bool, error) {
+	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), prefix)
+	if err != nil || len(missing) == 0 {
+		return nil, false, nil
+	}
+	missingSet := make(map[string]bool, len(missing))
+	for _, name := range missing {
+		missingSet[name] = true
+	}
+	var completions [][]string
+	seen := make(map[string]bool)
+	for _, candidate := range candidates {
+		suffix := make([]string, 0, len(missing))
+		for _, name := range candidate {
+			if missingSet[name] {
+				suffix = append(suffix, name)
+			}
+		}
+		if len(suffix) != len(missing) {
+			continue
+		}
+		full := append(append([]string(nil), prefix...), suffix...)
+		if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), full) != nil {
+			continue
+		}
+		key := strings.Join(full, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		completions = append(completions, full)
+	}
+	for _, full := range completions {
+		matches, err := cache.matchesOrder(r, full)
+		if err != nil {
+			return nil, false, err
+		}
+		if matches {
+			return full, true, nil
+		}
+	}
+	matches, err := cache.matchesOrder(r, prefix)
+	if err != nil || !matches {
+		return nil, false, err
+	}
+	for _, full := range completions {
+		if index.ValidateDirectoryFileOrderSuffix(r.work.IndexDir(), full, len(prefix)) == nil {
+			return full, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+type orderMatchCache struct {
+	recorded recordedIndexHashes
+	tested   map[string]bool
+	matches  map[string]bool
+}
+
+func newOrderMatchCache(recorded recordedIndexHashes) *orderMatchCache {
+	return &orderMatchCache{
+		recorded: recorded,
+		tested:   make(map[string]bool),
+		matches:  make(map[string]bool),
+	}
+}
+
+func (cache *orderMatchCache) matchesOrder(r *publishRun, order []string) (bool, error) {
+	if !cache.recorded.hasState && !cache.recorded.hasRecord {
+		return false, nil
+	}
+	key := strings.Join(order, "\x00")
+	if cache.tested[key] {
+		return cache.matches[key], nil
+	}
+	indexName := "trumpet-index-" + r.root.StatementID()
+	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
+	if err != nil {
+		return false, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+	}
+	matched := false
+	if cache.recorded.hasState {
+		matched = torrent.InfoHash == cache.recorded.state
+	} else {
+		matched = torrent.InfoHash == cache.recorded.record
+	}
+	cache.tested[key] = true
+	cache.matches[key] = matched
+	return matched, nil
+}
+
+// reconstructedIndexOrder rebuilds the historical order when the index
+// torrent is unavailable. The current writer uses key-history sequence
+// order, but a work directory written before that fix can hold path-byte
+// order inside a version block. When publish-state or the DHT record names
+// an old info hash, try the legacy orders too; publish-state wins, and a
+// mismatch there is an error rather than a silent identity change.
+func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
+	dir := r.work.IndexDir()
+	candidates, err := index.InspectDirectoryOrderCandidates(dir)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read index file order: %w", err)
+	}
+	canonical, legacy, legacyReconstruction, versions := candidates.Canonical, candidates.Legacy, candidates.LegacyReconstruction, candidates.Versions
+	if len(canonical) == 0 {
+		return nil, nil
+	}
+	recorded := r.recordedIndexHashes()
+	canonicalValid := index.ValidateDirectoryFileOrderContents(dir, canonical) == nil
+	if !recorded.hasState && !recorded.hasRecord {
+		unambiguous := sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction) &&
+			candidates.KeyStatementVersions() <= 1
+		if !unambiguous {
+			return nil, errors.New("publish: cannot reconstruct index order without a recorded index identity")
+		}
+		if canonicalValid {
+			return canonical, nil
+		}
+		return nil, errors.New("publish: index padding does not match its version blocks")
+	}
+	cache := newOrderMatchCache(recorded)
+
+	orders := [][]string{canonical}
+	if !sameStringSlices(canonical, legacy) {
+		orders = append(orders, legacy)
+	}
+	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
+		orders = append(orders, legacyReconstruction)
+	}
+	for _, order := range orders {
+		if index.ValidateDirectoryFileOrderStructure(dir, order) != nil {
+			continue
+		}
+		matches, err := cache.matchesOrder(r, order)
+		if err != nil {
+			return nil, err
+		}
+		if matches {
+			return order, nil
+		}
+	}
+	for count := versions - 1; count >= 1; count-- {
+		prefixCanonical, prefixLegacy, prefixReconstruction, err := candidates.Prefix(count)
+		if err != nil {
+			return nil, fmt.Errorf("publish: read index order prefix: %w", err)
+		}
+		prefixOrders := [][]string{prefixCanonical}
+		if !sameStringSlices(prefixCanonical, prefixLegacy) {
+			prefixOrders = append(prefixOrders, prefixLegacy)
+		}
+		if !sameStringSlices(prefixCanonical, prefixReconstruction) && !sameStringSlices(prefixLegacy, prefixReconstruction) {
+			prefixOrders = append(prefixOrders, prefixReconstruction)
+		}
+		for _, order := range prefixOrders {
+			full, ok, err := r.completePrefixOrder(order, orders, cache)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return full, nil
+			}
+		}
+	}
+	if recorded.hasState {
+		return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded index %s", dataset.FormatDatasetID(recorded.state))
+	}
+	return nil, fmt.Errorf("publish: cannot reconstruct index order for recorded DHT index %s", dataset.FormatDatasetID(recorded.record))
+}
+
+type recordedIndexHashes struct {
+	state     [20]byte
+	hasState  bool
+	record    [20]byte
+	hasRecord bool
+}
+
+// recordedIndexHashes returns the index identities the work directory
+// already records. publish-state is the current-index authority; the DHT
+// record is only a fallback because it can lag behind the index on disk.
+func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
+	var recorded recordedIndexHashes
+	if state, ok, err := readPublishStateForRoot(r.work, r.address.RootHash); err == nil && ok {
+		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
+			recorded.state = [20]byte(id)
+			recorded.hasState = true
+		}
+	}
+	if record, err := feed.LoadRecord(r.work.Path("dht-record.item")); err == nil &&
+		bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+		recorded.record = record.IndexInfoHash
+		recorded.hasRecord = true
+	}
+	return recorded
+}
+
+func sameStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 	var zero [20]byte
 	data, err := os.ReadFile(r.work.IndexTorrentPath())
@@ -1036,45 +1438,56 @@ func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 }
 
 func (r *publishRun) computeNextRecordSequence() error {
+	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash())
+	if err != nil {
+		return err
+	}
+	r.nextRecord = next
+	return nil
+}
+
+// nextRecordSequence returns the sequence the online half must put next under
+// feedKeyText. It is derived from the publish-state cache and the signed
+// record, so a lost or malformed state file never lowers it.
+func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
 	next := int64(1)
-	state, ok, err := readPublishState(r.work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
 			// A path escape or an I/O failure is not a cache miss.
-			return err
+			return 0, err
 		}
-		// publish-state is a cache of facts the verified index and the
-		// signed DHT record can supply. Treat a malformed file as absent
-		// and let the repair path write a fresh one.
 		ok = false
 	}
-	currentKey := r.feedKey.PublicKeyText()
-	if ok && state.FeedKey == currentKey && state.NextRecordSequence >= 1 {
+	if ok && state.FeedKey == feedKeyText && state.NextRecordSequence >= 1 {
 		next = state.NextRecordSequence
 	}
-	recordPath := r.work.Path("dht-record.item")
+	feedKey, keyErr := keys.ParsePublicKey(feedKeyText)
+	if keyErr != nil {
+		return next, nil
+	}
+	recordPath := work.Path("dht-record.item")
 	if fileExists(recordPath) {
 		record, err := feed.LoadRecord(recordPath)
 		if err != nil {
-			return fmt.Errorf("publish: read existing dht record: %w", err)
+			return 0, fmt.Errorf("publish: read existing dht record: %w", err)
 		}
 		// A replacement feed key starts its own record sequence at 1. A
 		// record under another root's salt is another feed's record even when
 		// the same feed key signed it, so only this feed's own salt advances
 		// the sequence.
-		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) &&
-			bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+		if bytes.Equal(record.Item.Key[:], feedKey) &&
+			bytes.Equal(record.Item.Salt, feed.RecordSalt(rootHash)) {
 			if record.Sequence() == math.MaxInt64 {
-				return fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+				return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
 			}
 			if record.Sequence() >= next {
 				next = record.Sequence() + 1
 			}
 		}
 	}
-	r.nextRecord = next
-	return nil
+	return next, nil
 }
 
 func (r *publishRun) commitHook(point string) error {
@@ -1105,6 +1518,18 @@ func (r *publishRun) commit() error {
 			rollback()
 		}
 	}()
+	var stagedAddress string
+	if r.first {
+		addressText, err := r.address.Text()
+		if err != nil {
+			return fmt.Errorf("publish: encode feed address: %w", err)
+		}
+		stagedAddress, err = stageFeedAddress(r.work, addressText)
+		if err != nil {
+			return fmt.Errorf("publish: stage feed address: %w", err)
+		}
+		defer func() { _ = os.Remove(stagedAddress) }()
+	}
 	for _, plan := range append(append([]plannedDataset(nil), r.dataPlans...), r.catalogPlans...) {
 		final := filepath.Join(r.work.DatasetsDir(), plan.id)
 		same, err := commitDatasetDirectory(plan.description.Directory, final)
@@ -1182,10 +1607,26 @@ func (r *publishRun) commit() error {
 	if err := r.commitHook("torrent-replaced"); err != nil {
 		return err
 	}
+	_ = writeIndexOrder(r.work, r.indexOrder)
 
 	addressText, err := r.address.Text()
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	addressExisted := fileExists(r.work.FeedAddressPath())
+	removeNewAddress := func() {
+		if !addressExisted {
+			_ = os.Remove(r.work.FeedAddressPath())
+		}
+	}
+	if r.first {
+		if err := os.Rename(stagedAddress, r.work.FeedAddressPath()); err != nil {
+			removeNewAddress()
+			return fmt.Errorf("publish: install feed address: %w", err)
+		}
+	} else if err := repairFeedAddress(r.work, addressText); err != nil {
+		removeNewAddress()
+		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, publishState{
 		Address:            addressText,
@@ -1193,6 +1634,7 @@ func (r *publishRun) commit() error {
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
 	}); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	success = true

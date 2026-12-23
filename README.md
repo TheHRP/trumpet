@@ -38,12 +38,12 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 ## Design goals
 
-1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root.
+1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root. If this repository ever builds other programs, `trumpet` stays one file that only stores and shares data and never runs jobs ([decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md)).
 2. **No operator after the first upload.**
 3. **Nothing to hijack.** Clients trust keys, never a hostname.
 4. **Rare data first, with no coordinator.**
 5. **A volunteer's disk is safe.** Deletes wait 30 days, and eviction is slow and checked.
-6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client, `cat` and `sha256sum` are enough.
+6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client, `cat` and `sha256sum` are enough. A [private feed](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md), which is designed but not built, also needs `age` and a reader key.
 
 ## What a volunteer should know
 
@@ -56,6 +56,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - [ARCHITECTURE.md](ARCHITECTURE.md): the full design.
 - [TERMINOLOGY.md](TERMINOLOGY.md): the words this project uses, and what each one means.
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository. `CLAUDE.md` is a symlink to it.
+- [docs/open-model-feed.md](docs/open-model-feed.md): a draft content policy and publishing plan for a feed of openly licensed AI models. Not in force; nothing is published.
 - [docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md): the advisory Ergo/Ponytail pull-request review, its local entry point, and the GitHub/AWS permissions, secrets and setup it needs.
 
 ## Credit
