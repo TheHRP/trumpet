@@ -249,3 +249,16 @@ func TestRecoverScriptRejectsWrongIndexFolder(t *testing.T) {
 		t.Fatalf("recover.sh created the output folder for a bad index: %v", statErr)
 	}
 }
+
+func TestRecoverScriptRejectsEmptyOutput(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	cmd := exec.Command(sh, recoverScriptPath, base, base, "")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted an empty output folder:\n%s", output)
+	}
+	if !strings.Contains(string(output), "output folder is empty") {
+		t.Fatalf("recover.sh error does not name the empty output folder:\n%s", output)
+	}
+}

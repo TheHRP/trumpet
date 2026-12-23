@@ -515,3 +515,170 @@ func TestRecoverScriptRefusesCaseCollision(t *testing.T) {
 		}
 	}
 }
+
+func runRawManifestRecovery(t *testing.T, manifest []byte) (string, []byte, error) {
+	t.Helper()
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 48)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("dd", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	dir := filepath.Join(datasetsDir, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := string(manifest[:64])
+	stored := filepath.Join(dir, hash[:2], hash)
+	if err := os.MkdirAll(filepath.Dir(stored), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stored, []byte("contents\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	return out, output, err
+}
+
+func TestRecoverScriptRefusesNULPath(t *testing.T) {
+	manifest := append([]byte(strings.Repeat("ab", 32)+"  a"), 0)
+	manifest = append(manifest, 'b', '\n')
+	out, output, err := runRawManifestRecovery(t, manifest)
+	if err == nil {
+		t.Fatalf("recover.sh accepted a NUL path:\n%s", output)
+	}
+	if !strings.Contains(string(output), "NUL") {
+		t.Fatalf("recover.sh error does not name the NUL byte:\n%s", output)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, "demo")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote output for a NUL path: %v", statErr)
+	}
+}
+
+func TestRecoverScriptRejectsTrailingSlashPath(t *testing.T) {
+	manifest := []byte(strings.Repeat("ab", 32) + "  bad/\n")
+	out, output, err := runRawManifestRecovery(t, manifest)
+	if err == nil {
+		t.Fatalf("recover.sh accepted a trailing-slash path:\n%s", output)
+	}
+	if !strings.Contains(string(output), "unsafe path") {
+		t.Fatalf("recover.sh error does not name the unsafe path:\n%s", output)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, "demo")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote output for a trailing-slash path: %v", statErr)
+	}
+}
+
+func TestRecoverScriptRejectsSegmentsFile(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "segments"), []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	if err := os.MkdirAll(datasetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted a segments file:\n%s", output)
+	}
+	if !strings.Contains(string(output), "not a directory") {
+		t.Fatalf("recover.sh error does not name the segments problem:\n%s", output)
+	}
+}
+
+func runMultiFileRecovery(t *testing.T, files map[string][]byte) (string, []byte, error, string) {
+	t.Helper()
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 49)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("ee", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	writeRecoveryFiles(t, datasetsDir, id, files)
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	return out, output, err, base
+}
+
+func testCaseInsensitive(t *testing.T, base string) bool {
+	t.Helper()
+	probe := filepath.Join(base, "probe")
+	if err := os.MkdirAll(probe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(probe, "CaseProbe"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(probe, "caseprobe"))
+	return err == nil
+}
+
+func TestRecoverScriptRefusesDirectoryCaseCollision(t *testing.T) {
+	files := map[string][]byte{
+		"Dir/a.txt": []byte("a\n"),
+		"dir/b.txt": []byte("b\n"),
+	}
+	out, output, err, base := runMultiFileRecovery(t, files)
+	if testCaseInsensitive(t, base) {
+		if err == nil {
+			t.Fatalf("recover.sh merged case-colliding directories:\n%s", output)
+		}
+		if !strings.Contains(string(output), "collision") {
+			t.Fatalf("recover.sh error does not name the directory collision:\n%s", output)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("recover.sh on a case-sensitive filesystem: %v\n%s", err, output)
+	}
+	for _, path := range []string{"Dir/a.txt", "dir/b.txt"} {
+		if _, err := os.Stat(filepath.Join(out, "demo", path)); err != nil {
+			t.Fatalf("%s missing on a case-sensitive filesystem: %v", path, err)
+		}
+	}
+}

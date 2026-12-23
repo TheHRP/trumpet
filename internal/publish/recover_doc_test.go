@@ -20,6 +20,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 	}
 	blocks := recoveryDocBlocks(t, string(doc))
 	variableBlock := recoveryDocBlock(t, blocks, "INDEX=/path/to/index", "output folder is not empty")
+	entriesBlock := recoveryDocBlock(t, blocks, "done > \"$WORK/entries.list\"")
 	helperBlock := recoveryDocBlock(t, blocks, "valid_path() {", "valid_component() {")
 	activeBlock := recoveryDocBlock(t, blocks, "awk '!seen[$1]++'", "$WORK/active.list")
 	storedRelBlock := recoveryDocBlock(t, blocks, "stored_rel() {", "printf '%s/%s'")
@@ -68,6 +69,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 	script := strings.Join([]string{
 		"#!/bin/sh",
 		variableBlock,
+		entriesBlock,
 		helperBlock,
 		activeBlock,
 		storedRelBlock,

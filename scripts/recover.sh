@@ -25,8 +25,12 @@ die() {
 index=$1
 datasets=$2
 out=$3
+[ -n "$out" ] || die "output folder is empty"
 tab=$(printf '\t')
 cr=$(printf '\r')
+newline='
+'
+dir_registry=$newline
 
 [ -d "$index" ] || die "index folder not found: $index"
 [ -d "$datasets" ] || die "datasets folder not found: $datasets"
@@ -53,6 +57,10 @@ done
 index=$(CDPATH=; export CDPATH; cd -P "$index" && pwd) || die "cannot enter index folder"
 datasets=$(CDPATH=; export CDPATH; cd -P "$datasets" && pwd) || die "cannot enter datasets folder"
 [ -f "$index/root.txt" ] || die "index folder has no root.txt: $index"
+if [ -e "$index/segments" ] || [ -h "$index/segments" ]; then
+    [ -d "$index/segments" ] && [ ! -h "$index/segments" ] || die "segments is not a directory or is a symbolic link: $index/segments"
+    [ -r "$index/segments" ] && [ -x "$index/segments" ] || die "segments directory is not readable: $index/segments"
+fi
 
 if [ -e "$out" ] || [ -h "$out" ]; then
     [ -d "$out" ] || die "output is not a folder: $out"
@@ -107,15 +115,46 @@ is_segment_file() {
     [ "$name" != "000000" ]
 }
 
-make_parent() {
-    base=$1
-    path=$2
-    parent=${path%/*}
-    if [ "$parent" = "$path" ]; then
-        mkdir -p "$base" || exit 1
-    else
-        mkdir -p "$base/$parent" || exit 1
+check_no_nul() {
+    if sed -n 'l' "$1" | grep -q '\\000'; then
+        return 1
     fi
+    return 0
+}
+
+dir_known() {
+    wanted=$1
+    case $dir_registry in
+        *"$newline$wanted$newline"*) return 0 ;;
+    esac
+    return 1
+}
+
+make_dirs() {
+    current=$1
+    rest=$2
+    while [ -n "$rest" ]; do
+        case $rest in
+            */*)
+                component=${rest%%/*}
+                rest=${rest#*/}
+                ;;
+            *)
+                component=$rest
+                rest=
+                ;;
+        esac
+        [ -n "$component" ] || die "empty output directory name"
+        parent=$current
+        current=$current/$component
+        if [ -e "$current" ] || [ -h "$current" ]; then
+            [ -d "$current" ] && [ ! -h "$current" ] || die "output path is not a directory: $current"
+            dir_known "$current" || die "directory name collision: $component"
+        else
+            mkdir "$current" || exit 1
+            dir_registry="$dir_registry$current$newline"
+        fi
+    done
 }
 
 # Print each entry's magic line and body line, in segment order. The entry
@@ -124,6 +163,7 @@ entry_pairs() {
     for segment in "$index"/segments/*; do
         [ -f "$segment" ] || continue
         is_segment_file "$segment" || continue
+        check_no_nul "$segment" || die "NUL byte in $segment"
         awk '
             /^previous=/ { print previous; print; next }
             { previous = $0 }
@@ -136,6 +176,7 @@ entry_bodies() {
     for segment in "$index"/segments/*; do
         [ -f "$segment" ] || continue
         is_segment_file "$segment" || continue
+        check_no_nul "$segment" || die "NUL byte in $segment"
         grep -h '^previous=' "$segment" || [ "$?" -eq 1 ] || exit 1
     done
     printf 'END\n'
@@ -453,8 +494,10 @@ while IFS="$tab" read -r id name collection pos; do
         [ -d "$dir" ] || die "dataset $id ($name) is not in $datasets"
     fi
     [ -f "$dir/manifest" ] || die "dataset $id ($name) has no manifest"
+    check_no_nul "$dir/manifest" || die "NUL byte in $dir/manifest"
     has_wholes=0
     if [ -f "$dir/wholes" ]; then
+        check_no_nul "$dir/wholes" || die "NUL byte in $dir/wholes"
         has_wholes=1
     fi
     dataset_rows="$dataset_rows$dir	$pos	$collection	$name	$has_wholes
@@ -482,6 +525,7 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         if (substr(p, 1, 1) == "/") return 0
         if (index(p, "\\") != 0) return 0
         if (index(p, cr) != 0) return 0
+        if (p ~ /\/$/) return 0
         if (p ~ /^[A-Za-z]:/) return 0
         count = split(p, elements, "/")
         for (i = 1; i <= count; i++) {
@@ -628,7 +672,7 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
 ') || die "cannot build the recovery plan"
 actions_done=0
 checks=
-set --
+part_count=0
 while IFS="$tab" read -r kind a b c d e f g; do
     case $kind in
         O)
@@ -642,7 +686,9 @@ while IFS="$tab" read -r kind a b c d e f g; do
                 ''|*[!0-9a-f]*) die "bad hash for $collection/$path" ;;
             esac
             [ "${#hash}" -eq 64 ] || die "bad hash for $collection/$path"
-            make_parent "$out/$collection" "$path"
+            parent=${path%/*}
+            [ "$parent" = "$path" ] && parent=
+            make_dirs "$out" "$collection${parent:+/$parent}"
             destination=$out/$collection/$path
             if [ -e "$destination" ] || [ -h "$destination" ]; then
                 die "output path collision: $collection/$path"
@@ -676,21 +722,23 @@ while IFS="$tab" read -r kind a b c d e f g; do
                 ''|*[!0-9]*) die "bad part number for $collection/$original" ;;
             esac
             if [ "$number" -eq 1 ]; then
-                set --
-                make_parent "$out/$collection" "$original"
+                parent=${original%/*}
+                [ "$parent" = "$original" ] && parent=
+                make_dirs "$out" "$collection${parent:+/$parent}"
                 destination=$out/$collection/$original
                 if [ -e "$destination" ] || [ -h "$destination" ]; then
                     die "output path collision: $collection/$original"
                 fi
+                : > "$destination" || exit 1
+                part_count=0
             fi
-            [ "$#" -gt 0 ] || [ "$number" -eq 1 ] || die "parts out of order for $collection/$original"
-            set -- "$@" "$dir/$(stored_rel "$hash")"
+            [ "$number" -eq $((part_count + 1)) ] || die "parts out of order for $collection/$original"
+            cat "$dir/$(stored_rel "$hash")" >> "$destination" || exit 1
+            part_count=$((part_count + 1))
             if [ "$number" -eq "$total" ]; then
-                [ "$#" -eq "$total" ] || die "wrong part count for $collection/$original"
-                cat "$@" > "$destination" || exit 1
+                [ "$part_count" -eq "$total" ] || die "wrong part count for $collection/$original"
                 checks="$checks$whole  $collection/$original
 "
-                set --
             fi
             ;;
         Z)

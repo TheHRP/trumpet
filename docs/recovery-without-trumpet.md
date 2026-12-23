@@ -83,6 +83,14 @@ case $WORK in
     *[[:cntrl:]]*) echo "scratch path contains a control character" >&2; exit 1 ;;
 esac
 (umask 077 && mkdir "$WORK") || { echo "scratch directory exists: $WORK" >&2; exit 1; }
+is_segment_file() {
+    name=${1##*/}
+    case $name in
+        [0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$name" != "000000" ]
+}
 if [ -e "$OUT" ] || [ -h "$OUT" ]; then
     [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
     [ ! -h "$OUT" ] || { echo "output is a symbolic link: $OUT" >&2; exit 1; }
@@ -102,40 +110,47 @@ fi
 either dataset-ID names or the torrent names a stock client creates. Run the
 remaining commands in this same shell.
 
-List the add entries in index order. Segment names are zero-padded, so shell
-glob order is index order:
+Write every entry body line to one ordered stream. Read only valid segment
+names (`000001` through `999999`); the index format ignores every other name,
+including a `.bak` file. Segment names are zero-padded, so shell glob order is
+index order:
 
 ```
 for s in "$INDEX"/segments/*; do
     [ -f "$s" ] || continue
-    grep -h '^previous=[a-z2-7]\{52\} kind=add ' "$s" || :
-done
+    is_segment_file "$s" || continue
+    grep -h '^previous=' "$s" || :
+done > "$WORK/entries.list"
 ```
 
-For one line per dataset with its dataset ID, torrent name and collection:
+List the adds, and one line per dataset with its dataset ID, torrent name and
+collection, from that same ordered stream:
 
 ```
-for s in "$INDEX"/segments/*; do
-    [ -f "$s" ] || continue
-    grep -h '^previous=[a-z2-7]\{52\} kind=add ' "$s" || :
-done | sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p'
+grep ' kind=add ' "$WORK/entries.list" || :
+grep ' kind=add ' "$WORK/entries.list" |
+    sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p'
 ```
 
-The other entry kinds are found the same way:
+The other entry kinds are found in the same stream, so their order relative
+to the adds is preserved:
 
 ```
-grep -h ' kind=retire ' "$INDEX"/segments/* || :
-grep -h ' kind=delete ' "$INDEX"/segments/* || :
-grep -h ' kind=void ' "$INDEX"/segments/* || :
+grep ' kind=retire ' "$WORK/entries.list" || :
+grep ' kind=delete ' "$WORK/entries.list" || :
+grep ' kind=void ' "$WORK/entries.list" || :
 ```
 
-Honour them by folding the log in index order, one dataset at a time:
+Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
 
 - `add` makes the dataset listed, unless it is already listed. After a retire
   or void it lists the dataset again. After a delete, stop and use
-  `trumpet rebuild`: the stock-tool procedure refuses that case because it
-  cannot tell an ordinary delete from an emergency erase.
-- `retire` makes it retired. `delete` makes it deleted.
+  `trumpet rebuild`, even if a retire or void comes later: the stock-tool
+  procedure refuses any add after a delete because it cannot tell an
+  ordinary delete from an emergency erase.
+- `retire` makes a listed dataset retired, or replaces an earlier retire. It
+  does nothing while the dataset is deleted or voided. `delete` makes a
+  dataset with a prior add deleted.
 - `void` names an earlier entry hash, not a dataset ID. Voiding the add in
   force makes the dataset voided. Voiding a retire or delete in force
   restores the state before that entry. A void of an entry that is not in
@@ -205,11 +220,9 @@ order to `$WORK/active.list`, one `folder<TAB>collection` per line. This is the
 exact command for that common case:
 
 ```
-for s in "$INDEX"/segments/*; do
-    [ -f "$s" ] || continue
-    grep -h '^previous=[a-z2-7]\{52\} kind=add ' "$s" || :
-done | sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p' |
-awk '!seen[$1]++' |
+grep ' kind=add ' "$WORK/entries.list" |
+    sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p' |
+    awk '!seen[$1]++' |
 while read -r id name collection; do
     [ "$collection" = "catalog" ] && continue
     valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }

@@ -21,7 +21,6 @@ import (
 )
 
 func TestStockClientDownloadsFromLoopbackSeeder(t *testing.T) {
-	requireStockRecoveryTools(t)
 	client, err := exec.LookPath("aria2c")
 	if err != nil {
 		t.Skip("aria2c is not installed; no stock BitTorrent client to drive")
