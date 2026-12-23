@@ -873,14 +873,30 @@ func ValidateDirectoryFileOrderContents(dir string, order []string) error {
 	if err := ValidateDirectoryFileOrderStructure(dir, order); err != nil {
 		return err
 	}
+	return ValidateDirectoryFileOrderSuffix(dir, order, 0)
+}
+
+// ValidateDirectoryFileOrderSuffix checks padding for the blocks at and
+// after start. start must be a version-block boundary in order. Earlier
+// blocks are not rechecked, which lets a caller validate an appended suffix
+// without re-deciding a legacy prefix's block assignment.
+func ValidateDirectoryFileOrderSuffix(dir string, order []string, start int) error {
+	if dir == "" {
+		return ErrNoDirectory
+	}
+	if start < 0 || start > len(order) {
+		return fmt.Errorf("index: suffix start %d is outside the file order", start)
+	}
+	if start > 0 && path.Dir(order[start-1]) != IndexPaddingDirectory {
+		return errors.New("index: suffix does not start at a version block")
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-
 	blockBytes := int64(0)
-	for _, name := range order {
+	for _, name := range order[start:] {
 		if path.Dir(name) != IndexPaddingDirectory {
 			info, err := fs.Stat(root.FS(), name)
 			if err != nil {
@@ -913,6 +929,9 @@ func ValidateDirectoryFileOrderContents(dir string, order []string) error {
 			}
 		}
 		blockBytes = 0
+	}
+	if blockBytes != 0 {
+		return errors.New("index: suffix ends without a padding file")
 	}
 	return nil
 }
