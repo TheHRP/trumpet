@@ -84,7 +84,7 @@ The two lists join by path: the name list says which stored file to decrypt, and
 - **Split files.** The original is split first and each part is encrypted in its own dataset, under that dataset's key. Decrypt the parts, join them with `cat`, and check the result against the opened `wholes`. `publish` must choose parts that still fit the size cap once encrypted.
 - **Not repeatable.** Keys are random, so encrypting the same files twice gives different dataset IDs. If `publish` is interrupted before its index is written, it throws the staged datasets away and encrypts again.
 - **More disk.** The archive cannot hard-link the originals. Its work directory holds a full encrypted copy.
-- **Knowing what is already published.** Publish skips a file by collection, path and original hash. For a private feed that list lives in the `state` cache, which is as private as the originals beside it. Rebuilding a lost cache needs a reader key, which should not be on the ingest machine. So `publish` stops when the cache is lost, rather than encrypting everything again under new IDs and labels. A reader rebuilds the cache on another machine from the index and the datasets, and carries the file back.
+- **Knowing what is already published.** Publish skips a file by collection, path and original hash. For a private feed that list lives in the `state` cache, which is as private as the originals beside it. Rebuilding a lost cache needs a reader key, which should not be on the ingest machine. So `publish` stops when the cache is lost, rather than encrypting everything again under new IDs and labels. If no single reader can open everything, the others first hand that reader history envelopes, as files, for the rest. The reader rebuilds the cache on another machine from the index and the datasets, and carries the file back.
 
 ## Key envelopes
 
@@ -109,7 +109,7 @@ The text is printable ASCII with LF endings. `reader` lines are sorted. Each `da
 - **An envelope gives no authority.** A key counts for a dataset only if it opens that dataset's `manifest.age`. A wrong or forged envelope can only fail to open something.
 - **Position in the index.** New envelopes go after the new segments in a version block. A version may add only envelopes, which would repeat today's padding name, so in private feeds the padding file is `padding/<S>-<K>-<E>`, where `E` is the number of envelopes so far. Open feeds keep their layout.
 - **Append-only.** A new index version must carry every held envelope byte for byte, or the client keeps the held index, as for entries. After a freeze of the feed key, envelopes in version blocks after the one holding the cutoff may go, like the entries there. But a history envelope there can hold the only copy of a reader's keys to older datasets. So the archive must carry over, as new envelopes, every one it published itself that still serves a surviving dataset, including those a reader made for it. It leaves out the thief's. The `state` cache records which are its own. A rebuilt cache cannot tell, so it counts every envelope it finds as the archive's: that may keep junk, but it never loses a key.
-- **Forks.** A fork of a private feed is private too. Its `envelopes/` starts with the old ones up to the cutoff, plus any later ones that the same rule carries over. A `feed` line may name this feed or one it adopts.
+- **Forks.** A fork that adopts entries keeps the class and the key type of the feed it adopts, and clients refuse one that does not. Otherwise a "private" fork could carry an open feed's readable data. Its `envelopes/` starts with the old ones up to the cutoff, plus any later ones that the same rule carries over. A `feed` line may name this feed or one it adopts.
 
 ## Why age
 
@@ -198,7 +198,7 @@ Assume the index, the envelopes and the encrypted datasets are public. DHT nodes
 | Real collection names | No | The index uses a **collection label**: `p-` and 16 random base32 characters, one per collection, such as `p-k3m7q2x5hd4w6tzn`. Torrent names follow from it. Catalogs keep the reserved name `catalog`, so clients without a key can still tell them apart |
 | Which datasets belong together, and how many collections exist | Yes | Needed for `--only`, `--skip` and "later wins" |
 | Exact size of every file, and how many there are | **Yes** | Nothing in the first version. A set of exact sizes can identify a known set of files. An archive that minds should combine files before publishing |
-| That a large file was split | Usually | Several datasets close to 10 GB give it away |
+| That a dataset holds part of a split file | Yes | Only such a dataset has a `wholes.age`. Which parts belong together is not shown, but sizes and order suggest it |
 | Weight | Yes | Use 1 for everything unless it matters |
 | Content policy | Yes | Write a neutral one. It must not describe the contents or name anyone |
 | When things are published, retired or deleted | Yes | Batching blurs it; nothing hides it |
@@ -255,7 +255,7 @@ The archive decides who reads. It keeps a text file of public keys, one per line
 | --- | --- |
 | **follow** | The class gate and the warning above. It stores, seeds and self-checks encrypted bytes, holds every envelope with the index, and needs no key. `--only` and `--skip` take labels |
 | **retrieve** | Needs `--identity <file>`. The feed form opens the envelopes with a reader key. The dataset-ID form has no index, so there the file must already hold that dataset's key. Matching runs on the reader's own machine, against the opened manifest. Without a key it can still fetch the `.age` files |
-| **rebuild** | Needs `--identity`. Restores to `<dir>/<real collection>/<path>`. It lists every dataset it could not open and exits with an error, because one of those may hold a newer version of a file. Datasets with one label must agree on the real name, or it stops |
+| **rebuild** | Needs `--identity`. Restores to `<dir>/<real collection>/<path>`. It lists every dataset it could not open and exits with an error, because one of those may hold a newer version of a file. Each label must stand for one real name and each real name for one label, or it stops |
 | **Output of both** | The restored files are plain files on that disk. Temporary downloads stay encrypted. A failed decryption or hash check deletes that output file |
 | **Catalog search** | A catalog is an encrypted dataset in the `catalog` collection, with its own key. For each dataset it covers it holds copies of the opened `manifest`, name list, `collection` and `wholes`, under `<segment>/<torrent name>/`. Search downloads and opens it locally, and no search term leaves the machine |
 | **survey** | Every number works without a key. "Below 5" becomes below the two-thirds number. Split files need catalogs, so without `--identity` their rows are unknown |
@@ -325,7 +325,7 @@ What follows for a small group:
 | Three friends, all holding a dataset | One may evict it when they need the space, or the archive may stop seeding it. **Two copies are then left** |
 | Two copies left | Rescue still starts below three holders. The third machine takes the dataset back when it has room. A rescue never evicts anything, so the two rules cannot chase each other |
 | Two friends in one house | They count as one, because audits count one holder per network. A group of three where two share a network never evicts |
-| A group of two | Never evicts and never gets the "you can stop" report |
+| A group of one or two | Never evicts and never gets the "you can stop" report. Rescue never ends, because it wants three copies. That costs a daily lookup for each dataset |
 | A group of eight or more | Needs more than five, so it is stricter than an open feed. If the feed is much bigger than the members' disks, most datasets will never reach two thirds, and nothing is evicted |
 
 **The cost.** With a group of three, two false or relayed audits are enough to talk a client out of a copy, where an open feed needs five. The 5% weekly allowance and the replacement-first rule still limit the damage.
