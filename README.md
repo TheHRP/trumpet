@@ -38,7 +38,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 ## Design goals
 
-1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root.
+1. **One static binary.** Download one file and run one command. No runtime, no database, no config file, no account, no root. If this repository ever builds other programs, `trumpet` stays one file that only stores and shares data and never runs jobs ([decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md)).
 2. **No operator after the first upload.**
 3. **Nothing to hijack.** Clients trust keys, never a hostname.
 4. **Rare data first, with no coordinator.**

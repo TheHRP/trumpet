@@ -76,6 +76,14 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
 
+### Other programs in this repository
+
+This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. Three things hold whatever is added:
+
+- `trumpet` stays one static binary with the behaviour described here. It contains no **Trombone** package and never starts another process.
+- Nothing in a feed can make a machine run code.
+- Another module never opens Trumpet's data directory, and Trumpet never opens another module's.
+
 ## Data directory
 
 Everything a volunteer's client keeps is in one data directory. This section specifies that directory, the state file, and the durable files that hold what a rescan cannot recover. The byte formats of statements, segments, DHT records and index-swarm messages belong to their own tickets.
@@ -3044,6 +3052,7 @@ Every number below is a first guess to be tuned against a real swarm.
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
+- The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions
