@@ -1162,6 +1162,48 @@ func TestRecoveryRemovesDatasetTorrentTempFromManagedDir(t *testing.T) {
 	}
 }
 
+func TestPublishStagesDatasetTorrentsInManagedTempDir(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	original := createDatasetTorrentWithTempDir
+	var names []string
+	createDatasetTorrentWithTempDir = func(ctx context.Context, client swarm.Client, datasetDir, name, workDir, tempDir string) (swarm.Torrent, error) {
+		resolvedWork, err := filepath.EvalSymlinks(work)
+		if err != nil {
+			t.Errorf("resolve work directory: %v", err)
+		} else {
+			if workDir != resolvedWork {
+				t.Errorf("dataset %s work directory = %s, want %s", name, workDir, resolvedWork)
+			}
+			if want := managedTempPath(resolvedWork); tempDir != want {
+				t.Errorf("dataset %s staged its torrent in %s, want %s", name, tempDir, want)
+			}
+		}
+		names = append(names, name)
+		return original(ctx, client, datasetDir, name, workDir, tempDir)
+	}
+	t.Cleanup(func() { createDatasetTorrentWithTempDir = original })
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var data, catalogs int
+	for _, name := range names {
+		if strings.HasPrefix(name, "catalog-") {
+			catalogs++
+		} else {
+			data++
+		}
+	}
+	if data == 0 || catalogs == 0 {
+		t.Fatalf("dataset torrent calls = %q, want data and catalog datasets", names)
+	}
+}
+
 func TestDatasetsSymlinkIsRefused(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")

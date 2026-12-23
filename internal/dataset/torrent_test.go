@@ -78,10 +78,31 @@ func TestDatasetTorrentTempDirStagesAndLeavesNoTempFile(t *testing.T) {
 	if err := os.Mkdir(tempDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	canonicalTemp, err := filepath.EvalSymlinks(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stagedDirs []string
+	originalCreateTemp := createTemp
+	createTemp = func(dir, pattern string) (*os.File, error) {
+		stagedDirs = append(stagedDirs, dir)
+		return originalCreateTemp(dir, pattern)
+	}
+	t.Cleanup(func() { createTemp = originalCreateTemp })
 
 	created, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, tempDir)
 	if err != nil {
 		t.Fatalf("CreateDatasetTorrentWithTempDir: %v", err)
+	}
+	staged := false
+	for _, dir := range stagedDirs {
+		if dir == canonicalTemp {
+			staged = true
+		}
+	}
+	if !staged {
+		t.Fatalf("temporary torrent staged in %q, want %s", stagedDirs, canonicalTemp)
 	}
 	saved := DatasetTorrentPath(work, created.InfoHash)
 	contents, err := os.ReadFile(saved)

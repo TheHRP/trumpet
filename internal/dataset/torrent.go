@@ -39,6 +39,10 @@ var (
 	ErrTorrentFileExists = errors.New("dataset: torrent file already exists with different bytes")
 )
 
+// createTemp is os.CreateTemp, indirected so tests can observe where the
+// temporary torrent file is staged.
+var createTemp = os.CreateTemp
+
 // DatasetID is the raw 20-byte BitTorrent v1 info hash of a dataset's
 // torrent. Its text form is 40 lower-case hexadecimal characters.
 type DatasetID [DatasetIDBytes]byte
@@ -417,7 +421,7 @@ func writeArchiveFileStaged(workDir, tempDir, relative string, data []byte) erro
 		temporaryDir = staging
 		temporaryRelativeDir = stagingRelative
 	}
-	temporary, err := os.CreateTemp(temporaryDir, ".torrent-*")
+	temporary, err := createTemp(temporaryDir, ".torrent-*")
 	if err != nil {
 		return fmt.Errorf("dataset: create temporary torrent: %w", err)
 	}

@@ -22,6 +22,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
+// createDatasetTorrentWithTempDir is the dataset writer publish uses. It is
+// indirected so tests can verify that every dataset torrent is staged in
+// the managed temporary directory.
+var createDatasetTorrentWithTempDir = dataset.CreateDatasetTorrentWithTempDir
+
 // Options are the inputs of one offline publish run. File paths are read
 // exactly as the command-line flags name them.
 type Options struct {
@@ -741,7 +746,7 @@ func (r *publishRun) packNew() error {
 	r.skipped = append([]dataset.Entry(nil), packed.Skipped...)
 
 	for _, description := range packed.Datasets {
-		torrent, err := dataset.CreateDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
+		torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 		if err != nil {
 			return fmt.Errorf("publish: create torrent for %s: %w", description.Name, err)
 		}
@@ -831,7 +836,7 @@ func (r *publishRun) appendCatalogEntries() error {
 		}
 		catalogSequence += len(built.Datasets)
 		for _, description := range built.Datasets {
-			torrent, err := dataset.CreateDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
+			torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 			if err != nil {
 				return fmt.Errorf("publish: create catalog torrent for %s: %w", description.Name, err)
 			}
