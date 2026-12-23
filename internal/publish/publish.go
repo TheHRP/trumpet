@@ -1066,6 +1066,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		return nil, false, nil
 	}
 	recorded := r.recordedIndexHashes()
+	cache := newOrderMatchCache(recorded)
 	if recorded.hasState || recorded.hasRecord {
 		// A legacy order can put different statements in a version block
 		// than its padding was written for. The recorded info hash commits
@@ -1074,7 +1075,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 			if index.ValidateDirectoryFileOrderStructure(r.work.IndexDir(), order) != nil {
 				continue
 			}
-			matches, err := r.orderMatchesRecorded(order, recorded)
+			matches, err := cache.matchesOrder(r, order)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1098,7 +1099,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		}
 	}
 	for _, order := range sources {
-		full, authoritative, err := r.completePrefixOrder(order, canonical, recorded)
+		full, authoritative, err := r.completePrefixOrder(order, canonical, cache)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1144,7 +1145,7 @@ func (r *publishRun) torrentFileOrder() ([]string, bool) {
 // completePrefixOrder accepts a prefix that matches the index identity the
 // work directory recorded and appends the files added since, in canonical
 // order.
-func (r *publishRun) completePrefixOrder(order []string, canonical []string, recorded recordedIndexHashes) ([]string, bool, error) {
+func (r *publishRun) completePrefixOrder(order []string, canonical []string, cache *orderMatchCache) ([]string, bool, error) {
 	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
 	if err != nil || len(missing) == 0 {
 		return nil, false, nil
@@ -1166,12 +1167,12 @@ func (r *publishRun) completePrefixOrder(order []string, canonical []string, rec
 	// advanced it, or the prefix itself, after an interrupted publish. The
 	// info hash commits the padding bytes, so it decides even when an old
 	// order put different files in a version block.
-	if matches, err := r.orderMatchesRecorded(full, recorded); err != nil {
+	if matches, err := cache.matchesOrder(r, full); err != nil {
 		return nil, false, err
 	} else if matches {
 		return full, true, nil
 	}
-	if matches, err := r.orderMatchesRecorded(order, recorded); err != nil {
+	if matches, err := cache.matchesOrder(r, order); err != nil {
 		return nil, false, err
 	} else if matches {
 		return full, true, nil
@@ -1179,19 +1180,42 @@ func (r *publishRun) completePrefixOrder(order []string, canonical []string, rec
 	return nil, false, nil
 }
 
-func (r *publishRun) orderMatchesRecorded(order []string, recorded recordedIndexHashes) (bool, error) {
-	if !recorded.hasState && !recorded.hasRecord {
+type orderMatchCache struct {
+	recorded recordedIndexHashes
+	tested   map[string]bool
+	matches  map[string]bool
+}
+
+func newOrderMatchCache(recorded recordedIndexHashes) *orderMatchCache {
+	return &orderMatchCache{
+		recorded: recorded,
+		tested:   make(map[string]bool),
+		matches:  make(map[string]bool),
+	}
+}
+
+func (cache *orderMatchCache) matchesOrder(r *publishRun, order []string) (bool, error) {
+	if !cache.recorded.hasState && !cache.recorded.hasRecord {
 		return false, nil
+	}
+	key := strings.Join(order, "\x00")
+	if cache.tested[key] {
+		return cache.matches[key], nil
 	}
 	indexName := "trumpet-index-" + r.root.StatementID()
 	torrent, err := swarm.BuildOrderedTorrent(r.ctx, r.work.IndexDir(), indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return false, fmt.Errorf("publish: rebuild index torrent order: %w", err)
 	}
-	if recorded.hasState {
-		return torrent.InfoHash == recorded.state, nil
+	matched := false
+	if cache.recorded.hasState {
+		matched = torrent.InfoHash == cache.recorded.state
+	} else {
+		matched = torrent.InfoHash == cache.recorded.record
 	}
-	return torrent.InfoHash == recorded.record, nil
+	cache.tested[key] = true
+	cache.matches[key] = matched
+	return matched, nil
 }
 
 // reconstructedIndexOrder rebuilds the historical order when the index
@@ -1213,11 +1237,16 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	recorded := r.recordedIndexHashes()
 	canonicalValid := index.ValidateDirectoryFileOrderContents(dir, canonical) == nil
 	if !recorded.hasState && !recorded.hasRecord {
+		unambiguous := sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction)
+		if !unambiguous {
+			return nil, errors.New("publish: cannot reconstruct index order without a recorded index identity")
+		}
 		if canonicalValid {
 			return canonical, nil
 		}
 		return nil, errors.New("publish: index padding does not match its version blocks")
 	}
+	cache := newOrderMatchCache(recorded)
 
 	orders := [][]string{canonical}
 	if !sameStringSlices(canonical, legacy) {
@@ -1226,22 +1255,15 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	if !sameStringSlices(canonical, legacyReconstruction) && !sameStringSlices(legacy, legacyReconstruction) {
 		orders = append(orders, legacyReconstruction)
 	}
-	indexName := "trumpet-index-" + r.root.StatementID()
 	for _, order := range orders {
 		if index.ValidateDirectoryFileOrderStructure(dir, order) != nil {
 			continue
 		}
-		torrent, err := swarm.BuildOrderedTorrent(r.ctx, dir, indexName, index.IndexPieceSize, order)
+		matches, err := cache.matchesOrder(r, order)
 		if err != nil {
-			return nil, fmt.Errorf("publish: rebuild index torrent order: %w", err)
+			return nil, err
 		}
-		if recorded.hasState {
-			if torrent.InfoHash == recorded.state {
-				return order, nil
-			}
-			continue
-		}
-		if recorded.hasRecord && torrent.InfoHash == recorded.record {
+		if matches {
 			return order, nil
 		}
 	}
@@ -1258,7 +1280,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			prefixOrders = append(prefixOrders, prefixReconstruction)
 		}
 		for _, order := range prefixOrders {
-			full, ok, err := r.completePrefixOrder(order, canonical, recorded)
+			full, ok, err := r.completePrefixOrder(order, canonical, cache)
 			if err != nil {
 				return nil, err
 			}

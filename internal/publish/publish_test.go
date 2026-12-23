@@ -1692,3 +1692,35 @@ func TestLegacyOrderAdvancesThroughNewPublishBeforeCacheLoss(t *testing.T) {
 		t.Fatalf("recovered index info hash = %s, want %s", result.IndexInfoText, second.IndexInfoText)
 	}
 }
+
+func TestCacheLossWithoutRecordedIdentityIsRefused(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	statements := testTrusteeStatementChain(t, id, 2, 10, id.statement)
+	paths := []string{id.stmtPath}
+	for i, statement := range statements {
+		path := filepath.Join(base, fmt.Sprintf("statement-%02d.txt", i+2))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		paths = append(paths, path)
+	}
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = paths
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{IndexTorrentFile, IndexOrderFile, PublishStateFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "without a recorded index identity") {
+		t.Fatalf("error = %v, want an ambiguous-order refusal", err)
+	}
+}
