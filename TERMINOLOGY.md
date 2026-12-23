@@ -102,14 +102,14 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | --- | --- |
 | **Brass** | The family of programs built from this repository, and the planned `brass` binary that holds all of them. |
 | **Trombone** | The planned module that runs trusted batch jobs. |
-| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys. Say "Go module" for the other meaning. |
+| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys; Trombone has a separate set for an owner's process and for each worker. Say "Go module" for the other meaning. |
 | **Family key** | A person's own key, one for the whole family. It signs key lists and invites and is never held by a module. |
 | **Module key** | A key one module uses on one machine. A Trombone owner's process and a worker on the same machine have one each. It counts only while it is on its person's current key list. |
 | **Key list** | A file signed by a family key that names every module key that person uses for one module now. |
 | **Invite** | A file in which one person's family key vouches for another's after they meet. It grants no access by itself. |
 | **Workstream** | One owner's shared list of tasks and the people admitted to work on it. |
 | **Owner** | The person who starts a workstream, and the one machine of theirs that keeps its log. Never the owner of a worker's machine: say "the machine's person". |
-| **Member** | A person the owner has admitted to a workstream. |
+| **Member** | The owner, or a person the owner has admitted to a workstream. |
 | **Worker** | A Trombone process that runs jobs for a workstream on a member's machine. |
 | **Workstream file** | The file a worker's person accepts to join. It names the owner's family key, the owner machine's module key, the workstream and an address. The person checks the family key face to face; the file itself proves nothing. |
 | **Vouch** | An invite counted inside one workstream. It counts while it traces back to the owner through current members. |

@@ -153,7 +153,7 @@ A reader checks the signature and the module name, and refuses a list with a low
 | Event | What happens |
 | --- | --- |
 | Module key lost | Make a new one and sign a new key list |
-| Module key stolen | Sign a list without it. Until a reader gets that list, the stolen key still works, so tell the people who rely on it directly |
+| Module key stolen | Sign a list without it. Until a reader gets that list, the stolen key still works, so tell the people who rely on it directly. A Trombone owner machine's key also needs a [new workstream file](0009-trombone-workstreams-membership-and-task-lifecycle.md#who-does-what) |
 | Family key lost | Module keys already listed keep working, but the lists cannot change. The person makes a new family key and is invited again. Keep an offline copy |
 | Family key stolen | The thief can sign new lists and invites. The person tells people directly, and each stops accepting the old key. Nothing automatic can do this safely in the first version |
 

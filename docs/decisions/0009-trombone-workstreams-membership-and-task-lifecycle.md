@@ -50,7 +50,7 @@ A workstream is named by the owner's family key and a random ID. A **workstream 
 
 **The owner's process and a worker are always separate**, even on one machine. Each has its own process, data directory, lock and module key, and both keys are on the person's Trombone key list. This narrows decision 0008, which speaks of one data directory per module and one key per machine: for Trombone it is one of each per role on a machine. Otherwise the owner's lock would shut out their own worker, and stealing a worker's key would steal the owner machine's key too. Separate directories do not stop a broken worker reading the other one, so the owner should run them under separate accounts.
 
-A worker accepts one owner machine, the one in the file. Another of the owner's keys, such as one stolen from their own worker, cannot pose as the owner's machine. Moving a workstream to a new machine means handing out a new file, which each worker's person accepts by hand.
+A worker accepts one owner machine, the one in the file. Another of the owner's keys, such as one stolen from their own worker, cannot pose as the owner's machine. The owner machine's key therefore changes only by hand. If the workstream moves to a new machine, or that key is lost or stolen, the owner creates a new key, signs a key list without the old one, and hands out a new workstream file that each worker's person accepts. Until a worker has it, a thief with the old key can still pose as the owner to that worker, so the owner tells people directly.
 
 ## Membership
 
@@ -159,7 +159,9 @@ A task specification holds:
 - each input, under a name the type defines: a private file by SHA-256 and size, or a file in a Trumpet dataset by dataset ID and path;
 - the memory, time and output size it needs.
 
-The **task ID** is the SHA-256 of the specification's exact bytes, so it covers the input hashes and dataset IDs. Adding the same task twice gives the same ID and does nothing the second time; a finished one returns its accepted result. To run something again on purpose, change a parameter such as a random seed.
+The **task ID** is the SHA-256 of the specification's exact bytes, so it covers the input hashes and dataset IDs. Adding the same task twice gives the same ID and does nothing the second time; a finished one returns its accepted result. To get a different result on purpose, change a parameter such as a random seed.
+
+**The owner's person can reopen a task**, whether it is stuck or done. This is a log record that names the task ID, sets its attempts back to zero and returns it to waiting. If it had an accepted result, that result no longer counts, and the owner is shown any other task that used it as an input. This is how a result is done again after a removal.
 
 **Tasks are pure.** Inputs go in and outputs come out. A task has no network, no secrets, no clock it may rely on, and no effect outside its job folder: no email, no payment, no agent with tools. Purity is what makes a repeat harmless, and the whole lifecycle depends on it.
 
@@ -203,7 +205,7 @@ waiting ──lease──▶ leased ──result──▶ checking ──passes�
 - **The first result that passes the check wins.** It is recorded once. Later ones are thrown away.
 - **Failures are counted.** An expired lease, a crashed job, a broken limit and a `fail` verdict each count as one attempt, and the next one goes to a different worker where possible. After five, the task stops and waits for the owner's person, so one bad task cannot work its way through every machine. A job ended by Glissando or by the machine's person never counts.
 - **A broken checker is not a failed result.** If a check crashes or its lease expires, the check is run again and neither the task nor its worker is blamed. After three tries the result is set aside and shown to the owner, because the result itself may be what crashes the checker.
-- **A machine that keeps failing** is offered nothing more after three `fail` verdicts in a row, and the owner's person is told. The program never removes anyone; people do.
+- **A machine that keeps failing** is offered nothing more after three `fail` verdicts in a row, and the owner's person is told. They can clear the block once the cause is fixed, and the log records it. The program never removes anyone; people do.
 
 ### Checking a result
 
@@ -349,7 +351,7 @@ Decision 0008 left three rules for this note. This pull request adds the sentenc
 
 **Rule 7, stay inside the data directory**, gains:
 
-> Each Trombone process follows the same rule with its own data directory, and a job can write only to its in-memory job folder. It has two exceptions: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file.
+> Each Trombone process follows the same rule with its own data directory, and a job can write only to its in-memory job folder. Two exceptions, for output: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file. A worker may also write the operating system's own control files, such as cgroups, to set up and remove a job's sandbox; that is never a place to keep data.
 
 Rules 1 and 2 already have their Trombone exceptions and need no change.
 
