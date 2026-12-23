@@ -152,6 +152,44 @@ func TestDatasetTorrentTempDirMustBeInsideWorkDir(t *testing.T) {
 	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
 }
 
+func TestDatasetTorrentTempDirSymlinkOutsideWorkDirIsRefused(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	outside := t.TempDir()
+	escape := filepath.Join(work, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Skipf("cannot create a symbolic link: %v", err)
+	}
+
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, escape)
+	if err == nil || !strings.Contains(err.Error(), "outside work directory") {
+		t.Fatalf("error = %v, want outside-work-directory refusal", err)
+	}
+	assertNoTorrentTemp(t, outside)
+	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
+}
+
+func TestDatasetTorrentWorkDirMayBeSymlinkOutsideDataset(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "dataset")
+	writeFixedDataset(t, dir)
+	outside := t.TempDir()
+	work := filepath.Join(base, "work-link")
+	if err := os.Symlink(outside, work); err != nil {
+		t.Skipf("cannot create a symbolic link: %v", err)
+	}
+
+	created, err := CreateDatasetTorrent(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work)
+	if err != nil {
+		t.Fatalf("CreateDatasetTorrent with a symlinked work directory: %v", err)
+	}
+	saved := DatasetTorrentPath(outside, created.InfoHash)
+	if _, err := os.Stat(saved); err != nil {
+		t.Fatalf("torrent not saved through the work-directory link: %v", err)
+	}
+}
+
 func TestDatasetTorrentTempDirMustBeOutsideDataset(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "dataset")
 	writeFixedDataset(t, dir)

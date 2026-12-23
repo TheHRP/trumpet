@@ -214,7 +214,7 @@ func createDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, 
 	// only appears to be outside cannot make the write land inside.
 	resolvedDataset := resolvePathAllowMissing(datasetAbs)
 	resolvedWork := resolvePathAllowMissing(workAbs)
-	if pathWithin(resolvedDataset, resolvedWork) || pathInsideBySameFile(workAbs, datasetAbs) {
+	if pathWithin(resolvedDataset, resolvedWork) || pathInsideBySameFile(resolvedWork, resolvedDataset) {
 		return swarm.Torrent{}, fmt.Errorf("dataset: work directory %s is inside dataset directory %s", work, datasetDir)
 	}
 	if tempDir != "" {
@@ -225,8 +225,11 @@ func createDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, 
 		// A temporary file inside the dataset would change the bytes the
 		// next call hashes, so it is refused like a work directory. The
 		// identity check catches a case-varied path on a case-insensitive
-		// filesystem, which the lexical comparison cannot see.
-		if pathWithin(resolvedDataset, resolvePathAllowMissing(tempAbs)) || pathInsideBySameFile(tempAbs, datasetAbs) {
+		// filesystem, which the lexical comparison cannot see. Both
+		// arguments are resolved first so a symbolic link that points out
+		// of the dataset is not mistaken for a path inside it.
+		resolvedTemp := resolvePathAllowMissing(tempAbs)
+		if pathWithin(resolvedDataset, resolvedTemp) || pathInsideBySameFile(resolvedTemp, resolvedDataset) {
 			return swarm.Torrent{}, fmt.Errorf("dataset: temporary directory %s is inside dataset directory %s", tempDir, datasetDir)
 		}
 	}
