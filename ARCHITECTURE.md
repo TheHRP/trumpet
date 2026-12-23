@@ -41,7 +41,7 @@ Non-goals:
 - Anonymity for volunteers.
 - Erasure coding.
 - Proof that a volunteer really stores the data.
-- Access control or encryption. Every dataset is public.
+- Access control or encryption in an `open` feed, the only class that works today. Every dataset there is public. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) (TOOT-101) defines a `private` class; nothing implements it yet.
 - An exact, authoritative count of copies.
 
 ## One binary
@@ -333,7 +333,7 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 **Getting the address.** The hash in the feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
 
-**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
+**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a second class, `private`, whose datasets are encrypted before they are packed. It changes no key rule and no root format.
 
 **Succession.** If the operator is gone, more than half of the trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first holds the statement with enough valid signatures, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession, or long after, runs its own full 30 days as well before the new key can add or take away anything. Slow is the accepted price of caution. [Compromise and fork](#compromise-and-fork) has the exact rules.
 
@@ -405,7 +405,7 @@ trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<
 
 The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity. TOOT-72 proposes `trumpet-root 2` for forks and for 3 to 9 trustees, under [Thresholds](#thresholds).
 
-The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` has meaning today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
+The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` is implemented today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
 
 The root Statement ID is SHA-256 over the complete root file. It is the feed's identity and the hash part of its feed address. The root needs no signature: possessing a root file whose ID equals that hash is the proof. A different line ending, field order or spelling is a different feed.
 
@@ -1495,7 +1495,7 @@ Version 1 readers ignore unknown fields. On a later run, publish uses a `publish
 
 A first publish stages its new address copy in `.publish-tmp/` before the index swap. Interrupted-commit recovery installs that staged copy only when a real index with `root.txt` is present, including an index restored from its backup, and discards it when no index survived. A crash can therefore leave either the old recoverable state or the new index with its address, never a new index with no way to recover the hint.
 
-The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
+The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002. (A [private feed](#private-feeds-not-built) would need a reader key for that rebuild.)
 
 By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. A split file's parts are always copied, because a part is a byte range rather than an existing file and cannot be hard-linked. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
 
@@ -1602,6 +1602,27 @@ cp demo-000002/wholes .
 ```
 
 The first check prints `OK` for the four whole-file paths and the two parts. The second prints `b.txt: OK`. No Trumpet code is involved.
+
+### Private feeds (not built)
+
+[Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a `private` class. Nothing implements it yet. The rules above are written for `open` feeds, and these would differ in a private one:
+
+| Rule for an `open` feed | In a `private` feed |
+| --- | --- |
+| A stored file is named by the SHA-256 of the original, and `manifest` maps it to the original path | The hash is of the encrypted file, and `manifest` gives only encrypted names. The real manifest is an encrypted file inside the dataset |
+| An entry's collection is the collection's name | It is a random label, and the real name is encrypted inside the dataset. Catalogs keep `catalog` |
+| The same files give the same dataset ID everywhere | Keys are random, so they do not |
+| A dataset hard-links the originals | The work directory holds an encrypted copy |
+| Publish rebuilds a lost `state` cache alone | The rebuild needs a reader key. Without one, publish stops |
+| Catalogs hold readable manifests | Catalogs are encrypted too |
+| The index payload is the list under [The index torrent layout](#the-index-torrent-layout-question-7), with `padding/<S>-<K>` | It also has `envelopes/<NNNNNN>.age`, and padding is `padding/<S>-<K>-<E>` |
+| The append-only test compares entries and key statements | It also compares envelopes |
+| `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
+| `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving, audit answers included, and audits the others again, and only then erases or leaves |
+| Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
+
+Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.
 
 ## Placement
 
@@ -3068,6 +3089,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
+- What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions

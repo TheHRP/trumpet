@@ -66,7 +66,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
 | **Index version** | One immutable index torrent, named by its info hash. A follower keeps it in `index/<info hash>/`; `index/current` names the one in use after verification. |
 | **Segment** | One file of the index, numbered from 1. A new index version adds a segment and never changes old ones. |
-| **Entry** | One signed body line of the index: add, retire, delete or void. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
+| **Entry** | One signed body line of the index: add, retire, delete or void, and `group` in a private feed. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
 | **Retire** | An operator entry that makes a dataset unwanted while holders keep seeding it. It is not a delete and gives no shortcut around the eviction rules. |
 | **Void** | An operator entry that cancels an earlier add, retire or delete by entry hash. Voiding the operative add makes the dataset voided and starts an ordinary quarantine; voiding a retire or delete restores the state that entry replaced. |
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
@@ -93,6 +93,24 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Survey** | A read-only crawl that reports peers seen, full-claim peers, piece-checked peers and verified holders from a local audit ledger, per dataset and per split file. Anyone can run one. It never combines those evidence levels into one count. |
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
 | **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
+
+## Private feeds
+
+Defined by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Private feed** | A feed of class `private`. Every dataset in it is encrypted. Its index stays readable. |
+| **Encrypted dataset** | A dataset whose files and metadata were encrypted before packing. Every holder stores the same encrypted bytes. Do not say "sealed": sealing means finishing any dataset. |
+| **Reader** | A person the archive has given access to a private feed. A reader need not be a holder, and a holder need not be a reader. |
+| **Reader key** | One reader's own key. It opens key envelopes, signs nothing and gives no authority. |
+| **Recovery key** | A reader key kept offline as a backup. |
+| **Dataset key** | The random key that opens one encrypted dataset. It is stored only in key envelopes. |
+| **Key envelope** | A file in a private feed's index that holds dataset keys, encrypted to the readers who may open those datasets. |
+| **Secure, compat** | The two key types an archive can pick for a private feed: post-quantum keys, or older keys that more versions of `age` can open. |
+| **Group size** | The number of machines that are meant to keep copies of a private feed, as the archive states it in the index. Two thirds of it replaces the usual five verified holders. |
+| **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
+| **Collection label** | The random name that stands for a collection in a private feed's index. |
 
 ## The Brass family
 
@@ -152,6 +170,7 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
 | succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
+| reader | member, subscriber | A member belongs to a Trombone workstream. Software that reads a format is also called a reader in ARCHITECTURE.md; for a private feed, a reader is a person. |
 | freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
 | conductor | owner, operator (for a workstream) | "Owner" reads as the machine's owner. The operator holds an archive's operator key. |
 | lease | claim, lock | A claim is what a peer says about its pieces. A lease expires and does not stop a second worker. |

@@ -43,7 +43,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 3. **Nothing to hijack.** Clients trust keys, never a hostname.
 4. **Rare data first, with no coordinator.**
 5. **A volunteer's disk is safe.** Deletes wait 30 days, and eviction is slow and checked.
-6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client, `cat` and `sha256sum` are enough.
+6. **Recovery without Trumpet.** From the index onward, a stock BitTorrent client, `cat` and `sha256sum` are enough. A [private feed](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md), which is designed but not built, also needs `age` and a reader key.
 
 ## What a volunteer should know
 
