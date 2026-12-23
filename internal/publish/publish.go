@@ -1509,6 +1509,18 @@ func (r *publishRun) commit() error {
 			rollback()
 		}
 	}()
+	var stagedAddress string
+	if r.first {
+		addressText, err := r.address.Text()
+		if err != nil {
+			return fmt.Errorf("publish: encode feed address: %w", err)
+		}
+		stagedAddress, err = stageFeedAddress(r.work, addressText)
+		if err != nil {
+			return fmt.Errorf("publish: stage feed address: %w", err)
+		}
+		defer func() { _ = os.Remove(stagedAddress) }()
+	}
 	for _, plan := range append(append([]plannedDataset(nil), r.dataPlans...), r.catalogPlans...) {
 		final := filepath.Join(r.work.DatasetsDir(), plan.id)
 		same, err := commitDatasetDirectory(plan.description.Directory, final)
@@ -1598,7 +1610,12 @@ func (r *publishRun) commit() error {
 			_ = os.Remove(r.work.FeedAddressPath())
 		}
 	}
-	if err := repairFeedAddress(r.work, addressText); err != nil {
+	if r.first {
+		if err := os.Rename(stagedAddress, r.work.FeedAddressPath()); err != nil {
+			removeNewAddress()
+			return fmt.Errorf("publish: install feed address: %w", err)
+		}
+	} else if err := repairFeedAddress(r.work, addressText); err != nil {
 		removeNewAddress()
 		return fmt.Errorf("publish: write feed address: %w", err)
 	}

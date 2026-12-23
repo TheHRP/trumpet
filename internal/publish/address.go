@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/TheHRP/trumpet/internal/keys"
 )
@@ -93,6 +94,86 @@ func writeFeedAddress(work *WorkDir, address string) error {
 		return fmt.Errorf("publish: encode feed address for %s: %w", FeedAddressFile, err)
 	}
 	return atomicWriteFile(work, FeedAddressFile, encodeFeedAddress(canonical), 0o644)
+}
+
+// stageFeedAddress writes the first-publish address copy into the managed
+// temporary directory before the index swap. Recovery installs it only when
+// the matching index is present, so a crash cannot leave an index without a
+// recoverable hint.
+func stageFeedAddress(work *WorkDir, address string) (string, error) {
+	parsed, err := keys.ParseFeedAddress(address)
+	if err != nil {
+		return "", fmt.Errorf("publish: invalid feed address for %s: %w", FeedAddressFile, err)
+	}
+	canonical, err := parsed.Text()
+	if err != nil {
+		return "", fmt.Errorf("publish: encode feed address for %s: %w", FeedAddressFile, err)
+	}
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return "", err
+	}
+	temporary, err := os.CreateTemp(managed, ".feed-address-stage-*")
+	if err != nil {
+		return "", err
+	}
+	temporaryName := temporary.Name()
+	stagedName := filepath.Join(managed, stagedFeedAddressName)
+	committed := false
+	defer func() {
+		_ = temporary.Close()
+		if !committed {
+			_ = os.Remove(temporaryName)
+		}
+	}()
+	if err := temporary.Chmod(0o644); err != nil {
+		return "", err
+	}
+	if err := writeAll(temporary, encodeFeedAddress(canonical)); err != nil {
+		return "", err
+	}
+	if err := temporary.Sync(); err != nil {
+		return "", err
+	}
+	if err := temporary.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(temporaryName, stagedName); err != nil {
+		return "", err
+	}
+	committed = true
+	return stagedName, nil
+}
+
+// recoverStagedFeedAddress installs a staged first-publish address copy.
+// The caller has already established that the index is present or restored.
+func recoverStagedFeedAddress(root string, tempDirs []string) error {
+	var staged []string
+	for _, dir := range tempDirs {
+		path := filepath.Join(dir, stagedFeedAddressName)
+		data, err := readFileIfRegular(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("publish: read staged feed address: %w", err)
+		}
+		if _, err := parseFeedAddress(data); err != nil {
+			return fmt.Errorf("publish: staged feed address: %w", err)
+		}
+		staged = append(staged, path)
+	}
+	if len(staged) == 0 {
+		return nil
+	}
+	if len(staged) > 1 {
+		return errors.New("publish: multiple staged feed address copies")
+	}
+	target := filepath.Join(root, FeedAddressFile)
+	if err := os.Rename(staged[0], target); err != nil {
+		return fmt.Errorf("publish: restore feed address: %w", err)
+	}
+	return nil
 }
 
 // repairFeedAddress leaves an already-correct copy byte-for-byte alone and

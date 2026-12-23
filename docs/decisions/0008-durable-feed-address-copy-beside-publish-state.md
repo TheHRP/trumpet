@@ -41,6 +41,11 @@ can still export the verified head without a hint. A first publish writes both.
 An existing work directory without `feed-address` gains it on the next
 successful publish while `publish-state` is usable.
 
+The first publish stages its address copy in the managed temporary directory
+before the index swap. Interrupted-commit recovery installs it only when the
+index is present or restored, and discards it when no index survived. This
+keeps a crash from leaving a new index whose hint cannot be recovered.
+
 ## Alternatives considered
 
 - **Fail whenever `publish-state` is missing or unreadable.** Smaller and safe,

@@ -315,6 +315,11 @@ const (
 	managedTempMarkerContent = "trumpet publish temporary directory\nformat 1\n"
 	managedTempInitPrefix    = ".publish-tmp-init-"
 	managedTempRetiredPrefix = ".publish-tmp-old-"
+
+	// stagedFeedAddressName is the first-publish address copy waiting in
+	// the managed temporary directory. Recovery installs it only when the
+	// index it belongs to is present.
+	stagedFeedAddressName = ".feed-address-next"
 )
 
 func managedTempPath(root string) string {
@@ -532,6 +537,12 @@ func recoverInterruptedCommit(root string) error {
 		}
 		if err := os.Rename(backups[newest], indexPath); err != nil {
 			return fmt.Errorf("publish: restore interrupted index: %w", err)
+		}
+		indexExists = true
+	}
+	if indexExists {
+		if err := recoverStagedFeedAddress(root, tempDirs); err != nil {
+			return err
 		}
 	}
 	for _, dir := range tempDirs {

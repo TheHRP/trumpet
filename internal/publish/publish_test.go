@@ -1038,6 +1038,100 @@ func TestWrongRootPublishStateIsIgnored(t *testing.T) {
 	assertFeedAddressCopy(t, work, wantAddress)
 }
 
+func TestFirstPublishStagesAddressBeforeIndexSwap(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point != "index-swapped" {
+			return nil
+		}
+		staged := filepath.Join(managedTempPath(work), stagedFeedAddressName)
+		data, err := os.ReadFile(staged)
+		if err != nil {
+			t.Errorf("staged feed address at index swap: %v", err)
+			return nil
+		}
+		if _, err := parseFeedAddress(data); err != nil {
+			t.Errorf("staged feed address: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(work, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("feed-address installed before the index swap")
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInterruptedFirstPublishRecoversStagedAddress(t *testing.T) {
+	id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
+	for _, name := range []string{PublishStateFile, FeedAddressFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managed, err := ensureManagedTempDir(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(wantAddress), 0o644)
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("recover interrupted first publish: %v", err)
+	}
+	gotAddress, err := result.Address.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAddress != wantAddress {
+		t.Fatalf("address = %q, want original %q", gotAddress, wantAddress)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+	}
+	if state.Address != wantAddress {
+		t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+	}
+	assertFeedAddressCopy(t, work, wantAddress)
+}
+
+func TestRecoveryDiscardsStagedAddressWithoutIndex(t *testing.T) {
+	base := t.TempDir()
+	id := makeIdentity(t, base)
+	address, err := mustAddress(t, id).Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "work")
+	if _, err := OpenWorkDir(root, true); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := ensureManagedTempDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(address), 0o644)
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address installed without an index: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
 func TestFailedFirstPublishRemovesNewAddressCopy(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
