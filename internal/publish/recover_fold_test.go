@@ -42,7 +42,7 @@ func writeRecoveryFixtureDataset(t *testing.T, root string, dataset recoveryFixt
 	return int64(len(manifest) + len(dataset.contents))
 }
 
-func runSyntheticRecovery(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) string {
+func runSyntheticRecoveryResult(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) (string, []byte, error) {
 	t.Helper()
 	sh := requireStockRecoveryTools(t)
 	base := t.TempDir()
@@ -65,13 +65,20 @@ func runSyntheticRecovery(t *testing.T, entries []index.Entry, datasets []recove
 	}
 	out := filepath.Join(base, "out")
 	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	return out, output, err
+}
+
+func runSyntheticRecovery(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) string {
+	t.Helper()
+	out, output, err := runSyntheticRecoveryResult(t, entries, datasets)
+	if err != nil {
 		t.Fatalf("recover.sh: %v\n%s", err, output)
 	}
 	return out
 }
 
-func TestRecoverScriptVoidOfOldDeleteKeepsReAdd(t *testing.T) {
+func TestRecoverScriptRefusesAddAfterDelete(t *testing.T) {
 	feed := testKey(t, 31)
 	operator := testKey(t, 32)
 	root := strings.Repeat("a", 52)
@@ -111,18 +118,17 @@ func TestRecoverScriptVoidOfOldDeleteKeepsReAdd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := runSyntheticRecovery(t,
+	out, output, err := runSyntheticRecoveryResult(t,
 		[]index.Entry{addX, addY, deleteX, reAddX, voidDelete},
 		[]recoveryFixtureDataset{x, y})
-	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("recover.sh restored an add after a delete:\n%s", output)
 	}
-	// The void names the old delete, which is no longer in force. The
-	// re-add is current at a later index position, so X wins over Y even
-	// though Y's file contents are the other version.
-	if string(got) != "old version\n" {
-		t.Fatalf("restored %q, want the re-added X version", got)
+	if !strings.Contains(string(output), "emergency erase") {
+		t.Fatalf("recover.sh error does not explain the emergency-erase risk:\n%s", output)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote a file from an add after a delete: %v", statErr)
 	}
 }
 
@@ -266,7 +272,7 @@ func TestRecoverScriptRefusesTraversalPaths(t *testing.T) {
 	contents := []byte("unsafe\n")
 	sum := sha256.Sum256(contents)
 	hash := fmt.Sprintf("%x", sum)
-	manifest := fmt.Sprintf("%s  ../escape\n", hash)
+	manifest := fmt.Sprintf("%s  ../../escape\n", hash)
 	if err := os.WriteFile(filepath.Join(dir, "manifest"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -289,5 +295,95 @@ func TestRecoverScriptRefusesTraversalPaths(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(statErr) {
 		t.Fatalf("recover.sh wrote outside the output folder: %v", statErr)
+	}
+}
+
+func TestRecoverScriptAddThenDeleteRestoresNothing(t *testing.T) {
+	feed := testKey(t, 40)
+	operator := testKey(t, 41)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("77", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("deleted\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteX, err := index.NewDelete(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t, []index.Entry{addX, deleteX}, []recoveryFixtureDataset{x})
+	if _, err := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a deleted dataset was restored: %v", err)
+	}
+}
+
+func TestRecoverScriptAddThenRetireRestoresNothing(t *testing.T) {
+	feed := testKey(t, 42)
+	operator := testKey(t, 43)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("88", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("retired\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t, []index.Entry{addX, retireX}, []recoveryFixtureDataset{x})
+	if _, err := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a retired dataset was restored: %v", err)
+	}
+}
+
+func TestRecoverScriptMissingDatasetFails(t *testing.T) {
+	feed := testKey(t, 44)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("99", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "x.txt",
+		contents:   []byte("x\n"),
+	}
+	y := recoveryFixtureDataset{
+		id:         strings.Repeat("aa", 20),
+		name:       "demo-000002",
+		collection: "demo",
+		path:       "y.txt",
+		contents:   []byte("y\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addY, err := index.NewAdd(addX.Hash(), y.id, y.name, 1, y.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, output, err := runSyntheticRecoveryResult(t, []index.Entry{addX, addY}, []recoveryFixtureDataset{x})
+	if err == nil {
+		t.Fatalf("recover.sh succeeded with a missing dataset:\n%s", output)
+	}
+	if !strings.Contains(string(output), y.id) {
+		t.Fatalf("recover.sh error does not name missing dataset %s:\n%s", y.id, output)
+	}
+	if _, statErr := os.Stat(filepath.Join(out, "demo", "x.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote a partial tree after a missing dataset: %v", statErr)
 	}
 }

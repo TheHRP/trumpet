@@ -26,6 +26,7 @@ index=$1
 datasets=$2
 out=$3
 tab=$(printf '\t')
+cr=$(printf '\r')
 
 [ -d "$index" ] || die "index folder not found: $index"
 [ -d "$datasets" ] || die "datasets folder not found: $datasets"
@@ -67,13 +68,14 @@ fi
 out=$(CDPATH=; export CDPATH; cd -P "$out" && pwd) || die "cannot enter output folder"
 
 # valid_path applies the manifest path rules this script can represent:
-# relative, no empty, dot or dot-dot element, no backslash, no control byte.
+# relative, no empty, dot or dot-dot element, no backslash and no carriage
+# return. Other control bytes are carried to the output with escapes.
 valid_path() {
     p=$1
     [ -n "$p" ] || return 1
     case $p in
         /*|*\\*|*//*|*/|.|..|./*|../*|*/.|*/..|*/./*|*/../*) return 1 ;;
-        *[[:cntrl:]]*) return 1 ;;
+        *"$cr"*) return 1 ;;
     esac
     case $p in
         [A-Za-z]:*) return 1 ;;
@@ -269,6 +271,12 @@ plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
             }
         } else {
             d = dataset
+            if (kind == "add") {
+                addSeen[d] = 1
+                if (deletedSeen[d]) unsafe[d] = 1
+            } else if (kind == "delete" && addSeen[d]) {
+                deletedSeen[d] = 1
+            }
             evCount[d]++
             k = evCount[d]
             if (hash_entries) evHash[d, k] = hash
@@ -384,6 +392,14 @@ plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
             finalCollection[ds] = lastCollection
             if (state == "listed") finalPos[ds] = stackPos[ds, sp]
         }
+        refuse = 0
+        for (ds in evCount) {
+            if (unsafe[ds] && finalState[ds] == "listed" && finalCollection[ds] != "catalog") {
+                printf "recover: dataset %s has an add after a delete; an emergency erase cannot be ruled out with stock tools; use a signature-verifying client\n", ds | "cat >&2"
+                refuse = 1
+            }
+        }
+        if (refuse) exit 1
         for (i = 1; i <= n; i++) {
             ds = entryDataset[i]
             if (entryKind[i] == "add" && finalState[ds] == "listed" &&
@@ -432,6 +448,11 @@ RECOVER_PLAN
 # The second pass reads each manifest and wholes file, resolves "later wins"
 # between ordinary files and split-file versions, and prints the actions.
 actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
+    BEGIN {
+        for (i = 1; i <= 31; i++) ord[sprintf("%c", i)] = i
+        ord[sprintf("%c", 127)] = 127
+        cr = sprintf("%c", 13)
+    }
     function fail(message) {
         if (!failed) print "recover: " message | "cat >&2"
         failed = 1
@@ -441,13 +462,22 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         if (p == "") return 0
         if (substr(p, 1, 1) == "/") return 0
         if (index(p, "\\") != 0) return 0
-        if (p ~ /[[:cntrl:]]/) return 0
+        if (index(p, cr) != 0) return 0
         if (p ~ /^[A-Za-z]:/) return 0
         count = split(p, elements, "/")
         for (i = 1; i <= count; i++) {
             if (elements[i] == "" || elements[i] == "." || elements[i] == "..") return 0
         }
         return 1
+    }
+    function encode_path(p,    out, i, ch) {
+        out = ""
+        for (i = 1; i <= length(p); i++) {
+            ch = substr(p, i, 1)
+            if (ch in ord) out = out sprintf("\\%03o", ord[ch])
+            else out = out ch
+        }
+        return out
     }
     function parse_line(line, what,    hash, marker, path) {
         if (substr(line, 1, 1) == "\\") {
@@ -503,8 +533,10 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
                     fail("part has no wholes line: " path)
                 }
                 wholeHash = whole[original]
-                group = collection SUBSEP original SUBSEP wholeHash SUBSEP total
-                groupOut[group] = collection SUBSEP original
+                group = length(collection) ":" collection length(original) ":" original
+                group = group length(wholeHash) ":" wholeHash length(total) ":" total
+                groupCollection[group] = collection
+                groupOriginal[group] = original
                 groupWhole[group] = wholeHash
                 groupTotal[group] = total
                 if (pos > groupPos[group]) groupPos[group] = pos
@@ -515,7 +547,9 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
                     partHash[group, number] = parsedHash
                 }
             } else {
-                key = collection SUBSEP path
+                key = length(collection) ":" collection length(path) ":" path
+                ordinaryCollection[key] = collection
+                ordinaryPath[key] = path
                 if (!(key in ordinaryPos) || pos > ordinaryPos[key]) {
                     ordinaryPos[key] = pos
                     ordinaryDir[key] = dir
@@ -532,46 +566,47 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         for (key in ordinaryPos) {
             winnerPos[key] = ordinaryPos[key]
             winnerKind[key] = "ordinary"
+            winnerCollection[key] = ordinaryCollection[key]
+            winnerPath[key] = ordinaryPath[key]
         }
         for (group in groupPos) {
-            key = groupOut[group]
+            key = length(groupCollection[group]) ":" groupCollection[group]
+            key = key length(groupOriginal[group]) ":" groupOriginal[group]
             if (!(key in winnerPos) || groupPos[group] > winnerPos[key]) {
                 winnerPos[key] = groupPos[group]
                 winnerKind[key] = "split"
                 winnerGroup[key] = group
+                winnerCollection[key] = groupCollection[group]
+                winnerPath[key] = groupOriginal[group]
             }
         }
         for (key in winnerPos) {
             if (winnerKind[key] != "split") continue
             group = winnerGroup[key]
             if (conflict[group]) {
-                split(key, parts, SUBSEP)
-                fail("conflicting part copies for " parts[1] "/" parts[2])
+                fail("conflicting part copies for " winnerCollection[key] "/" winnerPath[key])
             }
             total = groupTotal[group]
             for (i = 1; i <= total; i++) {
                 if (!((group, i) in partDir)) {
-                    split(key, parts, SUBSEP)
-                    fail("missing part " i " of " total " for " parts[1] "/" parts[2])
+                    fail("missing part " i " of " total " for " winnerCollection[key] "/" winnerPath[key])
                 }
             }
         }
         for (key in winnerPos) {
-            split(key, parts, SUBSEP)
             if (winnerKind[key] == "ordinary") {
-                print "O", parts[1], parts[2], ordinaryDir[key], ordinaryHash[key]
+                print "O", winnerCollection[key], encode_path(winnerPath[key]), ordinaryDir[key], ordinaryHash[key]
             } else {
                 group = winnerGroup[key]
                 total = groupTotal[group]
                 for (i = 1; i <= total; i++) {
-                    print "P", parts[1], parts[2], groupWhole[group], total, i, partDir[group, i], partHash[group, i]
+                    print "P", winnerCollection[key], encode_path(winnerPath[key]), groupWhole[group], total, i, partDir[group, i], partHash[group, i]
                 }
             }
         }
         print "Z"
     }
 ') || die "cannot build the recovery plan"
-
 actions_done=0
 checks=
 set --
@@ -579,7 +614,7 @@ while IFS="$tab" read -r kind a b c d e f g; do
     case $kind in
         O)
             collection=$a
-            path=$b
+            path=$(printf '%b' "$b") || exit 1
             dir=$c
             hash=$d
             valid_component "$collection" || die "unsafe collection: $collection"
@@ -595,7 +630,7 @@ while IFS="$tab" read -r kind a b c d e f g; do
             ;;
         P)
             collection=$a
-            original=$b
+            original=$(printf '%b' "$b") || exit 1
             whole=$c
             total=$d
             number=$e

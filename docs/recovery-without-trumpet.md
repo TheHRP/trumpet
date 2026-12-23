@@ -18,7 +18,11 @@ key history, entry signatures or the policy hash, and it does not reproduce
 the emergency-erase signature test. A delete is therefore honoured as a
 takedown, without distinguishing an ordinary delete from an emergency erase.
 It also assumes the segment files are complete and in index order; it does
-not check the entry hash chain.
+not check the entry hash chain. Because an emergency erase depends on
+signatures, the script refuses any dataset with a delete followed by a later
+add, even when the delete was ordinary and the re-add was valid. It cannot
+prove the delete was not an emergency erase. Use `trumpet rebuild` or a
+signature-verifying fold for such a feed.
 
 A person who needs the index verified against the feed address needs Trumpet
 (`trumpet rebuild`) or an ed25519 tool. The exact signed bytes and key rules
@@ -29,7 +33,8 @@ entry hash is the base32 SHA-256 of its `trumpet-entry 1` magic line and body
 line.
 
 The script also refuses manifest paths that are absolute, contain a `..`
-element, contain a backslash, or contain a control byte. It refuses escaped
+element, contain a backslash, or contain a carriage return. It carries other
+control bytes, such as a tab, to the output with escapes. It refuses escaped
 `sha256sum` lines (a leading `\`, used for backslashes and newlines). Names
 with those escapes need `trumpet rebuild` or a real `sha256sum`-format parser.
 Empty directories, permissions, timestamps and hard-link relationships are
@@ -65,11 +70,27 @@ DATASETS=/path/to/downloaded-datasets
 OUT=/path/to/restored
 LC_ALL=C
 export LC_ALL
+set -eu
+cr=$(printf '\r')
+[ -f "$INDEX/root.txt" ] || { echo "not an index payload: $INDEX" >&2; exit 1; }
+if [ -e "$OUT" ] || [ -h "$OUT" ]; then
+    [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
+    [ ! -h "$OUT" ] || { echo "output is a symbolic link: $OUT" >&2; exit 1; }
+    for entry in "$OUT"/* "$OUT"/.[!.]* "$OUT"/..?*; do
+        if [ -e "$entry" ] || [ -h "$entry" ]; then
+            echo "output folder is not empty: $OUT" >&2
+            exit 1
+        fi
+    done
+else
+    mkdir -p "$OUT" || exit 1
+fi
 ```
 
 `INDEX` is the folder that contains `root.txt` (and `policy.txt`) and
 `segments/`. `DATASETS` will hold the dataset folders; the script accepts
-either dataset-ID names or the torrent names a stock client creates.
+either dataset-ID names or the torrent names a stock client creates. Run the
+remaining commands in this same shell.
 
 List the add entries in index order. Segment names are zero-padded, so shell
 glob order is index order:
@@ -93,15 +114,17 @@ done | sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]
 The other entry kinds are found the same way:
 
 ```
-grep -h ' kind=retire ' "$INDEX"/segments/*
-grep -h ' kind=delete ' "$INDEX"/segments/*
-grep -h ' kind=void ' "$INDEX"/segments/*
+grep -h ' kind=retire ' "$INDEX"/segments/* || :
+grep -h ' kind=delete ' "$INDEX"/segments/* || :
+grep -h ' kind=void ' "$INDEX"/segments/* || :
 ```
 
 Honour them by folding the log in index order, one dataset at a time:
 
-- `add` makes the dataset listed, unless it is already listed. After a retire,
-  delete or void it lists the dataset again.
+- `add` makes the dataset listed, unless it is already listed. After a retire
+  or void it lists the dataset again. After a delete, stop and use
+  `trumpet rebuild`: the stock-tool procedure refuses that case because it
+  cannot tell an ordinary delete from an emergency erase.
 - `retire` makes it retired. `delete` makes it deleted.
 - `void` names an earlier entry hash, not a dataset ID. Voiding the add in
   force makes the dataset voided. Voiding a retire or delete in force
@@ -119,32 +142,15 @@ the current state alone. By hand, compute the entry hash as base32 of
 SHA-256 over the entry's two lines, magic line first, including both LF
 bytes.
 
-For the common case with no retire, delete or void, every add is active. Once
-the datasets are downloaded, write the active dataset folders in index order
-to `active.list`, one `folder<TAB>collection` per line. This is the exact
-command for that common case:
-
-```
-for s in "$INDEX"/segments/*; do
-    [ -f "$s" ] || continue
-    grep -h '^previous=[a-z2-7]\{52\} kind=add ' "$s" || :
-done | sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p' |
-while read -r id name collection; do
-    [ "$collection" = "catalog" ] && continue
-    dir=$DATASETS/$id
-    [ -d "$dir" ] || dir=$DATASETS/$name
-    [ -d "$dir" ] || { echo "missing dataset $id ($name)" >&2; exit 1; }
-    printf '%s\t%s\n' "$dir" "$collection"
-done > active.list
-```
-
-If a dataset was re-added, list it once, at the position of its latest
-effective add. If the log has operator entries, use the fold above rather
-than the "every add is active" shortcut.
-
 ## 3. Download each dataset
 
-For each wanted dataset ID, add this magnet to the stock client:
+Download **every** dataset ID that the fold leaves listed, except the
+reserved `catalog` collection. This recovery is all-or-nothing: a missing
+listed dataset stops it, because a later dataset may replace an earlier
+path and a split file's parts live in separate datasets. To fetch one
+dataset or one file instead, use `trumpet retrieve`.
+
+For each listed dataset ID, add this magnet to the stock client:
 
 ```
 magnet:?xt=urn:btih:<dataset ID>
@@ -155,14 +161,8 @@ example `demo-000001`. Put all the downloaded folders under `$DATASETS`. The
 script finds either `$DATASETS/<dataset ID>` or `$DATASETS/<torrent name>`.
 Catalog datasets are not needed for recovery.
 
-## 4. Restore names from each manifest
-
-Each dataset's `manifest` is a `sha256sum` file: 64 lower-case hex characters,
-two spaces, then the original path relative to the collection root. The
-stored bytes are at `<first two hash characters>/<full hash>` inside the
-dataset folder.
-
-Define the two helpers the script uses:
+For the common case with no retire, delete or void, every add is active. First
+define the two validation helpers the script uses:
 
 ```
 valid_path() {
@@ -170,16 +170,62 @@ valid_path() {
     [ -n "$p" ] || return 1
     case $p in
         /*|*\\*|*//*|*/|.|..|./*|../*|*/.|*/..|*/./*|*/../*) return 1 ;;
+        *"$cr"*) return 1 ;;
     esac
     case $p in
         [A-Za-z]:*) return 1 ;;
     esac
-    if printf '%s' "$p" | grep -q '[[:cntrl:]]'; then
-        return 1
-    fi
     return 0
 }
 
+valid_component() {
+    c=$1
+    [ -n "$c" ] || return 1
+    [ "$c" != "." ] && [ "$c" != ".." ] || return 1
+    case $c in
+        */*|*\\*|*=*|*[![:print:]]*|*" "*) return 1 ;;
+    esac
+    return 0
+}
+
+```
+
+Once the datasets are downloaded, write the active dataset folders in index
+order to `active.list`, one `folder<TAB>collection` per line. This is the
+exact command for that common case:
+
+```
+for s in "$INDEX"/segments/*; do
+    [ -f "$s" ] || continue
+    grep -h '^previous=[a-z2-7]\{52\} kind=add ' "$s" || :
+done | sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p' |
+awk '!seen[$1]++' |
+while read -r id name collection; do
+    [ "$collection" = "catalog" ] && continue
+    valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }
+    valid_component "$name" || { echo "unsafe torrent name: $name" >&2; exit 1; }
+    dir=$DATASETS/$id
+    [ -d "$dir" ] || dir=$DATASETS/$name
+    [ -d "$dir" ] || { echo "missing dataset $id ($name)" >&2; exit 1; }
+    printf '%s\t%s\n' "$dir" "$collection"
+done > active.list || { echo "could not build active.list" >&2; exit 1; }
+```
+
+If a dataset was re-added, list it once, at the position of its latest
+effective add. If the log has operator entries, use the fold above rather
+than the "every add is active" shortcut.
+
+## 4. Restore names from each manifest
+
+Each dataset's `manifest` is a `sha256sum` file: 64 lower-case hex characters,
+two spaces, then the original path relative to the collection root. The
+stored bytes are at `<first two hash characters>/<full hash>` inside the
+dataset folder.
+
+Define `stored_rel`; the path and collection checks are the `valid_path`
+and `valid_component` helpers from step 3:
+
+```
 stored_rel() {
     h=$1
     printf '%s/%s' "${h%"${h#??}"}" "$h"
@@ -198,9 +244,17 @@ while IFS="$tab" read -r dir collection; do
         case $line in
             \\*) echo "escaped manifest path; use a real parser" >&2; exit 1 ;;
         esac
-        hash=$(printf '%s\n' "$line" | sed -n 's/^\([0-9a-f]\{64\}\) [ *]\(.*\)$/\1/p')
-        path=$(printf '%s\n' "$line" | sed -n 's/^\([0-9a-f]\{64\}\) [ *]\(.*\)$/\2/p')
+        hash=${line%% *}
+        rest=${line#"$hash"}
+        path=${rest#??}
         [ "${#hash}" -eq 64 ] || { echo "bad manifest line" >&2; exit 1; }
+        case $hash in
+            *[!0-9a-f]*) { echo "bad manifest hash" >&2; exit 1; } ;;
+        esac
+        case $rest in
+            "  "*|" *"*) ;;
+            *) { echo "bad manifest marker" >&2; exit 1; } ;;
+        esac
         case $path in
             *.part[0-9][0-9][0-9][0-9]of[0-9][0-9][0-9][0-9]) continue ;;
         esac
@@ -209,16 +263,16 @@ while IFS="$tab" read -r dir collection; do
         [ "$parent" = "$path" ] && parent=
         mkdir -p "$OUT/$collection${parent:+/$parent}" || exit 1
         cp "$dir/$(stored_rel "$hash")" "$OUT/$collection/$path" || exit 1
-        printf '%s  %s\n' "$hash" "$collection/$path" |
-            (cd "$OUT" && sha256sum -c -) || exit 1
+        checks="$checks$hash  $collection/$path
+"
     done < "$dir/manifest"
 done < active.list
 ```
 
-Each ordinary file is checked as it is copied. A later copy of the same path
-is checked again, so the final bytes of every path have passed `sha256sum -c`.
-Part paths are skipped here; the next step joins them from the dataset
-folders, so no `.partNNNNofMMMM` file is left in the output.
+Each ordinary copy adds a check line. Step 6 keeps only the last line for
+each path, which is the winner. Part paths are skipped here; the next step
+joins them from the dataset folders, so no `.partNNNNofMMMM` file is left in
+the output.
 
 ## 5. Join split files in name order
 
@@ -238,6 +292,8 @@ For each distinct path named by a `wholes` file, run the function below. It:
 restore_split() {
     collection=$1
     original=$2
+    valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }
+    valid_path "$original" || { echo "unsafe wholes path: $original" >&2; exit 1; }
     tab=$(printf '\t')
     position=0
     ordinary_position=0
@@ -280,30 +336,38 @@ restore_split() {
     destination=$OUT/$collection/$original
     : > "$destination" || exit 1
 
-    n=1
-    while [ "$n" -le "$total_num" ]; do
-        number=$(printf '%04d' "$n")
-        want=$original.part${number}of${total}
-        found=0
-        while IFS="$tab" read -r dir c; do
-            [ "$c" = "$collection" ] || continue
-            [ -f "$dir/wholes" ] || continue
-            h=$(awk -v p="$original" '
-                substr($0, 67) == p { print substr($0, 1, 64); exit }
-            ' "$dir/wholes")
-            [ "$h" = "$whole" ] || continue
-            line=$(awk -v p="$want" '
-                substr($0, 67) == p { print; exit }
-            ' "$dir/manifest")
-            [ -n "$line" ] || continue
-            part_hash=$(printf '%s\n' "$line" | sed -n 's/^\([0-9a-f]\{64\}\) [ *].*$/\1/p')
-            cat "$dir/$(stored_rel "$part_hash")" >> "$destination" || exit 1
-            found=1
-            break
-        done < active.list
-        [ "$found" -eq 1 ] || { echo "missing part $want" >&2; exit 1; }
-        n=$((n + 1))
-    done
+    next=1
+    while IFS="$tab" read -r dir c; do
+        [ "$c" = "$collection" ] || continue
+        [ -f "$dir/wholes" ] || continue
+        h=$(awk -v p="$original" '
+            substr($0, 67) == p { print substr($0, 1, 64); exit }
+        ' "$dir/wholes")
+        [ "$h" = "$whole" ] || continue
+        line=$(awk -v p="$original.part" '
+            index(substr($0, 67), p) == 1 { print; exit }
+        ' "$dir/manifest")
+        [ -n "$line" ] || continue
+        part_hash=${line%% *}
+        rest=${line#"$part_hash"}
+        part_path=${rest#??}
+        suffix=${part_path#"$original.part"}
+        number=${suffix%%of*}
+        part_total=${suffix#*of}
+        [ "$part_total" = "$total" ] || continue
+        number_num=$(printf '%s' "$number" | sed 's/^0*//')
+        [ -n "$number_num" ] || number_num=0
+        if [ "$number_num" -ne "$next" ]; then
+            echo "parts out of order; use scripts/recover.sh" >&2
+            exit 1
+        fi
+        cat "$dir/$(stored_rel "$part_hash")" >> "$destination" || exit 1
+        next=$((next + 1))
+    done < active.list
+    [ "$next" -gt "$total_num" ] || {
+        echo "missing part $next of $total for $collection/$original" >&2
+        exit 1
+    }
     checks="$checks$whole  $collection/$original
 "
 }
@@ -311,28 +375,37 @@ restore_split() {
 while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
     [ -f "$dir/wholes" ] || continue
-    while IFS= read -r line || [ -n "$line" ]; do
-        original=$(printf '%s\n' "$line" | sed -n 's/^[0-9a-f]\{64\} [ *]\(.*\)$/\1/p')
-        [ -n "$original" ] || continue
-        restore_split "$collection" "$original"
-    done < "$dir/wholes"
-done < active.list
+    awk -v c="$collection" '{print c "\t" substr($0, 67)}' "$dir/wholes"
+done < active.list | awk -F "$tab" '!seen[$1 SUBSEP $2]++' > split.list
+
+while IFS="$tab" read -r collection original; do
+    [ -n "$collection" ] || continue
+    valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }
+    valid_path "$original" || { echo "unsafe wholes path: $original" >&2; exit 1; }
+    restore_split "$collection" "$original"
+done < split.list
 ```
 
-Running `restore_split` more than once for the same original path is
-harmless: it selects the same winning version and rewrites the same bytes.
-The function writes only when the split version is later than any ordinary
-version of that path.
+Run `restore_split` once per distinct original path. It writes only when the
+split version is later than any ordinary version of that path. The function
+expects a split version's part datasets to appear in part-number order, as
+`publish` writes them; it stops rather than guess if a re-add breaks that
+order. It scans the active list once per split file, but a very large split
+file is better left to `scripts/recover.sh`, which builds its part map in
+one `awk` pass.
 
 ## 6. Check every restored file
 
-Every ordinary file was checked as it was copied. The `checks` variable holds
-one `sha256sum` line per joined split file. Check those from the output
-folder:
+The `checks` variable holds one line per ordinary copy and one per joined
+split file. Keep only the last line for each output path, which is the
+later-wins version, and run one checker from the output folder:
 
 ```
 if [ -n "$checks" ]; then
-    printf '%s' "$checks" | (cd "$OUT" && sha256sum -c -)
+    printf '%s' "$checks" |
+        awk '{ latest[substr($0, 67)] = $0 }
+             END { for (path in latest) print latest[path] }' |
+        (cd "$OUT" && sha256sum -c -)
 fi
 ```
 

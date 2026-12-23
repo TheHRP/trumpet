@@ -105,26 +105,42 @@ func compareRecoveryTrees(t *testing.T, want, got string) {
 	}
 }
 
+func requireContains(t *testing.T, values []string, want string) {
+	t.Helper()
+	for _, value := range values {
+		if value == want {
+			return
+		}
+	}
+	t.Fatalf("%v does not contain %q", values, want)
+}
+
 func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 	sh := requireStockRecoveryTools(t)
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
 	makeWorkedSource(t, source)
+	writeTestFile(t, filepath.Join(source, "grow.txt"), []byte("small\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "shrink.txt"), bytes.Repeat([]byte("S"), 2500), 0o644)
+	writeTestFile(t, filepath.Join(source, "tab\tname.txt"), []byte("tab\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "del\x7fname.txt"), []byte("del\n"), 0o644)
 	id := makeIdentity(t, base)
 
 	first, err := Run(t.Context(), id.options(source, work))
 	if err != nil {
 		t.Fatalf("first publish: %v", err)
 	}
-	if len(first.SplitFiles) != 1 || first.SplitFiles[0] != "b.txt" {
-		t.Fatalf("first publish split files = %v, want b.txt", first.SplitFiles)
-	}
+	requireContains(t, first.SplitFiles, "b.txt")
+	requireContains(t, first.SplitFiles, "shrink.txt")
 
-	// A later run changes one file and adds another, so the recovery has to
-	// apply "later wins" rather than stopping at the first dataset.
+	// A later run changes one file, adds another, grows one file past the
+	// split threshold and shrinks another below it. Recovery must apply
+	// "later wins" for ordinary and split versions alike.
 	writeTestFile(t, filepath.Join(source, "a.txt"), []byte("new a\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "b.txt"), bytes.Repeat([]byte("Q"), 2500), 0o644)
+	writeTestFile(t, filepath.Join(source, "grow.txt"), bytes.Repeat([]byte("G"), 2500), 0o644)
+	writeTestFile(t, filepath.Join(source, "shrink.txt"), []byte("tiny\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "new.txt"), []byte("new file\n"), 0o644)
 	second, err := Run(t.Context(), id.options(source, work))
 	if err != nil {
@@ -133,9 +149,8 @@ func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 	if second.NothingNew {
 		t.Fatal("second publish found nothing new")
 	}
-	if len(second.SplitFiles) != 1 || second.SplitFiles[0] != "b.txt" {
-		t.Fatalf("second publish split files = %v, want b.txt", second.SplitFiles)
-	}
+	requireContains(t, second.SplitFiles, "b.txt")
+	requireContains(t, second.SplitFiles, "grow.txt")
 
 	downloaded := filepath.Join(base, "downloaded")
 	copyRecoveryTree(t, filepath.Join(work, IndexDirectory), filepath.Join(downloaded, "index"))
