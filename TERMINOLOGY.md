@@ -94,6 +94,22 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
 | **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
 
+## Private feeds
+
+Proposed by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Private feed** | A feed of class `private`. Every dataset in it is encrypted. Its index stays readable. |
+| **Encrypted dataset** | A dataset whose files and metadata were encrypted before packing. Every holder stores the same encrypted bytes. Do not say "sealed": sealing means finishing any dataset. |
+| **Reader** | A person the archive has given access to a private feed. A reader need not be a holder, and a holder need not be a reader. |
+| **Reader key** | One reader's own key. It opens key envelopes, signs nothing and gives no authority. |
+| **Recovery key** | A reader key kept offline as a backup. |
+| **Dataset key** | The random key that opens one encrypted dataset. It is stored only in key envelopes. |
+| **Key envelope** | A file in a private feed's index that holds dataset keys, encrypted to the readers who may open those datasets. |
+| **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
+| **Collection label** | The random name that stands for a collection in a private feed's index. |
+
 ## The Brass family
 
 Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and, for Trombone's own terms, [decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md). None of this is built.
@@ -152,6 +168,7 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
 | succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
+| reader | member, subscriber | A member belongs to a Trombone workstream. Software that reads a format is also called a reader in ARCHITECTURE.md; for a private feed, a reader is a person. |
 | freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
 | conductor | owner, operator (for a workstream) | "Owner" reads as the machine's owner. The operator holds an archive's operator key. |
 | lease | claim, lock | A claim is what a peer says about its pieces. A lease expires and does not stop a second worker. |
