@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -290,10 +291,8 @@ func feedStateTempRelative(feedAddress string) string {
 }
 
 func (s *Store) ensureParentDirLocked(relative string) error {
-	parent := relative
-	if index := strings.LastIndexByte(parent, '/'); index >= 0 {
-		parent = parent[:index]
-	} else {
+	parent := filepath.Dir(filepath.FromSlash(relative))
+	if parent == "." {
 		return nil
 	}
 	resolved, err := resolvePath(s.root, parent)

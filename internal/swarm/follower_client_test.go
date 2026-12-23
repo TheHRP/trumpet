@@ -114,6 +114,14 @@ func TestFakeSeedTorrentVerifiesPiecesBeforeServing(t *testing.T) {
 	if !isSource {
 		t.Fatal("repaired seed did not become a source")
 	}
+
+	other := filepath.Join(dirB, "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.SeedTorrent(ctx, created.Metadata, other); !errors.Is(err, ErrTorrentNotFound) {
+		t.Fatalf("SeedTorrent in a different open directory = %v, want ErrTorrentNotFound", err)
+	}
 }
 
 func TestFakeDirectoryScopedCleanup(t *testing.T) {
@@ -286,6 +294,13 @@ func TestRealSeedTorrentVerifiesPiecesBeforeServing(t *testing.T) {
 	}
 	if seeded.InfoHash != torrent.InfoHash {
 		t.Fatalf("seeded info hash = %x, want %x", seeded.InfoHash, torrent.InfoHash)
+	}
+	other := filepath.Join(dataDir, "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := real.SeedTorrent(ctx, torrent.Metadata, other); !errors.Is(err, ErrTorrentNotFound) {
+		t.Fatalf("SeedTorrent in a different open directory = %v, want ErrTorrentNotFound", err)
 	}
 	failed, err := real.Verify(ctx, torrent.InfoHash)
 	if err != nil || len(failed) != 0 {

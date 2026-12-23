@@ -395,7 +395,7 @@ func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (To
 	existingDir := r.dirs[infoHash]
 	r.mu.Unlock()
 	if existingDir != "" && existingDir != target {
-		return Torrent{}, fmt.Errorf("swarm: torrent is already open in %s", existingDir)
+		return Torrent{}, fmt.Errorf("%w: torrent is already open in %s", ErrTorrentNotFound, existingDir)
 	}
 
 	torrentStorage := newFileStorage(target)

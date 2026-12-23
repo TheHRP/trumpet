@@ -314,7 +314,7 @@ func (c *FakeClient) SeedTorrent(ctx context.Context, metadata []byte, dir strin
 	existing := c.torrents[infoHash]
 	c.mu.RUnlock()
 	if existing != nil && existing.dir != target {
-		return Torrent{}, fmt.Errorf("swarm: torrent is already open in %s", existing.dir)
+		return Torrent{}, fmt.Errorf("%w: torrent is already open in %s", ErrTorrentNotFound, existing.dir)
 	}
 
 	pieces := make([]bool, len(layout.pieces))
