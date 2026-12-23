@@ -935,24 +935,24 @@ func validateVersionBlock(block []string, segments, statements int, segmentTotal
 	if segments != *segmentTotal || statements != *statementTotal {
 		return fmt.Errorf("padding totals %d/%d do not match block totals %d/%d", segments, statements, *segmentTotal, *statementTotal)
 	}
-	if !strictlyIncreasingUint64(sequenceOrder) && !strictlyIncreasingStrings(pathOrder) {
+	if !nonDecreasingUint64(sequenceOrder) && !nonDecreasingStrings(pathOrder) {
 		return errors.New("key statements are in neither sequence nor path order")
 	}
 	return nil
 }
 
-func strictlyIncreasingUint64(values []uint64) bool {
+func nonDecreasingUint64(values []uint64) bool {
 	for i := 1; i < len(values); i++ {
-		if values[i] <= values[i-1] {
+		if values[i] < values[i-1] {
 			return false
 		}
 	}
 	return true
 }
 
-func strictlyIncreasingStrings(values []string) bool {
+func nonDecreasingStrings(values []string) bool {
 	for i := 1; i < len(values); i++ {
-		if values[i] <= values[i-1] {
+		if values[i] < values[i-1] {
 			return false
 		}
 	}
