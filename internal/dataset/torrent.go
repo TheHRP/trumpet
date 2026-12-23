@@ -406,6 +406,16 @@ func writeArchiveFileStaged(workDir, tempDir, relative string, data []byte) erro
 	if err != nil {
 		return fmt.Errorf("dataset: resolve torrent path: %w", err)
 	}
+	temporaryDir := filepath.Dir(target)
+	temporaryRelativeDir := filepath.Dir(relative)
+	if tempDir != "" {
+		staging, stagingRelative, err := resolveTemporaryDir(workDir, tempDir)
+		if err != nil {
+			return err
+		}
+		temporaryDir = staging
+		temporaryRelativeDir = stagingRelative
+	}
 	if existing, err := os.Lstat(target); err == nil {
 		if !existing.Mode().IsRegular() {
 			return fmt.Errorf("dataset: torrent path %s is not a regular file", target)
@@ -422,16 +432,6 @@ func writeArchiveFileStaged(workDir, tempDir, relative string, data []byte) erro
 		return fmt.Errorf("dataset: inspect torrent path: %w", err)
 	}
 
-	temporaryDir := filepath.Dir(target)
-	temporaryRelativeDir := filepath.Dir(relative)
-	if tempDir != "" {
-		staging, stagingRelative, err := resolveTemporaryDir(workDir, tempDir)
-		if err != nil {
-			return err
-		}
-		temporaryDir = staging
-		temporaryRelativeDir = stagingRelative
-	}
 	temporary, err := createTemp(temporaryDir, ".torrent-*")
 	if err != nil {
 		return fmt.Errorf("dataset: create temporary torrent: %w", err)

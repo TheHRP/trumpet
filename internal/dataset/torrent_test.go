@@ -139,6 +139,34 @@ func TestDatasetTorrentTempDirMustBeUsable(t *testing.T) {
 	assertNoTorrentTemp(t, filepath.Join(work, "torrents"))
 }
 
+func TestDatasetTorrentTempDirIsValidatedWhenTorrentAlreadyExists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dataset")
+	writeFixedDataset(t, dir)
+	work := t.TempDir()
+	validTemp := filepath.Join(work, ".publish-tmp")
+	if err := os.Mkdir(validTemp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, validTemp); err != nil {
+		t.Fatalf("CreateDatasetTorrentWithTempDir: %v", err)
+	}
+
+	notADirectory := filepath.Join(work, "not-a-directory")
+	if err := os.WriteFile(notADirectory, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, notADirectory)
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("error = %v, want temporary directory refusal", err)
+	}
+
+	outside := t.TempDir()
+	_, err = CreateDatasetTorrentWithTempDir(context.Background(), newFakeCreateClient(t), dir, fixedDatasetName, work, outside)
+	if err == nil || !strings.Contains(err.Error(), "outside work directory") {
+		t.Fatalf("error = %v, want outside-work-directory refusal", err)
+	}
+}
+
 func TestDatasetTorrentTempDirMustBeInsideWorkDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "dataset")
 	writeFixedDataset(t, dir)
