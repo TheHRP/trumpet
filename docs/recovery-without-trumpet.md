@@ -63,11 +63,13 @@ The downloaded payload is the index folder. Set:
 INDEX=/path/to/index
 DATASETS=/path/to/downloaded-datasets
 OUT=/path/to/restored
+LC_ALL=C
+export LC_ALL
 ```
 
-`INDEX` is the folder that contains `segments/`. `DATASETS` will hold the
-dataset folders; the script accepts either dataset-ID names or the torrent
-names a stock client creates.
+`INDEX` is the folder that contains `root.txt` (and `policy.txt`) and
+`segments/`. `DATASETS` will hold the dataset folders; the script accepts
+either dataset-ID names or the torrent names a stock client creates.
 
 List the add entries in index order. Segment names are zero-padded, so shell
 glob order is index order:
@@ -111,9 +113,11 @@ Honour them by folding the log in index order, one dataset at a time:
 
 For a log with voids, `scripts/recover.sh` is the tested implementation. It
 computes each entry hash with `sha256sum`, encodes the digest in base32 with
-`awk`, and applies the rules above. By hand, do the same: the entry hash is
-base32 of SHA-256 over the entry's two lines, magic line first, including both
-LF bytes.
+`awk`, and applies the current-state rules above. It is not a delete-and-
+replay of voided entries: a void of an entry that is not in force must leave
+the current state alone. By hand, compute the entry hash as base32 of
+SHA-256 over the entry's two lines, magic line first, including both LF
+bytes.
 
 For the common case with no retire, delete or void, every add is active. Once
 the datasets are downloaded, write the active dataset folders in index order

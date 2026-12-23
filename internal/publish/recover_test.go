@@ -200,3 +200,31 @@ func TestRecoverScriptUsesOnlyStockTools(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverScriptRejectsWrongIndexFolder(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	// The payload is one level below the folder named here, so the script
+	// must not mistake it for a valid but empty index.
+	if err := os.MkdirAll(filepath.Join(base, "parent", "index", "segments"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "datasets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath,
+		filepath.Join(base, "parent"),
+		filepath.Join(base, "datasets"),
+		out)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted an index folder with no root.txt:\n%s", output)
+	}
+	if !strings.Contains(string(output), "root.txt") {
+		t.Fatalf("recover.sh error does not name root.txt:\n%s", output)
+	}
+	if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh created the output folder for a bad index: %v", statErr)
+	}
+}

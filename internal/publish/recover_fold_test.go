@@ -1,0 +1,293 @@
+package publish
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/TheHRP/trumpet/internal/index"
+)
+
+type recoveryFixtureDataset struct {
+	id         string
+	name       string
+	collection string
+	path       string
+	contents   []byte
+}
+
+func writeRecoveryFixtureDataset(t *testing.T, root string, dataset recoveryFixtureDataset) int64 {
+	t.Helper()
+	dir := filepath.Join(root, dataset.id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(dataset.contents)
+	hash := fmt.Sprintf("%x", sum)
+	manifest := fmt.Sprintf("%s  %s\n", hash, dataset.path)
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stored := filepath.Join(dir, hash[:2], hash)
+	if err := os.MkdirAll(filepath.Dir(stored), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stored, dataset.contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return int64(len(manifest) + len(dataset.contents))
+}
+
+func runSyntheticRecovery(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) string {
+	t.Helper()
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), entries); err != nil {
+		t.Fatalf("write segment: %v", err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	if err := os.MkdirAll(datasetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dataset := range datasets {
+		writeRecoveryFixtureDataset(t, datasetsDir, dataset)
+	}
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("recover.sh: %v\n%s", err, output)
+	}
+	return out
+}
+
+func TestRecoverScriptVoidOfOldDeleteKeepsReAdd(t *testing.T) {
+	feed := testKey(t, 31)
+	operator := testKey(t, 32)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("11", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("old version\n"),
+	}
+	y := recoveryFixtureDataset{
+		id:         strings.Repeat("22", 20),
+		name:       "demo-000002",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("new version\n"),
+	}
+
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addY, err := index.NewAdd(addX.Hash(), y.id, y.name, 1, y.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteX, err := index.NewDelete(addY.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reAddX, err := index.NewAdd(deleteX.Hash(), x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidDelete, err := index.NewVoid(reAddX.Hash(), deleteX.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, addY, deleteX, reAddX, voidDelete},
+		[]recoveryFixtureDataset{x, y})
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The void names the old delete, which is no longer in force. The
+	// re-add is current at a later index position, so X wins over Y even
+	// though Y's file contents are the other version.
+	if string(got) != "old version\n" {
+		t.Fatalf("restored %q, want the re-added X version", got)
+	}
+}
+
+func TestRecoverScriptVoidOfCurrentDeleteRestoresAdd(t *testing.T) {
+	feed := testKey(t, 33)
+	operator := testKey(t, 34)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("33", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("restored after delete void\n"),
+	}
+
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteX, err := index.NewDelete(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidDelete, err := index.NewVoid(deleteX.Hash(), deleteX.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, deleteX, voidDelete},
+		[]recoveryFixtureDataset{x})
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "restored after delete void\n" {
+		t.Fatalf("restored %q, want the add restored by the delete void", got)
+	}
+}
+
+func TestRecoverScriptVoidOfRetireRestoresAdd(t *testing.T) {
+	feed := testKey(t, 35)
+	operator := testKey(t, 36)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("44", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("listed again\n"),
+	}
+
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidRetire, err := index.NewVoid(retireX.Hash(), retireX.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, retireX, voidRetire},
+		[]recoveryFixtureDataset{x})
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "listed again\n" {
+		t.Fatalf("restored %q, want the add restored by the retire void", got)
+	}
+}
+
+func TestRecoverScriptVoidedAddIsVoidedWhenRevealed(t *testing.T) {
+	feed := testKey(t, 37)
+	operator := testKey(t, 38)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("55", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("must not be restored\n"),
+	}
+
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteX, err := index.NewDelete(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidAdd, err := index.NewVoid(deleteX.Hash(), addX.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidDelete, err := index.NewVoid(voidAdd.Hash(), deleteX.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, deleteX, voidAdd, voidDelete},
+		[]recoveryFixtureDataset{x})
+	if _, err := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file exists after a voided add was revealed: %v", err)
+	}
+}
+
+func TestRecoverScriptRefusesTraversalPaths(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 39)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("66", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+
+	datasetsDir := filepath.Join(base, "datasets")
+	dir := filepath.Join(datasetsDir, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	contents := []byte("unsafe\n")
+	sum := sha256.Sum256(contents)
+	hash := fmt.Sprintf("%x", sum)
+	manifest := fmt.Sprintf("%s  ../escape\n", hash)
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stored := filepath.Join(dir, hash[:2], hash)
+	if err := os.MkdirAll(filepath.Dir(stored), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stored, contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("recover.sh accepted a manifest path with ..:\n%s", output)
+	}
+	if !strings.Contains(string(output), "unsafe path") {
+		t.Fatalf("recover.sh error does not name the unsafe path:\n%s", output)
+	}
+	if _, statErr := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(statErr) {
+		t.Fatalf("recover.sh wrote outside the output folder: %v", statErr)
+	}
+}

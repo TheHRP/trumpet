@@ -4,11 +4,13 @@
 # Usage: recover.sh INDEX_FOLDER DATASETS_FOLDER OUTPUT_FOLDER
 #
 # INDEX_FOLDER is the downloaded index torrent's payload (the folder that
-# holds segments/). DATASETS_FOLDER holds one downloaded folder per dataset,
+# holds root.txt and segments/). DATASETS_FOLDER holds one downloaded folder per dataset,
 # named by dataset ID or by torrent name. OUTPUT_FOLDER must be new or empty;
 # files are written as OUTPUT_FOLDER/COLLECTION/PATH.
 
 set -eu
+LC_ALL=C
+export LC_ALL
 
 die() {
     printf 'recover: %s\n' "$*" >&2
@@ -42,13 +44,14 @@ case $out in
 esac
 
 for folder in "$index" "$datasets" "$out"; do
-    if printf '%s' "$folder" | grep -q '[[:cntrl:]]'; then
-        die "folder name contains a control character"
-    fi
+    case $folder in
+        *[[:cntrl:]]*) die "folder name contains a control character" ;;
+    esac
 done
 
 index=$(CDPATH=; export CDPATH; cd -P "$index" && pwd) || die "cannot enter index folder"
 datasets=$(CDPATH=; export CDPATH; cd -P "$datasets" && pwd) || die "cannot enter datasets folder"
+[ -f "$index/root.txt" ] || die "index folder has no root.txt: $index"
 
 if [ -e "$out" ] || [ -h "$out" ]; then
     [ -d "$out" ] || die "output is not a folder: $out"
@@ -70,13 +73,11 @@ valid_path() {
     [ -n "$p" ] || return 1
     case $p in
         /*|*\\*|*//*|*/|.|..|./*|../*|*/.|*/..|*/./*|*/../*) return 1 ;;
+        *[[:cntrl:]]*) return 1 ;;
     esac
     case $p in
         [A-Za-z]:*) return 1 ;;
     esac
-    if printf '%s' "$p" | grep -q '[[:cntrl:]]'; then
-        return 1
-    fi
     return 0
 }
 
@@ -85,14 +86,8 @@ valid_component() {
     [ -n "$c" ] || return 1
     [ "$c" != "." ] && [ "$c" != ".." ] || return 1
     case $c in
-        */*|*\\*|*=*) return 1 ;;
+        */*|*\\*|*=*|*[![:print:]]*|*" "*) return 1 ;;
     esac
-    if printf '%s' "$c" | grep -q '[^!-~]'; then
-        return 1
-    fi
-    if printf '%s' "$c" | grep -q '[[:cntrl:]]'; then
-        return 1
-    fi
     return 0
 }
 
@@ -125,6 +120,14 @@ entry_pairs() {
     printf 'PAIR_END\n'
 }
 
+entry_bodies() {
+    for segment in "$index"/segments/*; do
+        [ -f "$segment" ] || continue
+        grep -h '^previous=' "$segment" || [ "$?" -eq 1 ] || exit 1
+    done
+    printf 'END\n'
+}
+
 entry_records() {
     entry_pairs | {
         pairs_done=0
@@ -147,11 +150,27 @@ entry_records() {
     }
 }
 
+# Entries are hashed only when the log has a void to resolve. A large feed
+# therefore does not start one sha256sum process per entry.
+has_voids=0
+if grep -q ' kind=void ' "$index"/segments/* 2>/dev/null; then
+    has_voids=1
+fi
+
+entry_input() {
+    if [ "$has_voids" -eq 1 ]; then
+        entry_records
+    else
+        entry_bodies
+    fi
+}
+
 # The first pass folds the log. It is deliberately a recovery fold, not a
 # signature or hash-chain check: it applies add, retire, delete and void in
 # index order and prints the datasets whose add is still active, in
-# add-position order.
-plan=$(entry_records | awk -F "$tab" '
+# add-position order. Voids use the current-state rules, including restoring
+# the state before a current retire or delete and skipping cancelled entries.
+plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
     function base32(hex,    bits, i, v, n, out, chunk, val, j, table) {
         table = "abcdefghijklmnopqrstuvwxyz234567"
         bits = ""
@@ -191,11 +210,16 @@ plan=$(entry_records | awk -F "$tab" '
     }
     {
         if ($0 == "END") { ended = 1; next }
-        hex = substr($0, 1, 64)
-        body = substr($0, 66)
-        if (hex !~ /^[0-9a-f][0-9a-f]*$/ || length(hex) != 64) next
+        if (hash_entries) {
+            hex = substr($0, 1, 64)
+            body = substr($0, 66)
+            if (length(hex) != 64 || hex !~ /^[0-9a-f]+$/) next
+        } else {
+            body = $0
+        }
         count = split(body, fields, " ")
         kind = ""; dataset = ""; name = ""; collection = ""; target = ""
+        size = ""; weight = ""
         for (i = 1; i <= count; i++) {
             eq = index(fields[i], "=")
             if (eq == 0) continue
@@ -206,30 +230,54 @@ plan=$(entry_records | awk -F "$tab" '
             else if (key == "name") name = value
             else if (key == "collection") collection = value
             else if (key == "entry") target = value
+            else if (key == "size") size = value
+            else if (key == "weight") weight = value
         }
         if (kind != "add" && kind != "retire" && kind != "delete" && kind != "void") next
         if (kind == "void") {
-            if (target !~ /^[a-z2-7][a-z2-7]*$/ || length(target) != 52) next
+            if (target !~ /^[a-z2-7]+$/ || length(target) != 52) next
         } else {
-            if (dataset !~ /^[0-9a-f][0-9a-f]*$/ || length(dataset) != 40) next
+            if (dataset !~ /^[0-9a-f]+$/ || length(dataset) != 40) next
         }
         if (kind == "add") {
             if (!safe_collection(collection)) next
             if (!valid_name(collection, name)) next
+            if (size !~ /^[1-9][0-9]*$/ || size + 0 > 10000000000) next
+            if (weight !~ /^[1-9][0-9]*$/ || weight + 0 > 1000000) next
         }
-        hash = base32(hex)
-        if (hash == "") next
+        if (hash_entries) {
+            hash = base32(hex)
+            if (hash == "") next
+        } else {
+            hash = ""
+        }
         n++
-        entryHash[n] = hash
         entryKind[n] = kind
         entryDataset[n] = dataset
-        entryName[n] = name
-        entryCollection[n] = collection
-        entryIndex[hash] = n
+        if (hash_entries) entryIndex[hash] = n
         if (kind == "void") {
             if (target in entryIndex) {
                 t = entryIndex[target]
-                if (entryKind[t] != "void") cancelled[target] = 1
+                if (entryKind[t] != "void") {
+                    d = entryDataset[t]
+                    evCount[d]++
+                    k = evCount[d]
+                    if (hash_entries) evHash[d, k] = hash
+                    evKind[d, k] = "void"
+                    evTarget[d, k] = target
+                }
+            }
+        } else {
+            d = dataset
+            evCount[d]++
+            k = evCount[d]
+            if (hash_entries) evHash[d, k] = hash
+            evKind[d, k] = kind
+            if (kind == "add") {
+                evPos[d, k] = n
+                evName[d, k] = name
+                evSize[d, k] = size
+                evCollection[d, k] = collection
             }
         }
     }
@@ -238,38 +286,114 @@ plan=$(entry_records | awk -F "$tab" '
             print "recover: short read of the index" | "cat >&2"
             exit 1
         }
-        for (i = 1; i <= n; i++) {
-            if (cancelled[entryHash[i]]) continue
-            kind = entryKind[i]
-            dataset = entryDataset[i]
-            if (kind == "add") {
-                if (state[dataset] == "listed") continue
-                state[dataset] = "listed"
-                seen[dataset] = 1
-                currentHash[dataset] = entryHash[i]
-                currentName[dataset] = entryName[i]
-                currentCollection[dataset] = entryCollection[i]
-                currentPos[dataset] = i
-            } else if (kind == "retire") {
-                if (!seen[dataset]) continue
-                if (state[dataset] == "listed") state[dataset] = "retired"
-            } else if (kind == "delete") {
-                if (!seen[dataset]) continue
-                state[dataset] = "deleted"
+        for (ds in evCount) {
+            state = "unknown"; sp = 0; current = ""; currentKind = ""
+            everAdded = 0
+            lastName = ""; lastSize = ""; lastCollection = ""
+            count = evCount[ds]
+            for (k = 1; k <= count; k++) {
+                kind = evKind[ds, k]
+                h = evHash[ds, k]
+                if (kind == "void") {
+                    target = evTarget[ds, k]
+                    if (cancelled[target]) continue
+                    cancelled[target] = 1
+                    if (target != current) continue
+                    if (state == "listed") {
+                        # Voiding the add in force makes the dataset voided.
+                        sp = 0
+                        sp = 1
+                        stackHash[ds, sp] = h
+                        stackKind[ds, sp] = "voidstate"
+                        stackState[ds, sp] = "voided"
+                        state = "voided"
+                        current = h
+                        currentKind = "voidstate"
+                    } else if (state == "retired" || state == "deleted") {
+                        if (sp > 0 && stackHash[ds, sp] == target) sp--
+                        revealedVoid = 0
+                        while (sp > 0 && cancelled[stackHash[ds, sp]]) {
+                            if (stackKind[ds, sp] == "add") {
+                                revealedVoid = 1
+                                sp = 0
+                                break
+                            }
+                            sp--
+                        }
+                        if (revealedVoid) {
+                            sp = 1
+                            stackHash[ds, sp] = h
+                            stackKind[ds, sp] = "voidstate"
+                            stackState[ds, sp] = "voided"
+                            state = "voided"
+                            current = h
+                            currentKind = "voidstate"
+                        } else if (sp > 0) {
+                            state = stackState[ds, sp]
+                            current = stackHash[ds, sp]
+                            currentKind = stackKind[ds, sp]
+                        } else {
+                            state = "unknown"
+                            current = ""
+                            currentKind = ""
+                        }
+                    }
+                    continue
+                }
+                if (kind == "add") {
+                    if (state == "listed") continue
+                    if (everAdded && (evName[ds, k] != lastName ||
+                                      evSize[ds, k] != lastSize ||
+                                      evCollection[ds, k] != lastCollection)) continue
+                    state = "listed"
+                    everAdded = 1
+                    current = h
+                    currentKind = "add"
+                    lastName = evName[ds, k]
+                    lastSize = evSize[ds, k]
+                    lastCollection = evCollection[ds, k]
+                    sp++
+                    stackHash[ds, sp] = h
+                    stackKind[ds, sp] = "add"
+                    stackState[ds, sp] = "listed"
+                    stackPos[ds, sp] = evPos[ds, k]
+                } else if (kind == "retire") {
+                    if (!everAdded) continue
+                    if (state == "listed" || state == "retired") {
+                        state = "retired"
+                        current = h
+                        currentKind = "retire"
+                        sp++
+                        stackHash[ds, sp] = h
+                        stackKind[ds, sp] = "retire"
+                        stackState[ds, sp] = "retired"
+                    }
+                } else if (kind == "delete") {
+                    if (!everAdded) continue
+                    state = "deleted"
+                    current = h
+                    currentKind = "delete"
+                    sp++
+                    stackHash[ds, sp] = h
+                    stackKind[ds, sp] = "delete"
+                    stackState[ds, sp] = "deleted"
+                }
             }
+            finalState[ds] = state
+            finalName[ds] = lastName
+            finalCollection[ds] = lastCollection
+            if (state == "listed") finalPos[ds] = stackPos[ds, sp]
         }
         for (i = 1; i <= n; i++) {
-            dataset = entryDataset[i]
-            if (entryKind[i] == "add" && state[dataset] == "listed" &&
-                currentHash[dataset] == entryHash[i] &&
-                currentCollection[dataset] != "catalog") {
-                printf "%s\t%s\t%s\t%d\n", dataset, currentName[dataset], currentCollection[dataset], currentPos[dataset]
+            ds = entryDataset[i]
+            if (entryKind[i] == "add" && finalState[ds] == "listed" &&
+                finalPos[ds] == i && finalCollection[ds] != "catalog") {
+                printf "%s\t%s\t%s\t%d\n", ds, finalName[ds], finalCollection[ds], finalPos[ds]
             }
         }
         print "END"
     }
 ') || die "cannot read the index"
-
 plan_done=0
 dataset_rows=
 while IFS="$tab" read -r id name collection pos; do
@@ -280,8 +404,13 @@ while IFS="$tab" read -r id name collection pos; do
     [ -n "$id" ] || continue
     valid_component "$collection" || die "unsafe collection in index: $collection"
     valid_component "$name" || die "unsafe torrent name in index: $name"
-    printf '%s' "$id" | grep -q '^[0-9a-f]\{40\}$' || die "bad dataset ID in index: $id"
-    printf '%s' "$pos" | grep -q '^[0-9][0-9]*$' || die "bad index position for $id"
+    case $id in
+        ''|*[!0-9a-f]*) die "bad dataset ID in index: $id" ;;
+    esac
+    [ "${#id}" -eq 40 ] || die "bad dataset ID in index: $id"
+    case $pos in
+        ''|*[!0-9]*) die "bad index position for $id" ;;
+    esac
 
     dir=$datasets/$id
     if [ ! -d "$dir" ]; then
@@ -455,7 +584,10 @@ while IFS="$tab" read -r kind a b c d e f g; do
             hash=$d
             valid_component "$collection" || die "unsafe collection: $collection"
             valid_path "$path" || die "unsafe manifest path: $path"
-            printf '%s' "$hash" | grep -q '^[0-9a-f]\{64\}$' || die "bad hash for $collection/$path"
+            case $hash in
+                ''|*[!0-9a-f]*) die "bad hash for $collection/$path" ;;
+            esac
+            [ "${#hash}" -eq 64 ] || die "bad hash for $collection/$path"
             make_parent "$out/$collection" "$path"
             cp "$dir/$(stored_rel "$hash")" "$out/$collection/$path" || exit 1
             checks="$checks$hash  $collection/$path
@@ -471,8 +603,14 @@ while IFS="$tab" read -r kind a b c d e f g; do
             hash=$g
             valid_component "$collection" || die "unsafe collection: $collection"
             valid_path "$original" || die "unsafe wholes path: $original"
-            printf '%s' "$whole" | grep -q '^[0-9a-f]\{64\}$' || die "bad wholes hash for $collection/$original"
-            printf '%s' "$hash" | grep -q '^[0-9a-f]\{64\}$' || die "bad part hash for $collection/$original"
+            case $whole in
+                ''|*[!0-9a-f]*) die "bad wholes hash for $collection/$original" ;;
+            esac
+            [ "${#whole}" -eq 64 ] || die "bad wholes hash for $collection/$original"
+            case $hash in
+                ''|*[!0-9a-f]*) die "bad part hash for $collection/$original" ;;
+            esac
+            [ "${#hash}" -eq 64 ] || die "bad part hash for $collection/$original"
             case $total in
                 ''|*[!0-9]*) die "bad part count for $collection/$original" ;;
             esac
