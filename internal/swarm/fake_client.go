@@ -114,6 +114,7 @@ type FakeClient struct {
 
 	blockBehavior FakeBlockBehavior
 	blockRequests []BlockRequest
+	seedMu        sync.Mutex
 }
 
 type fakeClientTorrent struct {
@@ -124,7 +125,10 @@ type fakeClientTorrent struct {
 	pieces   []bool
 }
 
-var _ Client = (*FakeClient)(nil)
+var (
+	_ Client         = (*FakeClient)(nil)
+	_ FollowerClient = (*FakeClient)(nil)
+)
 
 // NewClient creates a fake client that shares f's BEP 44 store and the same
 // in-memory swarm as every other client made from f.
@@ -237,6 +241,8 @@ func (c *FakeClient) seed(ctx context.Context, dir, name string, pieceLength int
 	if err := c.checkOpen(); err != nil {
 		return Torrent{}, err
 	}
+	c.seedMu.Lock()
+	defer c.seedMu.Unlock()
 	target, err := confineDir(c.dataDir, dir)
 	if err != nil {
 		return Torrent{}, err
@@ -257,6 +263,91 @@ func (c *FakeClient) seed(ctx context.Context, dir, name string, pieceLength int
 		return Torrent{}, err
 	}
 	return t, nil
+}
+
+// Metadata returns the public .torrent metadata for a torrent this fake
+// client already knows.
+func (c *FakeClient) Metadata(infoHash [20]byte) (Torrent, bool, error) {
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, false, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	local := c.torrents[infoHash]
+	if local == nil {
+		return Torrent{}, false, nil
+	}
+	return Torrent{InfoHash: infoHash, Metadata: bytes.Clone(local.metadata)}, true, nil
+}
+
+// SeedTorrent adds a torrent from its public .torrent metadata and seeds the
+// files already present in dir. It verifies every piece before becoming a
+// source, so a corrupted copy is never served.
+func (c *FakeClient) SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	if err := c.checkOpen(); err != nil {
+		return Torrent{}, err
+	}
+	c.seedMu.Lock()
+	defer c.seedMu.Unlock()
+
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	info, err := parseMetadata(metadata)
+	if err != nil {
+		return Torrent{}, err
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		return Torrent{}, err
+	}
+	infoHash, err := MetadataInfoHash(metadata)
+	if err != nil {
+		return Torrent{}, err
+	}
+
+	c.mu.RLock()
+	existing := c.torrents[infoHash]
+	c.mu.RUnlock()
+	if existing != nil && existing.dir != target {
+		return Torrent{}, fmt.Errorf("swarm: torrent is already open in %s", existing.dir)
+	}
+
+	pieces := make([]bool, len(layout.pieces))
+	for piece := range layout.pieces {
+		if err := ctx.Err(); err != nil {
+			return Torrent{}, err
+		}
+		data, err := readPiece(layout, target, piece)
+		if err != nil || sha1.Sum(data) != layout.pieces[piece] {
+			if existing != nil {
+				c.swarm.mu.Lock()
+				if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
+					delete(swarmTorrent.sources, c)
+				}
+				c.swarm.mu.Unlock()
+				c.mu.Lock()
+				if local := c.torrents[infoHash]; local != nil {
+					local.seeding = false
+					if piece < len(local.pieces) {
+						local.pieces[piece] = false
+					}
+				}
+				c.mu.Unlock()
+			}
+			return Torrent{}, ErrPieceMismatch
+		}
+		pieces[piece] = true
+	}
+	torrent := Torrent{InfoHash: infoHash, Metadata: bytes.Clone(metadata)}
+	if err := c.register(torrent, info, layout, target, pieces, true); err != nil {
+		return Torrent{}, err
+	}
+	return torrent, nil
 }
 
 func (c *FakeClient) register(t Torrent, info *metainfo.Info, layout *torrentLayout, dir string, pieces []bool, seeding bool) error {
@@ -477,26 +568,101 @@ func (c *FakeClient) StopSeeding(infoHash [20]byte) error {
 	if local == nil {
 		return ErrTorrentNotFound
 	}
-	c.swarm.mu.Lock()
-	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
-		delete(swarmTorrent.sources, c)
+	c.stopSource(infoHash)
+	return nil
+}
+
+// StopSeedingFrom stops serving a torrent only when it is open in dir.
+func (c *FakeClient) StopSeedingFrom(infoHash [20]byte, dir string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
 	}
-	c.swarm.mu.Unlock()
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	local := c.torrents[infoHash]
+	if local == nil || local.dir != target {
+		c.mu.Unlock()
+		return ErrTorrentNotFound
+	}
+	local.seeding = false
+	c.mu.Unlock()
+	c.stopSource(infoHash)
 	return nil
 }
 
 // Remove drops a torrent and deletes its files.
 func (c *FakeClient) Remove(infoHash [20]byte) error {
+	return c.removeAt(infoHash, "", false)
+}
+
+// RemoveFrom drops a torrent and deletes its files only when it is open in
+// dir.
+func (c *FakeClient) RemoveFrom(infoHash [20]byte, dir string) error {
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	return c.removeAt(infoHash, target, true)
+}
+
+func (c *FakeClient) removeAt(infoHash [20]byte, dir string, requireDir bool) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	local := c.torrents[infoHash]
-	delete(c.torrents, infoHash)
-	c.mu.Unlock()
-	if local == nil {
+	if local == nil || (requireDir && local.dir != dir) {
+		c.mu.Unlock()
 		return ErrTorrentNotFound
 	}
+	delete(c.torrents, infoHash)
+	c.mu.Unlock()
+	c.detach(infoHash)
+	info, err := parseMetadata(local.metadata)
+	if err != nil {
+		return err
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		return err
+	}
+	return removeTorrentFiles(local.dir, layout)
+}
+
+// Release drops a torrent from the client but keeps its files, only when it
+// is open in dir.
+func (c *FakeClient) Release(infoHash [20]byte, dir string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	target, err := confineDir(c.dataDir, dir)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	local := c.torrents[infoHash]
+	if local == nil || local.dir != target {
+		c.mu.Unlock()
+		return ErrTorrentNotFound
+	}
+	delete(c.torrents, infoHash)
+	c.mu.Unlock()
+	c.detach(infoHash)
+	return nil
+}
+
+func (c *FakeClient) stopSource(infoHash [20]byte) {
+	c.swarm.mu.Lock()
+	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
+		delete(swarmTorrent.sources, c)
+	}
+	c.swarm.mu.Unlock()
+}
+
+func (c *FakeClient) detach(infoHash [20]byte) {
 	c.swarm.mu.Lock()
 	if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {
 		delete(swarmTorrent.sources, c)
@@ -507,15 +673,6 @@ func (c *FakeClient) Remove(infoHash [20]byte) error {
 		}
 	}
 	c.swarm.mu.Unlock()
-	info, err := parseMetadata(local.metadata)
-	if err != nil {
-		return err
-	}
-	layout, err := newTorrentLayout(info)
-	if err != nil {
-		return err
-	}
-	return removeTorrentFiles(local.dir, layout)
 }
 
 // Peers lists the fake clients connected to this one for the torrent.
