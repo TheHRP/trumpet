@@ -23,11 +23,11 @@ the emergency-erase signature test. A delete is therefore honoured as a
 takedown, without distinguishing an ordinary delete from an emergency erase.
 It also assumes the segment files are complete and in index order; it does
 not check the entry hash chain. Because an emergency erase depends on
-signatures, the script refuses any dataset with a delete followed by a later
-add, even when the delete was ordinary and the re-add was valid. It cannot
-prove the delete was not an emergency erase. A signature-verifying fold is
-needed for such a feed; the intended `trumpet rebuild` command is not
-implemented in this build.
+signatures, the script refuses any dataset where a delete that had a prior
+add is followed by a later add, even when the delete was ordinary and the
+re-add was valid. It cannot prove the delete was not an emergency erase. A
+signature-verifying fold is needed for such a feed; the intended
+`trumpet rebuild` command is not implemented in this build.
 
 A person who needs the index verified against the feed address needs a
 signature-verifying tool. `trumpet rebuild` is the intended command, but it
@@ -192,17 +192,18 @@ grep ' kind=void ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
 Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
 
 - `add` makes the dataset listed, unless it is already listed. After a retire
-  or void it lists the dataset again. After a delete, stop, even if a retire
-  or void comes later: the stock-tool procedure refuses any add after a
-  delete because it cannot tell an ordinary delete from an emergency erase.
-  Use a signature-verifying fold; the intended `trumpet rebuild` command is
-  not implemented in this build.
+  or void it lists the dataset again. After a delete that had a prior add,
+  stop, even if a retire or void comes later: the stock-tool procedure
+  refuses any later add because it cannot tell an ordinary delete from an
+  emergency erase. Use a signature-verifying fold; the intended
+  `trumpet rebuild` command is not implemented in this build.
 - `retire` makes a listed dataset retired, or replaces an earlier retire. It
   does nothing while the dataset is deleted or voided. `delete` makes a
-  dataset with a prior add deleted.
-- A re-add after a retire or void must repeat the previous add's torrent
-  name, size and collection; only the weight may differ. A re-add that
-  changes them is ignored.
+  dataset with a prior add deleted; a delete naming a dataset with no prior
+  add has no effect.
+- A re-add after a retire or void must repeat the last effective add's
+  torrent name, size and collection; only the weight may differ. A re-add
+  that changes them is ignored.
 - `void` names an earlier entry hash, not a dataset ID. Voiding the add in
   force makes the dataset voided. Voiding a retire or delete in force
   restores the state before that entry. A void of an entry that is not in
@@ -403,6 +404,10 @@ checks=
 while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
     check_no_nul "$dir/manifest" || exit 1
+    awk '{ path = substr($0, 67); if (seen[path]++) exit 1 }' "$dir/manifest" || {
+        echo "duplicate manifest path in $dir" >&2
+        exit 1
+    }
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             \\*) echo "escaped manifest path; use a real parser" >&2; exit 1 ;;
@@ -554,6 +559,14 @@ while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
     [ -f "$dir/wholes" ] || continue
     check_no_nul "$dir/wholes" || exit 1
+    awk '
+        {
+            hash = substr($0, 1, 64)
+            path = substr($0, 67)
+            if (path in seen && seen[path] != hash) exit 1
+            seen[path] = hash
+        }
+    ' "$dir/wholes" || { echo "conflicting wholes lines in $dir" >&2; exit 1; }
     awk -v c="$collection" '{print c "\t" substr($0, 67)}' "$dir/wholes"
 done < "$WORK/active.list" > "$WORK/split.all"
 awk '!seen[$0]++' "$WORK/split.all" > "$WORK/split.list"

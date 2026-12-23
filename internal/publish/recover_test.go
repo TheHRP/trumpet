@@ -88,6 +88,21 @@ func recoveryTreeHashes(t *testing.T, root string) map[string]string {
 	return files
 }
 
+func assertOnlyCollection(t *testing.T, out, want string) {
+	t.Helper()
+	entries, err := os.ReadDir(out)
+	if err != nil {
+		t.Fatalf("read output folder: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != want {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("output folder contains %v, want only %s", names, want)
+	}
+}
+
 func compareRecoveryTrees(t *testing.T, want, got string) {
 	t.Helper()
 	wantFiles := recoveryTreeHashes(t, want)
@@ -174,6 +189,7 @@ func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 		t.Fatalf("recover.sh: %v\n%s", err, output)
 	}
 	compareRecoveryTrees(t, source, filepath.Join(restored, "demo"))
+	assertOnlyCollection(t, restored, "demo")
 
 	// A stock BitTorrent client names a downloaded payload folder by the
 	// torrent name, not by the dataset ID. Exercise that layout too.
@@ -194,6 +210,7 @@ func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 		t.Fatalf("recover.sh with torrent-name directories: %v\n%s", err, nameOutput)
 	}
 	compareRecoveryTrees(t, source, filepath.Join(restoredByName, "demo"))
+	assertOnlyCollection(t, restoredByName, "demo")
 }
 
 func TestRecoverScriptUsesOnlyStockTools(t *testing.T) {

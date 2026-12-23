@@ -750,66 +750,92 @@ func runRawSegmentRecovery(t *testing.T, segments map[string][]byte, datasets []
 
 func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 	root := strings.Repeat("a", 52)
-	ids := []string{
-		strings.Repeat("01", 20),
-		strings.Repeat("02", 20),
-		strings.Repeat("03", 20),
-		strings.Repeat("04", 20),
-		strings.Repeat("05", 20),
-		strings.Repeat("06", 20),
-		strings.Repeat("07", 20),
+	ids := make([]string, 14)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%040x", i+1)
 	}
-	valid := []index.Entry{}
 	datasets := make([]recoveryFixtureDataset, 0, len(ids))
-	for i, id := range ids {
+	valid := make([]index.Entry, 0, 6)
+	for i := 0; i < 6; i++ {
 		dataset := recoveryFixtureDataset{
-			id:         id,
+			id:         ids[i],
 			name:       fmt.Sprintf("demo-%06d", i+1),
 			collection: "demo",
 			path:       fmt.Sprintf("f%d.txt", i+1),
 			contents:   []byte(fmt.Sprintf("file %d\n", i+1)),
 		}
-		entry, err := index.NewAdd(root, id, dataset.name, 1, "demo", 1, testKey(t, byte(60+i)))
+		entry, err := index.NewAdd(root, dataset.id, dataset.name, 1, dataset.collection, 1, testKey(t, byte(60+i)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		valid = append(valid, entry)
 		datasets = append(datasets, dataset)
 	}
+	// A valid entry may carry an unknown field after the known prefix.
+	datasets = append(datasets, recoveryFixtureDataset{
+		id:         ids[6],
+		name:       "demo-000007",
+		collection: "demo",
+		path:       "f7.txt",
+		contents:   []byte("file 7\n"),
+	})
+	validUnknown := "trumpet-segment 1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[6] +
+		" name=demo-000007 size=1 collection=demo weight=1 future=\\000\n"
 	validSegment, err := index.EncodeSegment(valid)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// Each malformed entry has otherwise valid fields and its own dataset,
+	// so accepting it would put a file in the evil collection.
+	for i := 7; i < len(ids); i++ {
+		datasets = append(datasets, recoveryFixtureDataset{
+			id:         ids[i],
+			name:       fmt.Sprintf("evil-%06d", i-6),
+			collection: "evil",
+			path:       fmt.Sprintf("evil%d.txt", i-6),
+			contents:   []byte("invalid\n"),
+		})
+	}
 	invalid := "trumpet-segment 1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " kind=add dataset=" + ids[0] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[7] + " name=evil-000000 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " dataset=" + ids[1] + " kind=add name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + " dataset=" + ids[8] + " kind=add name=evil-000002 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " kind=add kind=add dataset=" + ids[2] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + " kind=add kind=add dataset=" + ids[9] + " name=evil-000003 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 2\n" +
-		"previous=" + root + " kind=add dataset=" + ids[3] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[10] + " name=evil-000004 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " kind=add future=x dataset=" + ids[4] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + " kind=add future=x dataset=" + ids[11] + " name=evil-000005 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + "  kind=add dataset=" + ids[5] + " name=evil-000000 size=1 collection=evil weight=1\n" +
+		"previous=" + root + "  kind=add dataset=" + ids[12] + " name=evil-000006 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " kind=add dataset=" + ids[6] + " name=demo-000007 size=1 collection=demo weight=1 future=\\000\n"
+		"previous=" + root + " kind=add dataset=" + ids[13] + " dataset=" + ids[13] + " name=evil-000007 size=1 collection=evil weight=1\n"
 
 	out, output, err := runRawSegmentRecovery(t,
 		map[string][]byte{
 			"000001": []byte(invalid),
 			"000002": validSegment,
+			"000003": []byte(validUnknown),
 		},
 		datasets)
 	if err != nil {
 		t.Fatalf("recover.sh rejected valid entries or accepted invalid ones: %v\n%s", err, output)
 	}
-	for i := range ids {
-		path := filepath.Join(out, "demo", fmt.Sprintf("f%d.txt", i+1))
+	entries, err := os.ReadDir(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Fatalf("output contains more than the demo collection: %v", entries)
+	}
+	for i := 1; i <= 7; i++ {
+		path := filepath.Join(out, "demo", fmt.Sprintf("f%d.txt", i))
 		if _, err := os.Stat(path); err != nil {
-			t.Errorf("valid dataset %d was not restored: %v", i+1, err)
+			t.Errorf("valid dataset %d was not restored: %v", i, err)
 		}
 	}
 }
@@ -826,5 +852,79 @@ func TestRecoverScriptRejectsDuplicateManifestPath(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(out, "demo")); !os.IsNotExist(statErr) {
 		t.Fatalf("recover.sh wrote output for a duplicate manifest path: %v", statErr)
+	}
+}
+
+func TestRecoverScriptIgnoresAddWhileListed(t *testing.T) {
+	feed := testKey(t, 53)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("12", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("first add\n"),
+	}
+	y := recoveryFixtureDataset{
+		id:         strings.Repeat("13", 20),
+		name:       "demo-000002",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("second add\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addY, err := index.NewAdd(addX.Hash(), y.id, y.name, 1, y.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addXAgain, err := index.NewAdd(addY.Hash(), x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, addY, addXAgain},
+		[]recoveryFixtureDataset{x, y})
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "second add\n" {
+		t.Fatalf("restored %q, want the later dataset; the duplicate add must be ignored", got)
+	}
+}
+
+func TestRecoverScriptRejectsReAddWithChangedMetadata(t *testing.T) {
+	feed := testKey(t, 54)
+	operator := testKey(t, 55)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("14", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("must not be restored\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reAddX, err := index.NewAdd(retireX.Hash(), x.id, x.name, 2, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, retireX, reAddX},
+		[]recoveryFixtureDataset{x})
+	if _, err := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a re-add with changed size was restored: %v", err)
 	}
 }

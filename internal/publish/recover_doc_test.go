@@ -2,11 +2,15 @@ package publish
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/TheHRP/trumpet/internal/index"
 )
 
 // TestRecoveryDocumentProcedure runs the commands printed in
@@ -24,23 +28,27 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
 	writeTestFile(t, filepath.Join(source, "a.txt"), []byte("old a\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "grow.txt"), []byte("small\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "shrink.txt"), bytes.Repeat([]byte("S"), 2500), 0o644)
 	writeTestFile(t, filepath.Join(source, "split\t1.bin"), bytes.Repeat([]byte("1"), 2500), 0o644)
 	id := makeIdentity(t, base)
 	first, err := Run(t.Context(), id.options(source, work))
 	if err != nil {
 		t.Fatalf("first publish: %v", err)
 	}
+	requireContains(t, first.SplitFiles, "shrink.txt")
+	requireContains(t, first.SplitFiles, "shrink.txt")
 	requireContains(t, first.SplitFiles, "split\t1.bin")
 
 	writeTestFile(t, filepath.Join(source, "a.txt"), []byte("new a\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "grow.txt"), bytes.Repeat([]byte("G"), 2500), 0o644)
+	writeTestFile(t, filepath.Join(source, "shrink.txt"), []byte("tiny\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "new.txt"), []byte("new file\n"), 0o644)
 	second, err := Run(t.Context(), id.options(source, work))
 	if err != nil {
 		t.Fatalf("second publish: %v", err)
 	}
-	if len(second.SplitFiles) != 0 {
-		t.Fatalf("second publish split files = %v, want none", second.SplitFiles)
-	}
+	requireContains(t, second.SplitFiles, "grow.txt")
 
 	// The script's own layout: dataset folders named by dataset ID.
 	byID := filepath.Join(base, "downloaded")
@@ -67,7 +75,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 		filepath.Join(base, "doc-work-by-name"))
 }
 
-func runDocumentProcedure(t *testing.T, sh string, blocks []string, source, indexDir, datasetsDir, out, work string) {
+func runDocumentProcedureResult(t *testing.T, sh string, blocks []string, indexDir, datasetsDir, out, work string) ([]byte, error) {
 	t.Helper()
 	variableBlock := recoveryDocBlock(t, blocks, "INDEX=/path/to/index", "output folder is not empty")
 	entriesBlock := recoveryDocBlock(t, blocks, "done > \"$WORK/entries.list\"")
@@ -101,11 +109,17 @@ func runDocumentProcedure(t *testing.T, sh string, blocks []string, source, inde
 		t.Fatal(err)
 	}
 	cmd := exec.Command(sh, scriptPath)
-	output, err := cmd.CombinedOutput()
+	return cmd.CombinedOutput()
+}
+
+func runDocumentProcedure(t *testing.T, sh string, blocks []string, source, indexDir, datasetsDir, out, work string) {
+	t.Helper()
+	output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, work)
 	if err != nil {
-		t.Fatalf("documented procedure: %v\n%s\n--- script ---\n%s", err, output, script)
+		t.Fatalf("documented procedure: %v\n%s", err, output)
 	}
 	compareRecoveryTrees(t, source, filepath.Join(out, "demo"))
+	assertOnlyCollection(t, out, "demo")
 }
 
 func recoveryDocBlocks(t *testing.T, doc string) []string {
@@ -152,4 +166,137 @@ func recoveryDocBlock(t *testing.T, blocks []string, markers ...string) string {
 
 func shellQuote(text string) string {
 	return "'" + strings.ReplaceAll(text, "'", "'\"'\"'") + "'"
+}
+
+func writeDocTestFixture(t *testing.T, base string, manifest []byte, stored map[string][]byte) (string, string) {
+	t.Helper()
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 56)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("ab", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	dir := filepath.Join(datasetsDir, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for hash, contents := range stored {
+		path := filepath.Join(dir, hash[:2], hash)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, contents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return indexDir, datasetsDir
+}
+
+func TestRecoveryDocumentProcedureFailureGates(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	doc, err := os.ReadFile("../../docs/recovery-without-trumpet.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := recoveryDocBlocks(t, string(doc))
+
+	t.Run("corrupt dataset", func(t *testing.T) {
+		base := t.TempDir()
+		contents := []byte("contents\n")
+		sum := sha256.Sum256(contents)
+		hash := fmt.Sprintf("%x", sum)
+		manifest := []byte(fmt.Sprintf("%s  a.txt\n", hash))
+		indexDir, datasetsDir := writeDocTestFixture(t, base, manifest, map[string][]byte{hash: contents})
+		stored := filepath.Join(datasetsDir, strings.Repeat("ab", 20), hash[:2], hash)
+		corrupt, err := os.ReadFile(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt[0] ^= 0xff
+		if err := os.Remove(stored); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stored, corrupt, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(base, "out")
+		output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, filepath.Join(base, "work"))
+		if err == nil {
+			t.Fatalf("documented procedure accepted a corrupt dataset:\n%s", output)
+		}
+		if !strings.Contains(string(output), "FAILED") {
+			t.Fatalf("documented procedure did not report a checksum failure:\n%s", output)
+		}
+	})
+
+	t.Run("traversal path", func(t *testing.T) {
+		base := t.TempDir()
+		contents := []byte("contents\n")
+		sum := sha256.Sum256(contents)
+		hash := fmt.Sprintf("%x", sum)
+		manifest := []byte(fmt.Sprintf("%s  ../../escape\n", hash))
+		indexDir, datasetsDir := writeDocTestFixture(t, base, manifest, map[string][]byte{hash: contents})
+		out := filepath.Join(base, "out")
+		output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, filepath.Join(base, "work"))
+		if err == nil {
+			t.Fatalf("documented procedure accepted a traversal path:\n%s", output)
+		}
+		if !strings.Contains(string(output), "unsafe manifest path") {
+			t.Fatalf("documented procedure did not name the unsafe path:\n%s", output)
+		}
+		if _, err := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(err) {
+			t.Fatalf("documented procedure wrote outside the output folder: %v", err)
+		}
+	})
+
+	t.Run("duplicate manifest path", func(t *testing.T) {
+		base := t.TempDir()
+		manifest := []byte(strings.Repeat("11", 32) + "  same.txt\n" +
+			strings.Repeat("22", 32) + "  same.txt\n")
+		indexDir, datasetsDir := writeDocTestFixture(t, base, manifest, nil)
+		out := filepath.Join(base, "out")
+		output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, filepath.Join(base, "work"))
+		if err == nil {
+			t.Fatalf("documented procedure accepted a duplicate manifest path:\n%s", output)
+		}
+		if !strings.Contains(string(output), "duplicate manifest path") {
+			t.Fatalf("documented procedure did not name the duplicate path:\n%s", output)
+		}
+	})
+
+	t.Run("conflicting wholes", func(t *testing.T) {
+		base := t.TempDir()
+		partHash := strings.Repeat("33", 32)
+		manifest := []byte(partHash + "  movie.part0001of0001\n")
+		indexDir, datasetsDir := writeDocTestFixture(t, base, manifest, map[string][]byte{partHash: []byte("part\n")})
+		datasetDir := filepath.Join(datasetsDir, strings.Repeat("ab", 20))
+		wholes := []byte(strings.Repeat("44", 32) + "  movie\n" +
+			strings.Repeat("55", 32) + "  movie\n")
+		if err := os.WriteFile(filepath.Join(datasetDir, "wholes"), wholes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(base, "out")
+		output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, filepath.Join(base, "work"))
+		if err == nil {
+			t.Fatalf("documented procedure accepted conflicting wholes lines:\n%s", output)
+		}
+		if !strings.Contains(string(output), "conflicting wholes") {
+			t.Fatalf("documented procedure did not name the conflicting wholes lines:\n%s", output)
+		}
+	})
 }
