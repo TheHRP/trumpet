@@ -162,7 +162,8 @@ func (s *Store) FeedDir(feedAddress string) (string, error) {
 	return s.Resolve(filepath.Join("feeds", feedAddress))
 }
 
-// IndexDir returns the feed's index-torrent payload folder.
+// IndexDir returns the feed's index area: one folder per index version and
+// the current-index pointer. It is not itself an index torrent payload.
 func (s *Store) IndexDir(feedAddress string) (string, error) {
 	if !validPathComponent(feedAddress) {
 		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
@@ -170,7 +171,8 @@ func (s *Store) IndexDir(feedAddress string) (string, error) {
 	return s.Resolve(filepath.Join("feeds", feedAddress, "index"))
 }
 
-// IndexTorrentPath returns the feed's cached index-torrent metadata path.
+// IndexTorrentPath returns the feed's cached metadata path for the index
+// version named by the current-index pointer.
 func (s *Store) IndexTorrentPath(feedAddress string) (string, error) {
 	if !validPathComponent(feedAddress) {
 		return "", fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)

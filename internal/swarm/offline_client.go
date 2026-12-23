@@ -18,7 +18,10 @@ var ErrOffline = errors.New("swarm: offline client has no network")
 // The zero value is ready to use.
 type OfflineClient struct{}
 
-var _ Client = (*OfflineClient)(nil)
+var (
+	_ Client         = (*OfflineClient)(nil)
+	_ FollowerClient = (*OfflineClient)(nil)
+)
 
 // NewOfflineClient returns a Client whose network operations all fail with
 // ErrOffline.
@@ -118,3 +121,22 @@ func (c *OfflineClient) PutImmutable(context.Context, []byte) ([20]byte, error) 
 func (c *OfflineClient) GetImmutable(context.Context, [20]byte) ([]byte, error) {
 	return nil, ErrOffline
 }
+
+// Metadata refuses: metadata belongs to a running client.
+func (c *OfflineClient) Metadata([20]byte) (Torrent, bool, error) {
+	return Torrent{}, false, ErrOffline
+}
+
+// SeedTorrent refuses: seeding would open the network.
+func (c *OfflineClient) SeedTorrent(context.Context, []byte, string) (Torrent, error) {
+	return Torrent{}, ErrOffline
+}
+
+// StopSeedingFrom refuses: there is no local seeding session.
+func (c *OfflineClient) StopSeedingFrom([20]byte, string) error { return ErrOffline }
+
+// RemoveFrom refuses: there is no local seeding session.
+func (c *OfflineClient) RemoveFrom([20]byte, string) error { return ErrOffline }
+
+// Release refuses: there is no local seeding session.
+func (c *OfflineClient) Release([20]byte, string) error { return ErrOffline }

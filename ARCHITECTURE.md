@@ -145,14 +145,17 @@ Datasets sit directly under the data directory as `<data directory>/<dataset ID>
     └── <feed address>/                  D  the feed has been followed; losing it forgets the feed only
         ├── state                        R  per-feed state cache
         ├── state.tmp                    R  exists only during an atomic state write
-        ├── index.torrent                R  cached index metadata
-        ├── index/                       R  index torrent payload
+        ├── index.torrent                R  cached metadata for the current index
+        ├── index/                       R  index versions and the current pointer
+        │   ├── current                  R  atomic pointer to the verified version in use
+        │   ├── <index info hash>.torrent R cached metadata for one index version
+        │   └── <index info hash>/       R  one index torrent payload
         ├── dht-record                   R  last verified DHT record item, ready to re-put
         └── key-statements/              R
             └── <statement hash>         R  verified key statements and their transport items
 ```
 
-The inside of `index/` is the index torrent's payload, including its root statement, segments and key statements. Its internal names are specified with those formats in TOOT-19 and TOOT-25. A dataset folder holds every file its torrent lists and no private staging files. Partial downloads never sit inside a complete dataset folder.
+`index/` holds one directory per index version, named by that version's 40-character lower-case info hash. Each `index/<info hash>/` is one index torrent's payload, including its root statement, segments and key statements; its internal names are specified with those formats in TOOT-19 and TOOT-25. A candidate is fetched into its own version directory while `index/current` still names the held version. The pointer is a `trumpet-index-pointer 1` line, the info hash line and a final newline. It is replaced atomically only after follow-side verification, and it is always treated as a locator rather than proof: the follow side verifies the named version's metadata and complete contents before using them. `index/<info hash>.torrent` caches the metadata of one version, so a candidate cannot corrupt the metadata of the version still in use; `index.torrent` remains the cache for the current version. Store cleanup removes only the exact version directory and its metadata sidecar, and leaves the pointer, other versions and unknown files alone. A dataset folder holds every file its torrent lists and no private staging files. Partial downloads never sit inside a complete dataset folder.
 
 Deleting the state files loses nothing in the D rows. A D row is either a volunteer's instruction, a timer, or data that is deliberately not being seeded.
 
@@ -226,7 +229,7 @@ On startup the client:
 3. If the state file is missing, or its record is absent or says `complete=no`, the client marks the dataset unverified. It checks every piece in the background and does not seed that dataset or count it as a holder until the check passes. This is the slow path after state loss. It is deliberate: presence-only seeding could serve corrupt bytes, while a full check on every start would make every restart slow.
 4. Refetches missing torrent metadata by dataset ID before it can check or seed that dataset. A torrent that does not match the ID is discarded. Unknown files and malformed folder names are ignored for placement but still count as disk use; they are never deleted by rescan. No dataset path may be a symbolic link or resolve outside the data directory: such a dataset is not seeded, and the client leaves it for the volunteer rather than reading, repairing or deleting through the link.
 5. For `partial/<dataset ID>/`, verifies only the pieces recorded as complete before resuming. A partial dataset is never held, seeded or counted as a copy. Discarding a partial download loses bandwidth, not a dataset copy.
-6. Rebuilds each per-feed state from `feeds/<feed address>/`, validating the index torrent against its info hash and refetching what is missing. For each `quarantine/<dataset ID>/`, it looks for the delete entry in the feed indexes. It never seeds a quarantined dataset and never moves one back to active unless a later entry lists it again. If the delete entry cannot be verified, the dataset stays quarantined with no erase timer.
+6. Rebuilds each per-feed state from `feeds/<feed address>/`, validating the index version named by `index/current` against its info hash and refetching what is missing. The pointer is not trusted by itself: a version it names is used only after its metadata and complete contents verify. For each `quarantine/<dataset ID>/`, it looks for the delete entry in the feed indexes. It never seeds a quarantined dataset and never moves one back to active unless a later entry lists it again. If the delete entry cannot be verified, the dataset stays quarantined with no erase timer.
 7. Applies the normal timers only after the durable `first-seen` and `waits` records and the quarantine reasons agree. Rescan itself erases nothing.
 
 A dataset that fails its piece check is incomplete, not held. The client downloads the bad pieces again and seeds it only after it verifies. This is also how silent disk damage is repaired during the ordinary 30-day cycle.
