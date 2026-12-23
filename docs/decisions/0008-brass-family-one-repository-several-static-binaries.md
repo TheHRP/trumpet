@@ -108,7 +108,7 @@ A ban on a package name passes for free if the name is wrong. So the change that
 
 **One invocation runs one module.** `brass trumpet follow` is a Trumpet process and `brass trombone <command>` is a Trombone process. Someone who wants both runs both. `brass` therefore needs no supervisor and does not re-execute itself to separate modules. A later command that starts several modules at once needs its own decision, and must start each one as a separate process.
 
-**One data directory per module.** Trumpet keeps `~/trumpet-data` exactly as it is. Trombone gets its own directory, marker file and lock. ([Decision 0009](0009-trombone-workstreams-membership-and-task-lifecycle.md) narrows this: an owner's process and a worker each get their own, and their own module key.) A module never opens another module's directory. If Trombone needs a public dataset that Trumpet already holds, it fetches its own copy over BitTorrent. `brass` itself has no data directory and no config file.
+**One data directory per module.** Trumpet keeps `~/trumpet-data` exactly as it is. Trombone gets its own directory, marker file and lock. ([Decision 0009](0009-trombone-workstreams-membership-and-task-lifecycle.md) narrows this: a conductor's process and a worker each get their own, and their own module key.) A module never opens another module's directory. If Trombone needs a public dataset that Trumpet already holds, it fetches its own copy over BitTorrent. `brass` itself has no data directory and no config file.
 
 **Trombone is off until someone runs it.** Installing `brass`, running `brass` with no command, or following a feed never starts it. No feed, entry, class or policy can name a task, and no Trumpet code calls Trombone. Typing the Trombone worker command is the opt-in, so there is no separate switch to store. TOOT-105 decides what the worker must show before it accepts work.
 
@@ -118,7 +118,7 @@ A ban on a package name passes for free if the name is wrong. So the change that
 
 A separate process keeps one module's crash or memory out of another. **It does not keep files apart.** On an ordinary system, any process a person runs can read every file that person can, including `~/trumpet-data` and private keys with mode 0600. Two rules follow:
 
-- **No sandbox, no job.** The worker runs a job only inside a sandbox that denies it the network, other processes, and every file except its own job folder and the read-only programs it needs. Where a platform cannot do that, the worker refuses. TOOT-105 chooses the mechanism.
+- **No sandbox, no job.** The worker runs a job only inside a sandbox that denies it the network, other processes, and every file except its own job folder and the read-only programs it needs. Where a platform cannot do that, the worker refuses. TOOT-105 chooses the mechanism. ([Decision 0009](0009-trombone-workstreams-membership-and-task-lifecycle.md#untrusted-mode) loosens this: such a worker may run in untrusted mode if its person chooses it. It also calls a workstream's owner its **conductor**.)
 - **Keep valuable keys off workers.** The sandbox contains the job, not a bug in the worker itself. Anyone who holds a family, feed, operator or trustee key should run the worker under a separate operating-system account or on another machine. The documentation must say so plainly.
 
 ## One identity, separate keys
@@ -153,7 +153,7 @@ A reader checks the signature and the module name, and refuses a list with a low
 | Event | What happens |
 | --- | --- |
 | Module key lost | Make a new one and sign a new key list |
-| Module key stolen | Sign a list without it. Until a reader gets that list, the stolen key still works, so tell the people who rely on it directly. A Trombone owner machine's key also needs a [new workstream file](0009-trombone-workstreams-membership-and-task-lifecycle.md#who-does-what) |
+| Module key stolen | Sign a list without it. Until a reader gets that list, the stolen key still works, so tell the people who rely on it directly. A Trombone conductor machine's key also needs a [new workstream file](0009-trombone-workstreams-membership-and-task-lifecycle.md#who-does-what) |
 | Family key lost | Module keys already listed keep working, but the lists cannot change. The person makes a new family key and is invited again. Keep an offline copy |
 | Family key stolen | The thief can sign new lists and invites. The person tells people directly, and each stops accepting the old key. Nothing automatic can do this safely in the first version |
 

@@ -102,29 +102,37 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | --- | --- |
 | **Brass** | The family of programs built from this repository, and the planned `brass` binary that holds all of them. |
 | **Trombone** | The planned module that runs trusted batch jobs. |
-| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys; Trombone has a separate set for an owner's process and for each worker. Say "Go module" for the other meaning. |
+| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys; Trombone has a separate set for a conductor's process and for each worker. Say "Go module" for the other meaning. |
 | **Family key** | A person's own key, one for the whole family. It signs key lists and invites and is never held by a module. |
-| **Module key** | A key one module uses on one machine. A Trombone owner's process and a worker on the same machine have one each. It counts only while it is on its person's current key list. |
+| **Module key** | A key one module uses on one machine. A Trombone conductor's process and a worker on the same machine have one each. It counts only while it is on its person's current key list. |
 | **Key list** | A file signed by a family key that names every module key that person uses for one module now. |
 | **Invite** | A file in which one person's family key vouches for another's after they meet. It grants no access by itself. |
-| **Workstream** | One owner's shared list of tasks and the people admitted to work on it. |
-| **Owner** | The person who starts a workstream, and the one machine of theirs that keeps its log. Never the owner of a worker's machine: say "the machine's person". |
-| **Member** | The owner, or a person the owner has admitted to a workstream. |
+| **Workstream** | One conductor's sheet music and the people admitted to work on it. |
+| **Conductor** | The person who runs a workstream, and the one machine of theirs that keeps its log. |
+| **Sheet music** | The conductor's list of tasks for a workstream. |
+| **Section** | A circle of people who trust each other and share workstreams. |
+| **Ensemble** | Sections joined together. The word is adopted; how they join is not designed. |
+| **The machine's person** | The person whose machine a worker runs on. |
+| **Member** | The conductor, or a person the conductor has admitted to a workstream. |
 | **Worker** | A Trombone process that runs jobs for a workstream on a member's machine. |
-| **Workstream file** | The file a worker's person accepts to join. It names the owner's family key, the owner machine's module key, the workstream and an address. The person checks its fingerprint face to face; the file itself proves nothing. |
-| **Workstream fingerprint** | A hash of the owner's family key, the owner machine's module key and the workstream's ID, compared face to face before a workstream file is accepted. |
-| **Vouch** | An invite counted inside one workstream. It counts while it traces back to the owner through current members. |
+| **Workstream file** | The file a worker's person accepts to join. It names the conductor's family key, the conductor machine's module key, the workstream and an address. The person checks its fingerprint face to face; the file itself proves nothing. |
+| **Workstream fingerprint** | A hash of the conductor's family key, the conductor machine's module key and the workstream's ID, compared face to face before a workstream file is accepted. |
+| **Vouch** | An invite counted inside one workstream. It counts while it traces back to the conductor through current members. |
 | **Cross-signing** | A second vouch for a member, from someone else who has met them. |
-| **Removal** | The owner ending one person's membership, with a recorded reason. It takes back nothing the person already received. |
-| **Review** | A neutral person looking at whether a member should stay, after the only person who vouched for them was removed for bad conduct. |
+| **Mute** | To end one person's membership, with a recorded reason. Only the conductor does it, and it lasts until the person is admitted again. It takes back nothing the person already received. |
+| **Review** | A neutral person looking at whether a member should stay, after the only person who vouched for them was muted for bad conduct. |
 | **Task** | A fixed specification of a task type, its parameters and its inputs. It is pure: inputs in, outputs out, no other effect. |
-| **Task ID** | SHA-256 of a task's specification, which includes its input hashes and dataset IDs. |
-| **Task type** | A kind of work compiled into Trombone, with its own arguments, limits and check. An owner cannot send commands. |
-| **Job** | One run of a task on one worker, inside a sandbox. |
-| **Job folder** | The in-memory folder that is the only place a job can write. |
+| **Task ID** | SHA-256 of a task's specification, which includes the hashes of its inputs and fetched dependencies, and its dataset IDs. |
+| **Task type** | A kind of work compiled into Trombone, with its own arguments, limits and check. A conductor cannot send commands. |
+| **Dependency** | A program, library or data file a task needs, installed or approved by the machine's person. |
+| **Public task** | A task whose inputs and results the conductor would not mind anyone seeing. Every other task is private. |
+| **Job** | One run of a task on one worker, inside the sandbox its machine can enforce. |
+| **Job folder** | The folder a job is given to write in. It is in memory when the worker is sandboxed. |
+| **Sandboxed** | Said of a worker that passed every test of its own sandbox. |
+| **Untrusted mode** | How a worker runs when its machine cannot enforce the whole sandbox. It describes the machine's protection, not its person. |
 | **Lease** | Permission for one worker to work on one task until a deadline it can renew. It is not a lock. |
 | **Check** | A task type's own test of a result. It shows that a result is plausible, not that it is right. |
-| **Storage key** | The key that opens the inputs and results stored on an owner's machine. It is kept outside the data directory. |
+| **Storage key** | The key that opens the inputs and results stored on a conductor's machine. It is kept outside the data directory. |
 | **Glissando** | A worker giving its machine back to the machine's person: ease, hold, hand off, and slide back up when idle. The person can stop it at once at any point. |
 
 ## Which word wins
@@ -145,8 +153,9 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
 | succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
 | freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
-| owner | operator (for a workstream) | The operator holds an archive's operator key. |
+| conductor | owner, operator (for a workstream) | "Owner" reads as the machine's owner. The operator holds an archive's operator key. |
 | lease | claim, lock | A claim is what a peer says about its pieces. A lease expires and does not stop a second worker. |
 | check | audit (of a result) | An audit tests another holder's stored copy. |
-| removal | delete, revoke, mute (of a person) | A delete is a signed index entry. "Mute" is proposed, not adopted. |
+| mute | remove, delete, revoke (for a person) | A delete is a signed index entry. |
+| sheet music | score, task list | A score decides placement. |
 | hold (Glissando) | freeze, pause a lease | A freeze is a trustee notice. Outside Glissando, "hold" means having a dataset. |
