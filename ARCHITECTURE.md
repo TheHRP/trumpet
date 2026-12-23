@@ -903,7 +903,7 @@ The eleven questions have these answers. The later subsections give the byte rul
 | --- | --- |
 | 1. Entry bytes | An entry has one `trumpet-entry 1` magic line, one `name=value` body line and signature lines, reusing TOOT-19's grammar. The signature covers the magic line and body line, including both LFs. The entry hash is SHA-256 over those same body bytes, without signature lines. The entry number is implied by position. The first entry's `previous` is the root Statement ID: the feed identity carried by the address, not the address text with its replaceable hint. |
 | 2. Time | None. Every timer uses the client's own clock: `first-seen` for when something arrived, and `waits` for when an erase clock started, and when a wait started or ended (TOOT-72). |
-| 3. Retire | **Recommended, needs the maintainer's answer:** a retired dataset leaves every wanted set. A held copy keeps seeding and stays charged to the budget. It can leave only by the ordinary eviction rules, with a verified replacement, 5 other verified holders and the 5% weekly allowance; by delete; or by local drop. Retire is not a fast removal path. |
+| 3. Retire | **Recommended, needs the maintainer's answer:** a retired dataset leaves every wanted set. A held copy keeps seeding and stays charged to the budget. It can leave only by the ordinary eviction rules: a verified replacement, a final stop-and-check with 5 post-stop verified holders, and the 5% weekly allowance; by delete; or by local drop. Retire is not a fast removal path. |
 | 4. Void | **Recommended, needs the maintainer's answer:** a void names its target by entry hash and may target an add, retire or delete, not another void. A voided operative add makes the dataset **voided**, which is treated as an ordinary delete with quarantine, never as an emergency erase. Voiding a retire or delete cancels it and restores the state that entry replaced; if that state was listed, seeding resumes from disk when the data is still there. |
 | 5. Weight and collection | Weight is a decimal integer from 1 through 1,000,000 on each add entry. "A collection at weight 2" means the adds made for that collection carry 2; there is no separate collection-wide weight. A collection is a safe path segment of 1 to 248 printable ASCII bytes other than space, `=`, `/` and `\`, not `.` or `..`; ordinary data may not use the reserved `catalog`, which is exactly the collection of a catalog dataset. |
 | 6. Segments | A segment is one publish or append batch, split at 10,000 entries. Files are `segments/000001` through `segments/999999`. The chain crosses a segment boundary exactly as it crosses an entry boundary: the first entry of the next segment names the last entry hash of the previous one. Empty segments are not written. |
@@ -1092,7 +1092,7 @@ A dataset has one status in the log state: `listed`, `retired`, `deleted` or `vo
 - A retired dataset is not wanted, so fill does not download it.
 - A holder keeps seeding it. Retire is an archive's statement that it will not ask for new copies, not a takedown.
 - The bytes stay on disk and stay charged to the budget exactly like any other held but unwanted dataset.
-- It may be removed only by the ordinary eviction path: a verified replacement first, five other verified holders, and the weekly allowance. It may also be deleted or locally dropped. There is no retired-data exemption from any eviction gate. This is the boundary TOOT-54's allowance table reserves.
+- It may be removed only by the ordinary eviction path: a verified replacement first, a final stop-and-check with five post-stop verified holders still younger than seven days, and the weekly allowance. It may also be deleted or locally dropped. There is no retired-data exemption from any eviction gate. This is the boundary TOOT-54's allowance table reserves.
 
 Retire therefore cannot become a one-signature mass erase, and it does not leave the junk from a stolen feed key seeding forever: that is what voiding an add is for.
 
@@ -1499,7 +1499,7 @@ The record of what is already published is the index plus the manifests in `data
 
 By default, a dataset's stored files are **hard links** to the originals, as in Elephant, so the archive does not store a second copy. This needs the work directory and the collection on one filesystem. Publish hashes a file in full before linking it, never writes through an existing link, and refuses to cross filesystems unless `--copy` is given. In copy mode it copies the bytes instead. A split file's parts are always copied, because a part is a byte range rather than an existing file and cannot be hard-linked. Hard links make the published dataset share an inode with the source, so the archive must not edit published originals in place afterwards; `--copy` gives an independent snapshot. In both modes the dataset directories hold every byte their manifests name, and seeding works without the source directory.
 
-`publish` appends the new segment or segments, signs the add entries and the DHT record, builds the new index torrent, and seeds each new dataset. The archive keeps seeding until its seed-and-leave report shows 5 verified holders, as Lifecycle step 2 says.
+`publish` appends the new segment or segments, signs the add entries and the DHT record, builds the new index torrent, and seeds each new dataset. The archive keeps seeding until its seed-and-leave report shows 5 verified holders in a post-stop check for every dataset, as Lifecycle step 2 says.
 
 ### Rebuild layout and later wins (question 11)
 
@@ -1619,7 +1619,7 @@ The first check prints `OK` for the four whole-file paths and the two parts. The
 | The append-only test compares entries and key statements | It also compares envelopes |
 | `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
 | `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
-| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving, audit answers included, and audits the others again, and only then erases or leaves |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6. The final check is stop-and-check: stop serving the dataset, audit answers included, audit the others again, and erase or leave only if 5 pass | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The same stop-and-check applies before erasing or leaving |
 | Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
 
 Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.
@@ -1633,7 +1633,7 @@ Each client picks its own datasets with a private, repeatable dice roll, so copi
 3. **New data on a full disk.** New data changes the wanted set, with no separate swap rule. A new dataset can only displace a held dataset that ranks behind it. Removing the displaced dataset is eviction, not fill.
 4. **Rescue.** For each client and dataset, seven consecutive daily holder observations must have an arithmetic mean below 3. The rescue then has its own day one on that client. On day `n`, the client joins when `u <= n / 100`, up to day 100. A rescue ends on a valid seven-day mean of 3 or more; a missed observation also ends the epoch as unknown. A client that took the dataset keeps it under the ordinary rules. [Rescue timing](#4-rescue-timing-question-4--answered) gives the exact state machine.
 5. **Audit.** A holder checks another holder on a dedicated BitTorrent peer-protocol connection by requesting one random 16 KiB block, or the short final block when a dataset's tail is shorter than 16 KiB, and comparing it with its own copy. Only a passing audit run by this client creates a verified holder. The client counts one verified holder per IPv4 /24 or IPv6 /32 in the last 7 days. [The audit exchange](#6-the-audit-exchange-question-6) and [the audit schedule](#7-audit-schedule-question-7) give the wire exchange and the ledger.
-6. **Eviction.** A client evicts only to make room for a verified replacement that fill wants. It downloads and verifies the replacement into actual free headroom (the reserve plus any genuinely free ordinary space) first, evicts the worst-scoring unwanted datasets that pass the audits, and only then releases the reserve. Each victim needs 5 other verified holders, and every byte of the eviction batch passes the allowance rule. [Eviction allowance](#9-the-eviction-allowance-question-9--answered), [order of an eviction](#10-order-of-an-eviction-question-10) and [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82) give the exact gates.
+6. **Eviction.** A client evicts only to make room for a verified replacement that fill wants. It downloads and verifies the replacement into actual free headroom (the reserve plus any genuinely free ordinary space) first, evicts the worst-scoring unwanted datasets that pass the audits, and only then releases the reserve. Each victim needs 5 other verified holders in a final stop-and-check: the client stops serving that victim, audit answers included, audits the others again, and erases only if five distinct groups pass using audits started after the stop. A failed check resumes service and waits a random 1 to 7 days. Every byte of the eviction batch also passes the allowance rule. [Eviction allowance](#9-the-eviction-allowance-question-9--answered), [order of an eviction](#10-order-of-an-eviction-question-10), [concurrent evictions](#10b-concurrent-evictions-and-the-copy-floor-toot-114) and [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82) give the exact gates.
 
 Holder counts come from DHT peer lookups. The DHT supplies addresses; a peer counts as a holder for rescue only when its piece set claims the complete dataset. These counts and those claims are rescue inputs only. Forged peer counts can delay a rescue. They cannot change scores and cannot trigger an eviction, which relies only on audits the client ran itself.
 
@@ -1757,7 +1757,7 @@ A rescue that does not fit `H` is wanted but not downloaded. It keeps its rescue
 
 **Reserve borrowing.** A rescue that uses reserve leaves `H < R` afterwards. That reserve is borrowed, not free. Ordinary eviction may still run, but only under all of its usual rules and only when its replacement fits the actual free headroom that remains. As [order of an eviction](#10-order-of-an-eviction-question-10) requires, the victim batch must free enough space both to place the replacement and to restore `H >= R`; otherwise the eviction plan is not complete. If no replacement fits the remaining headroom, no eviction starts. The reserve then stays depleted until a local drop, quarantine erase, budget increase or ordinary eviction frees space. This is the accepted cost of giving rescue access to the reserve.
 
-A rescue that is later unwanted can itself be a victim of ordinary eviction. Its removal is not a special rescue release and still needs five fresh verified groups, the allowance, and a replacement downloaded and verified first.
+A rescue that is later unwanted can itself be a victim of ordinary eviction. Its removal is not a special rescue release and still needs a verified replacement, the allowance, and a final stop-and-check with five post-stop verified groups.
 
 The alternatives were:
 
@@ -1878,7 +1878,7 @@ S <= available credit
 
 The second rule is the accepted large-batch exception. It permits at most one such batch in a rolling window: after it, `U > W`, so no further batch of any size passes until the large entries leave `U`.
 
-Credit is a gate, not permission by itself. Replacement verification, space needed, worst-first victim selection and five fresh verified groups per victim are still required.
+Credit is a gate, not permission by itself. Replacement verification, space needed, worst-first victim selection, the final stop-and-check with five post-stop verified groups per victim, and the allowance are still required.
 
 **Exact credit replay.** Credit starts at zero when the feed's credit epoch starts. The initial epoch starts at the later of client-ID creation and the first time this client follows the feed. A new client ID starts a fresh epoch for every feed. It accrues at `B / (20 * T)` bytes per second, capped at `K`. To avoid a second mutable balance, the client derives it from the append-only eviction ledger:
 
@@ -1914,19 +1914,20 @@ TOOT-25's retired rule keeps retired data on the ordinary eviction path, so the 
 
 #### 10. Order of an eviction (question 10)
 
-**Proposed answer: plan the whole batch, stage and verify the replacement in the reserve staging area, recheck every gate, evict worst first, and only then release the reserve. A larger replacement needs a larger victim batch; it never justifies skipping a gate.**
+**Decided: plan the whole batch, stage and verify the replacement in the reserve staging area, recheck every gate, stop and re-audit each victim, evict worst first, and only then release the reserve. A larger replacement needs a larger victim batch; it never justifies skipping a gate.**
 
 Let `F = B - R - X`, where `X` is all non-reserve bytes currently charged to the feed, including held datasets and any rescue reservations from question 5. Let `H = B - X`, the unallocated headroom after rescue reservations, including whatever reserve remains. Let replacement D have logical size `s`. If `s <= F`, there is no eviction: fill downloads D into ordinary free space. If `s > F`, eviction needs to free at least `s - F` bytes. A negative `F` means rescue has borrowed the reserve; the batch must free enough to place D and restore `H >= R`, not merely enough for D.
 
 The sequence is:
 
 1. **Plan.** Choose held datasets that are absent from the current wanted set, worst score first, with equal scores ordered by the higher dataset ID first. Take enough that their logical sizes sum to at least `s - F`. If there are not enough unwanted held datasets, stop; do not evict a wanted dataset. Add every chosen victim to the priority audit set.
-2. **Precheck.** Every victim must already have five fresh verified groups, and the whole batch must pass the allowance rule. If not, wait for audits or credit. Do not download the replacement merely to discover that it cannot be placed.
+2. **Precheck.** Every victim must already have five fresh verified groups, and the whole batch must pass the allowance rule. If not, wait for audits or credit. Do not download the replacement merely to discover that it cannot be placed. This precheck only decides whether to stage; it cannot authorize the final erasure.
 3. **Stage.** Require `s <= H`, then reserve D's final size before downloading so concurrent rescues and evictions cannot spend it. That reservation is visible to other operations but is not part of this section's `X` until D becomes held. Download D entirely into the free headroom as the reserve staging area. The reserve is inside `B`, so the temporary peak is `X + s <= B`, not `B + s`. If a rescue has borrowed the reserve, D may still fit in the remaining headroom, but the victim batch must restore `H >= R`. While D is partial it is not a holder and no victim is touched. Question 10a fixes exactly which free bytes may be used and what happens when `s > H`.
 4. **Verify.** Require every piece of D to be complete and piece-hash verified, and its logical size to match the add entry. `VerifyDataContext` alone is not enough: inspect every `PieceState`, as decision 0006 result 7 requires.
 5. **Recheck.** Recompute `F`, the wanted set and the victim order. D must still be wanted, and the same worst-first unwanted victims must still be needed. Recheck every victim's five groups and the allowance for the whole batch. If the plan changed, evict nothing and leave D in the reserve while a new plan is made.
-6. **Evict.** Recheck each victim immediately before its removal, then evict in the planned worst-first order. Stop at the first failed recheck. An already completed eviction is not undone; an unchecked dataset is never removed.
-7. **Release the reserve.** Once the evicted bytes cover `s - F`, account D as an ordinary held dataset outside the reserve. The reserve is free again. Any excess space remains ordinary free space.
+6. **Stop and check each victim.** Immediately before a victim's removal, stop serving it, including closing its audit-answer connections, but keep its bytes. Start an immediate priority audit round. Only audits started after this stop and still younger than seven days count for this final check; the ordinary seven-day ledger remains useful for the precheck, but its earlier passes do not. Audit the target of six groups where they exist and require at least five distinct groups to pass. Recheck the wanted set, victim order and allowance. A client that passed must not resume serving before it erases. If fewer than five pass, resume serving the victim at once, keep D staged, and wait a random 1 to 7 days before another stop-and-check for that victim. If another gate fails, resume serving and handle the refusal under the existing rule. Process a multi-victim batch one victim at a time, worst first.
+7. **Evict.** Remove a victim only after its own stop-and-check passes. Stop the batch at the first failed check. An already completed eviction is not undone; an unchecked or failed victim is never removed. If the client resumes a victim, restarts before the eviction ledger write, or otherwise ends the stop episode, a later eviction needs a new stop-and-check; passes from the ended episode do not carry over. Once the ledger entry is written, the eviction is committed: a restart completes the erase without first serving the victim, so the committed eviction cannot be counted twice or turned into a serving copy that other clients count.
+8. **Release the reserve.** Once the evicted bytes cover `s - F`, account D as an ordinary held dataset outside the reserve. The reserve is free again. Any excess space remains ordinary free space.
 
 A replacement larger than its victim is normal. For example, if one 4 GB victim cannot cover an 8 GB replacement, the plan selects more worst-scoring unwanted victims until their sum covers the need, and their total counts as one allowance batch. If the replacement is smaller than the victim, the extra space is simply free after the eviction.
 
@@ -1939,11 +1940,12 @@ If the process stops partway, D remains complete in the reserve and can seed, bu
 | Day 0, 10:00 | Plan N as replacement and V as the one victim. Prechecks pass. | Batch `S = 8 GB`, `U = 0`, credit 10 GB: ordinary batch passes. |
 | Day 0, 10:01 | Download N into the 20 GB reserve; no eviction yet. | Peak use stays inside the budget; V is untouched. |
 | Day 0, 10:11 | Every N piece verifies. Recheck wanted set, V's five groups and allowance. | All gates still pass. |
+| Day 0, 10:11:30 | Stop serving V and audit the others again. All five groups pass using audits started after the stop. | Post-stop check passes; V is still on disk. |
 | Day 0, 10:12 | Evict V and record 8 GB in the eviction ledger; account N as held. | `U = 8 GB`, credit 2 GB, reserve free. |
 | Day 0, 11:00 | Another 4 GB replacement needs space and a 4 GB victim is available. | Denied twice over: `U + S = 12 GB > W`, and credit is below 4 GB. No eviction. |
 | Day 7, 10:12:01 | The day-0 entry is now more than 7 days old; enough credit has accrued. | `U = 0` for a new batch. The new replacement can proceed only if its own audits and all other gates still pass. |
 
-For a larger replacement, change the example to `B = 100 GB`, `W = 5 GB`, reserve `R = 10 GB` (10% of the budget), an 8 GB replacement and two 4 GB victims. The batch is `S = 8 GB`, not two independent 4 GB evictions. From zero credit it must wait until credit reaches 8 GB (11 days 4 hours 48 minutes at 5 GB/week) and `U = 0`. It then fits the 8 GB replacement into the 10 GB reserve, verifies it, evicts both victims after their audits pass, and releases the reserve. The rolling 5 GB line is exceeded only through the large-batch exception in question 9.
+For a larger replacement, change the example to `B = 100 GB`, `W = 5 GB`, reserve `R = 10 GB` (10% of the budget), an 8 GB replacement and two 4 GB victims. The batch is `S = 8 GB`, not two independent 4 GB evictions. From zero credit it must wait until credit reaches 8 GB (11 days 4 hours 48 minutes at 5 GB/week) and `U = 0`. It then fits the 8 GB replacement into the 10 GB reserve, verifies it, stops serving and re-audits each 4 GB victim, evicts both after their post-stop checks pass, and releases the reserve. The rolling 5 GB line is exceeded only through the large-batch exception in question 9.
 
 #### 10a. Reserve staging: which free space may hold the replacement (TOOT-82)
 
@@ -1983,6 +1985,41 @@ The options considered were:
 
 **Worked full-client refusal.** Use the minimum `B = 10 GB`, so `R = 1 GB`, and `A = 0`. The score order is D (3 GB), Q (7 GB), V (9 GB). Fill takes D, stops at Q with 6 GB unused, and does not want V. V is held from an earlier index, so the non-reserve area is full: `X = 9 GB`, `F = 0`, `H = 1 GB`. D is 3 GB, so `s > H` by 2 GB. The client does not download D for eviction and does not evict V. It reports that 3 GB of staging headroom is needed, 1 GB is available (0 outside the reserve and 1 GB of reserve), and the plan is 2 GB short. The 6 GB of unused fill capacity is occupied by V and is not staging space. The plan waits for a local drop, a quarantine erase, a larger budget or another real increase in headroom.
 
+#### 10b. Concurrent evictions and the copy floor (TOOT-114)
+
+**Decided: the seven-day ledger may nominate peers for the precheck, but it cannot authorize the final erasure. Stop-and-check applies to every open-feed eviction and to seed-and-leave. The model is in `internal/audit/open_feed_model_test.go`; run `go test ./internal/audit -run 'TestOpenFeed|TestSeedAndLeave' -count=1 -v`.**
+
+The model gives each client its own allowance, credit, replacement state and audit ledger, and uses the real `MayEvict` gate. It tracks the actual serving holders separately. Every client is in a distinct public network group. The ordinary case has `B = 200 GB`, `W = 10 GB`, a 10 GB victim and a verified replacement at each client, with 10 GB credit and no prior eviction in the window. The large-batch case has `B = 100 GB`, `W = 5 GB`, a 10 GB victim, 10 GB credit and `U = 0`, so the accepted large-batch exception applies. Audits are six days old, hence still fresh.
+
+| Case | Holders of the dataset | Fewest copies left: current rule, all evict at once | Fewest copies left: current rule, evictions one after another | Fewest copies left: stop-and-check |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 10 GB batch, `B = 200 GB` | 6, 7, 12, 30 | 0 | 0 | 5 |
+| Large 10 GB batch, `B = 100 GB` | 6, 7, 12, 30 | 0 | 0 | 5 |
+
+The result does not need a simultaneous instant. Once a peer has passed an audit, its later eviction does not remove that pass from the ledger. A sequence of evictions can therefore continue through the seven-day window until the last holder counts five peers that have already gone. At exactly seven days the old audits expire and the current gate refuses; the scheduler refreshes at six days, so the dangerous fresh-ledger state is normal rather than an edge case. The model's replacement-first check also confirms that no client can evict before its replacement is verified, but that does not stop all clients from reaching that state together.
+
+**Why the other safeguards do not supply a floor.** The 5% weekly allowance is per client; it does not count what other clients evict. One victim per client in the same window can be entirely within every client's allowance, including the large-batch exception. Replacement-first proves that each evictor's new dataset is safe, not that anyone keeps the old one. A larger holder population makes a unanimous decision to evict less likely, but the rules still permit it, and falling below five needs fewer evictions than reaching zero. Rescue needs seven consecutive low daily observations and then a ramp of up to 100 days. It cannot react to a same-week cascade, and a rescue cannot fetch a dataset after the last copy has gone.
+
+**How likely this is in practice.** The model proves feasibility, not a field probability: there is no swarm measurement of how often one dataset becomes unwanted for many holders. If `p` were the independent chance of one holder evicting it in a week, all six would evict with probability `p^6` (1.6% at `p = 0.5`, and 0.0001% at `p = 0.1`). Independence is not the case that matters: every follower reads the same new index at about the same time, and a large new batch can displace the same old dataset for many clients together. Replacement downloads and different budgets spread the evictions over hours or days, but the seven-day audit window keeps them coupled. Once a common batch makes the dataset unwanted and replacements are ready, no further coincidence is needed. Small holder sets are the most exposed.
+
+**Seed-and-leave has the same flaw and needs the same fix.** The archive's report counts its own audits for seven days, whether or not those holders still serve. The model checked an archive and five volunteers:
+
+| Eviction rule | Seed-and-leave rule | Serving copies left |
+| --- | --- | ---: |
+| Current | Current, archive leaves first | 0 |
+| Current | Current, volunteers evict before the report | 0 |
+| Current | Stop-and-check for the archive only | 0 |
+| Stop-and-check | Current report | 4 |
+| Stop-and-check | Stop-and-check | 5 |
+
+The two middle rows rule out a one-sided fix. With the old volunteer rule, the archive's post-stop check can pass and then all five volunteers can still count their old audits of the now-offline archive. With the old report, the archive can still count fresh audits of a volunteer that has already evicted, and leave only four copies behind.
+
+With both changes, the archive stops serving a dataset and audits again before its report may call that dataset safe. During one leaving attempt it keeps passed datasets stopped while it checks the rest. Only post-stop audits count for that attempt, and each must still be younger than seven days when the archive leaves. If any dataset has fewer than five post-stop verified holders, the archive resumes every dataset and retries the whole attempt after a random 1 to 7 days; a resumed dataset needs a new post-stop check. If an attempt lasts long enough that a pass would reach seven days, the archive re-audits that dataset while it is still stopped; a failed refresh fails the attempt. Only when every dataset has five fresh post-stop verified holders in the same attempt may the archive leave them stopped and report that it can go. A report from the ordinary ledger, including `publish --seed-only --status`, cannot by itself authorize leaving.
+
+**Cost.** Each eviction attempt adds one immediate post-stop audit round. Five passes are required; where a sixth group exists, it is audited as the spare. Normal traffic is therefore **5-6 answered block audits, 80-96 KiB of block payload**, plus handshake, bitfield, request and connection overhead. One answered audit has up to 60 seconds of existing timeout budget. A no-answer peer is retried once after 60 seconds, so a fully serial 12-peer round has a worst-case bound of about **36 minutes** under the existing timeouts. A failed check resumes service and delays that eviction by 1-7 days; the replacement remains staged and blocks another eviction replacement, as the refused-pair rule already says.
+
+Seed-and-leave pays the same cost per dataset before the archive can leave. For 1,000 datasets that is about 5,000-6,000 post-stop block audits, or **82-98 MB of block payload**, plus overhead and retries. An attempt that lasts longer than seven days also refreshes each dataset's passes before they expire, adding another 5-6 audits per dataset per week of the attempt. The archive stays online until every dataset passes, so an unreachable volunteer set can delay departure by the same 1-7 day retry wait. This is the price of a copy floor that does not depend on a coordinator.
+
 #### 11. Placement parameters and their starting values
 
 Every number used above is collected here. “Existing” means it was already in the design; a proposed new value is also added to [Starting values](#starting-values).
@@ -2003,8 +2040,8 @@ Every number used above is collected here. “Existing” means it was already i
 | Rescue ramp | 1% of `u` per day | Day `n` joins at `u <= n/100`; existing |
 | Last ramp day | 100 | All `u` values included by day 100; derived from the 1% ramp |
 | Audit block | 16 KiB (16,384 bytes), or the exact short final block | One random block compared with the local copy; existing, with tail coverage made exact |
-| Verified-holder audit validity | 7 days | A pass must satisfy `age < 7 days`; existing |
-| Verified holders needed to evict | 5 other network groups | Per victim; existing value made precise |
+| Verified-holder audit validity | 7 days | A pass must satisfy `age < 7 days`, including when the archive leaves or a victim is erased; the final check also uses only the current stop episode |
+| Verified holders needed to evict | 5 other network groups | Per victim, all passing audits started after the victim stopped serving and still younger than seven days |
 | IPv4 verified-holder group | /24 | At most one verified holder per group; existing |
 | IPv6 verified-holder group | /32 | At most one verified holder per group; existing |
 | Priority audit set | 8 worst-scoring held datasets | Plus pending victims; new |
@@ -2012,6 +2049,7 @@ Every number used above is collected here. “Existing” means it was already i
 | Priority audit top-up interval | 6 hours | While below target; new |
 | Priority audit attempts per round | 12 network groups | Bounds top-up work; new |
 | Audit refresh age | 6 days | Refresh before the 7-day expiry; new |
+| Final eviction/seed-leave audit | Post-stop audits only | Stop serving first; five passes from the current stop episode, each younger than seven days at use; new |
 | Background audit rate | 1 dataset/hour | Round-robin over other held datasets; new |
 | Background peers per dataset | 3 | Stop after one pass; new |
 | Background verified-holder target | 1 group | Enough to warm the ledger; new |
@@ -2024,6 +2062,7 @@ Every number used above is collected here. “Existing” means it was already i
 | Eviction allowance | 5% of budget per rolling 7 days | Ordinary batch limit and credit accrual rate; existing |
 | Eviction rolling window | 7 days | `U` uses entries newer than `now - 7 days`; existing |
 | Eviction credit cap | `max(5% weekly allowance, 20 GB)` | 20 GB is two size caps; new |
+| Failed final-check retry wait | Random 1-7 days | Resume serving at once; new |
 | Reserve | 10% of the budget, rounded up to a whole byte | Stages a replacement in the reserve plus actual free headroom; decided by TOOT-43 and TOOT-82 |
 | Minimum budget | 10 GB (10,000,000,000 bytes) | Decided by TOOT-43 |
 | Automatic-eviction block after a new client ID | 30 days | Existing TOOT-40 safety rule |
@@ -2038,13 +2077,14 @@ The eviction function receives only local facts: the wanted set, held dataset si
 
 - a full piece set can nominate a peer for an audit, but cannot increment the verified-holder count;
 - a passing audit requires bytes compared with the auditor's own copy, not a claim;
+- for the final eviction check, only audits started after this client stopped serving the victim count; a fresh earlier pass cannot satisfy it;
 - a holder estimate below 3 can start a rescue, which downloads data, but can never select or authorize a victim;
 - rescue end never erases data;
 - no peer count can be substituted for the five verified groups when a client is offline or has not audited.
 
 Fake peers can therefore make a rescue happen later than it should, and fake low counts can cause extra rescue copies. They cannot change scores, the allowance, the five-group gate or any other eviction input. The relay weakness above remains the way audits themselves can be fooled.
 
-TOOT-59 implements this invariant in `internal/place` as `MayEvict`, with `PlanEviction` as the one-step planner over fill's two lists. `MayEvict` is pure: its `EvictionInput` holds the candidate, the space-needed and replacement-verified facts, an opaque `VerifiedHolderCount` minted only inside `internal/audit`, the eviction history or its rolling sum, the whole batch's byte total and recheck context, replayed credit, the store's automatic-eviction block end, the budget, and the injected `now`. Its five refusal reasons are the five conditions above. `EvictionCreditFrom` replays the question 9 credit arithmetic from the caller's persisted epoch ledger position; both ordinary and large batches require usable credit. An import-graph test fails if `internal/place` ever reaches DHT, swarm, or holder-estimate code.
+TOOT-59 implements this invariant in `internal/place` as `MayEvict`, with `PlanEviction` as the one-step planner over fill's two lists. `MayEvict` is pure: its `EvictionInput` holds the candidate, the space-needed and replacement-verified facts, an opaque `VerifiedHolderCount` minted only inside `internal/audit`, the eviction history or its rolling sum, the whole batch's byte total and recheck context, replayed credit, the store's automatic-eviction block end, the budget, and the injected `now`. Its five refusal reasons are the five conditions above. `EvictionCreditFrom` replays the question 9 credit arithmetic from the caller's persisted epoch ledger position; both ordinary and large batches require usable credit. TOOT-60 must mint the final count from the current post-stop audit round, not from the ordinary pre-stop ledger. An import-graph test fails if `internal/place` ever reaches DHT, swarm, or holder-estimate code.
 
 ### Score, fill and the reserve
 
@@ -2230,7 +2270,7 @@ Fill always computes a complete new wanted set from the current inputs; it does 
 
 With every other input unchanged, a newly added dataset can make a held dataset leave the wanted set only when the new dataset ranks ahead of it: a lower score, or an equal score and a lower dataset ID. This is the precise meaning of Placement item 3. There is no separate score test in code; the set difference is authoritative.
 
-Fill does not download the new dataset, stop the old one or erase it. Downloading and removal are governed by rescue and by the eviction rules in TOOT-11's epic: space is needed, 5 other holders were verified that week, at most 5% of the budget is evicted per week, and the replacement is downloaded first into actual free headroom. Which dataset is actually evicted, and when, is TOOT-11's decision, not fill's.
+Fill does not download the new dataset, stop the old one or erase it. Downloading and removal are governed by rescue and by the eviction rules in TOOT-11's epic: space is needed, the replacement is downloaded first into actual free headroom, the victim is stopped and re-audited with five post-stop verified groups, and at most 5% of the budget is evicted per week. Which dataset is actually evicted, and when, is TOOT-11's decision, not fill's.
 
 #### 9. Held but no longer wanted
 
@@ -2270,7 +2310,7 @@ The cheapest change that raises the limit is therefore to cache each score by th
 The archive's work ends at step 2; everything after runs without it.
 
 1. **Publish.** The archive runs `trumpet publish <dir> --feed-key <feed key file> --no-seed` on a collection root, with `--root`, `--policy` and `--key-statement` on the first run and `--collection`, `--weight`, `--work-dir` and `--copy` as needed. It hashes the files, skips those whose collection, path and hash are already in an active dataset, packs the rest into datasets, creates their torrents, appends signed add entries and the catalog, and writes the new index directory and index torrent in the archive's working directory. `--no-seed` stops there and opens no network connection; the online half seeds and updates the DHT record.
-2. **Seed and leave.** The archive seeds each new dataset. The running `trumpet publish` (or `publish --seed-only`) audits other holders and prints the seed-and-leave report: the verified-holder count per dataset and the summary. `publish --seed-only --status` prints the current report once from the ledger. When every listed dataset it seeds has at least 5 verified holders from the archive's own audits in the last 7 days, it prints that the archive can stop seeding. The process keeps seeding until the operator stops it. A read-only `trumpet survey --data-dir <work-dir>` can display the same ledger counts, but it is not the seed-and-leave report. After that report, the archive can go offline for good.
+2. **Seed and leave.** The archive seeds each new dataset. The running `trumpet publish` (or `publish --seed-only`) audits other holders and prints the seed-and-leave report: the verified-holder count per dataset and the summary. Before the report may say that a dataset is safe to leave, the archive stops serving that dataset, audit answers included, and audits the others again. Only audits started after that stop and still younger than seven days count for the leaving attempt. During one leaving attempt, the archive keeps passed datasets stopped while it checks the rest. If any dataset has fewer than five post-stop verified holders, the archive resumes every dataset and retries the whole attempt after a random 1 to 7 days; a resumed dataset needs a new post-stop check. If an attempt lasts long enough that a pass would reach seven days, the archive re-audits that dataset while it is still stopped; a failed refresh fails the attempt. When every listed dataset it seeds has at least 5 verified holders from stop-and-check in the same leaving attempt, with every pass still younger than seven days, the archive may leave them stopped and print that it can stop seeding. Until then, the process keeps seeding every dataset that has not passed. The operator still stops the process; it never exits by itself. `publish --seed-only --status` prints the current ledger table once, but the ordinary ledger does not authorize leaving: only the running seeding process can perform the post-stop check. A read-only `trumpet survey --data-dir <work-dir>` can display the same ledger counts, but it is not the seed-and-leave report. After that report, the archive can go offline for good.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
 4. **Measure.** Anyone can run `trumpet survey` to estimate availability per dataset and per split file from DHT peers, full piece claims and optional piece checks. With `--data-dir`, it also shows verified holders from that machine's audit ledger. A survey is a snapshot, not the seven-day rescue estimate, and none of its numbers makes a placement, rescue or eviction decision. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
 5. **Take down.** On the ingest machine the operator runs `trumpet publish --export-head <file>`. It writes the head, the operator key and the dataset and entry targets without a private key or network. The operator carries that file to the offline machine and signs `trumpet keys entry retire --dataset <dataset ID> ...`, `trumpet keys entry delete --dataset <dataset ID> ...` or `trumpet keys entry void --entry <entry hash> ...`, each with `--head`, `--key` and `--out`; `--previous <entry file>` chains several entries for one append. The command prints what it will sign and refuses an unknown target or a key other than the handoff's operator. The signed entry files go back to the ingest machine, where `trumpet publish --append <entry file>... [--no-seed]` verifies the chain from the current head, the current operator signature and every target, appends a new segment and writes the new index version. It never reads the operator key. If the head moved, the append is refused with an instruction to export again with `--export-head` and re-sign the entries, and nothing is written. In this build the append is the offline half: use `--no-seed`; an online append is refused until TOOT-38 supplies the archive's long-lived seeding client, so no record points at an index no seeder serves. The online half will reconcile the final log state: stop seeding every dataset that is deleted or voided, seed every listed or retired dataset the archive holds, seed the exact new index before the DHT record, and leave the dataset's files in the working directory while saying so. Each client then applies retire, delete or void when it next reads the feed: a delete stops seeding and erases 30 days later, a retire leaves held copies seeding, and a void of an operative add starts an ordinary quarantine. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
@@ -2357,7 +2397,7 @@ The rejected cheap alternative is (a), using only the DHT peer count. It cannot 
 
 The number is exactly the ledger's fresh verified-holder count for that dataset: one per IPv4 /24 or IPv6 /32, passes younger than 7 days, this machine's own group excluded, and non-public addresses excluded as in [What “5 other holders” means](#8-what-5-other-holders-means-question-8). It adds no holder for the local copy itself. The ledger query also says whether it covers the dataset. A covered dataset with no fresh groups prints `0`. A dataset the ledger does not cover prints `-` or an empty TSV field, not zero. A volunteer whose state cache has been lost has no ledger coverage until it audits again, not a verified count of zero. The column is omitted entirely when `--data-dir` is not given.
 
-This is the same kind of number the archive uses for seed and leave, but `survey` is not the seed-and-leave report. The archive reads that report in the running `publish` process; `publish --seed-only --status` prints the current ledger once, as [Lifecycle](#lifecycle) step 2 says. A survey of the archive's work directory can display the ledger while `publish` keeps it current; it cannot start, stop or replace that report.
+This is the ordinary ledger number the archive uses before its final seed-and-leave check, but `survey` is not that report and cannot authorize leaving. The archive reads the final report in the running `publish` process after it stops serving each dataset and re-audits it; `publish --seed-only --status` prints only the current ordinary ledger, as [Lifecycle](#lifecycle) step 2 says. A survey of the archive's work directory can display that ledger while `publish` keeps it current; it cannot start, stop or replace the final check.
 
 A verified-holder number is never added to, averaged with, maximized with or substituted for `full_groups` or `piece_checked_groups`. Different columns are allowed to disagree. In particular, a fresh ledger pass to a peer absent from today's DHT lookup still counts as ledger history, while a peer seen today with no fresh pass does not become verified.
 
@@ -3046,11 +3086,12 @@ Every number below is a first guess to be tuned against a real swarm.
 | Holder/audit/survey DHT lookup timeout | 60 seconds |
 | Addresses inspected per holder sample or survey dataset | 64 |
 | Rescue ramp | 1% of possible `u` values per day; all values by day 100 |
-| Verified holders needed to evict | 5 other verified holders in distinct network groups |
+| Verified holders needed to evict | 5 other verified holders in distinct network groups, all audited after the victim stopped serving and still younger than seven days |
 | Verified-holder audit validity | 7 days |
 | Verified-holder grouping | One per IPv4 /24 or IPv6 /32 |
 | Eviction limit | 5% of budget per rolling 7 days |
 | Eviction credit cap | The larger of one week's 5% allowance and 20 GB (two size caps) |
+| Failed final-check retry wait | Random 1-7 days, after resuming service |
 | Automatic-eviction block after a new client ID | 30 days |
 | Automatic-eviction block after eviction-ledger loss | 7 days |
 | Automatic-eviction block after a credit-epoch reset | 7 days |
@@ -3062,6 +3103,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Priority audit top-up interval | 6 hours |
 | Priority audit attempts per round | 12 network groups |
 | Audit refresh age | 6 days |
+| Final eviction/seed-leave audit | Audits started after the dataset stops being served; five passes from the current stop episode, each younger than seven days at use |
 | Background audit rate | 1 held dataset per hour |
 | Background peers per dataset | 3 |
 | Background verified-holder target | 1 group |
@@ -3072,7 +3114,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Audit retries | 1, after 60 seconds, only for no answer |
 | Audit responses per connection | 1 |
 | Self-check cycle | 30 days |
-| Seed-and-leave threshold | 5 verified holders |
+| Seed-and-leave threshold | 5 post-stop verified holders per dataset, checked while the archive is not serving it |
 | Survey DHT lookup rate | 2 lookups per second |
 | Survey DHT lookup retries | 0 |
 | Survey peer connections at once | 32, with at most one per peer IP |
@@ -3090,7 +3132,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
-- The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
+- The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
 
 ## Open questions
 
