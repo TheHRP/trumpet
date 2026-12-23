@@ -159,9 +159,9 @@ mkdir -p out
 while IFS= read -r line; do
   name=$(printf %s "$line" | cut -c67- | sed 's/\.age$//')
   [ ! -e "out/$name" ] || fail "out/$name is already there"
-  mkdir -p "out/$(dirname "$name")"
+  mkdir -p "out/$(dirname -- "$name")"
   unlock "$(printf %s "$line" | cut -c1-64)" > "$work/part" || fail "$name"
-  mv "$work/part" "out/$name"
+  mv "$work/part" "out/$name" || fail "$name"
 done < "$work/names"
 whole=$(stored wholes.age)                # only a part of a split file has one
 [ -z "$whole" ] || unlock "$whole" > "$work/part" || fail "wholes"
@@ -224,6 +224,7 @@ The archive decides who reads. It keeps a text file of public keys, one per line
 - **Removal works only forward.** It takes effect at the next publish, because each dataset has a new key. The `state` cache remembers the last fingerprints used, and `publish` says so when one has gone: "They can still read everything published before today."
 - **Encrypting old data again does not help.** The old encrypted copy and its key are already out. It costs everyone a full download and creates a false sense of safety, so there is no command for it.
 - **History is all or nothing.** A catalog lists every name in its segment, so its key goes only to someone who gets the whole history.
+- **Labels last, so a real collection name can leak.** A reader who opens one dataset learns which name its label stands for. Someone added without the history can then tell which older datasets are in that collection, and a removed reader can tell which new ones are. They see no file names or contents. For a collection where that matters, start a new one.
 - **Adding an old dataset again makes it new.** Its key and its catalog entry then go to every current reader, also those added without the history. `publish` says so first.
 - **Any reader can pass a key on.** They could as easily pass on the files. No design prevents it.
 - **A removed reader still knows the feed address,** and can watch sizes and timing. People who want to be rid of that start a new feed.
@@ -241,6 +242,8 @@ The archive decides who reads. It keeps a text file of public keys, one per line
 | Ingest machine stolen | The plain originals, the cache of names, and any reader key kept there | Keep reader keys off it |
 
 **At least two reader keys.** `publish` refuses a private feed with only one. The second should be a **recovery key**: made once, printed or put on a drive, stored somewhere else, and never used day to day. The program can count keys; it cannot tell where they are.
+
+**Old data needs two keys as well.** Two current keys do not help if only one of them opens the old datasets. So `publish` and every reader change warn when fewer than two current reader keys can open a listed dataset, and name the fix: a history envelope for another reader. The `state` cache knows which keys each envelope went to.
 
 **Protecting a key file.** A reader key file is plain text with mode 0600. `age -p` can lock a backup copy with a passphrase, and stock `age` opens it again. Losing the passphrase loses that copy.
 
@@ -303,7 +306,7 @@ A fixed five can never be reached by three friends. So in a private feed two num
 
   Two clients that try at once each find the other gone, and both keep their copy. Of any clients that do erase, the last one to stop serving saw the needed number still serving after all the others had stopped. So that many copies are left, unless a holder disappears for another reason. The archive leaves the same way: `publish` stops serving, audits again, and only then says that it is safe to stop.
 - **What the group is.** The number of machines that people have agreed will keep copies, counting the archive's own if it will stay. The archive states it, because a reader may hold two keys or no copy. Recovery keys do not count.
-- **Where it is.** In a new kind of index entry that clients without a key can read. The offline operator key signs it, as for `retire`, so a thief with the feed key cannot change it:
+- **Where it is.** In a new kind of index entry that clients without a key can read. The offline operator key signs it, as for `retire`, so a thief with the feed key cannot change it. For a new feed it is signed as entry 1, before the first publish, because `previous` is then the root Statement ID:
 
   ```text
   previous=<entry hash> kind=group machines=<n>
@@ -311,8 +314,8 @@ A fixed five can never be reached by three friends. So in a private feed two num
 
   `n` is a decimal integer from 1 through 1,000,000 with no leading zero. The latest valid entry counts.
 - **A larger number applies at once. A smaller one waits 30 days** on each client's own clock, because it makes eviction easier. This also gives trustees time to act if the operator key is stolen. Until then the client uses the largest number in force.
-- **No number, no change.** Until a client has a `group` entry it uses five. `publish` asks for the number at the first publish.
-- **Older clients.** A release that does not know `private` can join only with `--accept-class`. It ignores the `group` entry and keeps to five, which is too few in a group of eight or more. So the first release that supports `private` must also make `follow` refuse a class it does not implement, whatever flag is given. Everyone in a group needs that release or a later one.
+- **No number, no change.** Until a client has a `group` entry it uses five. The first publish takes the signed entry, and says how to make one if it is missing.
+- **Older clients.** A client that does not know `private` would keep to five recent audits and skip the check before erasing, which is unsafe in a group of six or more. No release exists yet, so this can be ruled out: **the first release of `follow` must refuse a class it does not implement, whatever flag is given.**
 - **It is a requirement, never evidence.** Each client still proves every copy with its own audits from the last 7 days, as rule 6 demands, and again at the end as above. Counts from anyone else still cannot cause an eviction. The audit target becomes the needed number plus one, or every other machine in the group if that is fewer.
 
 What follows for a small group:
@@ -368,7 +371,7 @@ A private feed protects contents. It does not make anyone anonymous, and it is n
 - Recovering a private feed needs `age` and a key, on top of the usual tools. A secure feed needs a recent `age`.
 - Nothing here may delay `follow`, audit, rescue, eviction, `retrieve` or a release. Building it needs its own plan and tickets.
 
-ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-not-built). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope, `group` entry and encrypted-dataset formats.
+ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-not-built). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. The names in this note are suggestions, except the envelope, `group` entry and encrypted-dataset formats.
 
 ## Answers from the maintainer
 
