@@ -179,6 +179,46 @@ func assertNoTorrentTemp(t *testing.T, dir string) {
 	}
 }
 
+func TestRelativeInside(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sibling := t.TempDir()
+
+	if rel, ok := relativeInside(root, root); !ok || rel != "." {
+		t.Fatalf("relativeInside(root, root) = %q, %v, want . and true", rel, ok)
+	}
+	if rel, ok := relativeInside(root, child); !ok || rel != "child" {
+		t.Fatalf("relativeInside(root, child) = %q, %v, want child and true", rel, ok)
+	}
+	if rel, ok := relativeInside(root, sibling); ok {
+		t.Fatalf("relativeInside(root, sibling) = %q, %v, want false", rel, ok)
+	}
+}
+
+func TestRelativeInsideCaseInsensitive(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "CaseRoot")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	varied := filepath.Join(parent, "caseroot")
+	if _, err := os.Stat(varied); err != nil {
+		t.Skip("case-sensitive filesystem")
+	}
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rel, ok := relativeInside(root, filepath.Join(varied, "child"))
+	if !ok || rel != "child" {
+		t.Fatalf("relativeInside(case-varied child) = %q, %v, want child and true", rel, ok)
+	}
+}
+
 func TestDatasetIDChangesWithBytesAndName(t *testing.T) {
 	t.Run("one byte", func(t *testing.T) {
 		first := filepath.Join(t.TempDir(), "dataset")

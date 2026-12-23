@@ -214,7 +214,7 @@ func createDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, 
 	// only appears to be outside cannot make the write land inside.
 	resolvedDataset := resolvePathAllowMissing(datasetAbs)
 	resolvedWork := resolvePathAllowMissing(workAbs)
-	if pathWithin(resolvedDataset, resolvedWork) {
+	if pathWithin(resolvedDataset, resolvedWork) || pathInsideBySameFile(workAbs, datasetAbs) {
 		return swarm.Torrent{}, fmt.Errorf("dataset: work directory %s is inside dataset directory %s", work, datasetDir)
 	}
 	if tempDir != "" {
@@ -223,8 +223,10 @@ func createDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, 
 			return swarm.Torrent{}, err
 		}
 		// A temporary file inside the dataset would change the bytes the
-		// next call hashes, so it is refused like a work directory.
-		if pathWithin(resolvedDataset, resolvePathAllowMissing(tempAbs)) {
+		// next call hashes, so it is refused like a work directory. The
+		// identity check catches a case-varied path on a case-insensitive
+		// filesystem, which the lexical comparison cannot see.
+		if pathWithin(resolvedDataset, resolvePathAllowMissing(tempAbs)) || pathInsideBySameFile(tempAbs, datasetAbs) {
 			return swarm.Torrent{}, fmt.Errorf("dataset: temporary directory %s is inside dataset directory %s", tempDir, datasetDir)
 		}
 	}
@@ -477,12 +479,49 @@ func resolveTemporaryDir(workDir, tempDir string) (string, string, error) {
 	if !info.IsDir() {
 		return "", "", fmt.Errorf("dataset: temporary torrent directory %s is not a directory", tempDir)
 	}
-	relative, err := filepath.Rel(workRoot, tempRoot)
-	if err != nil {
-		return "", "", fmt.Errorf("dataset: resolve temporary torrent directory: %w", err)
-	}
-	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+	relative, ok := relativeInside(workRoot, tempRoot)
+	if !ok {
 		return "", "", fmt.Errorf("dataset: temporary torrent directory %s is outside work directory %s", tempDir, workDir)
 	}
 	return tempRoot, relative, nil
+}
+
+// relativeInside returns path relative to root when path is root or lies
+// below it. The lexical comparison misses case-varied paths on a
+// case-insensitive filesystem, so an identity check and an ancestor walk
+// supply the relative name when the two spellings differ.
+func relativeInside(root, path string) (string, bool) {
+	root = resolvePathAllowMissing(root)
+	path = resolvePathAllowMissing(path)
+	rel, err := filepath.Rel(root, path)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return rel, true
+	}
+	if !pathInsideBySameFile(path, root) {
+		return "", false
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", false
+	}
+	var parts []string
+	current := path
+	for {
+		info, err := os.Stat(current)
+		if err == nil && os.SameFile(info, rootInfo) {
+			if len(parts) == 0 {
+				return ".", true
+			}
+			for left, right := 0, len(parts)-1; left < right; left, right = left+1, right-1 {
+				parts[left], parts[right] = parts[right], parts[left]
+			}
+			return filepath.Join(parts...), true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", false
+		}
+		parts = append(parts, filepath.Base(current))
+		current = parent
+	}
 }
