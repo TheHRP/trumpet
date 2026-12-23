@@ -489,7 +489,7 @@ func (r *appendRun) stage() error {
 		// Operator entries do not need a feed key, but the online-half cache
 		// does. Keep an existing cache usable rather than writing an empty
 		// feed key. The address itself always comes from the durable copy.
-		if state, ok, stateErr := readPublishState(r.work); stateErr == nil && ok {
+		if state, ok, stateErr := readPublishStateForRoot(r.work, r.verified.Root.RootHash()); stateErr == nil && ok {
 			feedKeyText = state.FeedKey
 		} else {
 			return errors.New("publish: the verified key set names no feed key for publish state")
@@ -561,10 +561,18 @@ func (r *appendRun) commit() error {
 	if err := os.Rename(r.indexTorrentTemp, r.work.IndexTorrentPath()); err != nil {
 		return fmt.Errorf("publish: install index torrent: %w", err)
 	}
+	addressExisted := fileExists(r.work.FeedAddressPath())
+	removeNewAddress := func() {
+		if !addressExisted {
+			_ = os.Remove(r.work.FeedAddressPath())
+		}
+	}
 	if err := repairFeedAddress(r.work, r.state.Address); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, r.state); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	indexCommitted = true

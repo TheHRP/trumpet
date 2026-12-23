@@ -926,6 +926,101 @@ func TestPublishStateLossKeepsFeedAddressAfterKeyRotation(t *testing.T) {
 	}
 }
 
+func TestWrongRootPublishStateIsIgnored(t *testing.T) {
+	id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
+	newFeed := testKey(t, 8)
+	otherPolicy := sha256.Sum256([]byte("another feed's policy"))
+	otherRoot, err := keys.NewRootStatement(id.root.TrusteeKeys, id.operator.PublicKey(), "open", otherPolicy[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAddress, err := keys.NewFeedAddress(otherRoot.Bytes(), newFeed.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherText, err := otherAddress.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := mustOpenWork(t, work)
+	if err := writePublishState(workDir, publishState{
+		Address:            otherText,
+		FeedKey:            newFeed.PublicKeyText(),
+		IndexInfoHash:      strings.Repeat("0", 40),
+		NextRecordSequence: 500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	indexMetadata := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	indexHash, err := swarm.MetadataInfoHash(indexMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), indexHash, 5, newFeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{IndexTorrentFile, IndexOrderFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("publish with another root's state: %v", err)
+	}
+	if result.NextRecordSeq != 6 {
+		t.Fatalf("next record sequence = %d, want 6", result.NextRecordSeq)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+	}
+	if state.Address != wantAddress {
+		t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+	}
+	if state.IndexInfoHash != result.IndexInfoText {
+		t.Fatalf("state index = %q, want %q", state.IndexInfoHash, result.IndexInfoText)
+	}
+	assertFeedAddressCopy(t, work, wantAddress)
+}
+
+func TestFailedFirstPublishRemovesNewAddressCopy(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point == "torrent-replaced" {
+			return os.Mkdir(filepath.Join(work, PublishStateFile), 0o755)
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err == nil {
+		t.Fatal("publish succeeded despite a publish-state write failure")
+	}
+	if _, err := os.Stat(filepath.Join(work, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address survived the failed first publish: %v", err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.CommitHook = nil
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("retry after failed first publish: %v", err)
+	}
+}
+
 func TestLostAddressCopiesRefuseBeforeWriting(t *testing.T) {
 	id, source, work, newFeedPath, _ := makeRotatedPublish(t)
 	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))

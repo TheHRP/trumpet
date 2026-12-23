@@ -1389,7 +1389,7 @@ type recordedIndexHashes struct {
 // record is only a fallback because it can lag behind the index on disk.
 func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
 	var recorded recordedIndexHashes
-	if state, ok, err := readPublishState(r.work); err == nil && ok {
+	if state, ok, err := readPublishStateForRoot(r.work, r.address.RootHash); err == nil && ok {
 		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
 			recorded.state = [20]byte(id)
 			recorded.hasState = true
@@ -1442,7 +1442,7 @@ func (r *publishRun) computeNextRecordSequence() error {
 // record, so a lost or malformed state file never lowers it.
 func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
 	next := int64(1)
-	state, ok, err := readPublishState(work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
@@ -1592,7 +1592,14 @@ func (r *publishRun) commit() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
+	addressExisted := fileExists(r.work.FeedAddressPath())
+	removeNewAddress := func() {
+		if !addressExisted {
+			_ = os.Remove(r.work.FeedAddressPath())
+		}
+	}
 	if err := repairFeedAddress(r.work, addressText); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, publishState{
@@ -1601,6 +1608,7 @@ func (r *publishRun) commit() error {
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
 	}); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	success = true
