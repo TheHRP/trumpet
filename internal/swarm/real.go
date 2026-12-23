@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"errors"
@@ -53,12 +54,14 @@ type Real struct {
 	defaultStorage storage.ClientImplCloser
 	dirs           map[[20]byte]string
 	storages       map[[20]byte]storage.ClientImplCloser
+	seedMu         sync.Mutex
 	closed         bool
 }
 
 var (
-	_ Client = (*Real)(nil)
-	_ DHT    = (*Real)(nil)
+	_ Client         = (*Real)(nil)
+	_ FollowerClient = (*Real)(nil)
+	_ DHT            = (*Real)(nil)
 )
 
 // New starts a standalone DHT node, bootstraps it from the public routers and
@@ -261,6 +264,8 @@ func (r *Real) seed(ctx context.Context, dir, name string, pieceLength int64) (T
 	if closed || client == nil {
 		return Torrent{}, errors.New("swarm: client is not running")
 	}
+	r.seedMu.Lock()
+	defer r.seedMu.Unlock()
 	target, err := confineDir(dataDir, dir)
 	if err != nil {
 		return Torrent{}, err
@@ -303,10 +308,135 @@ func (r *Real) seed(ctx context.Context, dir, name string, pieceLength int64) (T
 		return t, err
 	}
 	if !tr.Complete().Bool() {
-		return t, errors.New("swarm: seeded files do not match the torrent")
+		return t, ErrPieceMismatch
 	}
 	tr.AllowDataUpload()
 	return t, nil
+}
+
+// Metadata returns the public .torrent metadata for a torrent this client
+// already knows. The returned metadata is rebuilt from the exact info
+// dictionary, so it hashes to infoHash.
+func (r *Real) Metadata(infoHash [20]byte) (Torrent, bool, error) {
+	r.mu.Lock()
+	client := r.torrent
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return Torrent{}, false, errors.New("swarm: client is not running")
+	}
+	tr, ok := client.Torrent(metainfo.Hash(infoHash))
+	if !ok {
+		return Torrent{}, false, nil
+	}
+	mi := tr.Metainfo()
+	if len(mi.InfoBytes) == 0 {
+		return Torrent{}, false, errors.New("swarm: torrent has no info dictionary")
+	}
+	// The info hash covers InfoBytes only. Rebuild a minimal metainfo file so
+	// no tracker, node or other outer field is exposed or needed.
+	metadata, err := bencode.Marshal(metainfo.MetaInfo{InfoBytes: mi.InfoBytes})
+	if err != nil {
+		return Torrent{}, false, err
+	}
+	if err := VerifyMetadata(metadata, infoHash); err != nil {
+		return Torrent{}, false, err
+	}
+	return Torrent{InfoHash: infoHash, Metadata: metadata}, true, nil
+}
+
+// SeedTorrent adds a torrent from its public .torrent metadata and seeds the
+// files already in dir. It does not rebuild the info dictionary, so a format
+// whose file order is part of its info hash keeps the same identity. Every
+// piece is verified before upload is enabled.
+func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return Torrent{}, err
+	}
+	r.mu.Lock()
+	client := r.torrent
+	dataDir := r.dataDir
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return Torrent{}, errors.New("swarm: client is not running")
+	}
+	r.seedMu.Lock()
+	defer r.seedMu.Unlock()
+
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return Torrent{}, err
+	}
+	mi, err := metainfo.Load(bytes.NewReader(metadata))
+	if err != nil {
+		return Torrent{}, err
+	}
+	if len(mi.InfoBytes) == 0 {
+		return Torrent{}, errors.New("swarm: torrent has no info dictionary")
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return Torrent{}, err
+	}
+	if !info.HasV1() || info.HasV2() {
+		return Torrent{}, errors.New("swarm: torrent is not a BitTorrent v1 torrent")
+	}
+	if err := validateTorrentInfo(&info); err != nil {
+		return Torrent{}, err
+	}
+	if _, err := newTorrentLayout(&info); err != nil {
+		return Torrent{}, err
+	}
+	infoHash := mi.HashInfoBytes()
+	result := Torrent{InfoHash: infoHash, Metadata: bytes.Clone(metadata)}
+
+	r.mu.Lock()
+	existingDir := r.dirs[infoHash]
+	r.mu.Unlock()
+	if existingDir != "" && existingDir != target {
+		return Torrent{}, fmt.Errorf("%w: torrent is already open in %s", ErrTorrentNotFound, existingDir)
+	}
+
+	torrentStorage := newFileStorage(target)
+	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
+		InfoHash:  infoHash,
+		InfoBytes: mi.InfoBytes,
+		Storage:   torrentStorage,
+	})
+	if !isNew {
+		_ = torrentStorage.Close()
+		if existingDir == "" {
+			return Torrent{}, errors.New("swarm: torrent is already open without a directory")
+		}
+		if err := verifyTorrentPieces(ctx, tr); err != nil {
+			tr.DisallowDataUpload()
+			return result, err
+		}
+		tr.AllowDataUpload()
+		return result, nil
+	}
+	r.track(infoHash, target, torrentStorage)
+	if err := verifyTorrentPieces(ctx, tr); err != nil {
+		tr.Drop()
+		r.forget(infoHash)
+		return result, err
+	}
+	tr.AllowDataUpload()
+	return result, nil
+}
+
+func verifyTorrentPieces(ctx context.Context, tr *torrent.Torrent) error {
+	if err := tr.VerifyDataContext(ctx); err != nil {
+		return err
+	}
+	if err := settlePieces(ctx, tr); err != nil {
+		return err
+	}
+	if !tr.Complete().Bool() {
+		return ErrPieceMismatch
+	}
+	return nil
 }
 
 // Fetch downloads a torrent by info hash into dir. The torrent's metadata is
@@ -444,22 +574,72 @@ func (r *Real) StopSeeding(infoHash [20]byte) error {
 	return nil
 }
 
+// StopSeedingFrom stops uploading a torrent only when it is open in dir.
+func (r *Real) StopSeedingFrom(infoHash [20]byte, dir string) error {
+	r.mu.Lock()
+	client := r.torrent
+	dataDir := r.dataDir
+	recorded := r.dirs[infoHash]
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return errors.New("swarm: client is not running")
+	}
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return err
+	}
+	if recorded == "" || recorded != target {
+		return ErrTorrentNotFound
+	}
+	tr, ok := client.Torrent(metainfo.Hash(infoHash))
+	if !ok {
+		return ErrTorrentNotFound
+	}
+	tr.DisallowDataUpload()
+	return nil
+}
+
 // Remove drops a torrent and deletes its files from the directory it was
 // seeded or fetched into.
 func (r *Real) Remove(infoHash [20]byte) error {
+	return r.removeAt(infoHash, "", false)
+}
+
+// RemoveFrom drops a torrent and deletes its files only when it is open in
+// dir.
+func (r *Real) RemoveFrom(infoHash [20]byte, dir string) error {
+	r.mu.Lock()
+	dataDir := r.dataDir
+	r.mu.Unlock()
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return err
+	}
+	return r.removeAt(infoHash, target, true)
+}
+
+func (r *Real) removeAt(infoHash [20]byte, dir string, requireDir bool) error {
 	r.mu.Lock()
 	client := r.torrent
-	dir := r.dirs[infoHash]
+	recorded := r.dirs[infoHash]
+	closed := r.closed
 	r.mu.Unlock()
-	if client == nil {
+	if closed || client == nil {
 		return errors.New("swarm: client is not running")
 	}
 	tr, ok := client.Torrent(metainfo.Hash(infoHash))
 	if !ok {
 		return ErrTorrentNotFound
 	}
-	if dir == "" {
+	if recorded == "" {
+		if requireDir {
+			return ErrTorrentNotFound
+		}
 		return errors.New("swarm: no directory is recorded for this torrent")
+	}
+	if requireDir && recorded != dir {
+		return ErrTorrentNotFound
 	}
 	info := tr.Info()
 	if info == nil {
@@ -470,9 +650,37 @@ func (r *Real) Remove(infoHash [20]byte) error {
 		return err
 	}
 	tr.Drop()
-	err = removeTorrentFiles(dir, layout)
+	err = removeTorrentFiles(recorded, layout)
 	r.forget(infoHash)
 	return err
+}
+
+// Release drops a torrent from the client but keeps its files, only when it
+// is open in dir.
+func (r *Real) Release(infoHash [20]byte, dir string) error {
+	r.mu.Lock()
+	client := r.torrent
+	dataDir := r.dataDir
+	recorded := r.dirs[infoHash]
+	closed := r.closed
+	r.mu.Unlock()
+	if closed || client == nil {
+		return errors.New("swarm: client is not running")
+	}
+	target, err := confineDir(dataDir, dir)
+	if err != nil {
+		return err
+	}
+	if recorded == "" || recorded != target {
+		return ErrTorrentNotFound
+	}
+	tr, ok := client.Torrent(metainfo.Hash(infoHash))
+	if !ok {
+		return ErrTorrentNotFound
+	}
+	tr.Drop()
+	r.forget(infoHash)
+	return nil
 }
 
 // Peers lists the torrent's connected peers.

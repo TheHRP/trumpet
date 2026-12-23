@@ -492,7 +492,7 @@ func (r *appendRun) stage() error {
 			return errors.New("publish: the verified key set names no feed key for publish state")
 		}
 	}
-	r.nextRecord, err = nextRecordSequence(r.work, feedKeyText)
+	r.nextRecord, err = nextRecordSequence(r.work, feedKeyText, r.verified.Root.RootHash())
 	if err != nil {
 		return err
 	}

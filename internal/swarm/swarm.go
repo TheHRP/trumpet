@@ -30,6 +30,9 @@ var (
 	// ErrSequenceNotNewer means a mutable item did not replace a stored item
 	// with the same or a higher sequence number.
 	ErrSequenceNotNewer = errors.New("swarm: sequence number does not advance the stored item")
+	// ErrPieceMismatch means the files on disk do not match the torrent
+	// metadata a seed was asked to use. No upload is enabled for it.
+	ErrPieceMismatch = errors.New("swarm: seeded files do not match the torrent")
 )
 
 // DHT is the BEP 44 item store. Implementations verify mutable-item
@@ -131,4 +134,41 @@ type Client interface {
 	// Verify re-hashes the torrent's pieces and returns the indexes that
 	// are incomplete or failed their hash.
 	Verify(ctx context.Context, infoHash [20]byte) ([]int, error)
+}
+
+// FollowerClient is the optional part of a Client that a follower uses to
+// keep an index version. It is separate from Client so a caller that only
+// fetches or audits datasets does not have to implement index-specific
+// operations. Real, FakeClient and OfflineClient implement it.
+//
+// Every operation that names a directory confines the torrent to that exact
+// directory and returns ErrTorrentNotFound when the torrent is open in a
+// different one. Metadata and SeedTorrent never expose a library type.
+type FollowerClient interface {
+	Client
+
+	// Metadata returns the public .torrent metadata for a torrent the client
+	// already knows. found is false when the info hash is unknown. The
+	// metadata is for the caller to verify against the info hash.
+	Metadata(infoHash [20]byte) (torrent Torrent, found bool, err error)
+
+	// SeedTorrent adds a torrent from its public .torrent metadata and seeds
+	// the files already present in dir. Unlike Seed, it does not rebuild the
+	// info dictionary from dir, so a torrent whose file order is part of its
+	// format keeps the same info hash. dir must be inside the client's data
+	// directory. Every piece is verified before the torrent becomes a
+	// source; a mismatch returns ErrPieceMismatch and leaves no source
+	// behind for a newly added torrent.
+	SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error)
+
+	// StopSeedingFrom stops uploading a torrent only when it is open in dir.
+	StopSeedingFrom(infoHash [20]byte, dir string) error
+
+	// RemoveFrom stops a torrent and deletes its files only when it is open
+	// in dir.
+	RemoveFrom(infoHash [20]byte, dir string) error
+
+	// Release drops a torrent from the client but keeps its files, only when
+	// it is open in dir.
+	Release(infoHash [20]byte, dir string) error
 }

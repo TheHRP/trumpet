@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1080,7 +1081,7 @@ func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 }
 
 func (r *publishRun) computeNextRecordSequence() error {
-	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText())
+	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash())
 	if err != nil {
 		return err
 	}
@@ -1091,7 +1092,7 @@ func (r *publishRun) computeNextRecordSequence() error {
 // nextRecordSequence returns the sequence the online half must put next under
 // feedKeyText. It is derived from the publish-state cache and the signed
 // record, so a lost or malformed state file never lowers it.
-func nextRecordSequence(work *WorkDir, feedKeyText string) (int64, error) {
+func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
 	next := int64(1)
 	state, ok, err := readPublishState(work)
 	if err != nil {
@@ -1115,9 +1116,18 @@ func nextRecordSequence(work *WorkDir, feedKeyText string) (int64, error) {
 		if err != nil {
 			return 0, fmt.Errorf("publish: read existing dht record: %w", err)
 		}
-		// A replacement feed key starts its own record sequence at 1.
-		if bytes.Equal(record.Item.Key[:], feedKey) && record.Sequence() >= next {
-			next = record.Sequence() + 1
+		// A replacement feed key starts its own record sequence at 1. A
+		// record under another root's salt is another feed's record even when
+		// the same feed key signed it, so only this feed's own salt advances
+		// the sequence.
+		if bytes.Equal(record.Item.Key[:], feedKey) &&
+			bytes.Equal(record.Item.Salt, feed.RecordSalt(rootHash)) {
+			if record.Sequence() == math.MaxInt64 {
+				return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+			}
+			if record.Sequence() >= next {
+				next = record.Sequence() + 1
+			}
 		}
 	}
 	return next, nil
