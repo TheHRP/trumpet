@@ -22,7 +22,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 	variableBlock := recoveryDocBlock(t, blocks, "INDEX=/path/to/index", "output folder is not empty")
 	entriesBlock := recoveryDocBlock(t, blocks, "done > \"$WORK/entries.list\"")
 	helperBlock := recoveryDocBlock(t, blocks, "valid_path() {", "valid_component() {")
-	activeBlock := recoveryDocBlock(t, blocks, "awk '!seen[$1]++'", "$WORK/active.list")
+	activeBlock := recoveryDocBlock(t, blocks, "seen[dataset]++", "$WORK/active.list")
 	storedRelBlock := recoveryDocBlock(t, blocks, "stored_rel() {", "printf '%s/%s'")
 	copyBlock := recoveryDocBlock(t, blocks, "hash=${line%% *}", "checks=")
 	splitListBlock := recoveryDocBlock(t, blocks, "awk '!seen[$0]++'", "$WORK/split.list")

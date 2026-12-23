@@ -21,13 +21,16 @@ It also assumes the segment files are complete and in index order; it does
 not check the entry hash chain. Because an emergency erase depends on
 signatures, the script refuses any dataset with a delete followed by a later
 add, even when the delete was ordinary and the re-add was valid. It cannot
-prove the delete was not an emergency erase. Use `trumpet rebuild` or a
-signature-verifying fold for such a feed.
+prove the delete was not an emergency erase. A signature-verifying fold is
+needed for such a feed; the intended `trumpet rebuild` command is not
+implemented in this build.
 
-A person who needs the index verified against the feed address needs Trumpet
-(`trumpet rebuild`) or an ed25519 tool. The exact signed bytes and key rules
-are in [ARCHITECTURE.md](../ARCHITECTURE.md), under "Keys, statements and
-feed addresses" and "Index entries, the hash chain, segments and the index
+A person who needs the index verified against the feed address needs a
+signature-verifying tool. `trumpet rebuild` is the intended command, but it
+is not implemented in this build; an ed25519 tool that implements the formats
+below is the alternative. The exact signed bytes and key rules are in
+[ARCHITECTURE.md](../ARCHITECTURE.md), under "Keys, statements and feed
+addresses" and "Index entries, the hash chain, segments and the index
 torrent". The root Statement ID is the base32 SHA-256 of `root.txt`; each
 entry hash is the base32 SHA-256 of its `trumpet-entry 1` magic line and body
 line.
@@ -36,7 +39,8 @@ The script also refuses manifest paths that are absolute, contain a `..`
 element, contain a backslash, or contain a carriage return. It carries other
 control bytes, such as a tab, to the output with escapes. It refuses escaped
 `sha256sum` lines (a leading `\`, used for backslashes and newlines). Names
-with those escapes need `trumpet rebuild` or a real `sha256sum`-format parser.
+with those escapes need the future `trumpet rebuild`, or a real
+`sha256sum`-format parser.
 Empty directories, permissions, timestamps and hard-link relationships are
 not restored, as ARCHITECTURE.md says.
 
@@ -78,6 +82,12 @@ for folder in "$INDEX" "$DATASETS" "$OUT"; do
     esac
 done
 [ -f "$INDEX/root.txt" ] || { echo "not an index payload: $INDEX" >&2; exit 1; }
+if [ -e "$INDEX/segments" ] || [ -h "$INDEX/segments" ]; then
+    [ -d "$INDEX/segments" ] && [ ! -h "$INDEX/segments" ] || {
+        echo "segments is not a real directory" >&2; exit 1; }
+    [ -r "$INDEX/segments" ] && [ -x "$INDEX/segments" ] || {
+        echo "segments directory is not readable" >&2; exit 1; }
+fi
 WORK=${TMPDIR:-/tmp}/trumpet-recover.$$
 case $WORK in
     *[[:cntrl:]]*) echo "scratch path contains a control character" >&2; exit 1 ;;
@@ -108,7 +118,11 @@ fi
 `INDEX` is the folder that contains `root.txt` (and `policy.txt`) and
 `segments/`. `DATASETS` will hold the dataset folders; the script accepts
 either dataset-ID names or the torrent names a stock client creates. Run the
-remaining commands in this same shell.
+remaining commands in this same shell. The manual commands also need a
+case-sensitive output filesystem: on a case-insensitive filesystem, two names
+that differ only by case or Unicode normalization would merge, and the shell
+checks could still pass. `scripts/recover.sh` refuses those collisions; use it
+on such a filesystem.
 
 Write every entry body line to one ordered stream. Read only valid segment
 names (`000001` through `999999`); the index format ignores every other name,
@@ -119,7 +133,7 @@ index order:
 for s in "$INDEX"/segments/*; do
     [ -f "$s" ] || continue
     is_segment_file "$s" || continue
-    grep -h '^previous=' "$s" || :
+    grep -h '^previous=' "$s" || [ "$?" -eq 1 ] || exit 1
 done > "$WORK/entries.list"
 ```
 
@@ -127,7 +141,7 @@ List the adds, and one line per dataset with its dataset ID, torrent name and
 collection, from that same ordered stream:
 
 ```
-grep ' kind=add ' "$WORK/entries.list" || :
+grep ' kind=add ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
 grep ' kind=add ' "$WORK/entries.list" |
     sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p'
 ```
@@ -136,18 +150,19 @@ The other entry kinds are found in the same stream, so their order relative
 to the adds is preserved:
 
 ```
-grep ' kind=retire ' "$WORK/entries.list" || :
-grep ' kind=delete ' "$WORK/entries.list" || :
-grep ' kind=void ' "$WORK/entries.list" || :
+grep ' kind=retire ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
+grep ' kind=delete ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
+grep ' kind=void ' "$WORK/entries.list" || [ "$?" -eq 1 ] || exit 1
 ```
 
 Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
 
 - `add` makes the dataset listed, unless it is already listed. After a retire
-  or void it lists the dataset again. After a delete, stop and use
-  `trumpet rebuild`, even if a retire or void comes later: the stock-tool
-  procedure refuses any add after a delete because it cannot tell an
-  ordinary delete from an emergency erase.
+  or void it lists the dataset again. After a delete, stop, even if a retire
+  or void comes later: the stock-tool procedure refuses any add after a
+  delete because it cannot tell an ordinary delete from an emergency erase.
+  Use a signature-verifying fold; the intended `trumpet rebuild` command is
+  not implemented in this build.
 - `retire` makes a listed dataset retired, or replaces an earlier retire. It
   does nothing while the dataset is deleted or voided. `delete` makes a
   dataset with a prior add deleted.
@@ -220,9 +235,47 @@ order to `$WORK/active.list`, one `folder<TAB>collection` per line. This is the
 exact command for that common case:
 
 ```
-grep ' kind=add ' "$WORK/entries.list" |
-    sed -n 's/^previous=[^ ]* kind=add dataset=\([0-9a-f]\{40\}\) name=\([^ ]*\) size=[^ ]* collection=\([^ ]*\) weight=[^ ]*.*$/\1 \2 \3/p' |
-    awk '!seen[$1]++' |
+awk '
+    function safe_collection(c) {
+        if (c == "" || c == "." || c == ".." || length(c) > 248) return 0
+        if (c ~ /[=\/\\]/) return 0
+        if (c ~ /[^!-~]/) return 0
+        return 1
+    }
+    function valid_name(c, n,    seq) {
+        if (length(n) != length(c) + 7) return 0
+        if (substr(n, 1, length(c)) != c) return 0
+        if (substr(n, length(c) + 1, 1) != "-") return 0
+        seq = substr(n, length(c) + 2)
+        return seq ~ /^[0-9][0-9][0-9][0-9][0-9][0-9]$/
+    }
+    {
+        kind = ""; dataset = ""; name = ""; collection = ""
+        size = ""; weight = ""
+        count = split($0, fields, " ")
+        for (i = 1; i <= count; i++) {
+            eq = index(fields[i], "=")
+            if (eq == 0) continue
+            key = substr(fields[i], 1, eq - 1)
+            value = substr(fields[i], eq + 1)
+            if (key == "kind") kind = value
+            else if (key == "dataset") dataset = value
+            else if (key == "name") name = value
+            else if (key == "collection") collection = value
+            else if (key == "size") size = value
+            else if (key == "weight") weight = value
+        }
+        if (kind != "add") next
+        if (dataset !~ /^[0-9a-f]+$/ || length(dataset) != 40) next
+        if (!safe_collection(collection)) next
+        if (!valid_name(collection, name)) next
+        if (size !~ /^[1-9][0-9]*$/ || size + 0 > 10000000000) next
+        if (weight !~ /^[1-9][0-9]*$/ || weight + 0 > 1000000) next
+        if (seen[dataset]++) next
+        print dataset, name, collection
+    }
+' "$WORK/entries.list" > "$WORK/adds.list" || {
+    echo "could not read adds" >&2; exit 1; }
 while read -r id name collection; do
     [ "$collection" = "catalog" ] && continue
     valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }
@@ -231,7 +284,8 @@ while read -r id name collection; do
     [ -d "$dir" ] || dir=$DATASETS/$name
     [ -d "$dir" ] || { echo "missing dataset $id ($name)" >&2; exit 1; }
     printf '%s\t%s\n' "$dir" "$collection"
-done > "$WORK/active.list" || { echo "could not build active.list" >&2; exit 1; }
+done < "$WORK/adds.list" > "$WORK/active.list" || {
+    echo "could not build active.list" >&2; exit 1; }
 ```
 
 If a dataset was re-added, list it once, at the position of its latest
@@ -279,7 +333,17 @@ while IFS="$tab" read -r dir collection; do
             *) { echo "bad manifest marker" >&2; exit 1; } ;;
         esac
         case $path in
-            *.part[0-9][0-9][0-9][0-9]of[0-9][0-9][0-9][0-9]) continue ;;
+            *.part[0-9][0-9][0-9][0-9]of[0-9][0-9][0-9][0-9])
+                original=${path%.part[0-9][0-9][0-9][0-9]of[0-9][0-9][0-9][0-9]}
+                awk -v p="$original" '
+                    substr($0, 67) == p { found = 1; exit }
+                    END { exit found ? 0 : 1 }
+                ' "$dir/wholes" || {
+                    echo "part has no wholes line: $path" >&2
+                    exit 1
+                }
+                continue
+                ;;
         esac
         valid_path "$path" || { echo "unsafe manifest path: $path" >&2; exit 1; }
         parent=${path%/*}
