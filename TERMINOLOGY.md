@@ -36,13 +36,13 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Chain statement** | A key statement that takes the next place in key history: `new-feed-key`, `new-trustee` or `new-operator-key`. |
 | **Side statement** | A key statement that hangs from a place in key history without taking one: `freeze` or `veto`. |
 | **Feed key hint** | The feed key public key carried in a feed address to locate the feed's root item. It is not trusted until the root hash and key history confirm it. |
-| **Succession** | Replacement of the operator key by a majority of the trustees. It takes effect 30 days after a client first sees it, unless vetoed. |
+| **Succession** | Replacement of the operator key by a majority of the trustees. It takes effect at the first completed feed check at least 30 days after a client first holds it with enough valid signatures, unless vetoed. |
 | **Immediate replacement** | Replacement of the operator key or a trustee key by four fifths of the trustees. It takes effect at once and cannot be vetoed. |
 | **Trustee replacement** | One trustee key taking another's seat, delayed or immediate on the same terms as the operator key. |
 | **Confirmation** | An immediate replacement that repeats a delayed one, so that new clients need not wait. |
 | **Pending** | Said of a delayed replacement whose 30 days are still running on this client. |
 | **In force** | Said of the key that counts now on this client, and of the statement that named it. |
-| **Veto** | A statement signed by the operator key in force that cancels a succession or a delayed trustee replacement. |
+| **Veto** | A statement that cancels a succession or a delayed trustee replacement whose wait is still running on this client. It is signed by the operator key in force on this client before that replacement. |
 | **Freeze** | A notice signed by a majority of the trustees that a feed key or operator key was compromised after entry N. Clients ignore everything that key signed after N. Immediate, permanent, and cannot be vetoed. |
 | **Fork** | A new feed, with its own keys, that adopts another feed's log up to a pinned entry. |
 | **Adopted log** | The part of the old feed's log, up to the cutoff, that a fork carries as its own beginning. |
