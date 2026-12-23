@@ -55,14 +55,18 @@ The exact bytes are fixed only when a root statement is made from the file. Unti
 
 The test is whether every volunteer may pass the files on. A volunteer seeds to strangers, may be a business, and never sees a click-through page.
 
-| License | First feed |
-| --- | --- |
-| Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, CC0-1.0, CC-BY-4.0 | Accepted, once the notices are complete |
-| Licenses that add use restrictions, user limits or terms that bind each recipient, such as the Llama community licenses, the Gemma terms and the OpenRAIL family | Refused |
-| Non-commercial, research-only or no-derivatives licenses | Refused |
-| No license, an unclear license, or a download behind an acceptance page | Refused |
+The maintainer sorts models into rings by how much a license asks of the people who pass the files on. **This feed is ring 0.**
 
-Any license not in the first row is refused until the maintainer adds it to the row by pull request. The policy's own test still applies: a license that fails it cannot be added.
+| Ring | Licenses | Where |
+| --- | --- | --- |
+| 0: free for anyone to use and share | Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, CC0-1.0, CC-BY-4.0, once the notices are complete | This feed |
+| 1: sharing is allowed, with conditions | Licenses that add use restrictions, user limits or terms that bind each recipient, such as the Llama community licenses, the Gemma terms and the OpenRAIL family. Also any model whose download requires accepting terms | Refused here. A possible later feed |
+| 2: unusual or commercial restrictions | Business Source License, non-commercial, research-only, no-derivatives and similar | Refused here. Probably never a feed |
+| None | No license, or an unclear one | Refused everywhere |
+
+A volunteer who follows ring 0 never receives another ring. The policy is permanent, so ring 1 would be a separate feed with its own address, keys and policy, and a class other than `open`, so that `follow` refuses it without `--accept-class`. It is not designed here. Ring 0 is the lowest-risk choice for volunteers, not a promise of no risk.
+
+Any license not listed in ring 0 is refused until the maintainer adds it to that row by pull request. The policy's own test still applies: a license that fails it cannot be added.
 
 - Check the license of each component. The model files, tokenizer, model card and engine can differ, and a derived model also carries its base model's terms.
 - Read the license file at the pinned revision. A tag on a model page is not evidence.
@@ -178,7 +182,7 @@ Writing this policy is separate from publishing under it. This document can be a
 | TOOT-63, `retrieve` from a feed | Finding a model folder by feed address and joining parts across datasets | Not started |
 | TOOT-39, signing and appending retire, delete and void entries (proposed addition) | Without it the archive cannot ask anyone to delete a mistake, which the policy promises to do | In progress |
 | TOOT-51 and TOOT-73, clients obeying a delete and an emergency erase (proposed addition) | Without them the request has no effect on volunteers' disks | Not started |
-| The maintainer's written approval of the exact `policy.txt` | Its hash is permanent | Not given |
+| The maintainer's approval of the exact `policy.txt` | Its hash is permanent | Text accepted; see the answers below |
 | Keys: one operator key, one feed key and five independent trustees | The root statement names the operator and trustees | Not arranged |
 | The maintainer's written go-ahead for the first model | Publication cannot be undone | Not given |
 
@@ -258,10 +262,13 @@ The same mechanism could carry signed Trumpet releases. TOOT-76 decides how a vo
 7. **It fits the rules on self-update and phoning home** as long as a person runs `retrieve` by choice and Trumpet never checks for a new version.
 8. **It has the same prerequisites:** TOOT-38 to publish, and TOOT-63 to fetch by feed address.
 
-## Questions for the maintainer
+## Maintainer's answers, 2026-12-22
 
-1. **Is a license elsewhere in the feed enough for a part?** Each part is alone in its dataset, so a volunteer can seed a slice of a model without holding its license. Many licenses require the license to accompany every copy. The feed as a whole includes it, but no format field links a part to it. Recommendation: get a legal answer before publishing any split file, and prefer models whose files all stay whole. Those can still land in datasets without the license, so ask about both cases.
-2. **Is the short license list right for the first feed?** It leaves out several widely used models. Recommendation: yes. Every volunteer carries the exposure for what the feed lists.
-3. **Should the engine source be in every model folder?** The alternative is one collection for engines, which is smaller but lets a volunteer hold a model feed that no longer includes a way to run it. Recommendation: every folder.
-4. **Is the draft `policy.txt` acceptable as permanent text?** It cannot be edited after the root statement is made.
-5. **Should publication also wait for takedowns to work?** TOOT-38 leaves them out, so TOOT-39, TOOT-51 and TOOT-73 are proposed prerequisites above. Recommendation: yes.
+1. **A license elsewhere in the feed is enough.** Each part of a split file is alone in its dataset, and packing can also separate a whole model file from its license. So a volunteer can seed model data without holding the license. Every model folder still carries the full license and notices. This is the maintainer's judgment, made without legal advice, and it is revisited if a rights holder objects. An objection is handled as a license problem, in the table above.
+2. **The short license list is right for the first feed.** It keeps the risk to volunteers low. The other families belong to later rings.
+3. **The engine source goes in every model folder.**
+4. **The draft `policy.txt` is accepted as the permanent text for the first feed.**
+
+## Still open
+
+**Should publication also wait for takedowns to work?** TOOT-38 leaves them out, so TOOT-39, TOOT-51 and TOOT-73 are proposed prerequisites above. Recommendation: yes.
