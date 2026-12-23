@@ -62,9 +62,10 @@ bench:
 	done; \
 	go test -run '^TestScaleReport$$' -count=1 -v ./internal/index
 
-# The network tests use the public DHT. They are not part of make check.
+# The network tests use the public DHT or a loopback swarm and a stock
+# BitTorrent client. They are not part of make check.
 network-test:
-	go test -tags network -count=1 -v -timeout 30m ./internal/swarm/... ./internal/feed/...
+	go test -tags network -count=1 -v -timeout 30m ./internal/swarm/... ./internal/feed/... ./internal/publish/...
 
 # Local advisory review. This needs Node and a Pi/Bedrock authentication; it is
 # deliberately not part of `check`, which stays offline and Go-only.

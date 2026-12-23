@@ -57,6 +57,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - [TERMINOLOGY.md](TERMINOLOGY.md): the words this project uses, and what each one means.
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository. `CLAUDE.md` is a symlink to it.
 - [docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md): the advisory Ergo/Ponytail pull-request review, its local entry point, and the GitHub/AWS permissions, secrets and setup it needs.
+- [docs/recovery-without-trumpet.md](docs/recovery-without-trumpet.md): the tested procedure for restoring a feed with a stock BitTorrent client and shell tools, without the Trumpet binary.
 
 ## Credit
 
