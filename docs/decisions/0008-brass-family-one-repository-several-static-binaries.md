@@ -58,9 +58,9 @@ Go cannot import a `main` package, so `cmd/brass` cannot call the command code w
 
 ### Order of work
 
-1. TOOT-105 is approved, and its implementation plan builds `trombone` as a standalone program. That needs no change to `cmd/trumpet`.
+1. TOOT-105 is approved, and its implementation plan builds `trombone` as a standalone program. The change that adds the first Trombone package also adds the [guard test](#the-test-that-keeps-trumpet-clean) to `cmd/trumpet`. No other change to `cmd/trumpet` is needed.
 2. `trombone` passes the first test in that plan, and the maintainer agrees in writing that it works.
-3. One change moves the command code and its tests to `internal/cli/trumpet` and alters nothing else. It also updates the paths that name `cmd/trumpet` in `internal/store/hygiene_test.go`, the tests, and AGENTS.md.
+3. One change moves the command code and its tests to `internal/cli/trumpet` and alters nothing else. The guard test stays in `cmd/trumpet`: if it moved, `go test ./cmd/trumpet` would find no tests and still pass. It also updates the paths that name `cmd/trumpet` in `internal/store/hygiene_test.go`, the tests, and AGENTS.md.
 4. `cmd/brass` is added.
 
 The handoff suggested moving the command code early. This note puts it third: nothing needs it before `brass`, and it would conflict with the unfinished `follow` work. None of this may delay `follow`, audit, rescue or eviction.
