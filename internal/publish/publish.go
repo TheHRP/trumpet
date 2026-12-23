@@ -1099,7 +1099,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 		}
 	}
 	for _, order := range sources {
-		full, authoritative, err := r.completePrefixOrder(order, canonical, cache)
+		full, authoritative, err := r.completePrefixOrder(order, canonical, canonicalPaddingOK, cache)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1145,7 +1145,7 @@ func (r *publishRun) torrentFileOrder() ([]string, bool) {
 // completePrefixOrder accepts a prefix that matches the index identity the
 // work directory recorded and appends the files added since, in canonical
 // order.
-func (r *publishRun) completePrefixOrder(order []string, canonical []string, cache *orderMatchCache) ([]string, bool, error) {
+func (r *publishRun) completePrefixOrder(order []string, canonical []string, canonicalPaddingOK bool, cache *orderMatchCache) ([]string, bool, error) {
 	missing, err := index.DirectoryFileOrderPrefix(r.work.IndexDir(), order)
 	if err != nil || len(missing) == 0 {
 		return nil, false, nil
@@ -1175,7 +1175,11 @@ func (r *publishRun) completePrefixOrder(order []string, canonical []string, cac
 	if matches, err := cache.matchesOrder(r, order); err != nil {
 		return nil, false, err
 	} else if matches {
-		return full, true, nil
+		// The prefix is the recorded identity. The new blocks are in
+		// canonical order, so their padding must also be canonical.
+		if canonicalPaddingOK {
+			return full, true, nil
+		}
 	}
 	return nil, false, nil
 }
@@ -1237,7 +1241,8 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 	recorded := r.recordedIndexHashes()
 	canonicalValid := index.ValidateDirectoryFileOrderContents(dir, canonical) == nil
 	if !recorded.hasState && !recorded.hasRecord {
-		unambiguous := sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction)
+		unambiguous := sameStringSlices(canonical, legacy) && sameStringSlices(canonical, legacyReconstruction) &&
+			candidates.KeyStatementVersions() <= 1
 		if !unambiguous {
 			return nil, errors.New("publish: cannot reconstruct index order without a recorded index identity")
 		}
@@ -1280,7 +1285,7 @@ func (r *publishRun) reconstructedIndexOrder() ([]string, error) {
 			prefixOrders = append(prefixOrders, prefixReconstruction)
 		}
 		for _, order := range prefixOrders {
-			full, ok, err := r.completePrefixOrder(order, canonical, cache)
+			full, ok, err := r.completePrefixOrder(order, canonical, canonicalValid, cache)
 			if err != nil {
 				return nil, err
 			}

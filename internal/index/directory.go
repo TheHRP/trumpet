@@ -583,6 +583,23 @@ func InspectDirectoryOrderCandidates(dir string) (*DirectoryOrderCandidates, err
 	}, nil
 }
 
+// KeyStatementVersions counts the version blocks that add key statements.
+// More than one means the directory alone cannot say which statement
+// arrived in which block when no order file or recorded identity survives.
+func (candidates *DirectoryOrderCandidates) KeyStatementVersions() int {
+	if candidates == nil {
+		return 0
+	}
+	count, previous := 0, 0
+	for _, version := range candidates.existing.paddingVersions {
+		if version.statements > previous {
+			count++
+		}
+		previous = version.statements
+	}
+	return count
+}
+
 // Prefix returns the candidate orders for the state after the first
 // versions version blocks, from the same inspection.
 func (candidates *DirectoryOrderCandidates) Prefix(versions int) (canonical, legacy, legacyReconstruction []string, err error) {

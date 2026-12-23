@@ -1414,9 +1414,12 @@ func TestOutOfSequenceStatementsKeepPublishedOrder(t *testing.T) {
 	if err := os.Remove(filepath.Join(work, IndexOrderFile)); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
 	opts = id.options(source, work)
 	opts.KeyStatementPaths = nil
-	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "without a recorded index identity") {
 		t.Fatalf("error = %v, want an out-of-sequence cache-loss refusal", err)
 	}
 }
@@ -1722,5 +1725,59 @@ func TestCacheLossWithoutRecordedIdentityIsRefused(t *testing.T) {
 	opts.KeyStatementPaths = nil
 	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "without a recorded index identity") {
 		t.Fatalf("error = %v, want an ambiguous-order refusal", err)
+	}
+}
+
+func TestPrefixRecoveryRefusesOutOfSequenceSuffix(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	early := testTrusteeStatementChain(t, id, 2, 8, id.statement)
+	paths := []string{id.stmtPath}
+	for i, statement := range early {
+		path := filepath.Join(base, fmt.Sprintf("early-%02d.txt", i+2))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		paths = append(paths, path)
+	}
+	opts := id.options(source, work)
+	opts.KeyStatementPaths = paths
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	oldState := readTestPath(t, filepath.Join(work, PublishStateFile))
+
+	sequence9 := testTrusteeStatementChain(t, id, 9, 9, early[len(early)-1])[0]
+	sequence10 := testTrusteeStatementChain(t, id, 10, 10, sequence9)[0]
+	sequence10Path := filepath.Join(base, "sequence-10.txt")
+	writeTestFile(t, sequence10Path, sequence10.Encode(), 0o644)
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = []string{sequence10Path}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("publish sequence 10: %v", err)
+	}
+	sequence9Path := filepath.Join(base, "sequence-09.txt")
+	writeTestFile(t, sequence9Path, sequence9.Encode(), 0o644)
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = []string{sequence9Path}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("publish sequence 9: %v", err)
+	}
+
+	// The surviving state names the first version. Appending sequences 9
+	// and 10 in canonical order would put 9 in the block whose padding was
+	// sized for 10, so recovery must refuse.
+	writeTestFile(t, filepath.Join(work, PublishStateFile), oldState, 0o644)
+	for _, name := range []string{IndexTorrentFile, IndexOrderFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts = id.options(source, work)
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "cannot reconstruct index order") {
+		t.Fatalf("error = %v, want an out-of-sequence prefix refusal", err)
 	}
 }
