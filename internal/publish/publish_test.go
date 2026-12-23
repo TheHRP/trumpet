@@ -813,6 +813,415 @@ func assertRepairedPublishState(t *testing.T, work string, result Result, sequen
 	}
 }
 
+func assertFeedAddressCopy(t *testing.T, work, want string) {
+	t.Helper()
+	address, ok, err := readFeedAddress(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read feed address copy: ok=%v err=%v", ok, err)
+	}
+	if address != want {
+		t.Fatalf("feed address copy = %q, want %q", address, want)
+	}
+}
+
+func makeRotatedPublish(t *testing.T) (testIdentity, string, string, string, string) {
+	t.Helper()
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstAddress, err := first.Address.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFeedAddressCopy(t, work, firstAddress)
+
+	newFeed := testKey(t, 8)
+	newFeedPath := filepath.Join(base, "new-feed.key")
+	if err := newFeed.Save(newFeedPath); err != nil {
+		t.Fatal(err)
+	}
+	statement, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), newFeed.PublicKey(), first.HeadEntryHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement, err = statement.AddSignatureChecked(id.operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statementPath := filepath.Join(base, "new-feed-statement.txt")
+	writeTestFile(t, statementPath, statement.Encode(), 0o644)
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = []string{statementPath}
+	second, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("key rotation: %v", err)
+	}
+	secondAddress, err := second.Address.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondAddress != firstAddress {
+		t.Fatalf("address after rotation = %q, want original %q", secondAddress, firstAddress)
+	}
+	assertFeedAddressCopy(t, work, firstAddress)
+	return id, source, work, newFeedPath, firstAddress
+}
+
+func TestPublishStateLossKeepsFeedAddressAfterKeyRotation(t *testing.T) {
+	for _, mode := range []string{"missing", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
+			switch mode {
+			case "missing":
+				if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+					t.Fatal(err)
+				}
+			case "malformed":
+				writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged\n"), 0o644)
+			}
+
+			opts := id.options(source, work)
+			opts.FeedKeyPath = newFeedPath
+			opts.KeyStatementPaths = nil
+			result, err := Run(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("publish with %s state: %v", mode, err)
+			}
+			gotAddress, err := result.Address.Text()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotAddress != wantAddress {
+				t.Fatalf("address = %q, want original %q", gotAddress, wantAddress)
+			}
+			state, ok, err := readPublishState(mustOpenWork(t, work))
+			if err != nil || !ok {
+				t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+			}
+			if state.Address != wantAddress {
+				t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+			}
+			if state.FeedKey != testKey(t, 8).PublicKeyText() {
+				t.Fatalf("state feed key = %q, want rotated key", state.FeedKey)
+			}
+			assertFeedAddressCopy(t, work, wantAddress)
+
+			// A healthy state repairs the other durable copy too.
+			if err := os.Remove(filepath.Join(work, FeedAddressFile)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Run(context.Background(), opts); err != nil {
+				t.Fatalf("repair feed address copy: %v", err)
+			}
+			assertFeedAddressCopy(t, work, wantAddress)
+		})
+	}
+}
+
+func TestSameRootAddressHintConflictRefusesWrite(t *testing.T) {
+	id, source, work, newFeedPath, _ := makeRotatedPublish(t)
+	workDir := mustOpenWork(t, work)
+	state, ok, err := readPublishState(workDir)
+	if err != nil || !ok {
+		t.Fatalf("read state: ok=%v err=%v", ok, err)
+	}
+	newFeed := testKey(t, 8)
+	otherHint, err := keys.NewFeedAddress(id.rootBytes, newFeed.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Address, err = otherHint.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.FeedKey = newFeed.PublicKeyText()
+	if err := writePublishState(workDir, state); err != nil {
+		t.Fatal(err)
+	}
+	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
+	torrentBefore := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	stateBefore := readTestPath(t, filepath.Join(work, PublishStateFile))
+	copyBefore := readTestPath(t, filepath.Join(work, FeedAddressFile))
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil ||
+		!strings.Contains(err.Error(), "different feed key hints") {
+		t.Fatalf("error = %v, want feed key hint conflict", err)
+	}
+	if got := treeSnapshot(t, filepath.Join(work, IndexDirectory)); !bytes.Equal(got, indexBefore) {
+		t.Fatal("index changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(got, torrentBefore) {
+		t.Fatal("index torrent changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, PublishStateFile)); !bytes.Equal(got, stateBefore) {
+		t.Fatal("publish-state changed after address conflict")
+	}
+	if got := readTestPath(t, filepath.Join(work, FeedAddressFile)); !bytes.Equal(got, copyBefore) {
+		t.Fatal("feed-address changed after address conflict")
+	}
+}
+
+func TestWrongRootPublishStateIsIgnored(t *testing.T) {
+	id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
+	newFeed := testKey(t, 8)
+	otherPolicy := sha256.Sum256([]byte("another feed's policy"))
+	otherRoot, err := keys.NewRootStatement(id.root.TrusteeKeys, id.operator.PublicKey(), "open", otherPolicy[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAddress, err := keys.NewFeedAddress(otherRoot.Bytes(), newFeed.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherText, err := otherAddress.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := mustOpenWork(t, work)
+	if err := writePublishState(workDir, publishState{
+		Address:            otherText,
+		FeedKey:            newFeed.PublicKeyText(),
+		IndexInfoHash:      strings.Repeat("0", 40),
+		NextRecordSequence: 500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	indexMetadata := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	indexHash, err := swarm.MetadataInfoHash(indexMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), indexHash, 5, newFeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{IndexTorrentFile, IndexOrderFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("publish with another root's state: %v", err)
+	}
+	if result.NextRecordSeq != 6 {
+		t.Fatalf("next record sequence = %d, want 6", result.NextRecordSeq)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+	}
+	if state.Address != wantAddress {
+		t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+	}
+	if state.IndexInfoHash != result.IndexInfoText {
+		t.Fatalf("state index = %q, want %q", state.IndexInfoHash, result.IndexInfoText)
+	}
+	assertFeedAddressCopy(t, work, wantAddress)
+}
+
+func TestFirstPublishStagesAddressBeforeIndexSwap(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point != "index-swapped" {
+			return nil
+		}
+		staged := filepath.Join(managedTempPath(work), stagedFeedAddressName)
+		data, err := os.ReadFile(staged)
+		if err != nil {
+			t.Errorf("staged feed address at index swap: %v", err)
+			return nil
+		}
+		if _, err := parseFeedAddress(data); err != nil {
+			t.Errorf("staged feed address: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(work, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("feed-address installed before the index swap")
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInterruptedFirstPublishRecoversStagedAddress(t *testing.T) {
+	id, source, work, newFeedPath, wantAddress := makeRotatedPublish(t)
+	for _, name := range []string{PublishStateFile, FeedAddressFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managed, err := ensureManagedTempDir(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(wantAddress), 0o644)
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	result, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("recover interrupted first publish: %v", err)
+	}
+	gotAddress, err := result.Address.Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAddress != wantAddress {
+		t.Fatalf("address = %q, want original %q", gotAddress, wantAddress)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+	}
+	if state.Address != wantAddress {
+		t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+	}
+	assertFeedAddressCopy(t, work, wantAddress)
+}
+
+func TestRecoveryDiscardsStagedAddressWithoutIndex(t *testing.T) {
+	base := t.TempDir()
+	id := makeIdentity(t, base)
+	address, err := mustAddress(t, id).Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "work")
+	if _, err := OpenWorkDir(root, true); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := ensureManagedTempDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(address), 0o644)
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address installed without an index: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
+func TestRecoveryDiscardsStagedAddressWithEmptyIndex(t *testing.T) {
+	base := t.TempDir()
+	id := makeIdentity(t, base)
+	address, err := mustAddress(t, id).Text()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "work")
+	if _, err := OpenWorkDir(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, IndexDirectory), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managed, err := ensureManagedTempDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, stagedFeedAddressName), encodeFeedAddress(address), 0o644)
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address installed with an empty index: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
+func TestFailedFirstPublishRemovesNewAddressCopy(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point == "torrent-replaced" {
+			return os.Mkdir(filepath.Join(work, PublishStateFile), 0o755)
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err == nil {
+		t.Fatal("publish succeeded despite a publish-state write failure")
+	}
+	if _, err := os.Stat(filepath.Join(work, FeedAddressFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("feed-address survived the failed first publish: %v", err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.CommitHook = nil
+	if _, err := Run(context.Background(), opts); err != nil {
+		t.Fatalf("retry after failed first publish: %v", err)
+	}
+}
+
+func TestLostAddressCopiesRefuseBeforeWriting(t *testing.T) {
+	id, source, work, newFeedPath, _ := makeRotatedPublish(t)
+	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
+	torrentBefore := readTestPath(t, filepath.Join(work, IndexTorrentFile))
+	for _, name := range []string{PublishStateFile, FeedAddressFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	opts := id.options(source, work)
+	opts.FeedKeyPath = newFeedPath
+	opts.KeyStatementPaths = nil
+	if _, err := Run(context.Background(), opts); err == nil ||
+		!strings.Contains(err.Error(), "feed address is lost") {
+		t.Fatalf("error = %v, want lost feed address refusal", err)
+	}
+	if got := treeSnapshot(t, filepath.Join(work, IndexDirectory)); !bytes.Equal(got, indexBefore) {
+		t.Fatal("index changed after lost address refusal")
+	}
+	if got := readTestPath(t, filepath.Join(work, IndexTorrentFile)); !bytes.Equal(got, torrentBefore) {
+		t.Fatal("index torrent changed after lost address refusal")
+	}
+	for _, name := range []string{PublishStateFile, FeedAddressFile} {
+		if _, err := os.Stat(filepath.Join(work, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists after lost address refusal", name)
+		}
+	}
+}
+
 func TestKeyStatementOnlyPublishReplacesFeedKey(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")

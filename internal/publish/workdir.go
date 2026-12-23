@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	archivefs "github.com/TheHRP/trumpet/internal/archive/fs"
+	"github.com/TheHRP/trumpet/internal/index"
 )
 
 const (
@@ -30,6 +31,9 @@ const (
 	// PublishStateFile records the index info hash and the next DHT record
 	// sequence number for the online half.
 	PublishStateFile = "publish-state"
+	// FeedAddressFile is the durable second copy of the feed address. It
+	// preserves the feed key hint when publish-state is lost or damaged.
+	FeedAddressFile = "feed-address"
 
 	workMarkerContents = "trumpet archive work directory\nformat 1\n"
 )
@@ -248,6 +252,9 @@ func (w *WorkDir) IndexTorrentPath() string { return w.Path(IndexTorrentFile) }
 // PublishStatePath returns the online-half handoff state path.
 func (w *WorkDir) PublishStatePath() string { return w.Path(PublishStateFile) }
 
+// FeedAddressPath is the durable feed-address copy beside publish-state.
+func (w *WorkDir) FeedAddressPath() string { return w.Path(FeedAddressFile) }
+
 func writeNewFile(path string, data []byte, mode os.FileMode) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
@@ -309,6 +316,11 @@ const (
 	managedTempMarkerContent = "trumpet publish temporary directory\nformat 1\n"
 	managedTempInitPrefix    = ".publish-tmp-init-"
 	managedTempRetiredPrefix = ".publish-tmp-old-"
+
+	// stagedFeedAddressName is the first-publish address copy waiting in
+	// the managed temporary directory. Recovery installs it only when the
+	// index it belongs to is present.
+	stagedFeedAddressName = ".feed-address-next"
 )
 
 func managedTempPath(root string) string {
@@ -526,6 +538,19 @@ func recoverInterruptedCommit(root string) error {
 		}
 		if err := os.Rename(backups[newest], indexPath); err != nil {
 			return fmt.Errorf("publish: restore interrupted index: %w", err)
+		}
+		indexExists = true
+	}
+	if indexExists {
+		rootInfo, err := os.Lstat(filepath.Join(indexPath, index.IndexRootFile))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		indexReady := err == nil && rootInfo.Mode().IsRegular()
+		if indexReady {
+			if err := recoverStagedFeedAddress(root, tempDirs); err != nil {
+				return err
+			}
 		}
 	}
 	for _, dir := range tempDirs {

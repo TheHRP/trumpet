@@ -391,10 +391,13 @@ func workDirIsFirstMode(path string, recover bool) (bool, error) {
 		return false, err
 	}
 	if indexEntries == 0 {
-		// A publish-state or signed record names a feed whose index must
-		// exist. Refuse to replace that history with a fresh first run.
-		if fileExists(filepath.Join(path, PublishStateFile)) || fileExists(filepath.Join(path, "dht-record.item")) {
-			return false, fmt.Errorf("publish: work directory has publish state but no index directory")
+		// A publish-state, feed-address or signed record names a feed
+		// whose index must exist. Refuse to replace that history with a
+		// fresh first run.
+		if fileExists(filepath.Join(path, PublishStateFile)) ||
+			fileExists(filepath.Join(path, FeedAddressFile)) ||
+			fileExists(filepath.Join(path, "dht-record.item")) {
+			return false, fmt.Errorf("publish: work directory has publish state or a feed address but no index directory")
 		}
 		return true, nil
 	}
@@ -497,29 +500,16 @@ func (r *publishRun) loadIdentity() error {
 
 	// Later runs take the root and policy from the verified index. The
 	// flags may repeat them, but must not change them.
-	state, haveState, stateErr := readPublishState(r.work)
-	if stateErr != nil {
-		// publish-state is a cache: the verified index can rebuild it.
-		haveState = false
+	rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read existing root statement: %w", err)
 	}
-	address := keys.FeedAddress{}
-	if haveState {
-		address, err = keys.ParseFeedAddress(state.Address)
-		if err != nil {
-			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
-		}
-	} else {
-		rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
-		if err != nil {
-			return fmt.Errorf("publish: read existing root statement: %w", err)
-		}
-		if _, err := keys.ParseRootStatement(rootBytes); err != nil {
-			return fmt.Errorf("publish: parse existing root statement: %w", err)
-		}
-		address, err = keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
-		if err != nil {
-			return fmt.Errorf("publish: build feed address: %w", err)
-		}
+	if _, err := keys.ParseRootStatement(rootBytes); err != nil {
+		return fmt.Errorf("publish: parse existing root statement: %w", err)
+	}
+	address, err := requireDurableFeedAddress(r.work, sha256.Sum256(rootBytes))
+	if err != nil {
+		return err
 	}
 	r.address = address
 	r.supplied = supplied
@@ -1051,10 +1041,10 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 	return result, nil
 }
 
-// repairMetadata makes the index torrent and publish-state agree with the
-// verified index. It is what makes an interrupted commit or a deleted cache
-// harmless on a run that has nothing new to publish: unchanged files are
-// left byte-for-byte alone, and a missing or stale one is rewritten.
+// repairMetadata makes the index torrent, feed-address copy and publish-state
+// agree with the verified index. It is what makes an interrupted commit or a
+// deleted cache harmless on a run that has nothing new to publish: unchanged
+// files are left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
 	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
@@ -1092,6 +1082,9 @@ func (r *publishRun) repairMetadata() error {
 	addressText, err := r.address.Text()
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
+	}
+	if err := repairFeedAddress(r.work, addressText); err != nil {
+		return fmt.Errorf("publish: repair feed address: %w", err)
 	}
 	desired := publishState{
 		Address:            addressText,
@@ -1405,7 +1398,7 @@ type recordedIndexHashes struct {
 // record is only a fallback because it can lag behind the index on disk.
 func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
 	var recorded recordedIndexHashes
-	if state, ok, err := readPublishState(r.work); err == nil && ok {
+	if state, ok, err := readPublishStateForRoot(r.work, r.address.RootHash); err == nil && ok {
 		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
 			recorded.state = [20]byte(id)
 			recorded.hasState = true
@@ -1458,7 +1451,7 @@ func (r *publishRun) computeNextRecordSequence() error {
 // record, so a lost or malformed state file never lowers it.
 func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
 	next := int64(1)
-	state, ok, err := readPublishState(work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
@@ -1525,6 +1518,18 @@ func (r *publishRun) commit() error {
 			rollback()
 		}
 	}()
+	var stagedAddress string
+	if r.first {
+		addressText, err := r.address.Text()
+		if err != nil {
+			return fmt.Errorf("publish: encode feed address: %w", err)
+		}
+		stagedAddress, err = stageFeedAddress(r.work, addressText)
+		if err != nil {
+			return fmt.Errorf("publish: stage feed address: %w", err)
+		}
+		defer func() { _ = os.Remove(stagedAddress) }()
+	}
 	for _, plan := range append(append([]plannedDataset(nil), r.dataPlans...), r.catalogPlans...) {
 		final := filepath.Join(r.work.DatasetsDir(), plan.id)
 		same, err := commitDatasetDirectory(plan.description.Directory, final)
@@ -1608,12 +1613,28 @@ func (r *publishRun) commit() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
+	addressExisted := fileExists(r.work.FeedAddressPath())
+	removeNewAddress := func() {
+		if !addressExisted {
+			_ = os.Remove(r.work.FeedAddressPath())
+		}
+	}
+	if r.first {
+		if err := os.Rename(stagedAddress, r.work.FeedAddressPath()); err != nil {
+			removeNewAddress()
+			return fmt.Errorf("publish: install feed address: %w", err)
+		}
+	} else if err := repairFeedAddress(r.work, addressText); err != nil {
+		removeNewAddress()
+		return fmt.Errorf("publish: write feed address: %w", err)
+	}
 	if err := writePublishState(r.work, publishState{
 		Address:            addressText,
 		FeedKey:            r.feedKey.PublicKeyText(),
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
 	}); err != nil {
+		removeNewAddress()
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	success = true

@@ -438,6 +438,83 @@ func TestTOOT39FailedExportReleasesWorkDirLock(t *testing.T) {
 	}
 }
 
+func TestExportHeadWithUnreadablePublishState(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, FeedAddressFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, PublishStateFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	if head.Feed != id.root.StatementID() {
+		t.Fatalf("head feed = %s, want %s", head.Feed, id.root.StatementID())
+	}
+}
+
+func TestExportHeadWithoutAddressCopies(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{PublishStateFile, FeedAddressFile} {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	if head.Feed != id.root.StatementID() {
+		t.Fatalf("head feed = %s, want %s", head.Feed, id.root.StatementID())
+	}
+}
+
+func TestAppendAfterPublishStateLossKeepsFeedAddress(t *testing.T) {
+	id, _, work, _, wantAddress := makeRotatedPublish(t)
+	writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged\n"), 0o644)
+
+	// Export and append both read the durable address copy when the state
+	// is unusable.
+	head := toot39ExportTestHead(t, work, filepath.Join(t.TempDir(), "head.txt"))
+	verified := verifyWorkIndex(t, work, mustAddress(t, id))
+	listed := verified.Log.State().Listed()
+	if len(listed) == 0 {
+		t.Fatal("no listed dataset to retire")
+	}
+	entry := toot39SignOperatorEntry(t, index.KindRetire, head.Head, listed[0].DatasetID, id.operator)
+	entryPath := filepath.Join(t.TempDir(), "retire.entry")
+	toot39WriteEntryFile(t, entryPath, entry)
+	if _, err := Append(context.Background(), AppendOptions{
+		WorkDir:    work,
+		EntryPaths: []string{entryPath},
+		NoSeed:     true,
+		Now:        testNow,
+	}); err != nil {
+		t.Fatalf("append with damaged state: %v", err)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired state: ok=%v err=%v", ok, err)
+	}
+	if state.Address != wantAddress {
+		t.Fatalf("state address = %q, want original %q", state.Address, wantAddress)
+	}
+	assertFeedAddressCopy(t, work, wantAddress)
+}
+
 func TestTOOT39ExportIgnoresWrongFeedPublishState(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
