@@ -78,7 +78,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 ### Other programs in this repository
 
-This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. Three things hold whatever is added:
+This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) (TOOT-105) designs Trombone. Three things hold whatever is added:
 
 - `trumpet` stays one static binary with the behaviour described here. It contains no **Trombone** package and never starts another process.
 - Nothing in a feed can make a machine run code.
@@ -3053,6 +3053,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
+- Trombone's workstream file, owner's log records, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions

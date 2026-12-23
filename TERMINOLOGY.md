@@ -96,17 +96,35 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 
 ## The Brass family
 
-Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). None of this is built.
+Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and, for Trombone's own terms, [decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md). None of this is built.
 
 | Term | Meaning |
 | --- | --- |
 | **Brass** | The family of programs built from this repository, and the planned `brass` binary that holds all of them. |
-| **Trombone** | The planned module that runs trusted batch jobs. TOOT-105 designs it. |
+| **Trombone** | The planned module that runs trusted batch jobs. |
 | **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys. Say "Go module" for the other meaning. |
 | **Family key** | A person's own key, one for the whole family. It signs key lists and invites and is never held by a module. |
 | **Module key** | A key one module uses on one machine. It counts only while it is on its person's current key list. |
 | **Key list** | A file signed by a family key that names every module key that person uses for one module now. |
 | **Invite** | A file in which one person's family key vouches for another's after they meet. It grants no access by itself. |
+| **Workstream** | One owner's shared list of tasks and the people admitted to work on it. |
+| **Owner** | The person who starts a workstream, and the one machine of theirs that keeps its log. Never the owner of a worker's machine: say "the machine's person". |
+| **Member** | A person the owner has admitted to a workstream. |
+| **Worker** | A Trombone process that runs jobs for a workstream on a member's machine. |
+| **Workstream file** | The file a worker's person accepts to join. It names the owner's family key, the owner machine's module key, the workstream and an address. |
+| **Vouch** | An invite counted inside one workstream. It counts while it traces back to the owner through current members. |
+| **Cross-signing** | A second vouch for a member, from someone else who has met them. |
+| **Removal** | The owner ending one person's membership, with a recorded reason. It takes back nothing the person already received. |
+| **Review** | A neutral person looking at whether a member should stay, after the only person who vouched for them was removed for bad conduct. |
+| **Task** | A fixed specification of a task type, its parameters and its inputs. It is pure: inputs in, outputs out, no other effect. |
+| **Task ID** | SHA-256 of a task's specification, which includes its input hashes and dataset IDs. |
+| **Task type** | A kind of work compiled into Trombone, with its own arguments, limits and check. An owner cannot send commands. |
+| **Job** | One run of a task on one worker, inside a sandbox. |
+| **Job folder** | The in-memory folder that is the only place a job can write. |
+| **Lease** | Permission for one worker to work on one task until a deadline it can renew. It is not a lock. |
+| **Check** | A task type's own test of a result. It shows that a result is plausible, not that it is right. |
+| **Storage key** | The key that opens the inputs and results stored on an owner's machine. It is kept outside the data directory. |
+| **Glissando** | A worker giving its machine back to the machine's person: ease, hold, hand off, and slide back up when idle. The person can stop it at once at any point. |
 
 ## Which word wins
 
@@ -126,3 +144,8 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | eviction | deletion, swap | A client making room. Elephant's swap rule does not exist here. |
 | succession | rotation (of the operator key by trustees) | Trustees replacing the operator key. |
 | freeze | revoke | A freeze stops a key from a cutoff. It does not replace it. |
+| owner | operator (for a workstream) | The operator holds an archive's operator key. |
+| lease | claim, lock | A claim is what a peer says about its pieces. A lease expires and does not stop a second worker. |
+| check | audit (of a result) | An audit tests another holder's stored copy. |
+| removal | delete, revoke, mute (of a person) | A delete is a signed index entry. "Mute" is proposed, not adopted. |
+| hold (Glissando) | freeze, pause a lease | A freeze is a trustee notice. Outside Glissando, "hold" means having a dataset. |
