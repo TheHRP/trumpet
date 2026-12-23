@@ -289,7 +289,13 @@ func SaveDatasetTorrent(workDir string, torrent swarm.Torrent, tempDir ...string
 	id := FormatDatasetID(torrent.InfoHash)
 	relative := filepath.Join("torrents", id+".torrent")
 	path := filepath.Join(workDir, relative)
-	if err := writeArchiveFileStaged(workDir, staging, relative, torrent.Metadata); err != nil {
+	var err error
+	if staging == "" {
+		err = writeArchiveFile(workDir, relative, torrent.Metadata)
+	} else {
+		err = writeArchiveFileStaged(workDir, staging, relative, torrent.Metadata)
+	}
+	if err != nil {
 		return "", err
 	}
 	return path, nil
