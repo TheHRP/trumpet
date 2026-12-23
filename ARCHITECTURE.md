@@ -41,7 +41,7 @@ Non-goals:
 - Anonymity for volunteers.
 - Erasure coding.
 - Proof that a volunteer really stores the data.
-- Access control or encryption in an `open` feed, the only class with a meaning today. Every dataset there is public. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) (TOOT-101) defines a `private` class; nothing implements it yet.
+- Access control or encryption in an `open` feed, the only class that works today. Every dataset there is public. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) (TOOT-101) defines a `private` class; nothing implements it yet.
 - An exact, authoritative count of copies.
 
 ## One binary
@@ -405,7 +405,7 @@ trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<
 
 The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity. TOOT-72 proposes `trumpet-root 2` for forks and for 3 to 9 trustees, under [Thresholds](#thresholds).
 
-The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` has meaning today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
+The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` is implemented today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
 
 The root Statement ID is SHA-256 over the complete root file. It is the feed's identity and the hash part of its feed address. The root needs no signature: possessing a root file whose ID equals that hash is the proof. A different line ending, field order or spelling is a different feed.
 
@@ -1619,7 +1619,7 @@ The first check prints `OK` for the four whole-file paths and the two parts. The
 | The append-only test compares entries and key statements | It also compares envelopes |
 | `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
 | `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
-| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more. The holder first stops serving and audits the others again, and only then erases or leaves |
+| Eviction and seed and leave need 5 other verified holders, and audits aim for 6 | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The holder first stops serving and audits the others again, and only then erases or leaves |
 | Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
 
 Trust, key statements, placement, how an audit works, rescue and quarantine do not differ.

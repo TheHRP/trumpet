@@ -80,7 +80,7 @@ The outer `manifest` therefore says nothing about the originals:
 
 The two lists join by path: the name list says which stored file to decrypt, and the manifest checks the result. Paths in both obey today's path-safety rules, checked again after decryption. Because all of this is inside the dataset, the signed dataset ID covers it.
 
-- **Size.** For an original of `p` bytes the encrypted file is `H + 16 + p + 16 × max(1, ceil(p / 65,536))` bytes, where `H` is 1,627 for secure keys and 168 for compat keys. For 10,000 tiny files that adds 16.6 MB or 2 MB. Both caps, the add entry's `size` and every budget count encrypted bytes. The metadata files count toward the file cap, so a dataset holds at most 9,997 originals.
+- **Size.** For an original of `p` bytes the encrypted file is `H + 16 + p + 16 × max(1, ceil(p / 65,536))` bytes, where `H` is 1,627 for secure keys and 168 for compat keys. For 10,000 tiny files that adds 16.6 MB or 2 MB. Both caps, the add entry's `size` and every budget count encrypted bytes. The metadata files count toward the file cap, so a dataset holds at most 9,997 distinct originals.
 - **Split files.** The original is split first and each part is encrypted in its own dataset, under that dataset's key. Decrypt the parts, join them with `cat`, and check the result against the opened `wholes`. `publish` must choose parts that still fit the size cap once encrypted.
 - **Not repeatable.** Keys are random, so encrypting the same files twice gives different dataset IDs. If `publish` is interrupted before its index is written, it throws the staged datasets away and encrypts again.
 - **More disk.** The archive cannot hard-link the originals. Its work directory holds a full encrypted copy.
@@ -144,14 +144,15 @@ With the index and the datasets from any BitTorrent client, a reader needs `age`
 
 ```sh
 umask 077
-id=<dataset ID>                           # its folder holds the outer manifest
+id=<dataset ID>
+dir=<dataset folder>                      # as downloaded; it holds the outer manifest
 fail() { echo "stopped: $1" >&2; exit 1; }
 work=$(mktemp -d "$PWD/work.XXXXXX"); trap 'rm -rf "$work"' EXIT
 for e in envelopes/*.age; do age -d -i reader.key "$e" 2>/dev/null; done |
   grep -A1 "^# dataset $id\$" | grep '^AGE-SECRET-KEY-' | sort -u > "$work/key"
 [ -s "$work/key" ] || fail "no key for $id"
-unlock() { age -d -i "$work/key" "$id/$(echo "$1" | cut -c1-2)/$1"; }
-stored() { grep "  $1\$" "$id/manifest" | cut -c1-64; }
+unlock() { age -d -i "$work/key" "$dir/$(echo "$1" | cut -c1-2)/$1"; }
+stored() { grep "  $1\$" "$dir/manifest" | cut -c1-64; }
 unlock "$(stored manifest.age)" > "$work/manifest" || fail "manifest"
 unlock "$(stored names.age)"    > "$work/names"    || fail "names"
 mkdir -p out
@@ -312,7 +313,7 @@ A fixed five can never be reached by three friends. So in a private feed two num
 - **A larger number applies at once. A smaller one waits 30 days** on each client's own clock, because it makes eviction easier. This also gives trustees time to act if the operator key is stolen. Until then the client uses the largest number in force.
 - **No number, no change.** Until a client has a `group` entry it uses five. `publish` asks for the number at the first publish.
 - **Older clients.** A release that does not know `private` can join only with `--accept-class`. It ignores the `group` entry and keeps to five, which is too few in a group of eight or more. So the first release that supports `private` must also make `follow` refuse a class it does not implement, whatever flag is given. Everyone in a group needs that release or a later one.
-- **It is a requirement, never evidence.** Each client still proves every copy with its own audits from the last 7 days, as rule 6 demands, and again at the end as above. Counts from anyone else still cannot cause an eviction. The audit target becomes the needed number plus one.
+- **It is a requirement, never evidence.** Each client still proves every copy with its own audits from the last 7 days, as rule 6 demands, and again at the end as above. Counts from anyone else still cannot cause an eviction. The audit target becomes the needed number plus one, or every other machine in the group if that is fewer.
 
 What follows for a small group:
 
