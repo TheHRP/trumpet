@@ -52,7 +52,9 @@ type WorkDir struct {
 
 // OpenWorkDir opens path, creating it and its marker when create is true.
 // A non-empty directory without the exact marker is refused and left
-// untouched.
+// untouched, except for a marker write that a crash interrupted: when the
+// directory holds only a TRUMPET-WORK prefix of the current marker, the
+// marker is completed.
 func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 	if path == "" {
 		return nil, errors.New("publish: work directory is empty")
@@ -71,8 +73,8 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		if err := os.MkdirAll(absolute, 0o755); err != nil {
 			return nil, fmt.Errorf("publish: create work directory: %w", err)
 		}
-		if err := writeNewFile(filepath.Join(absolute, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
-			return nil, fmt.Errorf("publish: create work directory marker: %w", err)
+		if err := createWorkMarker(absolute); err != nil {
+			return nil, err
 		}
 	case err != nil:
 		return nil, fmt.Errorf("publish: inspect work directory: %w", err)
@@ -83,15 +85,28 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		if err != nil {
 			return nil, fmt.Errorf("publish: read work directory: %w", err)
 		}
-		if len(entries) == 0 {
+		switch {
+		case len(entries) == 0:
 			if !create {
 				return nil, fmt.Errorf("publish: work directory %s is empty", path)
 			}
-			if err := writeNewFile(filepath.Join(absolute, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
-				return nil, fmt.Errorf("publish: create work directory marker: %w", err)
+			if err := createWorkMarker(absolute); err != nil {
+				return nil, err
 			}
-		} else if err := checkMarker(absolute); err != nil {
-			return nil, err
+		case create:
+			recovered, err := recoverTruncatedWorkMarker(absolute, entries)
+			if err != nil {
+				return nil, err
+			}
+			if !recovered {
+				if err := checkMarker(absolute); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			if err := checkMarker(absolute); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -104,6 +119,55 @@ func OpenWorkDir(path string, create bool) (*WorkDir, error) {
 		return nil, fmt.Errorf("publish: open work directory: %w", err)
 	}
 	return &WorkDir{Root: resolved, dir: dir}, nil
+}
+
+func createWorkMarker(root string) error {
+	if err := writeNewFile(filepath.Join(root, WorkMarker), []byte(workMarkerContents), 0o644); err != nil {
+		return fmt.Errorf("publish: create work directory marker: %w", err)
+	}
+	return nil
+}
+
+// truncatedWorkMarker reports whether root holds nothing but a regular
+// TRUMPET-WORK whose contents are a strict prefix of the marker. An empty
+// file counts: a crash can happen after the file is created and before any
+// byte reaches it. Anything else, including a truncated marker next to an
+// unknown file, is not ours to complete.
+func truncatedWorkMarker(root string, entries []os.DirEntry) (bool, error) {
+	if len(entries) != 1 || entries[0].Name() != WorkMarker {
+		return false, nil
+	}
+	path := filepath.Join(root, WorkMarker)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, fmt.Errorf("publish: inspect work directory marker: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("publish: read work directory marker: %w", err)
+	}
+	return len(contents) < len(workMarkerContents) && string(contents) == workMarkerContents[:len(contents)], nil
+}
+
+// recoverTruncatedWorkMarker completes the interrupted first marker write
+// described by truncatedWorkMarker. Removing the prefix first keeps every
+// later crash recoverable: the directory is then empty, or holds a new
+// prefix, and both are recognized on the next run.
+func recoverTruncatedWorkMarker(root string, entries []os.DirEntry) (bool, error) {
+	truncated, err := truncatedWorkMarker(root, entries)
+	if err != nil || !truncated {
+		return false, err
+	}
+	if err := os.Remove(filepath.Join(root, WorkMarker)); err != nil {
+		return false, fmt.Errorf("publish: remove interrupted work directory marker: %w", err)
+	}
+	if err := createWorkMarker(root); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func checkMarker(root string) error {
@@ -206,40 +270,179 @@ const (
 	indexStagingPrefix       = ".index-tmp-"
 	indexTorrentBackupPrefix = ".index-torrent-old-"
 	datasetStagingPrefix     = ".publish-datasets-"
+
+	// managedTempDirName holds every temporary entry that recovery may
+	// remove. The marker makes the directory itself prove ownership: a
+	// lookalike without the exact marker is unknown data and is left alone.
+	managedTempDirName       = ".publish-tmp"
+	managedTempMarkerName    = "TRUMPET-TMP"
+	managedTempMarkerContent = "trumpet publish temporary directory\nformat 1\n"
+	managedTempInitPrefix    = ".publish-tmp-init-"
+	managedTempRetiredPrefix = ".publish-tmp-old-"
 )
 
-// recoverInterruptedCommit finishes the part of an index replacement that
-// is safe to finish automatically. The index directory is swapped with two
-// renames; a crash between them leaves the previous index in .index-old-*,
-// and a crash later leaves that backup behind. It also removes temporary
-// staging directories and obsolete torrent backups, which are never inputs.
-func recoverInterruptedCommit(root string) error {
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
+func managedTempPath(root string) string {
+	return filepath.Join(root, managedTempDirName)
+}
+
+// validManagedTempDir reports whether path is a real directory carrying
+// the exact ownership marker. Symbolic links and lookalikes are not ours.
+func validManagedTempDir(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	contents, err := readFileIfRegular(filepath.Join(path, managedTempMarkerName))
+	return err == nil && string(contents) == managedTempMarkerContent
+}
+
+// ensureManagedTempDir returns the work directory's managed temporary
+// directory, creating it with its ownership marker when it is missing. The
+// marked directory is built under a unique temporary name and renamed into
+// place, so a crash can never leave a markerless .publish-tmp behind. An
+// existing path that does not carry the marker is unknown data: it is
+// refused, never reused or removed.
+func ensureManagedTempDir(root string) (string, error) {
+	path := managedTempPath(root)
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !validManagedTempDir(path) {
+			return "", fmt.Errorf("publish: %s is not a trumpet temporary directory", path)
+		}
+		return path, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", err
+	}
+
+	staging, err := os.MkdirTemp(root, managedTempInitPrefix)
+	if err != nil {
+		return "", err
+	}
+	if err := writeNewFile(filepath.Join(staging, managedTempMarkerName), []byte(managedTempMarkerContent), 0o600); err != nil {
+		_ = os.RemoveAll(staging)
+		return "", err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		_ = os.RemoveAll(staging)
+		return "", fmt.Errorf("publish: %s appeared while creating it", path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		_ = os.RemoveAll(staging)
+		return "", err
+	}
+	if err := os.Rename(staging, path); err != nil {
+		_ = os.RemoveAll(staging)
+		return "", err
+	}
+	return path, nil
+}
+
+// ManagedTempDir returns the work directory's managed temporary
+// directory, creating it with its ownership marker when needed.
+func (w *WorkDir) ManagedTempDir() (string, error) {
+	return ensureManagedTempDir(w.Root)
+}
+
+// reserveManagedTempName returns an unused sibling name with prefix. The
+// caller renames the managed directory to it before removing anything.
+func reserveManagedTempName(root, prefix string) (string, error) {
+	path, err := os.MkdirTemp(root, prefix)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Remove(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// retireManagedTempDir moves the managed directory aside under a unique
+// name and then removes it. The rename is atomic, so a crash leaves either
+// the marked .publish-tmp or a marked .publish-tmp-old-* directory, never a
+// markerless .publish-tmp that would block the next run.
+func retireManagedTempDir(root string) error {
+	path := managedTempPath(root)
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	var backups []string
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !validManagedTempDir(path) {
+		return nil
+	}
+	retired, err := reserveManagedTempName(root, managedTempRetiredPrefix)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(path, retired); err != nil {
+		return err
+	}
+	return os.RemoveAll(retired)
+}
+
+// removeManagedTempDirIfEmpty retires the managed temporary directory when
+// it holds nothing but its marker. It runs after the staging directories
+// have been removed, so a successful run leaves no temporary directory.
+func removeManagedTempDirIfEmpty(root string) {
+	path := managedTempPath(root)
+	if !validManagedTempDir(path) {
+		return
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil || len(entries) != 1 || entries[0].Name() != managedTempMarkerName {
+		return
+	}
+	_ = retireManagedTempDir(root)
+}
+
+// recoverInterruptedCommit finishes the part of an index replacement that
+// is safe to finish automatically. The index directory is swapped with two
+// renames; a crash between them leaves the previous index in a backup
+// inside the managed temporary directory, and a crash later leaves that
+// backup behind. Recovery restores the backup when the index is missing,
+// then removes the managed temporary directory and any retired or
+// never-installed siblings that carry the same ownership marker. Entries
+// outside the marked directories are unknown files and are never touched,
+// even when their names look like temporary names.
+func recoverInterruptedCommit(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	fixed := managedTempPath(root)
+	var tempDirs []string
+	if validManagedTempDir(fixed) {
+		tempDirs = append(tempDirs, fixed)
+	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if !strings.HasPrefix(name, managedTempInitPrefix) && !strings.HasPrefix(name, managedTempRetiredPrefix) {
+			continue
+		}
 		path := filepath.Join(root, name)
-		switch {
-		case strings.HasPrefix(name, indexBackupPrefix):
-			if entry.IsDir() {
-				backups = append(backups, path)
-			}
-		case strings.HasPrefix(name, indexStagingPrefix),
-			strings.HasPrefix(name, datasetStagingPrefix):
-			if entry.IsDir() {
-				if err := os.RemoveAll(path); err != nil {
-					return err
-				}
-			}
-		case strings.HasPrefix(name, indexTorrentBackupPrefix):
-			if err := os.RemoveAll(path); err != nil {
-				return err
+		if validManagedTempDir(path) {
+			tempDirs = append(tempDirs, path)
+		}
+	}
+	if len(tempDirs) == 0 {
+		return nil
+	}
+
+	var backups []string
+	for _, dir := range tempDirs {
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range dirEntries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), indexBackupPrefix) {
+				backups = append(backups, filepath.Join(dir, entry.Name()))
 			}
 		}
 	}
@@ -271,10 +474,15 @@ func recoverInterruptedCommit(root string) error {
 		if err := os.Rename(backups[newest], indexPath); err != nil {
 			return fmt.Errorf("publish: restore interrupted index: %w", err)
 		}
-		backups = append(backups[:newest], backups[newest+1:]...)
 	}
-	for _, backup := range backups {
-		if err := os.RemoveAll(backup); err != nil {
+	for _, dir := range tempDirs {
+		if dir == fixed {
+			if err := retireManagedTempDir(root); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
 	}

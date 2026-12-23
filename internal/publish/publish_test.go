@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,6 +275,9 @@ func TestSecondRunNoChangesWritesNothing(t *testing.T) {
 	stateAfter, _ := os.ReadFile(filepath.Join(work, "publish-state"))
 	if !bytes.Equal(stateBefore, stateAfter) {
 		t.Fatal("publish-state changed on a no-op run")
+	}
+	if _, err := os.Stat(filepath.Join(work, managedTempDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived a no-op run: %v", err)
 	}
 }
 
@@ -636,6 +640,73 @@ func TestNextRecordSequenceFollowsExistingRecord(t *testing.T) {
 	}
 }
 
+func TestNextRecordSequenceIgnoresAnotherRootsRecord(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same feed key can sign records under another root's salt. That
+	// record is another feed's BEP 44 item, so it must not advance this
+	// feed's sequence.
+	otherRoot := id.root.RootHash()
+	otherRoot[0] ^= 0xff
+	record, err := feed.SignRecord(otherRoot, first.IndexInfoHash, 5, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	result, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NextRecordSeq != 1 {
+		t.Fatalf("next record sequence = %d, want 1", result.NextRecordSeq)
+	}
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read publish state: %v %v", ok, err)
+	}
+	if state.NextRecordSequence != 1 {
+		t.Fatalf("stored next record sequence = %d, want 1", state.NextRecordSequence)
+	}
+}
+
+func TestNextRecordSequenceRejectsMaximumRecord(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), first.IndexInfoHash, math.MaxInt64, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	_, err = Run(context.Background(), id.options(source, work))
+	if err == nil || !strings.Contains(err.Error(), "no valid next sequence") {
+		t.Fatalf("error = %v, want maximum-sequence rejection", err)
+	}
+}
+
 func mustOpenWork(t *testing.T, path string) *WorkDir {
 	t.Helper()
 	work, err := OpenWorkDir(path, false)
@@ -643,6 +714,103 @@ func mustOpenWork(t *testing.T, path string) *WorkDir {
 		t.Fatal(err)
 	}
 	return work
+}
+
+func TestCorruptPublishStateIsRebuilt(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	first, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := feed.SignRecord(id.root.RootHash(), first.IndexInfoHash, 5, id.feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveRecord(filepath.Join(work, "dht-record.item"), record); err != nil {
+		t.Fatal(err)
+	}
+
+	// A publish that adds data must not be stopped by a damaged cache.
+	writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+	second, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("publish with corrupt state: %v", err)
+	}
+	if second.NothingNew {
+		t.Fatal("second run reported nothing new")
+	}
+	if second.NextRecordSeq != 6 {
+		t.Fatalf("next record sequence = %d, want 6", second.NextRecordSeq)
+	}
+	assertRepairedPublishState(t, work, second, 6)
+
+	// A no-op run must reach the repair path and rewrite the same state.
+	writeTestFile(t, filepath.Join(work, PublishStateFile), []byte("damaged again\n"), 0o644)
+	third, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("no-op with corrupt state: %v", err)
+	}
+	if !third.NothingNew {
+		t.Fatal("third run did not report nothing new")
+	}
+	if third.NextRecordSeq != 6 {
+		t.Fatalf("repaired next record sequence = %d, want 6", third.NextRecordSeq)
+	}
+	assertRepairedPublishState(t, work, third, 6)
+}
+
+func TestPublishStateDirectoryIsFatal(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(work, PublishStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, PublishStateFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+
+	if _, err := Run(context.Background(), id.options(source, work)); err == nil ||
+		!strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("error = %v, want non-regular publish-state failure", err)
+	}
+}
+
+func assertRepairedPublishState(t *testing.T, work string, result Result, sequence int64) {
+	t.Helper()
+	state, ok, err := readPublishState(mustOpenWork(t, work))
+	if err != nil || !ok {
+		t.Fatalf("read repaired publish state: ok=%v err=%v", ok, err)
+	}
+	if state.NextRecordSequence != sequence {
+		t.Fatalf("stored next record sequence = %d, want %d", state.NextRecordSequence, sequence)
+	}
+	address, err := result.Address.Text()
+	if err != nil {
+		t.Fatalf("encode feed address: %v", err)
+	}
+	if state.Address != address {
+		t.Fatalf("state address = %q, want %q", state.Address, address)
+	}
+	if state.FeedKey != result.FeedKey.PublicKeyText() {
+		t.Fatalf("state feed key = %q, want %q", state.FeedKey, result.FeedKey.PublicKeyText())
+	}
+	if state.IndexInfoHash != result.IndexInfoText {
+		t.Fatalf("state index info hash = %q, want %q", state.IndexInfoHash, result.IndexInfoText)
+	}
 }
 
 func TestKeyStatementOnlyPublishReplacesFeedKey(t *testing.T) {
@@ -807,7 +975,12 @@ func TestInterruptedIndexRenameRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexBefore := treeSnapshot(t, filepath.Join(work, IndexDirectory))
-	backup := filepath.Join(work, indexBackupPrefix+"test")
+	managed := managedTempPath(work)
+	if err := os.Mkdir(managed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(managed, managedTempMarkerName), []byte(managedTempMarkerContent), 0o600)
+	backup := filepath.Join(managed, indexBackupPrefix+"test")
 	if err := os.Rename(filepath.Join(work, IndexDirectory), backup); err != nil {
 		t.Fatal(err)
 	}
@@ -827,6 +1000,146 @@ func TestInterruptedIndexRenameRecovers(t *testing.T) {
 	}
 	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("backup still exists: %v", err)
+	}
+}
+
+func TestCrashedWorkMarkerWriteRecovers(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		contents string
+	}{
+		{name: "empty file", contents: ""},
+		{name: "first line", contents: "trumpet archive work directory\n"},
+		{name: "partial line", contents: "trumpet archive work dir"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := t.TempDir()
+			source := filepath.Join(base, "demo")
+			work := filepath.Join(base, "work")
+			makeWorkedSource(t, source)
+			id := makeIdentity(t, base)
+			// The first publish creates the work directory and starts writing
+			// TRUMPET-WORK. A process death here leaves a prefix, not a
+			// marker the next run may trust.
+			writeTestFile(t, filepath.Join(work, WorkMarker), []byte(test.contents), 0o644)
+
+			if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+				t.Fatalf("publish after interrupted marker write: %v", err)
+			}
+			contents, err := os.ReadFile(filepath.Join(work, WorkMarker))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(contents) != workMarkerContents {
+				t.Fatalf("marker = %q, want %q", contents, workMarkerContents)
+			}
+			mustOpenWork(t, work)
+		})
+	}
+}
+
+func TestTruncatedWorkMarkerWithOtherFilesIsRefused(t *testing.T) {
+	work := t.TempDir()
+	marker := filepath.Join(work, WorkMarker)
+	truncated := []byte("trumpet archive work")
+	writeTestFile(t, marker, truncated, 0o644)
+	writeTestFile(t, filepath.Join(work, "keep.bin"), []byte("unknown"), 0o600)
+
+	if _, err := OpenWorkDir(work, true); !errors.Is(err, ErrWorkDirMarker) {
+		t.Fatalf("error = %v, want %v", err, ErrWorkDirMarker)
+	}
+	contents, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(contents, truncated) {
+		t.Fatalf("truncated marker changed: %q", contents)
+	}
+}
+
+func TestNonPrefixWorkMarkerIsRefused(t *testing.T) {
+	work := t.TempDir()
+	marker := filepath.Join(work, WorkMarker)
+	contents := []byte("trumpet archive work directorX")
+	writeTestFile(t, marker, contents, 0o644)
+
+	if _, err := OpenWorkDir(work, true); !errors.Is(err, ErrWorkDirMarker) {
+		t.Fatalf("error = %v, want %v", err, ErrWorkDirMarker)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, contents) {
+		t.Fatalf("foreign marker changed: %q", got)
+	}
+}
+
+func TestRecoveryLeavesUnknownLookalikesAfterFailedPublish(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+
+	lookalikes := []string{
+		filepath.Join(work, ".index-tmp-notes", "keep.bin"),
+		filepath.Join(work, ".publish-datasets-notes", "keep.bin"),
+		filepath.Join(work, ".index-old-notes", "keep.bin"),
+		filepath.Join(work, ".index-torrent-old-notes", "keep.bin"),
+		filepath.Join(work, ".publish-tmp-notes", "keep.bin"),
+	}
+	for _, path := range lookalikes {
+		writeTestFile(t, path, []byte("unknown"), 0o600)
+	}
+
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o644)
+	opts := id.options(source, work)
+	opts.CommitHook = func(point string) error {
+		if point == "index-swapped" {
+			return errors.New("stop commit")
+		}
+		return nil
+	}
+	if _, err := Run(context.Background(), opts); err == nil {
+		t.Fatal("run did not stop")
+	}
+
+	managed := managedTempPath(work)
+	entries, err := os.ReadDir(managed)
+	if err != nil {
+		t.Fatalf("managed temporary directory after failed publish: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("failed publish left no managed temporary entries to recover")
+	}
+
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	for _, path := range lookalikes {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("unknown lookalike %s was not left alone: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+}
+
+func TestRecoveryLeavesUnmarkedManagedLookalike(t *testing.T) {
+	root := t.TempDir()
+	lookalike := filepath.Join(root, managedTempDirName, "keep.bin")
+	writeTestFile(t, lookalike, []byte("unknown"), 0o600)
+
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if _, err := os.Stat(lookalike); err != nil {
+		t.Fatalf("unmarked managed-directory lookalike was not left alone: %v", err)
 	}
 }
 

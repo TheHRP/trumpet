@@ -70,7 +70,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
-| `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`) |
+| `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); signs operator entries (`keys entry`). [Commands](#commands) lists the ones for a lost or stolen key |
 
 `trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
 
@@ -121,6 +121,7 @@ Datasets sit directly under the data directory as `<data directory>/<dataset ID>
 ├── lock                                 R  empty file; the lock itself is kernel state
 ├── client-id                            D  random client ID and its creation time
 ├── first-seen                           D  append-only entry and key-statement times
+├── waits                                D  append-only erase clocks, and starts and ends of waits (TOOT-71)
 ├── drops                                D  append-only local drop list
 ├── drops.blocked                        D  fail-closed latch; exists only after drop-list loss
 ├── evictions                            D  append-only eviction ledger
@@ -171,17 +172,18 @@ The durable facts are:
 | --- | --- | --- | --- |
 | That this folder is Trumpet's | `trumpet-data-dir` | A non-empty folder looks foreign and the client refuses to write | Refuse and change nothing. The volunteer restores the two marker lines or chooses another folder; the client never re-adopts a non-empty folder by itself |
 | Random client ID, and when it was created | `client-id` | Every score changes, so placement moves | Generate a new 32-byte ID from the system secure random source and warn loudly on every start for 30 days. Keep every held dataset. Until 30 days after the new ID's recorded creation, automatic eviction is disabled, so the new identity cannot cause an early erase. Signed deletes, emergency erase and local drop keep their own rules |
-| First-seen time of each entry and key statement | `first-seen` | Quarantine, succession and fork-age checks lose their start times | Record a missing time as "now" when the item is next processed; for an item with a pending timer already known, record "now" when the loss is detected. Every 30-day wait restarts in full. Never use an earlier deadline from the state cache. A fork cannot prove that old history is older than the rebuild |
+| First-seen time of each entry and key statement | `first-seen` | Fork-age checks lose their times, and so does a quarantine or succession that has no line in `waits` yet | Record a missing time as "now" when the item is next processed; for an item with a pending timer already known, record "now" when the loss is detected. Every 30-day wait without a line in `waits` restarts in full; a line in `waits` stays valid. Never use an earlier deadline from the state cache. A fork cannot prove that old history is older than the rebuild |
+| When each delete or void first counted, and when each succession wait started and ended | `waits` | Erase clocks and finished waits lose their times | Write a new file holding its header and a `lost` line under a temporary name, flush it, rename it and flush the directory, and only then go on. Every erase clock starts again now. Every delayed replacement first seen before the loss is **recovering**, as the state table under [Succession, veto and trustee replacement](#succession-veto-and-trustee-replacement) says |
 | Datasets the volunteer locally dropped | `drops` | A dropped dataset could be fetched again | Fail closed: create `drops.blocked`, keep seeding what is held, and download no dataset not already held. Warn on every start. No timer clears the latch |
 | Whether the drop list is trustworthy | `drops.blocked` | If `drops` is still missing, the next start recreates the latch. If `drops` was restored, there is no need for it | The latch is removed only by the volunteer, after restoring `drops` or deliberately creating a valid empty list and accepting that old drops may be fetched again |
 | Bytes evicted per feed in the last 7 days | `evictions` | The 5% weekly eviction limit could reset | Disable automatic eviction for 7 days and write a `blocked-until` record. Other erase paths are unaffected |
-| Which datasets are in quarantine, and their bytes | `quarantine/<dataset ID>/` | If the folder is gone, the data is gone. If the reason is unavailable, the client cannot safely time the erase | Never move a quarantined dataset back to active just because state is missing. Re-read the feed indexes and the first-seen log; a lost first-seen time restarts 30 days. If no delete entry can be verified, leave it in quarantine, unseeded, with no erase timer. A later entry that lists it again restores it from disk while it is still there; after erasure it is fetched normally |
+| Which datasets are in quarantine, and their bytes | `quarantine/<dataset ID>/` | If the folder is gone, the data is gone. If the reason is unavailable, the client cannot safely time the erase | Never move a quarantined dataset back to active just because state is missing. Re-read the feed indexes and `waits`; a lost erase clock restarts 30 days. If no delete entry can be verified, leave it in quarantine, unseeded, with no erase timer. A later entry that lists it again restores it from disk while it is still there; after erasure it is fetched normally |
 | Which feeds have history on disk | `feeds/<feed address>/` | That feed's index, key statements and quarantine reasons disappear; the client cannot rebuild them locally | Leave every shared `<dataset ID>/` folder untouched. Re-run `follow` to follow the feed again. A feed is never followed just because its folder exists, and budgets are command-line inputs that are never guessed after a restart |
 
 Three details keep the loss rules safe:
 
-- A first-seen time in the future relative to the client's clock counts as "now" for elapsed-time calculations. Setting the clock back cannot shorten a wait.
-- The state cache may hold a deadline for display, but it never overrides a durable first-seen record. Losing a record can delay an erase, never bring one forward.
+- A first-seen time, or a time in `waits`, in the future relative to the client's clock counts as "now" for elapsed-time calculations. Setting the clock back cannot shorten a wait.
+- The state cache may hold a deadline for display, but it never overrides a durable `first-seen` or `waits` record. Losing a record can delay an erase, never bring one forward.
 - A future-dated eviction-ledger entry counts as "now" in the rolling seven-day window, and a future `blocked-until` stays blocked. Setting the clock back cannot restore eviction allowance or clear a block. Rebuilding a damaged ledger preserves a longer `blocked-until` found in it; a loss can only extend the block.
 
 Audit evidence, verified-holder counts, holder samples, rescue epochs, DHT sequence numbers, last feed-check times and self-check progress are also unrecoverable by a rescan, but they are not durable. They live in the state cache. Losing them means re-auditing, re-fetching or re-checking, which can delay a rescue or eviction but cannot trigger an erase. Rescue epochs end when their samples are lost. An eviction-credit epoch also lives in the state cache; losing it starts the 7-day eviction block described under Placement rather than guessing an older epoch.
@@ -211,7 +213,7 @@ A state file with an unsupported version, bad syntax or an unreadable body is tr
 
 Every write is replace-and-rename in the same directory: write `state.tmp` (or the per-feed `state.tmp`), flush it, rename it over `state`, then flush the directory. A crash leaves either the old complete file or the new complete file. Temporary files are never read as state.
 
-The durable files also have versioned headers: `trumpet-client-id 1`, `trumpet-first-seen 1`, `trumpet-drops 1`, `trumpet-drops-blocked 1` and `trumpet-evictions 1`. A durable file with an unknown header is treated as lost under its loss rule, never as empty. `client-id` holds its header, 32 random bytes as 64 hex characters, and `created=<unix seconds>`. `first-seen` and `evictions` are append-only lines with the same tab-separated `name=value` style: `seen=<unix seconds>` with `entry=<entry hash>` or `statement=<statement hash>`, and `time=<unix seconds>` with `feed=<feed address>`, `dataset=<dataset ID>` and `bytes=<n>`. An eviction-loss record is `blocked-until=<unix seconds>`. `drops` has its header and one `dataset=<dataset ID>` line per drop. `drops.blocked` holds `created=<unix seconds>` and `reason=drops-missing`. Each append is one flushed write. A torn final line in `first-seen` is ignored; any other invalid line means that durable file is lost and its loss rule applies. A torn line in `drops` or `evictions` is treated as loss, because ignoring it could fetch a dropped dataset or permit too much eviction.
+The durable files also have versioned headers: `trumpet-client-id 1`, `trumpet-first-seen 1`, `trumpet-drops 1`, `trumpet-drops-blocked 1` and `trumpet-evictions 1`. A durable file with an unknown header is treated as lost under its loss rule, never as empty. `client-id` holds its header, 32 random bytes as 64 hex characters, and `created=<unix seconds>`. `first-seen` and `evictions` are append-only lines with the same tab-separated `name=value` style: `seen=<unix seconds>` with `entry=<entry hash>` or `statement=<statement hash>`, and `time=<unix seconds>` with `feed=<feed address>`, `dataset=<dataset ID>` and `bytes=<n>`. [Compromise and fork](#compromise-and-fork) adds one more append-only file, `waits`, with the header `trumpet-waits 1`. Its lines are `counted=<unix seconds>` with `entry=<entry hash>` and `signer=<operator key>`, `started=<unix seconds>` or `ended=<unix seconds>` with `statement=<statement hash>`, or `lost=<unix seconds>`. A line is flushed before the client acts on it. A torn final line is ignored; any other invalid line means the file is lost. It is a separate file so that a client that does not know it leaves it alone; `first-seen` does not change. An eviction-loss record is `blocked-until=<unix seconds>`. `drops` has its header and one `dataset=<dataset ID>` line per drop. `drops.blocked` holds `created=<unix seconds>` and `reason=drops-missing`. Each append is one flushed write. A torn final line in `first-seen` is ignored; any other invalid line means that durable file is lost and its loss rule applies. A torn line in `drops` or `evictions` is treated as loss, because ignoring it could fetch a dropped dataset or permit too much eviction. Safety timestamps (`time`, `blocked-until`, `client-id` `created`, and `counted`, `started`, `ended` and `lost` in `waits`) are nonnegative Unix seconds no greater than 9223371974719179007. A larger value is invalid and triggers the containing file's loss rule; safety-window checks use raw Unix seconds so an out-of-range `time.Time` cannot wrap and look old.
 
 ### Rescan (question 9)
 
@@ -225,7 +227,7 @@ On startup the client:
 4. Refetches missing torrent metadata by dataset ID before it can check or seed that dataset. A torrent that does not match the ID is discarded. Unknown files and malformed folder names are ignored for placement but still count as disk use; they are never deleted by rescan. No dataset path may be a symbolic link or resolve outside the data directory: such a dataset is not seeded, and the client leaves it for the volunteer rather than reading, repairing or deleting through the link.
 5. For `partial/<dataset ID>/`, verifies only the pieces recorded as complete before resuming. A partial dataset is never held, seeded or counted as a copy. Discarding a partial download loses bandwidth, not a dataset copy.
 6. Rebuilds each per-feed state from `feeds/<feed address>/`, validating the index torrent against its info hash and refetching what is missing. For each `quarantine/<dataset ID>/`, it looks for the delete entry in the feed indexes. It never seeds a quarantined dataset and never moves one back to active unless a later entry lists it again. If the delete entry cannot be verified, the dataset stays quarantined with no erase timer.
-7. Applies the normal timers only after the durable first-seen records and the quarantine reasons agree. Rescan itself erases nothing.
+7. Applies the normal timers only after the durable `first-seen` and `waits` records and the quarantine reasons agree. Rescan itself erases nothing.
 
 A dataset that fails its piece check is incomplete, not held. The client downloads the bad pieces again and seeds it only after it verifies. This is also how silent disk damage is repaired during the ordinary 30-day cycle.
 
@@ -254,10 +256,10 @@ A second `follow <address> --space <budget>` while one is running uses the same 
 
 Under this layout:
 
-- The client ID, first-seen log, drop list and eviction ledger are client-wide. A local drop applies to every feed, and a fork can read the old first-seen history even if the old feed's folder is gone.
+- The client ID, first-seen log, `waits`, drop list and eviction ledger are client-wide. A local drop applies to every feed, and a fork can read the old first-seen history even if the old feed's folder is gone.
 - Each feed has its own `feeds/<feed address>/` for its index, DHT record, key statements and state cache. The index is always held and seeded by every follower, outside scoring.
 - A dataset listed by two feeds is stored once at `<data directory>/<dataset ID>/` and seeded in both swarms. It counts once against each feed's budget. Neither feed subsidises the other, and the sum of budgets is a conservative bound on disk use.
-- A signed delete from one feed marks the dataset deleted for that feed at once. The swarm is per dataset ID, so a copy held for another feed is still seeded and counts for both. The dataset stays active while any other followed feed still lists it. It moves to `quarantine/` only when no followed feed lists it, and then seeding stops. A later entry in any of those feeds, including a fork, moves it back and verifies it before seeding. If several feeds have deletes pending, the physical erase waits for the latest applicable 30-day timer. This can only delay an erase. Emergency erase and local drop still act at once. If another feed's index cannot be read, the client waits rather than guessing that the dataset is unreferenced.
+- A signed delete from one feed marks the dataset deleted for that feed at once. The swarm is per dataset ID, so a copy held for another feed is still seeded and counts for both. The dataset stays active while any other followed feed still lists it. It moves to `quarantine/` only when no followed feed lists it, and then seeding stops. A later entry in any of those feeds, including a fork, moves it back and verifies it before seeding. If several feeds have deletes pending, the physical erase waits for the latest applicable 30-day timer. This can only delay an erase. Local drop still acts at once. An emergency erase acts at once only when no other followed feed lists the dataset or has its own delete of it still waiting (TOOT-72, [Emergency erase and local drop](#emergency-erase-and-local-drop)). If another feed's index cannot be read, the client waits rather than guessing that the dataset is unreferenced.
 - A dataset no longer listed by a feed stays on disk until the ordinary eviction rules allow its removal; it is not free space just because an index dropped it.
 
 ### What the budget counts, and the smallest budget (question 7)
@@ -294,11 +296,11 @@ Elephant's "Hard links" rules show why this is not free: BitTorrent pieces can s
 
 ## Trust
 
-A client trusts keys, never a hostname. The feed address is text carrying the hash of a root statement and a feed key hint. The root statement lists five trustee keys, the operator key, the feed's class and the hash of its written content policy. Only the hash is trusted; everything else is verified back to it. [Keys, statements and feed addresses](#keys-statements-and-feed-addresses) fixes the exact bytes and the bootstrap checks.
+A client trusts keys, never a hostname. The feed address is text carrying the hash of a root statement and a feed key hint. The root statement lists the trustee keys (five to start with), the operator key, the feed's class and the hash of its written content policy. Only the hash is trusted; everything else is verified back to it. [Keys, statements and feed addresses](#keys-statements-and-feed-addresses) fixes the exact bytes and the bootstrap checks.
 
 ```mermaid
 flowchart LR
-    T["Trustee keys<br/>five parties, offline"] -- "freeze at once,<br/>replace after 30 days" --> O["Operator key<br/>the archive, offline"]
+    T["Trustee keys<br/>independent parties, offline"] -- "freeze at once,<br/>replace after 30 days" --> O["Operator key<br/>the archive, offline"]
     O -- "can replace" --> F["Feed key<br/>ingest machine, online"]
     F -- "signs" --> R["DHT record<br/>sequence number and<br/>index info hash"]
     O -- "signs retire,<br/>delete, void" --> I["Index torrent<br/>append-only log"]
@@ -309,10 +311,10 @@ flowchart LR
 | Key | Held by | Kept | Can do |
 | --- | --- | --- | --- |
 | Feed key | The archive's ingest machine | Online | Append datasets to the index |
-| Operator key | The archive | Offline | Retire or delete datasets, void entries, replace the feed key, veto a succession |
-| Trustee keys (5) | Five independent parties | Offline | Any 3 can freeze a key at once or replace the operator key after a delay. Any 4 can replace it at once |
+| Operator key | The archive | Offline | Retire or delete datasets, void entries, replace the feed key, veto a succession or a delayed trustee replacement |
+| Trustee keys (5 to start with) | Independent parties, each a person or an institution | Offline | More than half can freeze a feed or operator key at once, or replace the operator key or a trustee key after a delay. At least four fifths can replace either at once. For five trustees these are 3 and 4 |
 
-Each trustee holds an ordinary key of their own. Nothing is split or reassembled, and replacing a trustee is one more statement signed by three.
+Each trustee holds an ordinary key of their own. Nothing is split or reassembled. Replacing a trustee follows the same two paths as replacing the operator key.
 
 **The feed.** The feed key publishes one small signed record in the DHT, a mutable item as defined in [BEP 44](https://www.bittorrent.org/beps/bep_0044.html). It holds a sequence number and the info hash of the current index torrent, the pattern of [BEP 46](https://bittorrent.org/beps/bep_0046.html). Clients fetch it on a timer and republish it, which needs no private key. Peers in the index swarm also pass the record to each other, so a client cut off from the DHT still hears of updates.
 
@@ -322,7 +324,7 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 **Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees.
 
-**Succession.** If the operator is gone, three trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first sees the statement, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession runs its own full 30 days as well. Slow is the accepted price of caution.
+**Succession.** If the operator is gone, more than half of the trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first holds the statement with enough valid signatures, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession, or long after, runs its own full 30 days as well before the new key can add or take away anything. Slow is the accepted price of caution. [Compromise and fork](#compromise-and-fork) has the exact rules.
 
 **A stolen feed key** can append junk datasets, which the operator key then voids. It cannot retire, delete or rewrite earlier entries.
 
@@ -343,7 +345,7 @@ The ten questions in TOOT-19 have these answers.
 | 7. Class | One to 32 ASCII characters matching `[a-z][a-z0-9-]{0,31}`. Only `open` has a defined meaning. |
 | 8. Content policy | The file `policy.txt` at the root of the index torrent. Its SHA-256 is over the exact UTF-8 file bytes, with no normalization. |
 | 9. Private key files | One unencrypted Ed25519 seed per file, mode 0600. There is no passphrase in the first version; this is a known limit. |
-| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` (three or more current trustee signatures), and `new-operator-key` (three current trustee signatures for the delayed level, or four or more for the immediate level). |
+| 10. Kinds defined now | `new-feed-key` (one operator signature), `new-trustee` and `new-operator-key` (more than half of the trustees for the delayed level, at least four fifths for the immediate level). TOOT-72 adds `freeze` and `veto`. |
 
 ### Common statement encoding
 
@@ -365,7 +367,7 @@ signature ... ...
 
 The first line is the magic and format version. Version 1 fixes SHA-256, Ed25519 and the encodings here; it is not a negotiation field. A reader that does not support a version rejects it rather than guessing.
 
-The second line is the body line. Fields are `name=value`, separated by one space. A name matches `[a-z][a-z0-9-]*`. A value is one or more printable ASCII characters other than space and `=`. Known fields appear in the order given below; unknown fields may only be appended after them. Apart from the five `trustee` fields in a root statement, a name occurs at most once. Unknown fields are still part of the signed and hashed bytes, but version-1 readers give them no meaning. A new meaning that changes authorization requires a new format version.
+The second line is the body line. Fields are `name=value`, separated by one space. A name matches `[a-z][a-z0-9-]*`. A value is one or more printable ASCII characters other than space and `=`. Known fields appear in the order given below; unknown fields may only be appended after them. Apart from the `trustee` fields in a root statement, a name occurs at most once. Unknown fields are still part of the signed and hashed bytes, but version-1 readers give them no meaning. A new meaning that changes authorization requires a new format version. (TOOT-72 makes one exception before the first release, as point J in [Decisions and answers](#decisions-and-answers).)
 
 The **Statement body** is the exact bytes from the start of the file through the LF ending the body line. A signature covers those bytes directly, with no JSON, bencode or other re-encoding and no Ed25519 pre-hash. Appending a signature therefore does not change the bytes already signed. The **Statement ID** is SHA-256 over the Statement body, written as 52 base32 characters. It is not a hash of the signature lines, so adding a signature does not change a statement's ID or the file name derived from it.
 
@@ -390,7 +392,7 @@ trumpet-root 1
 trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<key> class=<class> policy=<policy hash>
 ```
 
-The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity.
+The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity. TOOT-72 proposes `trumpet-root 2` for forks and for 3 to 9 trustees, under [Thresholds](#thresholds).
 
 The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` has meaning today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
 
@@ -413,14 +415,15 @@ The version-1 kinds are:
 | Kind | Kind-specific fields | Required signatures | Effect |
 | --- | --- | --- | --- |
 | `new-feed-key` | `feed-key=<public key>`, plus `after=<entry hash>` for sequence 2 and later | Exactly one, by the operator key in force before this statement | Names the feed key from this point in key history and the entry after which it signs index entries. The new key must differ from the old one. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition; a later anchor must be an entry in the log. |
-| `new-trustee` | `trustee=<new key> replaces=<old key>` | At least three distinct current trustee keys | Replaces one current trustee key. `replaces` must be current; `trustee` must not equal any other remaining trustee key. The set still has five keys. |
-| `new-operator-key` | `operator=<new key> activation=delayed` or `activation=immediate` | Three distinct current trustee keys for the delayed level, or four or more for the immediate level | Starts a 30-day succession with the old operator's veto at the three-trustee level, or replaces the operator key at once at the four-or-more-trustee level. The new key must differ from the old operator key. |
+| `new-trustee` | `trustee=<new key> replaces=<old key> activation=<delayed or immediate> after=<entry hash>` | More than half of the trustees for `delayed`, at least four fifths for `immediate` | Replaces one trustee key, after 30 days with the operator's veto or at once. `replaces` names the seat and `trustee` is a new key, under the rules in [Statement formats](#statement-formats). The number of trustees does not change. |
+| `new-operator-key` | `operator=<new key> activation=<delayed or immediate> after=<entry hash>` | The same two levels | Starts a 30-day succession with the old operator's veto, or replaces the operator key at once. The new key must differ from the old operator key, except in a confirmation. |
+| `freeze`, `veto` | See [Statement formats](#statement-formats) | More than half of the trustees; the operator key | Side statements that take no place in the chain. |
 
-The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. The authorization library reports the trustee level that actually signed: three trustee signatures are `3 trustees`, and four or more are `4 or more trustees`. It does not apply the statement or start a timer. TOOT-72 specifies the full timer, veto and pending-replacement state tables without changing this envelope. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
+The signers are checked against the keys in force immediately before the statement, not against the keys it introduces. `activation` is in the body, so the delayed and immediate forms have different Statement IDs even when they name the same operator key and carry the same signers. The authorization library today reports the trustee level that signed with fixed numbers, `3 trustees` and `4 or more trustees`; TOOT-71 replaces them with the thresholds computed from the number of trustees. It does not apply the statement or start a timer. [Compromise and fork](#compromise-and-fork) specifies timers, vetoes and pending replacements within this envelope, and adds `after` to both kinds, `activation` to `new-trustee`, and an optional `includes` to every chain statement after sequence 1. The example uses the immediate four-signature form so that the next statement can be signed by the new operator key.
 
 `after` is the entry-hash anchor defined in [Index entries, the hash chain, segments and the index torrent](#index-entries-the-hash-chain-segments-and-the-index-torrent). It is required for sequence 2 and later; sequence 1 omits it and is anchored at the root Statement ID by definition. The anchor does not change key-history ordering: the statement is still authorized by the operator key in force immediately before it. It decides which index entries the new feed key may sign, so old-key entries at or before the anchor stay valid. The anchor was added to this version-1 kind by TOOT-25 before any implementation.
 
-The common body and signature lines also carry later kinds. Freeze, veto and fork add their own kind-specific fields and signer rules; an emergency erase can put its operator and trustee co-signatures on the delete entry body using the same signature-line encoding. Carrying an unknown kind is not permission to guess its meaning: an unknown kind that could change key state makes the later key history unverifiable and bootstrap fails closed.
+The common body and signature lines also carry later kinds. Freeze and veto add their own fields and signer rules, and a fork is a new root statement; an emergency erase can put its operator and trustee co-signatures on the delete entry body using the same signature-line encoding. Carrying an unknown kind is not permission to guess its meaning: an unknown kind that could change key state makes the later key history unverifiable and bootstrap fails closed.
 
 ### Key history and the current feed key
 
@@ -432,11 +435,11 @@ For each valid statement, the client applies the statement to the key state prod
 
 The `after` anchor is checked against the index log when key history is used to authorize entries. Sequence 1 is anchored at the root Statement ID by definition. For sequence 2 and later, an anchor that is missing or is before the previous statement's anchor makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log; it does not fall back to the old key. The signature and sequence chain can be valid on its own while the index is still unusable for entry authorization.
 
-Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. Bootstrap stops because it cannot establish a unique current feed key; TOOT-72 defines how a live follower handles such a conflict. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
+Two different valid statements with the same sequence and parent are a fork in key history. A client must not pick one by arrival order, hash order or the greater number of signatures. [How the key set is worked out](#how-the-key-set-is-worked-out) says which one goes first when the signers have different roles. If that leaves two, bootstrap stops because it cannot establish a unique current feed key, and a follower keeps the state before them. A partially signed statement is not a fork: signatures for one Statement ID may be unioned until the required count is reached.
 
 ### The key set resolver (TOOT-24)
 
-`internal/keys` computes the current key set as one pure function. Its inputs are the root statement, a list of key statements each with the time this client first saw it, and the current time. Its result is the current feed key (or "none named yet"), the current operator key, the five current trustee keys, the ignored statements with a reason for each, and the valid feed-key terms in key-history order. The first-seen times and the clock reading are parameters: the resolver reads no clock, file or network and does not mutate its inputs. TOOT-71 can therefore add timers and pending state without changing the callers' shape.
+`internal/keys` computes the current key set as one pure function. Its inputs are the root statement, a list of key statements each with the time this client first saw it, and the current time. Its result is the current feed key (or "none named yet"), the current operator key, the five current trustee keys, the ignored statements with a reason for each, and the valid feed-key terms in key-history order. The first-seen times and the clock reading are parameters: the resolver reads no clock, file or network and does not mutate its inputs. TOOT-71 adds the recorded starts and ends of waits as inputs, timers and pending state, and returns one key per trustee seat, 3 to 9 of them, in place of five. [How the key set is worked out](#how-the-key-set-is-worked-out) has those rules.
 
 This version applies only `new-feed-key` statements. A `new-trustee` or `new-operator-key` statement is recognised and reported as "not applied yet", with its authorization detail, and changes nothing. Until TOOT-71 applies them, the operator key and trustee set stay at the root's values. A statement for another feed, a malformed statement, one with no valid signature, one with an unauthorised signer, or one of an unknown kind is ignored with a reason a person can read.
 
@@ -458,7 +461,7 @@ BEP 44 allows at most 1000 bytes in bencoded `v`, not in the raw file. A stateme
 | `new-trustee`, three trustee signatures | 811 bytes | 815 bytes |
 | `new-operator-key`, four trustee signatures | 943 bytes | 947 bytes |
 
-The 943-byte case leaves 49 raw bytes below the 996-byte transport limit. The size includes the version line, all common fields, the kind-specific fields, four signer keys and four 103-character signatures. Unknown fields count against the same limit. A file over 996 bytes can still travel in the index, but it cannot be put in BEP 44 and is not a valid version-1 DHT statement.
+The 943-byte case leaves 49 raw bytes below the 996-byte transport limit. The size includes the version line, all common fields, the kind-specific fields, four signer keys and four 103-character signatures. Unknown fields count against the same limit. These sizes predate the fields TOOT-72 adds; its [longest files](#worked-test-vector-for-key-compromise) are listed there. A body with one signature always fits. A file with more signatures than fit travels whole in the index and in parts in the DHT, as [How statements travel](#how-statements-travel) says.
 
 ### Feed address text
 
@@ -527,10 +530,10 @@ The ten questions in TOOT-35 have these answers.
 
 | Question | Answer |
 | --- | --- |
-| 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
+| 1. Record value and sequence | `v` is exactly BEP 46's `d2:ih20:<info hash>e`, with no version-1 Trumpet field. The BEP 44 `seq` counts index versions under one feed key and the feed's root-derived record salt: it starts at 1 and increases by exactly 1 for each new index info hash. Re-putting the same index keeps the same item. |
 | 2. Record salt | A 50-byte, domain-separated salt derived from the root Statement ID. It is not empty. A BEP 46 tool that accepts BEP 44 salts can still follow the value. |
 | 3. Root statement | A BEP 44 mutable root item under the feed key hint and the 48-byte root salt holds the exact root file. The address hash authenticates it. It is also `root.txt` in every index torrent and is republished by seeding that torrent. The archive and followers re-put the root item about hourly. |
-| 4. Key statements | The salt is 54 bytes: a domain prefix, the root Statement ID and a one-byte kind code. There is one item per signer and kind, holding the newest statement of that kind signed by that signer. A three-signer statement appears under the three signer keys and a four-signer statement under four. The full history stays in the index. |
+| 4. Key statements | The salt is 54 bytes: a domain prefix, the root Statement ID and a one-byte kind code. There is one item per signer and kind, holding the newest statement of that kind signed by that signer. A statement appears under every key that signed it. The full history stays in the index. |
 | 5. Offline item and sequence | `trumpet keys` writes a `trumpet-dht-item 1` file with every field needed for a keyless put. A record sequence is the index-version counter in the previous record item. A key-statement transport sequence is independent of key history: it is chosen offline as `max(previous transport sequence + 1, Unix seconds)` for that signer, feed and kind. |
 | 6. Lookups | A new client makes up to three root-item lookups, then eleven key-statement lookups, then one record lookup, then fetches the index. The root comes from the root item and is checked again in the index. A steady-state feed check makes 12 BEP 44 lookups: one record, one operator item and ten trustee items. The six signer keys therefore cost eleven lookups, not six. The proposed cost is 576 logical lookups per feed per day, plus index peer lookups and holder sampling. |
 | 7. Republishing | The archive and every follower re-put the current record and the root item about once an hour. A signer's online putter and followers that hold the complete transport item re-put current key-statement items about once an hour. Superseded items and records under an old feed key are not re-put. |
@@ -553,8 +556,10 @@ The prefixes include the final NUL. The kind codes are part of format version 1:
 | Kind code | Statement kind | Which keys can sign the item |
 | --- | --- | --- |
 | `0x01` | `new-feed-key` | The operator key in force before the statement |
-| `0x02` | `new-trustee` | Each of the three signing trustee keys |
-| `0x03` | `new-operator-key` | Each of the three or four signing trustee keys |
+| `0x02` | `new-trustee` | Each signing trustee key |
+| `0x03` | `new-operator-key` | Each signing trustee key |
+| `0x04` | `freeze` (TOOT-72) | Each signing trustee key |
+| `0x05` | `veto` (TOOT-72) | The operator key that signs it |
 
 A later statement kind needs a new code and a row here before it is put in the DHT. The root hash in the salt separates two feeds even if they reuse a key, and the prefixes separate a record from a statement signed by the same key.
 
@@ -566,9 +571,9 @@ d2:ih20:<20-byte index torrent info hash>e
 
 It is 29 bytes. Version-1 writers add no Trumpet field. Readers require exactly one `ih` byte string of 20 bytes and ignore unknown dictionary fields under rule 9; a missing, duplicate or wrongly typed `ih` is invalid. A generic BEP 46 consumer can therefore follow the value when it is given the key and salt, including BEP 46's `s` magnet parameter. Such a consumer does not perform Trumpet's root or key-history checks and is not a trusted bootstrap path.
 
-The BEP 44 sequence number counts index versions published under that feed key. The first record under a key has sequence 1. A record naming a different index info hash has exactly the previous sequence plus one, whether the publish added one segment or two. A re-put of the same info hash uses the same sequence, value and signature. It is not a clock, a put counter or a segment count. A replacement feed key has its own target and starts again at 1; sequence numbers are never compared across keys.
+The BEP 44 sequence number counts index versions published under that feed key and the feed's root-derived record salt. The first record under a key and salt has sequence 1. A record naming a different index info hash has exactly the previous sequence plus one, whether the publish added one segment or two. A re-put of the same info hash uses the same sequence, value and signature. It is not a clock, a put counter or a segment count. A replacement feed key has its own target and starts again at 1; another root under the same key has a different salt and therefore a different target. Sequence numbers are never compared across BEP 44 targets.
 
-**Key-statement value.** `v` is one bencoded byte string containing the complete statement file, including its required signature lines. It is not a dictionary and the file is not re-encoded. For a three-signer statement, the three signers put the same canonical statement bytes under their own keys; for a four-signer statement, four do. A non-signer cannot make a valid item under its key.
+**Key-statement value.** `v` is one bencoded byte string containing the complete statement file, including its required signature lines when they fit. [How statements travel](#how-statements-travel) covers files that do not. It is not a dictionary and the file is not re-encoded. Every signer puts the statement under its own key: the same canonical bytes when the whole file fits, or its own selection of signature lines when it does not. A non-signer cannot make a valid item under its key.
 
 For the DHT only, signature lines in the value are sorted by raw signer public key in ascending order. Signature lines may arrive in any other order in the index, and the Statement ID does not depend on their order. The canonical order makes copies with the same signer set byte-identical, so equal transport sequence numbers cannot produce different values merely because signers assembled the lines in a different order. Different valid signer sets can still produce different values for one Statement ID; a signer packs one complete file and does not switch it at the same transport sequence.
 
@@ -580,11 +585,13 @@ The item under one signer's key and one kind salt is the valid statement with th
 | --- | --- | --- | --- | --- | --- |
 | DHT record | Current feed key; record salt | BEP 46 `d2:ih20:<ih>e` | Feed key | Archive and every follower, about hourly | `v` 29 B; complete item 229 B |
 | `new-feed-key` | Operator key that signs it; statement salt with code `0x01` | Bencoded byte string containing the complete statement file | The same operator key, both inside the file and on the BEP 44 item | The operator's online putter and followers holding the item, about hourly | File 417 B; `v` 421 B; complete item 625 B |
-| `new-trustee` | Each of the three signing trustee keys; code `0x02` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 811 B; `v` 815 B; complete item 1,019 B |
-| `new-operator-key`, delayed or immediate | Each of the three or four signing trustee keys; code `0x03` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 943 B; `v` 947 B; complete item 1,151 B |
+| `new-trustee` | Each signing trustee key; code `0x02` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 811 B; `v` 815 B; complete item 1,019 B |
+| `new-operator-key`, delayed or immediate | Each signing trustee key; code `0x03` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and followers holding the item, about hourly | File 943 B; `v` 947 B; complete item 1,151 B |
+| `freeze` | Each signing trustee key; code `0x04` | Same statement-file byte string | Each signing trustee key | Each signer's online putter and every follower holding the item, about hourly | At most 996 B; `v` at most 1,000 B; complete item at most 1,204 B |
+| `veto` | The operator key that signs it; code `0x05` | Same statement-file byte string | The same operator key | The operator's online putter and every follower holding the item, about hourly | File 347 B; `v` 351 B; complete item 555 B |
 | Root statement | Feed key hint; root salt | Bencoded byte string containing the exact root file | The feed key hint, transport only; the address hash authenticates the root | Archive and every follower, about hourly | File 481 B; `v` 485 B; complete item 665 B (max 1,180 B with unknown fields) |
 
-The complete-item sizes include the outer bencoded dictionary with `k`, `salt`, `seq`, `sig` and `v`, a 19-digit sequence and the full salt. They are the payload sizes before any BEP 10 framing; only the record uses that framing. The `v` sizes are the ones that must fit BEP 44's 1000-byte limit. Statement-file sizes are the maxima from [Publishing statements in BEP 44](#publishing-statements-in-bep-44); unknown fields count against the same limit. With unknown fields, a DHT-publishable statement file is at most 996 bytes, so `v` is at most 1000 bytes and a complete item at most 1,204 bytes for any statement kind. A record value with unknown fields has the same 1000-byte `v` ceiling and a 1,200-byte complete-item ceiling. A root item uses sequence 1, so its complete item is 665 bytes with the defined fields and at most 1,180 bytes with unknown fields. The root file is also `root.txt` in the index torrent, so an index can carry a root larger than the DHT ceiling; a new client then needs that index out of band because no root item can carry it.
+The complete-item sizes include the outer bencoded dictionary with `k`, `salt`, `seq`, `sig` and `v`, a 19-digit sequence and the full salt. They are the payload sizes before any BEP 10 framing; only the record uses that framing. The `v` sizes are the ones that must fit BEP 44's 1000-byte limit. Statement-file sizes are the maxima from [Publishing statements in BEP 44](#publishing-statements-in-bep-44), before TOOT-72 adds fields to the two replacement kinds, whose items can then reach the 996-byte limit; unknown fields count against the same limit. With unknown fields, a DHT-publishable statement file is at most 996 bytes, so `v` is at most 1000 bytes and a complete item at most 1,204 bytes for any statement kind. A record value with unknown fields has the same 1000-byte `v` ceiling and a 1,200-byte complete-item ceiling. A root item uses sequence 1, so its complete item is 665 bytes with the defined fields and at most 1,180 bytes with unknown fields. The root file is also `root.txt` in the index torrent, so an index can carry a root larger than the DHT ceiling; a new client then needs that index out of band because no root item can carry it.
 
 #### Offline ready-to-put items
 
@@ -620,7 +627,7 @@ A new client performs these steps:
 1. **Parse the feed address.** Decode the root hash and feed key hint and check the version, length and checksum. On failure, stop; no lookup is made and no key is guessed. The error suggests a typing error.
 2. **Fetch the root item.** Derive the root salt from the root hash and the target from the hint key and salt. Perform up to three BEP 44 `get` operations. Verify the item's key, salt, bencoded value and BEP 44 signature. If it is missing after three tries, report "feed not found in the DHT yet" and retry with backoff capped at the 30-minute feed-check interval. If an item is found but its root file does not hash to the address, report a possible attack and stop; never retry with relaxed checks. The volunteer may ask for a reissued address or an out-of-band index; there is no fallback to a host, an introducer or a different root.
 3. **Fetch key statements.** Query the operator key under the `new-feed-key` salt and each of the five trustee keys under both trustee-kind salts. Merge the parsed statements with statements already held from an earlier run or an index directory. A missing or invalid item does not erase a held statement.
-4. **Rebuild key history.** Verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply the succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed: stop bootstrap with no current feed key. If no feed key is named, report that distinct result. The current feed key may differ from the hint.
+4. **Rebuild key history.** (When DHT items alone leave a gap, see [How statements travel](#how-statements-travel).) Verify the gapless sequence and `previous` links, the signer thresholds, the feed field and every signature, and apply the succession and compromise rules. An unknown key-changing kind, a fork that leaves no unique current key, or a missing step fails closed: stop bootstrap with no current feed key. If no feed key is named, report that distinct result. The current feed key may differ from the hint.
 5. **Fetch the record.** Derive the record target from the current feed key and the root, perform one BEP 44 `get`, verify the BEP 44 signature and read `ih`. A record under the hint is not used unless the hint is also the current feed key. If `ih` is malformed, keep the record unverified and retry.
 6. **Fetch the index torrent.** Fetch the metadata and payload from BitTorrent peers, using a DHT `get_peers` for the index info hash when peers are not already known. Nothing in the torrent is trusted yet.
 7. **Check the index.** Read `root.txt` and require its exact bytes to equal the root verified in step 2; read `key-statements/` and repeat the key-history checks; then read `policy.txt` and require its exact bytes to hash to the root's `policy` field. If any check fails, discard the candidate and keep the previous verified state.
@@ -633,7 +640,7 @@ An existing follower's 30-minute feed check is:
 3. **Fetch a changed index.** If the verified record names a new info hash, fetch it and repeat steps 6 and 7 above, including the requirement that the record's key is the current feed key. If any check fails, keep the previous index and the previous verified record sequence and retry. A signed record is not adopted merely because its sequence is high.
 4. **Refresh and re-put.** Record the fetch time, schedule the hourly re-puts, and continue with the ordinary feed checks. A record and a swarm copy with the same item cause one index download, not two.
 
-The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. A cold bootstrap adds up to three root-item lookups and the eleven statement lookups. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup.
+The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: one record, one operator item and `5 × 2 = 10` trustee items. That is 24 per hour and 576 per day per feed. The six signer keys do not mean six lookups: the operator key has one kind salt and each trustee key has two. A feed-key change adds one record lookup for the new target in that check. A cold bootstrap adds up to three root-item lookups and the eleven statement lookups. These counts, and every "five trustee keys" in the lookup steps, are for five trustees. When TOOT-69 adds the `freeze` and `veto` slots of TOOT-72, a check with `n` trustees makes `3n + 3` lookups: one record, two operator items and three per trustee. That is 18 for five trustees, or 864 per day, and 30 for nine, plus at most eight for keys that are pending or replaced. A cold bootstrap makes up to three root-item lookups and `3n + 2` statement lookups. These counts do not include the `get_peers` for a changed index, holder sampling, or the UDP RPCs inside one logical lookup.
 
 #### What a client accepts
 
@@ -643,7 +650,7 @@ The per-target sequence rules are:
 
 - **Lower sequence.** Ignore it and keep the verified item. It may be an old copy or a replay.
 - **Equal sequence, identical value.** Accept it as a refresh of fetch and re-put state. For the same key and value the Ed25519 signature is deterministic, so a different signature is invalid.
-- **Equal sequence, different value.** Do not replace a verified item by arrival order, hash order or peer preference. Keep the verified item and report a conflict. For a root item, a different value at sequence 1 is a possible attack and is never accepted by arrival order: the root hash decides. For a record with no verified value yet, wait for a consistent answer or for an index that resolves the conflict; for a key statement, a same-sequence conflict in key history is a fork and follows TOOT-72 rather than a DHT race.
+- **Equal sequence, different value.** Do not replace a verified item by arrival order, hash order or peer preference. Keep the verified item and report a conflict. For a root item, a different value at sequence 1 is a possible attack and is never accepted by arrival order: the root hash decides. For a record with no verified value yet, wait for a consistent answer or for an index that resolves the conflict; for a key statement, a same-sequence conflict in key history follows [How the key set is worked out](#how-the-key-set-is-worked-out) rather than a DHT race.
 - **Higher sequence.** Verify it fully. For a record, update the last verified sequence only after the index it names passes the root, policy and key-history checks. For a key statement, the statement's own `sequence` and `previous` fields, not the transport sequence, decide its place in key history.
 
 A record under a feed key that is no longer current is not used for updates and is not re-put, even if its sequence is higher. During bootstrap the record target is derived from the current feed key named by key history, so a record under the hint is used only when the hint is also current. After a verified key change, the client keeps its old index for continuity but accepts new records only under the new current key. Sequence state is per key, so a later return to a key does not revive an old record without the normal verification.
@@ -694,7 +701,7 @@ Sending rules:
 - After the extension handshakes, send the current verified record once to the new peer, if this client has one.
 - When this client adopts a newer record, send it to every connected peer of that index swarm. Do not send an unchanged record on every feed check.
 - Coalesce to the newest record and send at most one message per peer address per 30 seconds. If an update arrives inside that interval, send the newest at the next permitted instant.
-- Send only on the index torrent swarm. The message carries no key statement, root statement, stats payload or dataset list.
+- Send only on the index torrent swarm. The message carries no key statement, root statement, stats payload or dataset list. Key statements have their own message, `tr_key_statement`, under [How statements travel](#how-statements-travel).
 
 Receiving limits:
 
@@ -864,7 +871,7 @@ feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=yu
 signature vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla gngq5ezpwxw3vtrbigvxe5ktbmeb5jfsbhgqcxe2kehghkob5yj6jjt4tvijadvil4vpsnk4dv4mwa3n3smacedsyjnu3kxcmbguiaq
 ```
 
-The sequence-4 anchor is entry 6 of the index vector below. This statement-only vector does not carry an index, so the anchor is an opaque hash here; the index vector gives its meaning.
+This vector tests encoding, signatures and chaining only. Its sequences 2 and 3 predate the `activation` and `after` fields that TOOT-72 requires, so they change no key under the rules in [Compromise and fork](#compromise-and-fork); the vector there does. The sequence-4 anchor is entry 6 of the index vector below. This statement-only vector does not carry an index, so the anchor is an opaque hash here; the index vector gives its meaning.
 
 ## Index and datasets
 
@@ -884,7 +891,7 @@ The eleven questions have these answers. The later subsections give the byte rul
 | Question | Answer |
 | --- | --- |
 | 1. Entry bytes | An entry has one `trumpet-entry 1` magic line, one `name=value` body line and signature lines, reusing TOOT-19's grammar. The signature covers the magic line and body line, including both LFs. The entry hash is SHA-256 over those same body bytes, without signature lines. The entry number is implied by position. The first entry's `previous` is the root Statement ID: the feed identity carried by the address, not the address text with its replaceable hint. |
-| 2. Time | None. Every timer uses the client's first-seen clock. |
+| 2. Time | None. Every timer uses the client's own clock: `first-seen` for when something arrived, and `waits` for when an erase clock started, and when a wait started or ended (TOOT-72). |
 | 3. Retire | **Recommended, needs the maintainer's answer:** a retired dataset leaves every wanted set. A held copy keeps seeding and stays charged to the budget. It can leave only by the ordinary eviction rules, with a verified replacement, 5 other verified holders and the 5% weekly allowance; by delete; or by local drop. Retire is not a fast removal path. |
 | 4. Void | **Recommended, needs the maintainer's answer:** a void names its target by entry hash and may target an add, retire or delete, not another void. A voided operative add makes the dataset **voided**, which is treated as an ordinary delete with quarantine, never as an emergency erase. Voiding a retire or delete cancels it and restores the state that entry replaced; if that state was listed, seeding resumes from disk when the data is still there. |
 | 5. Weight and collection | Weight is a decimal integer from 1 through 1,000,000 on each add entry. "A collection at weight 2" means the adds made for that collection carry 2; there is no separate collection-wide weight. A collection is a safe path segment of 1 to 248 printable ASCII bytes other than space, `=`, `/` and `\`, not `.` or `..`; ordinary data may not use the reserved `catalog`, which is exactly the collection of a catalog dataset. |
@@ -893,7 +900,7 @@ The eleven questions have these answers. The later subsections give the byte rul
 | 8. Key positions | `new-feed-key` gains `after=<entry hash>` for sequence 2 and later. The new feed key signs entries strictly after that anchor; the old key remains valid for entries up to and including it. Sequence 1 has no `after` field and is anchored at the root Statement ID by definition. The anchor must be the head when the statement is first published, before any further add. |
 | 9. Offline operator entries | **Recommended, needs the maintainer's answer:** `trumpet publish --export-head <file>` writes the head and targets; `trumpet keys entry retire|delete|void` signs offline; `trumpet publish --append <entry file>…` appends. If the head moved, the append is refused and nothing is written. |
 | 10. A new index version | **Recommended, needs the maintainer's answer:** accept only a candidate whose entry bytes and key history extend the held ones. On a valid but divergent or truncated candidate, keep the held log, warn, and keep seeding the held index and datasets. |
-| 11. Limits | A body line is at most 4096 bytes including LF; an entry has at most four signature lines; a segment has 1 to 10,000 entries. A dataset ID may be added again after it is no longer listed, but not while it is already listed. |
+| 11. Limits | A body line is at most 4096 bytes including LF; an entry has at most four signature lines, which TOOT-73 raises to ten; a segment has 1 to 10,000 entries. A dataset ID may be added again after it is no longer listed, but not while it is already listed. |
 
 #### Choices that need the maintainer's answer
 
@@ -924,7 +931,7 @@ A signature line is exactly TOOT-19's:
 signature <52-character signer public key> <103-character signature>
 ```
 
-An entry has at most four signature lines. Only distinct, valid signatures count as signers. A line with malformed key or signature encoding, a repeated signer key, or a bad signature is preserved in the entry bytes but does not count; it does not make the entry or the log malformed. This keeps junk from stopping the chain. Add, retire and void need exactly one valid signer. Delete needs exactly one valid operator signature, or exactly four valid signers for an emergency erase: the operator and three distinct trustees. A signer set that does not match its kind is well-formed but unauthorized and is ignored, not treated as a broken chain. An add signed by the operator, or a delete signed by the feed key, is unauthorized and has no effect.
+An entry has at most ten signature lines: one operator and nine trustees. (The code still allows four; TOOT-73 raises it.) Only distinct, valid signatures count as signers. A line with malformed key or signature encoding, a repeated signer key, or a bad signature is preserved in the entry bytes but does not count; it does not make the entry or the log malformed. This keeps junk from stopping the chain. Add, retire and void need exactly one valid signer. Delete needs a valid signature by the operator key; with valid signatures from more than half of the trustees as well it can be an emergency erase, and with fewer it is an ordinary delete. (The code still ignores a delete with only one or two trustee signatures instead of quarantining it; TOOT-73 changes that.) A signer set that does not match its kind is well-formed but unauthorized and is ignored, not treated as a broken chain. An add signed by the operator, or a delete signed by the feed key, is unauthorized and has no effect.
 
 Syntax and validity are separate. An entry with a parseable magic line and `name=value` field syntax is signature-checked even when a known field is missing, repeated, out of order, or outside its range. Such an entry is invalid, is carried and is ignored, and later entries still verify through it. An unknown kind is treated the same way. A line with bad field syntax or an unsupported magic/version is unparseable and stops verification from that point, as TOOT-27 specifies. Every entry, valid or invalid, must carry a `previous` that matches the preceding entry hash; a missing or different `previous` is a broken chain and also stops verification.
 
@@ -934,7 +941,7 @@ The common body fields are `previous` then `kind`. The kind-specific fields are:
 | --- | --- | --- |
 | `add` | `dataset=<dataset ID> name=<torrent name> size=<bytes> collection=<collection> weight=<weight>` | The feed key in force at that position |
 | `retire` | `dataset=<dataset ID>` | The operator key in force at that position |
-| `delete` | `dataset=<dataset ID>` | The operator key in force; emergency erase also needs any three trustee keys in force |
+| `delete` | `dataset=<dataset ID>` | The operator key in force at that position; an emergency erase also needs more than half of the trustee keys in force there |
 | `void` | `entry=<entry hash>` | The operator key in force |
 
 Field values have these exact forms:
@@ -1058,12 +1065,12 @@ Sequence 1 omits `after`; its anchor is the root Statement ID by definition. Thi
 For new-feed-key statements `S1` through `Sn` in key-history order, let `A1` through `An` be their anchors. `A1` is the root and the anchors must be non-decreasing in log order. The feed key named by `Si` signs entries at positions strictly after `Ai` and up to and including `A(i+1)`; the last key signs every entry after `An`. Therefore:
 
 - Entries by the old key at or before the anchor stay valid. An add by the old key after the anchor is unauthorized and ignored.
-- A statement whose anchor is missing from the log, or whose anchor is before the previous statement's anchor, makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log and key history; it does not fall back to the old key and does not guess a position. The publisher must leave the bad statement out and produce a valid history, or the feed needs a fork.
+- A statement whose anchor is missing from the log, or whose anchor is before the previous statement's anchor, makes the candidate's key history invalid for that index. The client rejects the candidate and keeps the held log and key history; it does not fall back to the old key and does not guess a position. The publisher must leave the bad statement out and produce a valid history, or the feed needs a fork. After a freeze, an anchor may also be repeated; see [How the key set is worked out](#how-the-key-set-is-worked-out).
 - The current feed key for the DHT record remains the last valid `new-feed-key` in key history, as TOOT-19 says. The anchor only decides which entries a key may sign, and it is part of verifying a candidate index.
 
 The operator procedure is the same head discipline as question 9. For sequence 2 and later, export the head, sign the `new-feed-key` statement with `after` equal to that head, and carry it in the next index version before any new add entry. `publish` refuses to carry a `new-feed-key` statement whose `after` is not the head it is extending; sequence 1 is checked against the root Statement ID instead. If the head moved, the operator signs again with the new head. This prevents an accidental old anchor from stranding entries signed by the old key.
 
-Operator and trustee replacements need the same care. TOOT-24 currently reports `new-operator-key` and `new-trustee` as "not applied yet", so this section does not change them. TOOT-72 must give their activation a log position, or explicitly keep the root operator and trustee set for entry authorization, before those statements are applied. Until then, entry authorization uses the root operator and trustee set, with the emergency-erase threshold that section defines.
+Operator and trustee replacements carry an `after` anchor too. [Which key counts where in the log](#which-key-counts-where-in-the-log) gives the rules. Until TOOT-71 implements them, `new-operator-key` and `new-trustee` are reported as "not applied yet" and entry authorization uses the root operator and trustee set.
 
 #### What the entry kinds do (questions 3 and 4)
 
@@ -1078,27 +1085,27 @@ A dataset has one status in the log state: `listed`, `retired`, `deleted` or `vo
 
 Retire therefore cannot become a one-signature mass erase, and it does not leave the junk from a stolen feed key seeding forever: that is what voiding an add is for.
 
-**Delete.** An ordinary delete is the takedown path. On first seeing it, a client stops seeding the dataset, moves it to quarantine, and erases it 30 days later on that client's clock. A delete co-signed by the operator and three trustees is an emergency erase: it skips the wait and erases at the next feed read. A later delete of an already deleted dataset replaces the delete position and restarts the 30-day wait, which can only delay erasure.
+**Delete.** An ordinary delete is the takedown path. When it first counts, a client stops seeding the dataset, moves it to quarantine, and erases it at the first completed feed check at least 30 days later on that client's clock. [Compromise and fork](#compromise-and-fork) defines when an order [first counts](#which-key-counts-where-in-the-log) and what a [completed check](#how-the-key-set-is-worked-out) is; the same clock applies to a void. A client that can never complete a check keeps the data in quarantine. A delete co-signed by the operator and more than half of the trustees is an emergency erase: it skips the wait and erases at the next feed read, under the conditions in [Emergency erase and local drop](#emergency-erase-and-local-drop). A later ordinary delete of an already deleted dataset replaces the delete position and restarts the 30-day wait, which can only delay erasure. A later emergency erase replaces it too, and ends the wait at once. An ordinary delete after an emergency erase changes nothing.
 
 **Void (question 4).** A void names its target by entry hash. Only an add, retire or delete can be a target; a void naming another void, an unknown kind or an entry that is not earlier in the log is well-formed but has no effect. Repeated voids of one target are idempotent.
 
-- Voiding the add that currently lists a dataset makes the dataset **voided**. This is treated as an ordinary delete with quarantine: seeding stops at once, the data moves to quarantine, and the 30 days start when the client first sees the void entry. It is never an emergency erase, even if a void somehow carries trustee signatures. This is what makes a void of junk effective without adding a fast erase.
+- Voiding the add that currently lists a dataset makes the dataset **voided**. This is treated as an ordinary delete with quarantine: seeding stops at once, the data moves to quarantine, and the 30 days start when the void first counts. It is never an emergency erase, even if a void somehow carries trustee signatures. This is what makes a void of junk effective without adding a fast erase.
 - Voiding a retire that is currently in force cancels it and restores the state the retire replaced, normally `listed`.
 - Voiding a delete that is currently in force cancels it and restores the state the delete replaced. If the restored state is `listed` or `retired`, seeding resumes from disk when the data is still in quarantine, after verification; after erasure it is fetched normally if wanted.
 - Voiding an entry that is not currently in force does not change the current status. It still cancels the target for any later restoration. If a later void reveals a state supplied by a voided add, the dataset is `voided` rather than listed.
 
-A later add after the dataset has stopped being listed restores `listed`, whatever the earlier state, because a re-list is the explicit "lists the dataset again" action. If the data is still in quarantine it returns to active and seeds after verification. If it was erased, it is downloaded normally when wanted. This is the same restoration rule as a fork or a later add in Compromise and fork.
+A later add after the dataset has stopped being listed restores `listed`, whatever the earlier state except an emergency erase, because a re-list is the explicit "lists the dataset again" action. If the data is still in quarantine it returns to active and seeds after verification. If it was erased, it is downloaded normally when wanted. This is the same restoration rule as a fork or a later add in Compromise and fork.
 
 The fold rules are exact:
 
 1. A voided add, retire or delete is cancelled for every later state calculation. Void entries themselves are never voided.
-2. An add for a dataset that is already `listed` is ignored. It cannot change the weight, collection or name of a listed dataset; retire it and add it again to change weight. An add for a dataset that is `retired`, `deleted`, `voided`, or not yet known is effective and makes it `listed`. A re-add must repeat the same `name`, `size` and `collection` as the last effective add of that dataset; only `weight` may differ.
+2. An add for a dataset that is already `listed` is ignored. It cannot change the weight, collection or name of a listed dataset; retire it and add it again to change weight. An add for a dataset that is `retired`, `deleted`, `voided`, or not yet known is effective and makes it `listed`, except that an add after an emergency erase has no effect until that delete is voided (TOOT-72; TOOT-73 implements it). A re-add must repeat the same `name`, `size` and `collection` as the last effective add of that dataset; only `weight` may differ.
 3. A retire applies only to a dataset that has a prior add. If the dataset is `listed`, it becomes `retired`. If it is already `deleted` or `voided`, the retire does not undo the takedown. If it is already `retired`, it only replaces the retire entry.
 4. A delete applies only to a dataset that has a prior add and makes it `deleted`. A delete never needs to be preceded by a retire.
-5. Voiding the current retire or delete restores the state before that entry, skipping cancelled entries. Voiding a non-current retire or delete leaves the current state alone. A later add overrides every earlier state.
+5. Voiding the current retire or delete restores the state before that entry, skipping cancelled entries. Voiding a non-current retire or delete leaves the current state alone. A later add overrides every earlier state except an emergency erase, as rule 2 says.
 6. An add, retire or delete naming an unknown dataset, and a void naming an unknown target, has no effect and is reported.
 
-TOOT-28 is the one implementation of these rules. Its input is the ordered entries with the ignored marks from TOOT-27; it does not verify signatures, read files or use a clock. Its output has one row per dataset that has an effective add, in first-effective-add log order, with the current add's fields and position, the current status, and the delete or void position where the status needs it. A deleted row also carries the delete's co-signed flag. A later re-add updates the row's fields and add position without moving the row in the list. The output has no time field: the client's first-seen records drive every timer.
+TOOT-28 is the one implementation of these rules. Its input is the ordered entries with the ignored marks from TOOT-27; it does not verify signatures, read files or use a clock. Its output has one row per dataset that has an effective add, in first-effective-add log order, with the current add's fields and position, the current status, and the delete or void position where the status needs it. A deleted row also carries the delete's co-signed flag. A later re-add updates the row's fields and add position without moving the row in the list. The output has no time field: the client's `waits` records drive the erase clocks. TOOT-73 replaces the co-signed flag, which means operator plus three today, with the set of valid trustee signers that count at that position, so that the erase rule can compare it with the majority of `n`.
 
 The fold reports an operation it cannot apply, including an unknown dataset or target entry and a re-add that changes the name, size or collection. Helpers return collections in first-appearance order with their datasets, the datasets whose current add position is in a given segment (for the catalog builder), and add-position order for "later wins" resolution. The fold, not each caller, is where log entries acquire their meaning; placement, publish, retrieve, rebuild and survey read its result.
 
@@ -1108,13 +1115,13 @@ The resulting effects are:
 | --- | --- | --- | --- | --- |
 | Effective add: `listed` | Yes, subject to `--only`/`--skip`, score and fit | Seeds while held; may be downloaded when wanted | Held or downloading; may be evicted only when unwanted under the ordinary rules | Counts in full while held, partial, or staged; no special exemption |
 | Retire: `retired` | No | Keeps seeding while held; no new download | Kept until ordinary eviction, delete or local drop; no retired-data shortcut | Counts in full until gone |
-| Ordinary delete: `deleted` | No | Stops at the next feed read | Moves to quarantine at once; erased 30 days after first-seen | Counts in full while in quarantine, then no longer |
-| Emergency delete: `deleted`, co-signed | No | Stops at the next feed read | Erased at that feed read, with no 30-day wait | Counts until erased |
-| Void of the operative add: `voided` | No | Stops at the next feed read | Treated as an ordinary delete: quarantine, then erasure 30 days after first-seen of the void | Counts in full while in quarantine, then no longer |
+| Ordinary delete: `deleted` | No | Stops at the next feed read | Moves to quarantine at once; erased at the first completed check at least 30 days after the delete first counts | Counts in full while in quarantine, then no longer |
+| Emergency erase: `deleted`, and every condition in [Emergency erase and local drop](#emergency-erase-and-local-drop) holds | No | Stops at the next feed read, unless another followed feed lists it | Erased at that feed read, with no 30-day wait; kept if another followed feed lists it or has its own delete still waiting. If the signatures or the age of the operator key fall short, the ordinary-delete row applies | Counts until erased; no longer counts for this feed if another feed keeps it |
+| Void of the operative add: `voided` | No | Stops at the next feed read | Treated as an ordinary delete: quarantine, then erasure on the same clock, from when the void first counts | Counts in full while in quarantine, then no longer |
 | Void of a retire | Returns to the prior state, normally `listed` | Continues, or resumes if it had stopped, when the restored state seeds | Unchanged | Unchanged |
 | Void of a delete | Returns to the prior state | Resumes from disk after verification when the restored state seeds; an erased dataset is fetched normally only if wanted | Quarantine copy returns to active if still present; an erased copy does not return | Counts as the restored state requires |
 
-A later add after `retired`, `deleted` or `voided` makes the dataset `listed` again, with the same disk and seeding behaviour as a void of a delete.
+A later add after `retired`, `deleted` or `voided` makes the dataset `listed` again, except after an emergency erase, with the same disk and seeding behaviour as a void of a delete.
 
 #### Signing operator entries offline (question 9)
 
@@ -1126,7 +1133,7 @@ A later add after `retired`, `deleted` or `voided` makes the dataset `listed` ag
 4. Carry the entry files to the ingest machine. `trumpet publish --append <entry file>…` checks the current head, the chain, the operator signature, the target and the entry count, writes the new segment or segments and the new index torrent, and puts the DHT record unless `--no-seed` is given. It never reads the operator private key.
 5. If the head moved, if a target is unknown, or if any entry is not signed by the current operator key, the append is refused and nothing is written. Export the head and sign again. This is the only safe answer to the race between an offline signature and a moving head.
 
-Emergency-erase co-signatures follow the same head procedure: every signer signs the identical delete body before append, and the signature lines are gathered into one entry. The exact trustee command belongs to TOOT-72. Once appended, an entry's signature lines cannot be changed, because the append-only rule compares entry bytes.
+Emergency-erase co-signatures follow the same head procedure: every signer signs the identical delete body before append, and the signature lines are gathered into one entry. The trustee command is `keys entry cosign`, and [Emergency erase and local drop](#emergency-erase-and-local-drop) gives the order of steps. Once appended, an entry's signature lines cannot be changed, because the append-only rule compares entry bytes.
 
 The head handoff has this format, so an offline machine can show what it is signing without the ingest machine's private state:
 
@@ -1144,7 +1151,7 @@ entry <position> <entry hash> <kind> <dataset ID, target entry hash, or ->
 **Recommended rule, needing the maintainer's answer.** A client accepts a candidate only after it verifies the root, policy, key history, every segment, the entry chain from the root Statement ID, and the authorization of each entry and key statement. Then it applies the append-only test:
 
 1. The held entry bytes must be a prefix of the candidate entry bytes, entry for entry, including signature lines. A candidate may append entries; it may not alter, drop, reorder or re-sign a held entry. Segment boundaries do not matter to this comparison.
-2. The held key statements must remain in the same order with the same Statement IDs, so the candidate's key history extends the held one. A candidate may append key statements. Signature lines for a held Statement ID may be unioned between the held copy and the candidate; the candidate need not carry every signature the client holds, but it must carry enough valid signatures for every statement. A different statement body at the same sequence is a key-history fork, not an extension.
+2. The held key statements must remain in the same order with the same Statement IDs, so the candidate's key history extends the held one. A candidate may append key statements. Signature lines for a held Statement ID may be unioned between the held copy and the candidate; the candidate need not carry every signature the client holds, but it must carry enough valid signatures for every statement. A different statement body at the same sequence is a key-history fork, not an extension. TOOT-72 adds the exceptions for a freeze and for side statements under [Freeze](#freeze).
 3. The candidate must be a valid index in its own right. A broken chain, malformed line, unsupported version, missing required file or invalid root or policy is rejected.
 
 A candidate can be internally valid and still fail the append-only test: a thief with an old feed key can sign a different history. On that failure the client keeps the held index, keeps seeding it and its datasets, changes no wanted status and erases nothing. It warns with the last common entry and the first differing entry, so a human can investigate or follow a deliberate fork under TOOT-72. A truncated candidate fails the same test. A candidate with the same entry bytes but a different segment grouping or historical file order is acceptable, because the entry history is intact and the DHT record's info hash commits the layout.
@@ -1396,7 +1403,7 @@ trumpet archive work directory
 format 1
 ```
 
-A missing or empty directory gets the marker. A non-empty directory with that exact marker is opened and unknown files are left alone. Any other non-empty directory is refused and left untouched. Publish writes only inside it:
+A missing or empty directory gets the marker. A directory whose only entry is a regular `TRUMPET-WORK` whose contents are a strict prefix of the marker is an interrupted first write: publish removes the prefix and completes the marker. An empty marker file is such a prefix. A truncated marker beside any other entry is not recognized and is refused with the rest of that directory left untouched. A non-empty directory with the exact marker is opened and unknown files are left alone. Any other non-empty directory is refused and left untouched. Publish writes only inside it:
 
 ```
 <work-dir>/
@@ -1414,7 +1421,20 @@ A missing or empty directory gets the marker. A non-empty directory with that ex
   torrents/<dataset ID>.torrent
   datasets/<dataset ID>/       the dataset's torrent root, seeded in place
   state                        cache, rebuilt by scanning index/ and datasets/
+  .publish-tmp/                staging and commit files, present only during a run
+    TRUMPET-TMP                temporary-directory ownership marker
 ```
+
+Publish's recovery-managed staging and commit files live in `.publish-tmp/`. The directory is created with mode 0700 and its `TRUMPET-TMP` marker is a regular file containing exactly these two lines and a final newline:
+
+```
+trumpet publish temporary directory
+format 1
+```
+
+Publish builds the marked directory under a unique `.publish-tmp-init-*` name and renames it to `.publish-tmp`, so a crash cannot leave a markerless `.publish-tmp`. Cleanup renames it to a unique `.publish-tmp-old-*` name before removing it. Recovery removes those init and old siblings only when they carry the exact marker.
+
+Recovery removes `.publish-tmp/` only when it is a real directory with that exact marker. When a crash between the two index renames left `index/` missing, recovery first restores the newest `index-old-*` backup from inside the managed directory, then retires it. A successful publish removes it too. A `.publish-tmp` without the exact marker is unknown data: it is left alone and publish refuses to reuse it. Every other temporary-looking name outside the managed directories, such as `.index-tmp-notes/`, is also unknown data: recovery never restores, renames or deletes it.
 
 `index/` is replaced as one version: the new payload is built under a temporary name, verified from the feed address, and renamed into place only after every dataset and catalog directory is ready. The previous index version is kept until that rename. `index.torrent` is built with the historical version-block file order that `internal/index` reports, not with a lexical directory walk.
 
@@ -1437,7 +1457,7 @@ index=<40 lower-case hex index info hash>
 next-record-sequence=<n>
 ```
 
-`next-record-sequence` is the sequence the online half must put next under the named feed key. It starts at 1 for each feed key, and is one above the sequence in `dht-record.item` when that file was signed by the same key; a lost state file never lowers it. The signed record itself belongs to the online half.
+`next-record-sequence` is the sequence the online half must put next under the named feed key and this feed's root-derived record salt. It starts at 1, and is one above the sequence in `dht-record.item` only when that file was signed by the same key under this feed's record salt; a record under another root's salt is another feed's item and is ignored. A lost state file never lowers it. A state file that cannot be parsed counts as lost: publish derives the sequence from the signed record and rewrites the file. A record at the largest BEP 44 sequence has no valid next sequence, so publish refuses to advance instead of overflowing. The signed record itself belongs to the online half.
 
 The record of what is already published is the index plus the manifests in `datasets/`, not a separate database. `state` caches the active path-to-hash map, the next sequence number per collection and the next segment number. It is a cache: deleting it loses nothing, and publish rebuilds it by scanning the work directory. This follows decision 0002.
 
@@ -2466,9 +2486,9 @@ feed_files				active											1	1	1	0
 
 A stolen operator key can interrupt seeding but cannot destroy the archive: deletes are slow, trustees can freeze a key at once, and anyone can fork the feed without moving data.
 
-1. **Deletes quarantine first.** On a signed delete, a client stops seeding the dataset immediately and erases it 30 days later. The only faster paths are the emergency erase and the local drop described below. A fork or a later entry that lists the dataset again restores it from disk.
-2. **Freeze.** Any 3 trustees sign a notice that a key was compromised at entry N. Clients ignore that key's entries from N on. A freeze destroys nothing, so it takes effect at once and cannot be vetoed.
-3. **Replace.** Any 4 trustees can name a new operator key with no delay and no veto. With only 3, the 30-day succession applies, and a thief holding the old key can veto it.
+1. **Deletes quarantine first.** When a signed delete first counts, a client stops seeding the dataset immediately, and erases it at the first completed feed check at least 30 days later. The only faster paths are the emergency erase and the local drop described below. A fork or a later entry that lists the dataset again restores it from disk.
+2. **Freeze.** More than half of the trustees sign a notice that a key was compromised after entry N. Clients ignore everything that key signed after entry N. A freeze destroys nothing, so it takes effect at once and cannot be vetoed.
+3. **Replace.** At least four fifths of the trustees can name a new operator key with no delay and no veto. With more than half, the 30-day succession applies, and a thief holding the old key can veto it, even when that key is frozen.
 4. **Fork.** Anyone can publish a new feed with its own keys that adopts the old log up to entry N by quoting its hash. Volunteers re-run `follow` with the new address.
 
 A fork costs volunteers nothing:
@@ -2478,43 +2498,455 @@ A fork costs volunteers nothing:
 - Followers of both feeds seed the same swarms, so each copy counts for both.
 - A client checks the fork's cutoff against the log it already holds and the time it first saw each entry. A thief cannot rewrite that history.
 
-A new client has no history to check, so it judges a fork by its cosigners and by where the address came from. Cosigners can be faked in bulk, which is why the channel matters more. Deletes issued legitimately after entry N must be issued again in the fork. Forking also works when the trustees themselves are lost or compromised.
+A new client has no history to check, so it judges a fork by where the address came from. Nothing inside the system vouches for a fork. Deletes issued legitimately after entry N must be issued again in the fork. Forking also works when the trustees themselves are lost or compromised.
 
 The rule behind all of this: **destructive actions are slow and can be vetoed; protective actions are immediate.**
+
+The rest of this section is the TOOT-72 design. The maintainer accepted every recommended option on 2026-12-22, and it is settled once the pull request is merged. No code implements it yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
+
+### Decisions and answers
+
+The maintainer decided the trustee thresholds and the trustee-replacement rule on 2026-12-21, and accepted the recommended option for points A to J on 2026-12-22. That includes the change to a TOOT-40 rule in H and the one-time exception in J. The alternatives stay on record.
+
+| Point | Decided | Alternatives not chosen |
+| --- | --- | --- |
+| **A. Question 4:** a client that arrives after a succession finished | It runs its own 30 days before the new key can add or take away anything. Meanwhile it uses the pending keys only to find the index and to hold back downloads. A four-fifths confirmation ends the wait. | (i) Wait 30 days for everything: a new follower may find no index at all for that time. (ii) A majority statement that the wait is over: a new client could then be captured at once by three colluding trustees. |
+| **B. Question 8:** a fork whose history differs from the held log | Refuse, unless `--accept-fork-history` is given. Warn and continue in the other cases. | Always warn and continue; or always refuse unless the cutoff is in the held log. |
+| **C. Question 9:** "cosigners" of a fork | Remove the word. | Define an endorsement signed by the old feed's trustees. It fails in the case forks exist for: compromised trustees. |
+| **D.** Emergency-erase threshold | The operator key plus more than half of the trustees. | The operator key plus four fifths: harder to abuse, but two lost trustees of five block it. |
+| **E.** Number of trustees | 3 to 9, named in the root and fixed for the life of the feed. Five remains the starting value. | Exactly five; or let trustee statements add and remove seats, which would let a majority change its own threshold. |
+| **F.** Which trustee set is counted | The keys in force on this client just before the statement in key history. A pending trustee does not count yet; the one being replaced still does. | Today's set, which would let a later replacement undo an earlier freeze. |
+| **G.** An emergency erase under a newly named operator key | Treated as an ordinary delete until that key has been in force for 30 days on this client. | No limit. Then four colluding trustees of five can name an operator key and erase the whole feed the same day. |
+| **H.** An emergency erase of a dataset another followed feed still lists | It ends that feed's claim only; the copy stays for the other feed. This changes the rule approved in TOOT-40. | Erase at once, as TOOT-40 says. Then a compromised old feed can erase what its fork is protecting. |
+| **I.** Listing a dataset again after an emergency erase | Only after the operator voids the delete. | Any later add, as for an ordinary delete. A stolen feed key could then bring the content back. |
+| **J.** Format version of the changed statements | Keep `trumpet-statement 1`. No version of Trumpet has been released, so TOOT-69 and TOOT-71 can finish version 1 before anyone depends on it. This is a one-time exception to the rule that a new authorization meaning needs a new version. | `trumpet-statement 2` for every statement that carries `activation`, `after` on a replacement, or `includes`. Safe with any reader that already exists, but every reader then supports both. |
+
+| Question | Answer |
+| --- | --- |
+| 1. Freeze | One `freeze` kind names a feed key, an operator key or both, each with its cutoff. A trustee key cannot be frozen, only replaced: one stolen trustee key can do nothing alone, and freezing trustees would let a majority silence the rest. A freeze is never lifted. Entries the key signed after the cutoff are lost and must be signed again. DHT records under a frozen feed key are refused. See [Freeze](#freeze). |
+| 2. How a freeze travels | As an item under each signing trustee's DHT key, as an index-swarm message, and in the next index version. See [How statements travel](#how-statements-travel). |
+| 3. Succession | See [Statement formats](#statement-formats), [Which key counts where in the log](#which-key-counts-where-in-the-log) and [Succession, veto and trustee replacement](#succession-veto-and-trustee-replacement). |
+| 4. Late arrivals | Point A. See [A client that arrives after a succession](#a-client-that-arrives-after-a-succession). |
+| 5. Four fifths | The same kind with `activation=immediate`. It takes effect at once, and a veto of it has no effect, whenever it arrives. |
+| 6. Emergency erase | Points D, G, H and I. See [Emergency erase and local drop](#emergency-erase-and-local-drop). |
+| 7. Fork, archive side | The cutoff is in the fork's root statement. See [Fork: what the archive publishes](#fork-what-the-archive-publishes). |
+| 8. Fork, client side | Point B. See [Fork: what a client checks](#fork-what-a-client-checks). |
+| 9. Cosigners | Point C. The word is removed. |
+| 10. Old feed and fork together | Two feeds with two budgets. See [Fork: what a client checks](#fork-what-a-client-checks). |
+| 11. Commands | See [Commands](#commands). |
+
+### Thresholds
+
+For a feed with `n` trustees:
+
+- **Majority** is `floor(n/2) + 1`. It freezes a key, starts a delayed replacement, and co-signs an emergency erase.
+- **Four fifths** is `ceil(4n/5)`. It replaces an operator or trustee key at once.
+
+| Trustees `n` | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Majority | 2 | 3 | 3 | 4 | 4 | 5 | 5 |
+| Four fifths | 3 | 4 | 4 | 5 | 6 | 7 | 8 |
+| Trustees that can be lost with a majority left | 1 | 1 | 2 | 2 | 3 | 3 | 4 |
+
+Code computes both numbers from `n`; it has no constant 3 or 4. Three is the smallest `n` for which one lost key does not block a majority and one stolen key is not a majority. Nine is the largest odd number for which the longest root statement still fits its DHT item.
+
+`trumpet-root 1` stays exactly as specified: five trustees and no adoption. A feed with another number of trustees, or a fork, uses `trumpet-root 2`. It is the same file with that first line, 3 to 9 distinct `trustee` fields, and, for a fork only, three more fields after `policy`:
+
+```text
+trumpet-root 2
+trustee=<key> ... operator=<key> class=<class> policy=<policy hash> adopts=<root Statement ID> statements=<set hash> cutoff=<entry hash>
+```
+
+`n` never changes. A trustee replacement swaps one key for another. An archive that wants another number of trustees forks its own feed.
+
+### Statement formats
+
+Every statement keeps the common fields `feed`, `sequence`, `previous` and `kind`, the signature lines and the Statement ID of [Common statement encoding](#common-statement-encoding). There are two sorts:
+
+- **Chain statements** (`new-feed-key`, `new-trustee`, `new-operator-key`) form the key history. Each takes the next sequence.
+- **Side statements** (`freeze`, `veto`) hang from the statement they name in `previous` and carry its sequence plus one, but take no place in the chain. Several may hang from one statement, and the next chain statement ignores them. A thief who keeps adding chain statements therefore cannot make a freeze or a veto stale.
+
+**Chain statements commit to side statements.** Any chain statement after sequence 1 may end with `includes=<Statement ID>,<Statement ID>...`: one to eight different side statements that no earlier chain statement includes, sorted by their base32 text in ASCII order, where digits come before letters. `trumpet keys` adds every one it is given with `--statement`. A client does not treat the chain statement as authorised until it holds everything the statement includes. An index or a set of DHT items that leaves out an included freeze or veto therefore never reaches the current keys, and the client refuses it instead of believing a history with a hole. A client that holds a side statement nobody has included yet still applies it.
+
+| Kind | Fields after `kind=` | Signatures | Effect |
+| --- | --- | --- | --- |
+| `freeze` | `feed-key=<key> feed-after=<entry hash>`, or `operator=<key> operator-after=<entry hash>`, or both pairs in that order | Majority | At once, for good |
+| `veto` | none; `previous` is the vetoed statement | One operator key. For each statement it cancels, that key must be in force according to the statements before that one, at some moment before that wait ends | Cancels that delayed statement and every earlier delayed one still waiting. A veto that names an immediate statement or a freeze has no effect |
+| `new-operator-key` | `operator=<new key> activation=<delayed or immediate> after=<entry hash>` | Majority for `delayed`, four fifths for `immediate` | After the 30-day wait, or at once |
+| `new-trustee` | `trustee=<new key> replaces=<old key> activation=<delayed or immediate> after=<entry hash>` | The same | The same |
+
+- **Cutoff.** `feed-after`, `operator-after` and `after` all name the last entry of the old state, so the new rule starts at the entry after it. Earlier text said both "up to entry N" and "from N on"; the cutoff is always the last entry still accepted. It can then be the current head when a key was stolen but not yet used. The root Statement ID stands for "before the first entry".
+- **Freezing an operator key also cuts key history.** Any `new-feed-key` statement that key signed after the freeze's `previous` has no effect. Trustees hang the freeze from the last key statement they trust.
+- **The named key** of a freeze must be a feed or operator key named in key history at or before `previous`. If several freezes name one key, the earliest cutoff counts.
+- **`activation` is part of the body.** An `immediate` statement with only a majority has no effect; it does not become a delayed one. A `delayed` statement stays delayed however many trustees sign it.
+- **Confirmation.** An `immediate` statement may repeat the `operator` and `after` of a delayed one before it, or the `trustee`, `replaces` and `after`. It changes nothing on a client where the delayed one is already in force, and ends the wait on every other client.
+- **Names do not depend on time.** `replaces` names a trustee seat by any key that seat has been given in key history, in force or not, so two clients never disagree about which seat is meant. If two statements replace the key of one seat, the later one wins once it is in force. Apart from a confirmation, a new key must be one that key history has never named, which also means a frozen key can never come back.
+- **No signer-supplied time.** Every wait runs on the client's own clock.
+
+`after`, `activation` and `includes` are new on these two kinds, and `includes` on `new-feed-key` from sequence 2. Their encodings exist in `internal/keys`, but nothing applies them yet, and today's parser carries the new fields as unknown ones. A `new-operator-key` or `new-trustee` without them has no effect.
+
+### How the key set is worked out
+
+The resolver stays a pure function of the root, the statements with their first-seen times, the recorded starts and ends of waits, and the current time. It does not read the log. It returns each key with its anchors and cutoffs as entry hashes; the log check, which holds the entries, finds their places and reports one it cannot find. The "place unknown" rows below are results of that log check.
+
+**First seen** is when this client first holds a statement body, by any route, and is written once. It starts no wait by itself. If the statement has too few signatures for its level, the client keeps the copy and unions the signature lines as they arrive.
+
+Going through the chain from the root, each statement gets two times:
+
+1. **Authorised:** the first moment, at or after first-seen, when it had enough valid signatures by keys in force according to the statements before it, and the client holds what it includes. Once authorised it stays so, unless a freeze cuts it. The client writes that moment once to `waits` as `started`, and a wait is counted from it, not from the `first-seen` line. Today's code writes `first-seen` even for a statement with too few signatures; that line starts no wait.
+2. **In force:** the authorised time for `new-feed-key` and `immediate` statements. For a `delayed` statement, the end of its wait, unless it is vetoed.
+
+The operator key in force is the one named by the last statement in the chain that is in force. Each trustee seat works the same way. A delayed statement that is authorised, not vetoed and not in force is **pending**.
+
+**Statements seen late.** A client may see a statement only after one of its signers was replaced, and would then reject what others accepted. So a statement whose signers would have been enough by the keys named for their roles earlier in the chain also becomes authorised when an authorised statement is built on it: a trustee-signed one needs a trustee-signed successor, a `new-feed-key` any successor. The later signers vouch for it through the `previous` hashes. A delayed statement authorised this way still runs its full wait. A retired key gains nothing alone, because nobody in force builds on what it signs.
+
+**When a wait ends.** A computer may sleep through the 30 days and miss a veto. So a wait ends at the first feed check completed at or after the 30-day mark, and a veto found in that check still counts. A check is complete for a given wait when the lookups that could stop it each gave an item that verifies or "not found", and the index the current record names is held, or was fetched and refused. For a succession or trustee replacement those are the `veto` slots of the operator keys that could veto it. For an erasure at the end of a quarantine they are the `freeze` slots of every trustee who is or was in force, because replaced trustees can still sign a valid freeze. Replaced ones take turns, so this can need several checks; each must have been asked at or after the 30-day mark. An item whose BEP 44 signature is good but whose content is not a valid statement counts as "not found": that signer has nothing there. Otherwise one stolen trustee key, even a retired one, could stop every erasure with junk. A genuine freeze is also in the slots of its other signers. An item with a bad BEP 44 signature, a timeout or an index that cannot be fetched is retried at the next check, and the wait goes on. It is not treated as "not found", because blocking a lookup would then be a way to hide a veto. A client whose DHT access is blocked for good therefore keeps the old key and its quarantined data, and says so; a four-fifths statement still reaches it through the index swarm and needs no wait. If someone uses a stolen feed key to keep it that way, a freeze of that key ends the obstruction: with no current feed key there is no record to follow. The client then appends `ended=<unix seconds>` and `statement=<Statement ID>` to `waits`, and later vetoes have no effect. If that file is lost, the loss rule under [Data directory](#the-state-file-is-a-cache-beside-durable-facts-the-contradiction) applies: the wait runs again, and meanwhile neither key can take anything away. The erasure at the end of a quarantine waits for a completed check in the same way, so a freeze or a void is never missed by minutes.
+
+**Two statements in one place.** When several authorised chain statements name the same `previous`:
+
+1. A trustee-signed statement goes before an operator-signed one.
+2. Between operator-signed ones, the signer named later in key history goes first.
+3. If two are left, or the loser already has a trustee-signed statement built on it, this is a fork in key history. A new client stops. A follower keeps the state up to `previous`, keeps seeding, still applies freezes and warns.
+
+This is a rule about who signed, not about arrival, hashes or the number of signatures, so every client gives the same answer. It stops a thief with the operator key from blocking a replacement by racing for the next sequence. The cost is small: if an honest operator and the trustees sign at the same time, the operator signs the feed key statement again at the next sequence, with the same `feed-key` and `after`, and no entry is lost. `publish` accepts that repeated anchor even though it is not the head, but only if the old feed key signed no entry after it; otherwise the operator signs again with the current head. A statement cut by a freeze gives way like a loser, but keeps its place, without effect, if a trustee-signed statement is built on it.
+
+### Which key counts where in the log
+
+`after` gives every key a stretch of the log:
+
+- An operator key signs entries after its own `after`, up to and including the `after` of the next operator statement in force. A trustee seat works the same way for co-signatures. Anchors for one role never go backwards.
+- While a replacement is pending, the old key still counts everywhere and the new key counts nowhere. Entries the new key has already signed are kept and ignored.
+- When it comes into force, both change at once. The new key's entries after the anchor count, and the old key's entries after the anchor stop counting. A delete the old key signed in that stretch is undone.
+- An add, retire, delete or void that stops counting must be issued again by the new key. After a replacement that means a new entry at the head of the log, with a new hash, because a held entry never changes. Only a log that restarts at a cutoff, after a freeze of the feed key or in a fork, can carry the same entry body with a new signature and so the same hash.
+
+**An order's 30 days start when it first counts.** The erase clock of a delete or void starts at the moment this client first treats it as valid: it holds the entry, the operator key that signed it is in force here, and the entry's place relative to every anchor and cutoff is known. That moment is written once to `waits`, by entry hash and signer. So deletes signed during a succession cannot be used up the day it ends, and hiding an anchor does not shorten a quarantine. The signer is part of the record because an entry hash does not cover signatures: a thief's delete that a new operator signs again in the same place keeps its hash, and must not inherit the thief's clock.
+
+**An anchor or cutoff that is not in the held log.** The client may be behind, or hold a thief's version. It does not guess. Entries it already holds keep their effect, no new entry by the affected old key counts, and no quarantine that rests on that key ends. The exact rule applies as soon as the client holds a log with that entry. A missing `new-feed-key` anchor still makes a candidate index invalid, as before.
+
+### Freeze
+
+| What the client holds | What it believes | What it does |
+| --- | --- | --- |
+| A freeze with fewer than a majority of signatures | Nothing has changed | Keeps the copy and waits for more signatures |
+| A freeze with a majority, cutoff in the held log | The key is frozen from the entry after the cutoff, at once and for good | Verifies the held log again now, without waiting for the next check. Datasets whose delete no longer counts leave quarantine and seed after verification. Datasets whose add no longer counts are held but unwanted, and leave only by eviction. Starts no timer and erases nothing |
+| The same, cutoff not in the held log | Frozen, place unknown | Follows the missing-cutoff rule above |
+| A freeze of the current feed key | No feed key is current | Refuses and stops re-putting records under it. Keeps seeding the held index. Waits for a `new-feed-key` |
+| A freeze of the operator key in force | That key can only veto | Ignores its entries after the cutoff and its feed key statements after `previous` |
+| A veto that names a freeze | Nothing has changed | Ignores the veto |
+| A freeze of a key already replaced | That key's stretch of the log ends at the cutoff | As for a key in force |
+
+**A frozen operator key can still veto.** Otherwise a majority could freeze the operator key and then name its successor with no one able to object, which is exactly what the veto is for. The price is that a thief can veto too, so replacing a stolen operator key takes four fifths of the trustees, or a fork.
+
+**After a freeze of the feed key**, the operator, or its replacement, names a new feed key with `after` equal to `feed-after`. The archive then continues the log from the cutoff and drops everything after it. It signs its adds again with the new feed key; operator entries go through the offline procedure again. If only the operator key was frozen, the log simply continues and the ignored entries stay in place.
+
+**Followers may hold different versions a thief published**, and no honest index extends them all. So there is one exception to the append-only test, once per freeze. If the held index does not carry a freeze and the candidate does, the candidate only has to match the held log up to the entry before the first one that freeze makes ignored. After that the ordinary test applies again. The held key history may in the same way lose `new-feed-key` statements that a freeze cut or that gave way to a trustee-signed statement. A candidate without a side statement the client holds is acceptable; the client keeps its own copy.
+
+### Succession, veto and trustee replacement
+
+The same table serves the operator key and a trustee seat. The operator key holds the veto in both cases.
+
+| State on this client | Reached when | Key in force | Entries by the new key | Ends when |
+| --- | --- | --- | --- | --- |
+| None | No authorised statement | Old | Ignored | A statement is authorised |
+| Pending | A delayed statement is authorised | Old, with all its powers | Kept and ignored | A veto arrives, the wait ends, or an immediate statement later in the chain comes into force |
+| Vetoed | A valid veto is first seen before the wait ends | Old | Ignored for good | Never. Trustees must sign a new statement |
+| In force | The wait ends with no veto, or an immediate statement is authorised | New | Count after `after` | A later statement replaces the key |
+| Recovering | `waits` was lost and the statement was first seen before that. The client cannot know whether the wait had ended | Operator key: neither key can stop seeding, quarantine, erase or make an emergency erase, and quarantines already running pause. The client finds the index as a new client does. Trustee seat: neither key counts towards a replacement or an emergency erase; freezes, operator orders and quarantines go on. A later statement seen before the loss that depends on a recovering one is recovering too | Kept and ignored | An immediate statement later in the chain, a confirmation included, comes into force: that key at once. A new 30-day wait ends without a veto: in force. A veto first seen within 30 days of the statement: vetoed. Any other veto seen before the new wait ends: this state stays until the trustees sign a confirmation or another replacement |
+| In force, place unknown | The same, but `after` is not in the held log | New for key statements | Count once the entry is found | The held log contains the entry |
+
+| Case, with the starting values (`n` = 5) | Result |
+| --- | --- |
+| Two of three needed trustees sign on day 0, the third on day 20 | The wait starts on day 20 |
+| Three trustees sign; no veto | Old key on day 29. New key from the first completed check on or after day 30 |
+| Veto on day 10 | Cancelled for good |
+| Veto after the wait ended, or by any other key | No effect |
+| The old operator key is frozen during the wait | Its later entries stop counting at once. It can still veto. The wait goes on |
+| Four trustees sign `immediate` | New key at once; no veto |
+| Two successions, one after the other in the chain | Each runs its own wait, and the later one wins once in force. A veto of the later one cancels it and the earlier one if that is still waiting; a succession already in force stays |
+| Four trustees sign `immediate` while a delayed one is pending | The immediate one is in force. The older one no longer matters |
+| A trustee who signed a pending succession is replaced | The succession stands: it was authorised by the seats before it |
+| Two delayed statements replace the same trustee seat | Each runs its own wait, and the later one in the chain wins, whatever order or gap a client sees them in |
+| A statement reaches its threshold only with a trustee who is still pending | It is authorised when that trustee is in force, and only then starts its own wait, if it has one. A signature by a key that is not in force never delays a statement that has enough without it |
+
+**The two-step attack.** Three colluding trustees of five replace a fourth with their own key and then sign an immediate operator replacement with four keys. The trustee replacement has only a majority, so it waits 30 days and the operator can veto it. The second statement is not authorised until that wait ends. The operator key changes on day 30 at the earliest, exactly as if they had signed a succession directly. The test vector below contains both statements, and TOOT-71 tests them.
+
+### A client that arrives after a succession
+
+A client that starts following long after a succession sees the statement for the first time and has no safe way to know it is old. Any proof that the 30 days have passed would be somebody's word about a clock. Waiting for everything is not workable either: the new operator has usually named a new feed key, so the new client would find no current index for 30 days, or would download data the new operator has deleted.
+
+So the client works out two key sets, one with only the statements in force and one that also treats pending statements as in force:
+
+| Decision | Key set used |
+| --- | --- |
+| Stop seeding, quarantine, erase, restore | In force only |
+| Which record and index to use, for a follower that holds an index accepted under the keys in force | In force only |
+| Which record and index to use, for a client that holds no index yet or is recovering, until the wait ends | With pending |
+| Download a dataset | Both: it must be listed under the keys in force **and** with pending keys |
+
+A pending key can therefore show a new client where the index is and hold back a download. It cannot make a client download, stop seeding or erase anything. The new client starts with the datasets the old keys listed, which is usually nearly all of them, and adds the new feed key's datasets when the wait ends. If a veto arrives, it drops the index it took from the pending keys and starts again.
+
+**Confirm a succession when you can.** Until four fifths of the trustees sign a confirmation, every new follower runs its own wait, and someone who later steals the retired operator key can veto the old succession for those new followers. Existing followers are not affected, unless they lose their `waits` file: such a veto then leaves them with no working operator key, which stops takedowns but erases nothing. A confirmation ends all of this. If four fifths can no longer be reached, a fork does.
+
+### How statements travel
+
+A freeze often concerns the feed key, the only key that can publish the index and the DHT record. So no statement depends on that key to arrive. Every route ends in the same check, and a statement once held is never deleted by a client.
+
+1. **DHT items.** Each signer puts the statement under its own key, with the salt and kind code of [Item keys, salts and values](#item-keys-salts-and-values): `0x04` for `freeze`, `0x05` for `veto`. A feed check with `n` trustees makes `3n + 3` lookups, 18 for five. It queries the operator key in force and the key in force for each trustee seat. Other operator and trustee keys named in key history, pending or replaced, take turns: at most eight extra lookups per check, however many keys a colluding majority names. So a freeze signed by trustees who were replaced since still arrives by DHT, only later, and at once through the index swarm. A first bootstrap queries the keys it finds along the way, the last named first, and stops when an index verifies. Older statements reach later clients in the index, where `includes` protects them. Followers re-put freezes and vetoes for as long as they follow the feed.
+2. **Index-swarm message** `tr_key_statement`, a second BEP 10 extension. Its payload is one complete signed item in the same form as [`tr_dht_record`](#index-swarm-record-message), with a key-statement salt, and the same 1,280-byte limit and rules for malformed messages. A client sends the items it holds once after the handshake, freezes and vetoes first, and then each new one as soon as it has verified it. It accepts at most 64 per peer address in 10 minutes and drops the rest. It never relays a statement that did not verify.
+3. **Index.** `publish` puts every statement it holds, side statements included, in the next index version as `key-statements/<sequence>-<Statement ID>.txt`. After a freeze of the feed key, that is the first version under the new feed key.
+
+**Items with many signatures.** A file with four or more signatures can exceed the 996 bytes an item holds. An item then carries as many signature lines as fit: the item's own signer first, then the others in ascending key order. The chosen lines are then sorted as usual. The client unions the lines it finds under the different signers.
+
+**Finding the current feed key.** A DHT slot holds only the newest statement of its kind by one signer, so a new client often cannot rebuild the whole chain from the DHT, for example after a second `new-feed-key`. It then uses the newest feed key statements it found only to locate a record and an index. It accepts the index only if the complete key history inside it, from the root, verifies and names that same feed key as current. A locator carries no authority.
+
+**What can still be hidden.** A side statement that no chain statement includes yet is protected only by its DHT item, the index swarm and the followers that hold it. If one trustee signs a second freeze before the next chain statement, the first is no longer in that DHT slot. That is why one freeze can name both keys, and why the replacement that follows a freeze should include it. A later veto covers earlier waiting statements by itself.
+
+### Fork: what the archive publishes
+
+The fork's root statement is a `trumpet-root 2` file, so the fork's address commits to what it adopts:
+
+| Field | Meaning |
+| --- | --- |
+| `adopts` | The old feed's root Statement ID |
+| `statements` | SHA-256 over the Statement IDs of all adopted key statements, side statements included. Each is followed by LF; they are all different and ordered by sequence as a number, then by the ID's base32 text in ASCII order |
+| `cutoff` | The last adopted entry |
+
+- **Index contents.** The fork's index torrent has its own `root.txt`, `policy.txt` and `key-statements/`. In the first version block it also has `adopted/root.txt` and `adopted/key-statements/`. If the old feed was itself a fork, its `adopted/` folder sits inside this one, at most eight deep. `segments/` starts with the old segments up to the cutoff, the last one cut there if needed, and continues with the fork's own. A copy of the index proves itself from the fork's address alone.
+- **Adopted history has no timers.** The old keys decide which entries up to the cutoff count, using exactly the committed statements. A delayed replacement counts unless its veto is in the set, and freezes apply. Every adopted anchor must be at or before the cutoff. A set that does not match its hash makes the index invalid.
+- **After the cutoff** only the fork's keys count. The first fork entry names the cutoff as its `previous`, and the fork's sequence 1 is anchored at the cutoff instead of the root. The fork's operator can retire, delete or void adopted datasets as usual.
+- **Orders after the cutoff.** `publish --fork` lists every retire, delete and void in the old index after the cutoff. The fork's operator signs those still wanted again.
+
+A fork needs no permission and no signature from the old feed. Its root is unsigned, like every root.
+
+### Fork: what a client checks
+
+An entry hash pins every entry body before it. So if the cutoff is an entry this client already holds, or one in its `first-seen` log, every entry the fork adopts is one this client saw at the time. The hash does not cover signature lines or key statements, so the client also compares what those entries do: it reads the held log up to the cutoff once with the statements it holds and once with the fork's, both without timers. The first reading leaves out vetoes that came too late here; the second uses every statement the fork commits to. It compares the whole effect: whether an entry counts, and whether a delete is ordinary or an emergency erase. `follow` prints the old feed's ID, the cutoff's number and the result:
+
+| Result | Action |
+| --- | --- |
+| The cutoff is in the held log, and no effect differs | Continue. Print when this client first saw it, and how many held entries, and how many deletes among them, the fork leaves out. If signature lines differ, name those entries |
+| The cutoff is only in `first-seen`, because the old feed's folder is gone | Continue with a warning that signatures and key statements could not be compared. Until `--accept-fork-history` is given, an adopted emergency erase is treated as an ordinary delete |
+| The entries match, but the effect of any entry differs between the two readings | Refuse. Print each such entry and the statements that differ. `--accept-fork-history` continues. A fork that rightly drops a false freeze by the old trustees lands here |
+| The cutoff is not held, the held log is the beginning of the adopted one, and no effect differs in the shared part | Continue with a warning: this client was behind, and this many entries, with this many deletes, are new to it. Their 30 days start now |
+| The adopted log and the held log differ at or before the cutoff | Refuse. Print the last common entry and the first difference. `--accept-fork-history` continues |
+| This client has never followed the old feed | Continue, and say that nothing here could be checked and that the address is the only evidence |
+| The fork's index does not match its own root | Refuse. No flag overrides it |
+
+A refusal can be wrong in two honest cases: this client followed a thief's version from before the cutoff, or the fork leaves out a false statement. That is why there is a flag. None of these results erases anything.
+
+**Both feeds in one data directory** follow [More than one feed](#more-than-one-feed-question-6): each has its own budget, a shared dataset is stored once and counts in full against both, and a delete in one feed does not quarantine what the other still lists. A volunteer who wants only the fork restarts with only the fork's address. The datasets it lists are then charged to it and nothing is downloaded again.
+
+### Commands
+
+`trumpet keys` stays offline and refuses to overwrite a file. Every command prints in plain words what is about to be signed.
+
+| Command | Does |
+| --- | --- |
+| `keys root ... --trustee <key>` (3 to 9 times) | Writes `trumpet-root 1` for five trustees and no fork, and `trumpet-root 2` in every other case, including every fork |
+| `keys root ... --fork-of <old index directory> --cutoff <entry hash>` | Verifies the old index, computes `adopts` and `statements`, and writes the fork's root |
+| `keys statement freeze --previous <ID> [--feed-key <key> --feed-after <hash>] [--operator <key> --operator-after <hash>]` | Writes an unsigned freeze |
+| `keys statement operator` and `keys statement trustee`, with `--activation` and `--after` | Write an unsigned replacement |
+| `keys statement veto --statement <file>` | Writes an unsigned veto of that statement |
+| `--statement <file>` on any chain statement after sequence 1 | Lists that freeze or veto in `includes` |
+| `keys sign` | Adds one signature to any of them. Trustees pass one file around, or sign copies |
+| `keys item --key <file> --in <statement> --out <item file>` | Writes the ready-to-put DHT item for that signer |
+| `keys entry cosign --key <trustee key file> --head <file> --in <entry> --out <entry>` | Adds one trustee signature to a delete. Prints how many valid signatures the entry now has, and that with the operator and a majority of the trustees it can skip the quarantine. It cannot say that it will: each client decides from key history and the age of the operator key |
+| `publish --key-statement <file>` | Carries a statement in the next index version. A freeze of the current feed key also restarts the log at the cutoff, after listing what is dropped |
+| `publish --put-item <item file>` | Puts an item in the DHT with no private key |
+| `publish --append <entry file>…` | Joins the signature lines of files that have the same entry hash, keeps one of each identical line, checks the ten-line limit, then appends |
+| `publish --fork <old index directory> --root <file> ...` | Starts the fork's work directory from the old index up to the cutoff |
+| `follow <address> --accept-fork-history` | Follows a fork whose history differs from the held log |
+
+### Worked test vector for key compromise
+
+These statements extend the index vector of [Worked test vector](#worked-test-vector-1): the same root, the same two key statements and the same nine entries. Keys come from the TOOT-19 table. **All of them are public test material.** Each block is a complete file. The freeze and the immediate replacement are one scenario; the succession with its veto, and the two-step attack, are two others.
+
+**Freeze.** Feed key 2 and operator key 1 are frozen after entry 6. It hangs from sequence 2.
+
+Statement ID `jgxnbbjpa5t2jsrwlfulifsh3usmdhjermykt2q2r5zowf5lgrxa`, 920 bytes:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za kind=freeze feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq feed-after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q operator=3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q operator-after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka mfyjkgyysal22lfhamiebfu2kvrbtjpr7re6jns3blngz7ktnxj5ps7lwxczovwzbd7g3refqtykwlz2giqpr6ydzxaxopx5kmlfiaa
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a y6yjigvqhql72sabq77hlpoedmvken22lnqpxd4miczw7jhmqfkmnoa6ndge77ucov5y3txfsalpxbmrwed2e763fgzbattsxms2way
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa ty76sc4i4s4ujdqizd2ofvd7j467z3upo47wmwsl4pvm6kjkyqahswd3qwnrd77jd56ayrjjwknpewpwtpkimxrfumo5qsau6o4eqaa
+```
+
+Entries 7, 8 and 9 stop counting. A goes from `deleted` to `listed`, B stays `listed`, and C has no add that counts. Entry 9 carries three valid trustee signatures, but without an operator signature that counts it is not a delete at all.
+
+The item for trustee 1 has the 54-byte salt `"trumpet-statement-v1\x00" || root || 0x04` and the target `6e3cd7d5d0245878fe5a8c4ea76db65cb49ef32a`. Its bencoded `v` is 924 bytes.
+
+**Immediate replacement** after that freeze. Four trustees name operator key 2 after entry 6 and include the freeze.
+
+Statement ID `2mhnt2r3y6u2rq7vpifzpdt5x7l2dgiod2uylis5dvy2qtx6m6zq`, 1045 bytes, so each DHT item carries three of the four signatures:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za kind=new-operator-key operator=vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla activation=immediate after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q includes=jgxnbbjpa5t2jsrwlfulifsh3usmdhjermykt2q2r5zowf5lgrxa
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka 6f6kcr5e7thhebg3gelp3k72cocx7j5vtmiccwn2n2cpcxt4sawb5dudkxbuw2dspgkt6qjtrqegpvjxljplzq6ibbnln4pwalfweba
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a ybyppdvgdhipb635bwqlbb47k6pwph4unznshwd7pq7hfmy6kvskmrxfk3l3encur72hu55bmfovopw7yvkqq3wswao3xf3a2s4ucda
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa yjpks5unikekedebmbuwsgqu3wvizfplcwmzty65b6pxnpbwaofbrqqp5fekzeya623j6jvwe53ps3y7lgf4gxaulgqyt25h5qkj2ba
+signature qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta anvowz3rvj774pjrctyojcowwvb3aumym7yy4w5472ypscd6y6zdiktthns3dlvmykgo3x6pr3ejuqjcq65ygdkiizhnweawrucrkci
+```
+
+**Succession.** Three trustees name operator key 2 after entry 9.
+
+Statement ID `mrisudb5i3ryztopqwump4o6decvwvp2qaccaf3cauk2sccm26fq`, 814 bytes:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za kind=new-operator-key operator=vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla activation=delayed after=ooxxzzkt4gi4mbba2kyp52bij7aydmabrmu3eutfbtne2efiuopa
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka bbe3wjq3fpseykq5orydcpggd7rdcvm7ugts45im57442jlfixf2wb27yzwho7iuil2aby6ckt3tbfvwlurpqiwmyhn6qjzn5n5wcdq
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a qbugztl6dzawicaytmnrwkbtict6fybmmnm6j2ggdxkzopodypplacrjgivmz6k22hz4uod2mq66mqldqoij5vp5n5tbtlpn7yrrecq
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa xlbirpuypwm7vzbomlyiutzhj5mpxtdwijsiuqyq2b3fy462flhzs7wvpexdddw5kxskjfp4cs73jolbr35m4stlomzffsq43ru7wai
+```
+
+**Veto** of that succession by operator key 1.
+
+Statement ID `zhtd6u6frqsjjkarq7mzuszxxlv7a4ahvf7yq5oklbiqrvcnuguq`, 328 bytes:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=mrisudb5i3ryztopqwump4o6decvwvp2qaccaf3cauk2sccm26fq kind=veto
+signature 3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q glws52bakvqdwmwltcwo2w6wptkgn5a2wbcxzpsjk62nelwmafbyl75img65nu33wchmyai5ene4zc2hebogboqrmeupwrdvbdt76dq
+```
+
+**Two-step attack.** Trustees 1, 2 and 3 replace trustee 4 with trustee 6, then sign with the new key.
+
+Statement ID `ibfr3kocc2yoxlfqgnof7yvoa443soq6zu63qcspda2fe4xz7ima`, 870 bytes:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za kind=new-trustee trustee=3pqtejylr4ji3qubgeq2uuk3ikobvvbmjqujh5y4mqqglk2czdaq replaces=qa4pzvifquuk5reljyyls2gj2c3pyugnurnc6lhl26kawhedjcta activation=delayed after=ooxxzzkt4gi4mbba2kyp52bij7aydmabrmu3eutfbtne2efiuopa
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka r62d5u6vgf7kvoqiamnuan5z6k3k5spwrw6cjtsvbyjrlbjxneav3kbocaydufnlihg7j6j4lc4iqt2ml3kcrjaguoyexxyqzuht6ai
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a bi74p37iuskyieuixbewtkseii3jpkzs4egt7sytmx24mkkhrkuvpap2fatyvputdokpad76czrcvix4dx2rhlpc56dyjxgbsmnkmdy
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa ijeht4daqi7r2gqgpkia3azvu2rofgamxo4fa4eu4pha3hwd265hd2vs2wv2baeyh2j3hzzlxqzelwjbsjaalyilu6t47vpajcf4gba
+```
+
+Statement ID `ouayktuq3bt5eruhvzivbfusb3gla5mkhrozdvns42w5xhkrysfq`, 983 bytes:
+
+```text
+trumpet-statement 1
+feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=4 previous=ibfr3kocc2yoxlfqgnof7yvoa443soq6zu63qcspda2fe4xz7ima kind=new-operator-key operator=vzzdtkikkdnd6jiwwpd2g5us2l6muwn5dwqxunszi3aekelexzla activation=immediate after=ooxxzzkt4gi4mbba2kyp52bij7aydmabrmu3eutfbtne2efiuopa
+signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka vgiuc7ipb2mky6twh7gdikq2lpxcs5gnuab43hayffh3q4pdat445ikueckqlc4e77jzfv36xlacp4c6mavbqufodi5ovy532fvgaca
+signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a fbkiyew3e5nufdz6giodz5akcifreecliuo2pl4tlaj5vjobdomhnga26w26yrffwiunszl6j6xliukusui3u4c5j5l2qtycklzwmaa
+signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa pbnlyicknyc77n2627ycuilbf4tzoybsbgfy57rzhs5shjn5ug5orsyxsxmzbqks5aar44sjxrpgczpcqiilbyi56nkhqsww2zfl4bi
+signature 3pqtejylr4ji3qubgeq2uuk3ikobvvbmjqujh5y4mqqglk2czdaq 5lwhg2gyekikxyfncaeiav6355zrdxxwbc54onx33qjh7knsrgec7nqoh7dzckksfmrhuc6py3zlrvkuiz6tcjdauaptu5dmtqj7adq
+```
+
+With both seen on day 0 and no veto, the operator is operator key 1 through day 29 and operator key 2 from day 30. With a veto of the first by day 29, it stays operator key 1.
+
+**Emergency erase.** Entry 9 of the index vector is the example: operator key 1 and trustees 1, 2 and 3. With one trustee line removed it is an ordinary delete with a quarantine.
+
+**Fork** with three trustees, adopting entries 1 to 6 and both key statements. Seeds are `SHA-256("trumpet TOOT-72 test vector: " + role)`.
+
+| Role | Seed (hex, test only) | Ed25519 public key (base32) |
+| --- | --- | --- |
+| fork trustee 1 | `78fbc9b5da56b048cef6c2d61f02d68aa699060bd0c5775354854f84ae4a49b3` | `35j5szwaeu5ouywu7u2diiiqdzumjhbye5ustigvlya64ekg74oq` |
+| fork trustee 2 | `69f096ef4c27f7195ec71829d9ec54ee17b7e6333ba5af1155705e22baa97d3c` | `ajbtisgczr4cy5c6fw4xxw2774mrs5rivyctlgeyfawhjcb345mq` |
+| fork trustee 3 | `56b2053f638b080a61f024d307f5a4f609b677cbd89753cab333925ea16b6c7f` | `free2bdsixmm3vszahak5wtxj5oco4u5ji3wllua2xxvist3zfpa` |
+| fork operator | `4944eefb620830bd8e547bb35f78a3be2c6b48f4b178f1f39929663cbcd88d51` | `b4zlxskwnwmhygnvteww5gwpxv6kgfsc4mjcjobxp57h3ov2kmja` |
+| fork feed key 1 | `2754e705ecd39173700cc15e8c6abe2d36720e53e7b4f4d63fb258543d65fc46` | `n35a72l6mrupm4qo4apq4q7rt27firulxmllndr6yyp6qyn5t7ta` |
+
+Root Statement ID `hyaoffw3mkqqlapgjgj2xwcktjnr7ewzulhv5shy2vddxchvoalq`, 515 bytes. With fork feed key 1 as the hint, the address is `trumpet1-7r0e55pvcaggb0f6969tqp2ak9dhz4psmb7nxj7rtn33q27ne0bpxygfx5z68t7pe87e07re8frsxfjm8t5vp5nphrzcc7z8c6yszsg-apmr7m8`.
+
+```text
+trumpet-root 2
+trustee=35j5szwaeu5ouywu7u2diiiqdzumjhbye5ustigvlya64ekg74oq trustee=ajbtisgczr4cy5c6fw4xxw2774mrs5rivyctlgeyfawhjcb345mq trustee=free2bdsixmm3vszahak5wtxj5oco4u5ji3wllua2xxvist3zfpa operator=b4zlxskwnwmhygnvteww5gwpxv6kgfsc4mjcjobxp57h3ov2kmja class=open policy=5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga adopts=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq statements=gqftoi2kd3xrguuqqczg4xmb5pz3exrtq6o6wjdjr5335v7ebhaq cutoff=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q
+```
+
+`statements` is SHA-256 of the two old Statement IDs, sequence 1 then sequence 2, each followed by LF. The fork's sequence 1:
+
+Statement ID `paiuabrycqagor56pwzbkft36lyxfzg2rdp6o3nbytobqo4bofta`, 398 bytes:
+
+```text
+trumpet-statement 1
+feed=hyaoffw3mkqqlapgjgj2xwcktjnr7ewzulhv5shy2vddxchvoalq sequence=1 previous=hyaoffw3mkqqlapgjgj2xwcktjnr7ewzulhv5shy2vddxchvoalq kind=new-feed-key feed-key=n35a72l6mrupm4qo4apq4q7rt27firulxmllndr6yyp6qyn5t7ta
+signature b4zlxskwnwmhygnvteww5gwpxv6kgfsc4mjcjobxp57h3ov2kmja vdoevmyb5eur3blrt374u3yax7pfkzea62ixut742sfyhcph7kwgjsderbwz223jx3ywrfzj7b26blthz6rhcxbqrlxicjz6pvnumdy
+```
+
+The fork's entry 7 lists dataset C again:
+
+```text
+trumpet-entry 1
+previous=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q kind=add dataset=0000000000000000000000000000000000000003 name=demo-000003 size=4096 collection=demo weight=1
+signature n35a72l6mrupm4qo4apq4q7rt27firulxmllndr6yyp6qyn5t7ta 3rlbmucznq2yx5asm2zswge5ygqwmcgkr5assbw3aznkxqwcbrbls54lhhf2tvi547tlj7e4t7swarjtjd6f2okvr2va7c3wsnv3wby
+```
+
+Its body is the same as the old entry 7, so its hash is the same too: `egjsoogi4mxfyopbbwth6nfsyh4cvn2aki3qmxluvwagtxh3tfeq`. Only the signer differs. This is why an erase clock is kept per signer.
+
+Longest files, with a 20-digit sequence and no `includes`. Three and four signatures are the thresholds for five trustees; five and eight are those for nine. These are file sizes: a DHT item never holds more than 996 bytes of one.
+
+| Kind | Signatures | Bytes |
+| --- | ---: | ---: |
+| `freeze`, both keys | 3 / 5 | 939 / 1,273 |
+| `veto` | 1 | 347 |
+| `new-operator-key` | 3 / 4 / 8 | 835 / 1,002 / 1,670 |
+| `new-trustee` | 3 / 4 / 8 | 891 / 1,058 / 1,726 |
+| `trumpet-root 2`, nine trustees, fork, 32-character class | 0 | 909 |
+
+`includes` adds 62 bytes for one side statement and 53 for each further one. A body with eight of them and one signature still fits in 996 bytes. A longer file uses the rule for items with many signatures.
 
 ## Emergency erase and local drop
 
 Two paths erase a dataset at once, for content that no holder should keep for 30 days.
 
-- **Emergency erase.** A delete entry co-signed by the operator key and any 3 trustees skips the quarantine. Clients erase the dataset when they next read the feed. A thief holding one key cannot trigger it.
+- **Emergency erase.** A delete entry co-signed by the operator key and more than half of the trustees skips the quarantine. Clients erase the dataset when they next read the feed. A thief holding one key cannot trigger it.
 - **Local drop.** `trumpet drop <dataset>` erases a dataset from the volunteer's own disk immediately and never fetches it again. It needs no one's permission.
 
 Volunteers store files under hash names and cannot easily see what they hold, so the archive's check at ingest is the only filter before publication. These two paths are the remedy when that check fails.
 
+**What counts as an emergency erase.** The entry must first be a valid ordinary delete: signed by the operator key that counts at that position. It must also carry valid signatures from at least a majority of distinct trustee keys that count at that position. And the operator key must be the one in the root, or have been in force on this client for 30 days. If only the first is true, it is an ordinary delete with a full quarantine. Without the operator's signature it is not a delete. Any doubt leads to the slower path.
+
+The third condition stops four colluding trustees of five from naming their own operator key and erasing everything the same day. The cost is that a newly named operator has no emergency erase for its first 30 days. Its deletes still stop seeding at once, and any volunteer can still drop the dataset.
+
+| Dataset on this client | What an emergency erase does |
+| --- | --- |
+| Held | Stops seeding and erases it in the same step. No timer, no audit, no eviction allowance |
+| In quarantine | Erases it now, unless a delete in another followed feed is still in its 30 days. Then the copy stays in quarantine until that wait ends |
+| Being downloaded | Stops the download and erases the partial data |
+| Not held | Never fetches it |
+| Still listed by another followed feed | Ends this feed's claim only. The other feed keeps the copy, and this feed's budget no longer counts it |
+
+A later add does not list the dataset again. Only two things do: a void of the delete, signed by the operator key, or a freeze or key replacement that makes the delete itself stop counting, because the log is then read as if that delete were not there. Trustees should therefore set `after` at the current head when they can, and have rightful emergency erases issued again quickly.
+
+**Signing it offline.** Every signature must be on the entry before it is appended, and the entry names the head of the log. With several signers that takes time, so:
+
+1. Append an ordinary delete first. Seeding stops everywhere at the next feed read.
+2. Export the head and stop publishing. The operator signs a second delete of the same dataset, and each trustee runs `keys entry cosign`, one after another or on copies.
+3. `publish --append` joins the signatures and appends. If the head moved, it refuses, and everyone signs again.
+
 ## Threats and known weaknesses
 
-No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it.
+No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it. Trustees are the exception that no threshold can remove: careful human vetting of who holds those keys is the real defence, and the thresholds only limit the damage when it fails. The numbers below are for five trustees.
 
 | Event | Result |
 | --- | --- |
 | The archive's domain or servers are seized or lapse | No effect; clients use neither |
-| The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days |
-| Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key |
-| Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days; trustees freeze the key, then four trustees or a fork replace it |
-| Content that breaks the feed's policy slips into a dataset | An emergency erase removes it at the next feed read, and any volunteer can drop it at once |
-| Three trustees collude | A false succession is vetoed within 30 days; a false freeze blocks takedowns but erases nothing |
-| Four trustees collude | They take the operator key, but ordinary deletes still wait 30 days, which leaves time to fork |
-| Up to two trustees lost | Freeze, succession and emergency erase are still possible |
+| The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days, or four at once. After a three-trustee succession, each new follower waits its own 30 days before the successor's entries count, unless four confirm it |
+| Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key. A freeze stops all updates until the operator names a new feed key |
+| Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days. A freeze undoes those deletes at once. The thief can still veto three trustees, so four trustees or a fork replace the key |
+| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees removes it at the next feed read, and any volunteer can drop it at once. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
+| One or two trustees collude, or their keys are stolen | Nothing; no threshold is reached |
+| Three trustees collude | A false succession or a false trustee replacement is vetoed within 30 days, and replacing a trustee first gains no time. If the operator is gone or not watching, they succeed after 30 days. A false freeze cannot be vetoed: it blocks takedowns, can undo earlier ones or unlist datasets back to the cutoff they choose, and lasts until a fork or a new key. It erases nothing |
+| Four trustees collude | They take the operator key at once and can replace the remaining trustee. Ordinary deletes still wait 30 days, and their new operator key cannot make an emergency erase for 30 days, which leaves time to fork |
+| The operator key is stolen and three trustees collude | They can erase datasets at once with an emergency erase. Only vetting prevents this. A client that already follows a fork keeps what the fork lists |
+| Up to two trustees lost | Freeze, delayed replacement and emergency erase are still possible. With two lost, nothing can be replaced at once, so a thief with the operator key can veto every successor and only a fork helps |
 | Every key lost or compromised | Anyone can fork the feed, and volunteers keep their data |
 | Fake peers announced in the DHT | Rescues are delayed; placement and eviction are unaffected |
-| DHT lookups blocked for a client | Updates still arrive through the index swarm |
+| DHT lookups blocked for a client | Updates still arrive through the index swarm. Waits do not end, so delayed replacements and erasures are held back until lookups work again |
 
 Known weaknesses:
 
 - Volunteers seed from their own IP addresses, visible to every peer. Whoever follows a feed carries the legal exposure for everything it lists, and stays visible after the operator is gone.
 - A holder can pass an audit by fetching the block from another peer on demand, as in Elephant. Enough relays on distinct networks could talk clients into evicting a real copy.
-- A thief holding the operator key can stop seeding across all clients until trustees freeze the key.
+- A thief holding the operator key can stop seeding across all clients until trustees freeze the key, and can veto a three-trustee succession even after that.
 - A fork is announced outside the system. A false claim that a key was stolen is a way to take over a feed's future, though not to erase its past.
+- A veto needs someone to notice. An operator who does not look at their own feed for 30 days cannot stop a false succession.
+- Someone who steals an operator key after it was replaced can still veto the old succession, or sign entries, for followers that arrive later, and can block takedowns on a follower that lost its `waits` file, until four fifths of the trustees confirm the succession.
+- The keys of replaced trustees keep some power. A freeze is judged by the trustees at the place it hangs from, so a majority of any earlier trustee set can still sign a false freeze. Replaced trustees should destroy their keys.
+- A freeze with too early a cutoff undoes legitimate deletes, emergency erases included, and clients may fetch that data again until a new operator key signs them again. It cannot bring back what an emergency erase already destroyed: that path waits for no check, so only a copy someone still holds can return.
 - No one has an exact count of copies. Surveys estimate, and two surveys can disagree. A full-claim peer can lie about its piece set, and a peer can pass a piece check by relaying or caching one piece. A survey's evidence columns are never proof of independent copies.
 - Takedowns are best effort and unconfirmed.
 - Volunteers behind home routers are hard to audit and may not reach each other.
@@ -2532,11 +2964,14 @@ Every number below is a first guess to be tuned against a real swarm.
 | Dataset caps | 10 GB (10^10 bytes), 10,000 stored files |
 | Dataset piece size | 4 MiB (4,194,304 bytes); 256 full 16 KiB blocks per full piece |
 | Index piece size | 16 KiB (16,384 bytes); version blocks end on a piece boundary |
-| Trustees | 5 |
-| Trustees needed to freeze a key | 3 |
-| Trustees needed to replace the operator key | 3 with a 30-day delay and veto, 4 at once |
+| Trustees | 5 (3 to 9 allowed) |
+| Trustees needed to freeze a key | More than half: 3 of 5 |
+| Trustees needed to replace the operator key or a trustee key | More than half (3 of 5) with a 30-day delay and veto; at least four fifths (4 of 5) at once |
+| Succession and trustee-replacement wait | 30 days, ended by a completed feed check |
 | Delete quarantine | 30 days |
-| Emergency erase | Operator key plus 3 trustees |
+| Emergency erase | Operator key plus more than half of the trustees (3 of 5) |
+| Age a replaced operator key needs for an emergency erase | 30 days in force on this client |
+| Key-statement messages accepted | 64 per peer address in 10 minutes |
 | Feed check interval | 30 minutes |
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
@@ -2599,6 +3034,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 
 ## Open questions
 
+- TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.

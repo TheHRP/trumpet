@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -189,6 +190,9 @@ func Run(ctx context.Context, options Options) (Result, error) {
 		if run.stagingDatasets != "" {
 			_ = os.RemoveAll(run.stagingDatasets)
 		}
+		if run.work != nil {
+			removeManagedTempDirIfEmpty(run.work.Root)
+		}
 	}()
 	if err := run.packNew(); err != nil {
 		return Result{}, err
@@ -329,8 +333,14 @@ func workDirIsFirst(path string) (bool, error) {
 	if len(entries) == 0 {
 		return true, nil
 	}
-	if err := checkMarker(path); err != nil {
+	truncated, err := truncatedWorkMarker(path, entries)
+	if err != nil {
 		return false, err
+	}
+	if !truncated {
+		if err := checkMarker(path); err != nil {
+			return false, err
+		}
 	}
 	if err := recoverInterruptedCommit(path); err != nil {
 		return false, fmt.Errorf("publish: recover interrupted commit: %w", err)
@@ -652,7 +662,11 @@ func (r *publishRun) collectPublished() error {
 }
 
 func (r *publishRun) packNew() error {
-	staging, err := os.MkdirTemp(r.work.Root, ".publish-datasets-*")
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(managed, datasetStagingPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("publish: create packing directory: %w", err)
 	}
@@ -868,7 +882,11 @@ func (r *publishRun) finish() (Result, error) {
 	allSegments = append(allSegments, r.newDataSegs...)
 	allSegments = append(allSegments, r.newCatSegs...)
 
-	stage, err := os.MkdirTemp(r.work.Root, ".index-tmp-*")
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return result, err
+	}
+	stage, err := os.MkdirTemp(managed, indexStagingPrefix+"*")
 	if err != nil {
 		return result, fmt.Errorf("publish: create index staging directory: %w", err)
 	}
@@ -1354,7 +1372,15 @@ func (r *publishRun) computeNextRecordSequence() error {
 	next := int64(1)
 	state, ok, err := readPublishState(r.work)
 	if err != nil {
-		return err
+		var parseErr *publishStateParseError
+		if !errors.As(err, &parseErr) {
+			// A path escape or an I/O failure is not a cache miss.
+			return err
+		}
+		// publish-state is a cache of facts the verified index and the
+		// signed DHT record can supply. Treat a malformed file as absent
+		// and let the repair path write a fresh one.
+		ok = false
 	}
 	currentKey := r.feedKey.PublicKeyText()
 	if ok && state.FeedKey == currentKey && state.NextRecordSequence >= 1 {
@@ -1366,9 +1392,18 @@ func (r *publishRun) computeNextRecordSequence() error {
 		if err != nil {
 			return fmt.Errorf("publish: read existing dht record: %w", err)
 		}
-		// A replacement feed key starts its own record sequence at 1.
-		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) && record.Sequence() >= next {
-			next = record.Sequence() + 1
+		// A replacement feed key starts its own record sequence at 1. A
+		// record under another root's salt is another feed's record even when
+		// the same feed key signed it, so only this feed's own salt advances
+		// the sequence.
+		if bytes.Equal(record.Item.Key[:], r.feedKey.PublicKey()) &&
+			bytes.Equal(record.Item.Salt, feed.RecordSalt(r.address.RootHash)) {
+			if record.Sequence() == math.MaxInt64 {
+				return fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+			}
+			if record.Sequence() >= next {
+				next = record.Sequence() + 1
+			}
 		}
 	}
 	r.nextRecord = next
@@ -1503,6 +1538,7 @@ func (r *publishRun) commit() error {
 		_ = os.RemoveAll(oldTorrentBackup)
 	}
 	_ = os.RemoveAll(r.stagingDatasets)
+	_ = retireManagedTempDir(r.work.Root)
 	return nil
 }
 
@@ -1518,7 +1554,11 @@ func segmentForEntry(segments [][]index.Entry, wanted index.Entry) int {
 }
 
 func reserveTempPath(work *WorkDir, pattern string) (string, error) {
-	file, err := os.CreateTemp(work.Root, pattern)
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(managed, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -1534,7 +1574,11 @@ func reserveTempPath(work *WorkDir, pattern string) (string, error) {
 }
 
 func writeTempInWork(work *WorkDir, data []byte, mode os.FileMode) (string, error) {
-	file, err := os.CreateTemp(work.Root, ".publish-torrent-*")
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(managed, ".publish-torrent-*")
 	if err != nil {
 		return "", err
 	}

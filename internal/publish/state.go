@@ -21,6 +21,16 @@ type publishState struct {
 	NextRecordSequence int64
 }
 
+// publishStateParseError marks a publish-state file whose contents do not
+// parse. The file is a cache, so callers may treat this as an absent cache;
+// path escapes and I/O failures are not wrapped in it and remain fatal.
+type publishStateParseError struct {
+	err error
+}
+
+func (e *publishStateParseError) Error() string { return e.err.Error() }
+func (e *publishStateParseError) Unwrap() error { return e.err }
+
 func readPublishState(work *WorkDir) (publishState, bool, error) {
 	var state publishState
 	path, err := work.Resolve(PublishStateFile)
@@ -36,7 +46,9 @@ func readPublishState(work *WorkDir) (publishState, bool, error) {
 	}
 	state, err = parsePublishState(data)
 	if err != nil {
-		return publishState{}, false, fmt.Errorf("publish: %s: %w", PublishStateFile, err)
+		return publishState{}, false, &publishStateParseError{
+			err: fmt.Errorf("publish: %s: %w", PublishStateFile, err),
+		}
 	}
 	return state, true, nil
 }
@@ -156,7 +168,11 @@ func atomicWriteFile(work *WorkDir, name string, data []byte, mode os.FileMode) 
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(work.Root, ".publish-*")
+	managed, err := work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(managed, ".publish-*")
 	if err != nil {
 		return err
 	}
