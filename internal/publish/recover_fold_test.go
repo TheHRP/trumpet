@@ -901,30 +901,48 @@ func TestRecoverScriptRejectsReAddWithChangedMetadata(t *testing.T) {
 	feed := testKey(t, 54)
 	operator := testKey(t, 55)
 	root := strings.Repeat("a", 52)
-	x := recoveryFixtureDataset{
-		id:         strings.Repeat("14", 20),
-		name:       "demo-000001",
-		collection: "demo",
-		path:       "same.txt",
-		contents:   []byte("must not be restored\n"),
+	cases := []struct {
+		name       string
+		torrent    string
+		size       int64
+		collection string
+	}{
+		{name: "name", torrent: "demo-000002", size: 1, collection: "demo"},
+		{name: "size", torrent: "demo-000001", size: 2, collection: "demo"},
+		{name: "collection", torrent: "other-000001", size: 1, collection: "other"},
 	}
-	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reAddX, err := index.NewAdd(retireX.Hash(), x.id, x.name, 2, x.collection, 1, feed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x := recoveryFixtureDataset{
+				id:         strings.Repeat("14", 20),
+				name:       "demo-000001",
+				collection: "demo",
+				path:       "same.txt",
+				contents:   []byte("must not be restored\n"),
+			}
+			addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reAddX, err := index.NewAdd(retireX.Hash(), x.id, tc.torrent, tc.size, tc.collection, 1, feed)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	out := runSyntheticRecovery(t,
-		[]index.Entry{addX, retireX, reAddX},
-		[]recoveryFixtureDataset{x})
-	if _, err := os.Stat(filepath.Join(out, "demo", "same.txt")); !os.IsNotExist(err) {
-		t.Fatalf("a re-add with changed size was restored: %v", err)
+			out := runSyntheticRecovery(t,
+				[]index.Entry{addX, retireX, reAddX},
+				[]recoveryFixtureDataset{x})
+			entries, err := os.ReadDir(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("a re-add with changed %s was restored: %v", tc.name, entries)
+			}
+		})
 	}
 }

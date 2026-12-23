@@ -28,6 +28,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
 	writeTestFile(t, filepath.Join(source, "a.txt"), []byte("old a\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "e", "f.txt"), []byte("nested\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "grow.txt"), []byte("small\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "shrink.txt"), bytes.Repeat([]byte("S"), 2500), 0o644)
 	writeTestFile(t, filepath.Join(source, "split\t1.bin"), bytes.Repeat([]byte("1"), 2500), 0o644)
@@ -37,10 +38,10 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 		t.Fatalf("first publish: %v", err)
 	}
 	requireContains(t, first.SplitFiles, "shrink.txt")
-	requireContains(t, first.SplitFiles, "shrink.txt")
 	requireContains(t, first.SplitFiles, "split\t1.bin")
 
 	writeTestFile(t, filepath.Join(source, "a.txt"), []byte("new a\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "split\t1.bin"), bytes.Repeat([]byte("2"), 2500), 0o644)
 	writeTestFile(t, filepath.Join(source, "grow.txt"), bytes.Repeat([]byte("G"), 2500), 0o644)
 	writeTestFile(t, filepath.Join(source, "shrink.txt"), []byte("tiny\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "new.txt"), []byte("new file\n"), 0o644)
@@ -49,6 +50,7 @@ func TestRecoveryDocumentProcedure(t *testing.T) {
 		t.Fatalf("second publish: %v", err)
 	}
 	requireContains(t, second.SplitFiles, "grow.txt")
+	requireContains(t, second.SplitFiles, "split\t1.bin")
 
 	// The script's own layout: dataset folders named by dataset ID.
 	byID := filepath.Join(base, "downloaded")
@@ -299,4 +301,38 @@ func TestRecoveryDocumentProcedureFailureGates(t *testing.T) {
 			t.Fatalf("documented procedure did not name the conflicting wholes lines:\n%s", output)
 		}
 	})
+}
+
+func TestRecoveryDocumentProcedureSplitTraversal(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	doc, err := os.ReadFile("../../docs/recovery-without-trumpet.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := recoveryDocBlocks(t, string(doc))
+	base := t.TempDir()
+	part := []byte("part\n")
+	partSum := sha256.Sum256(part)
+	partHash := fmt.Sprintf("%x", partSum)
+	wholeSum := sha256.Sum256([]byte("whole\n"))
+	wholeHash := fmt.Sprintf("%x", wholeSum)
+	manifest := []byte(partHash + "  safe.part0001of0001\n")
+	indexDir, datasetsDir := writeDocTestFixture(t, base, manifest, map[string][]byte{partHash: part})
+	wholes := []byte(wholeHash + "  safe\n" +
+		strings.Repeat("55", 32) + "  ../../escape\n")
+	if err := os.WriteFile(filepath.Join(datasetsDir, strings.Repeat("ab", 20), "wholes"), wholes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(base, "out")
+	output, err := runDocumentProcedureResult(t, sh, blocks, indexDir, datasetsDir, out, filepath.Join(base, "work"))
+	if err == nil {
+		t.Fatalf("documented procedure accepted a split traversal path:\n%s", output)
+	}
+	if !strings.Contains(string(output), "unsafe wholes path") {
+		t.Fatalf("documented procedure did not name the unsafe split path:\n%s", output)
+	}
+	if _, err := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(err) {
+		t.Fatalf("documented procedure wrote outside the output folder: %v", err)
+	}
 }

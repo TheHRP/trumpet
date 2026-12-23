@@ -51,8 +51,10 @@ not restored, as ARCHITECTURE.md says.
 ## 1. Get the index torrent's info hash
 
 Ask any follower for the feed's current **index version** info hash: 40
-lower-case hexadecimal characters. The follower can read it from the
-`index/current` name in its data directory, or from the feed's DHT record.
+lower-case hexadecimal characters. In the follower's data directory, the
+pointer is `feeds/<feed address>/index/current`; its second line is the
+info hash (the first line is `trumpet-index-pointer 1`). The follower can
+also read the info hash from the feed's DHT record.
 
 This is the one step a stock BitTorrent client cannot do. Reading the feed's
 DHT record needs Trumpet or a tool that speaks BEP 44, exactly as the known
@@ -206,14 +208,17 @@ Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
   that changes them is ignored.
 - `void` names an earlier entry hash, not a dataset ID. Voiding the add in
   force makes the dataset voided. Voiding a retire or delete in force
-  restores the state before that entry. A void of an entry that is not in
-  force only cancels it for a later restoration.
+  restores the state before that entry, skipping cancelled entries. A void
+  of an entry that is not in force only cancels it for a later restoration.
+  If a restoration would reveal a state supplied by a voided add, the
+  dataset is voided, not listed.
 - Restore only datasets whose final state is **listed**. Retired, deleted and
   voided datasets are not restored. Skip the reserved `catalog` collection:
   it is metadata, not user data.
 
-For a log with voids, `scripts/recover.sh` is the tested implementation. It
-computes each entry hash with `sha256sum`, encodes the digest in base32 with
+For a log with voids, prefer `scripts/recover.sh`: it is the tested
+implementation of these rules. It computes each entry hash with `sha256sum`,
+encodes the digest in base32 with
 `awk`, and applies the current-state rules above. It is not a delete-and-
 replay of voided entries: a void of an entry that is not in force must leave
 the current state alone. By hand, compute the entry hash as base32 of

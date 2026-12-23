@@ -413,13 +413,22 @@ func TestRecoverScriptRunsWithOnlyAllowedToolsOnPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	feed := testKey(t, 52)
+	operator := testKey(t, 57)
 	root := strings.Repeat("a", 52)
 	id := strings.Repeat("77", 20)
 	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+	retire, err := index.NewRetire(add.Hash(), id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voidRetire, err := index.NewVoid(retire.Hash(), retire.Hash(), operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add, retire, voidRetire}); err != nil {
 		t.Fatal(err)
 	}
 	datasetsDir := filepath.Join(base, "datasets")
