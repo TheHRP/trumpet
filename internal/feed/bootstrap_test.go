@@ -552,3 +552,180 @@ func TestBootstrapUsesOnlyTheDHTInterface(t *testing.T) {
 		t.Fatal("bootstrap did not resolve the feed key")
 	}
 }
+
+func TestRefreshKeySetUsesRootBytesNotMutableFields(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	root, address, operator, _ := bootstrapMaterial(t, feedKey)
+	fake := swarm.NewFake()
+	statement := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 1, statement)
+
+	mutated := root
+	mutated.OperatorKey = testKey(t, testStrangerSeed).PublicKey()
+	result, err := RefreshKeySet(ctx, address, mutated, fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err != nil {
+		t.Fatalf("RefreshKeySet with mutated parsed fields: %v", err)
+	}
+	if !bytes.Equal(result.Root.Bytes(), root.Bytes()) {
+		t.Fatal("refresh did not re-parse the committed root bytes")
+	}
+	if !bytes.Equal(result.KeySet.OperatorKey, operator.PublicKey()) {
+		t.Fatalf("operator = %x, want committed operator %x", result.KeySet.OperatorKey, operator.PublicKey())
+	}
+	if !result.KeySet.HasFeedKey() || !bytes.Equal(result.KeySet.FeedKey, feedKey.PublicKey()) {
+		t.Fatalf("feed key = %s, want %s", result.KeySet.FeedKeyStatus(), feedKey.PublicKeyText())
+	}
+}
+
+func TestRefreshKeySetRejectsInvalidRootBeforeLookup(t *testing.T) {
+	feedKey := testKey(t, testFeedKey1Seed)
+	emptyHash := sha256.Sum256(nil)
+	address := keys.FeedAddress{RootHash: emptyHash, FeedKeyHint: feedKey.PublicKey()}
+	fake := &countingDHT{inner: swarm.NewFake()}
+
+	_, err := RefreshKeySet(context.Background(), address, keys.RootStatement{}, fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err == nil {
+		t.Fatal("invalid root was accepted")
+	}
+	if fake.getMutable != 0 {
+		t.Fatalf("DHT lookups = %d, want 0", fake.getMutable)
+	}
+}
+
+func TestBootstrapStatementItemsExcludeUnauthorizedAndSequenceZero(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	stranger := testKey(t, testStrangerSeed)
+	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
+	fake := swarm.NewFake()
+	putBootstrapRoot(t, ctx, fake, address, root, feedKey)
+
+	feedKeyStatement := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	// A sequence-0 transport item is not a version-1 item the follower may
+	// cache, even though the statement inside is valid.
+	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 0, feedKeyStatement)
+
+	trusteeStatement, err := keys.NewTrusteeStatement(
+		root.StatementID(),
+		2,
+		feedKeyStatement.StatementID(),
+		testKey(t, testNewTrusteeSeed).PublicKey(),
+		testKey(t, testReplacedKeySeed).PublicKey(),
+	)
+	if err != nil {
+		t.Fatalf("NewTrusteeStatement: %v", err)
+	}
+	trusteeStatement = trusteeStatement.AddSignature(stranger)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustees[0], keys.KindNewTrustee, 1, trusteeStatement)
+
+	result, err := Bootstrap(ctx, address.String(), fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	for _, item := range result.StatementItems {
+		id := item.Statement.StatementID()
+		if id == trusteeStatement.StatementID() {
+			t.Fatal("unauthorized trustee statement was exposed for caching")
+		}
+		if id == feedKeyStatement.StatementID() {
+			t.Fatal("sequence-0 transport item was exposed for caching")
+		}
+	}
+}
+
+func TestBootstrapStatementItemsIncludeValidAuthorizedReplacement(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
+	fake := swarm.NewFake()
+	putBootstrapRoot(t, ctx, fake, address, root, feedKey)
+
+	feedKeyStatement := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 1, feedKeyStatement)
+
+	trusteeStatement, err := keys.NewTrusteeStatement(
+		root.StatementID(),
+		2,
+		feedKeyStatement.StatementID(),
+		testKey(t, testNewTrusteeSeed).PublicKey(),
+		testKey(t, testReplacedKeySeed).PublicKey(),
+	)
+	if err != nil {
+		t.Fatalf("NewTrusteeStatement: %v", err)
+	}
+	for _, trustee := range trustees[:3] {
+		trusteeStatement = trusteeStatement.AddSignature(trustee)
+	}
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustees[0], keys.KindNewTrustee, 1, trusteeStatement)
+
+	result, err := Bootstrap(ctx, address.String(), fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	var foundFeedKey, foundTrustee bool
+	for _, item := range result.StatementItems {
+		switch item.Statement.StatementID() {
+		case feedKeyStatement.StatementID():
+			foundFeedKey = true
+		case trusteeStatement.StatementID():
+			foundTrustee = true
+		}
+	}
+	if !foundFeedKey || !foundTrustee {
+		t.Fatalf("statement items: feed key=%v trustee=%v, want both", foundFeedKey, foundTrustee)
+	}
+}
+
+func TestBootstrapStatementItemsExcludeAuthorizedStatementOutsideHistory(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
+	fake := swarm.NewFake()
+	putBootstrapRoot(t, ctx, fake, address, root, feedKey)
+
+	feedKeyStatement := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 1, feedKeyStatement)
+
+	// Authorized by three trustees, but sequence 99 and the root as previous
+	// do not extend the key history the resolver holds.
+	outside, err := keys.NewTrusteeStatement(
+		root.StatementID(),
+		99,
+		root.StatementID(),
+		testKey(t, testNewTrusteeSeed).PublicKey(),
+		testKey(t, testReplacedKeySeed).PublicKey(),
+	)
+	if err != nil {
+		t.Fatalf("NewTrusteeStatement: %v", err)
+	}
+	for _, trustee := range trustees[:3] {
+		outside = outside.AddSignature(trustee)
+	}
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustees[0], keys.KindNewTrustee, 1, outside)
+
+	result, err := Bootstrap(ctx, address.String(), fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	for _, item := range result.StatementItems {
+		if item.Statement.StatementID() == outside.StatementID() {
+			t.Fatal("out-of-history statement was exposed for caching")
+		}
+	}
+	var found bool
+	for _, ignored := range result.Ignored {
+		if ignored.Statement.StatementID() == outside.StatementID() {
+			found = true
+			if !ignored.Authorized {
+				t.Fatal("resolver did not report the trustee authorization")
+			}
+			if ignored.InKeyHistory {
+				t.Fatal("resolver placed a sequence-99 wrong-previous statement in key history")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("out-of-history statement was not reported as ignored")
+	}
+}

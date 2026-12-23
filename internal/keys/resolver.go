@@ -77,6 +77,13 @@ func (t FeedKeyTerm) SignsEntriesAfter() string {
 type IgnoredStatement struct {
 	Statement Statement
 	Reason    string
+	// Authorized reports whether the statement's own signatures satisfy its
+	// kind's signer rule, before key-history position is considered.
+	Authorized bool
+	// InKeyHistory reports whether the statement fits the gapless,
+	// hash-linked key history, even when this version does not apply its
+	// effect yet.
+	InKeyHistory bool
 }
 
 // IgnoredKeyStatement is an alias for IgnoredStatement.
@@ -108,7 +115,18 @@ type KeySet struct {
 	TrusteeKeys    []ed25519.PublicKey
 	Ignored        []IgnoredStatement
 	FeedKeyHistory []FeedKeyTerm
-	Err            error
+	// KeyHistoryStatements is every authorized statement that fits the
+	// gapless chain or is an alternative at a fork, in resolver order. It
+	// includes replacement kinds this version does not apply yet, so a
+	// follower can compare a candidate's complete key history.
+	KeyHistoryStatements []Statement
+	// Forked reports that two valid statements compete for one key-history
+	// position. The resolver does not choose between them.
+	Forked bool
+	// ForkSequence is the key-history sequence at which Forked was found.
+	// It is 0 when no fork was found.
+	ForkSequence uint64
+	Err          error
 }
 
 // OK reports whether the resolver had a valid root statement to work from.
@@ -257,6 +275,10 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 	previousSequence := uint64(0)
 	previousID := rootID
 	applied := make(map[*resolverCandidate]bool)
+	// chainValid marks every statement, including replacement kinds this
+	// version does not apply, that fits the gapless hash-linked chain.
+	chainValid := make(map[*resolverCandidate]bool)
+	historyStatements := make(map[*resolverCandidate]bool)
 	forked := make(map[*resolverCandidate]bool)
 
 	for start := 0; start < len(resolved); {
@@ -303,14 +325,19 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			// Two different valid statements with the same sequence and
 			// parent are a fork. Arrival order, hash order and signature
 			// count must not choose between them.
+			set.Forked = true
+			set.ForkSequence = sequence
 			for _, candidate := range links {
 				forked[candidate] = true
+				historyStatements[candidate] = true
 			}
 			alive = false
 			continue
 		}
 
 		link := links[0]
+		chainValid[link] = true
+		historyStatements[link] = true
 		previousSequence = sequence
 		previousID = link.id
 		if link.kind != KindNewFeedKey {
@@ -337,8 +364,10 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 		switch {
 		case candidate.reason != "":
 			set.Ignored = append(set.Ignored, IgnoredStatement{
-				Statement: candidate.statement,
-				Reason:    candidate.reason,
+				Statement:    candidate.statement,
+				Reason:       candidate.reason,
+				Authorized:   candidate.authorized,
+				InKeyHistory: historyStatements[candidate],
 			})
 		case candidate.kind == KindNewFeedKey && !applied[candidate]:
 			reason := "new feed key: not part of the valid key history"
@@ -351,12 +380,19 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 				reason = fmt.Sprintf("new feed key: sequence %d does not extend the valid key history", candidate.sequence)
 			}
 			set.Ignored = append(set.Ignored, IgnoredStatement{
-				Statement: candidate.statement,
-				Reason:    reason,
+				Statement:    candidate.statement,
+				Reason:       reason,
+				Authorized:   candidate.authorized,
+				InKeyHistory: historyStatements[candidate],
 			})
 		}
 	}
 
+	for _, candidate := range resolved {
+		if historyStatements[candidate] {
+			set.KeyHistoryStatements = append(set.KeyHistoryStatements, candidate.statement)
+		}
+	}
 	return set
 }
 

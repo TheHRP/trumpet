@@ -339,3 +339,62 @@ func TestIndexVersionNamesAfterClose(t *testing.T) {
 		t.Fatalf("IndexVersionDir after close = %v, want ErrClosed", err)
 	}
 }
+
+func TestReplaceIndexVersionKeepsCrashBackupWhenScratchIsMissing(t *testing.T) {
+	s := openTestStore(t)
+	const feed = "trumpet1-test"
+	const infoHash = "0123456789abcdef0123456789abcdef01234567"
+	final, err := s.IndexVersionDir(feed, infoHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(final, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(final, "root.txt"), []byte("root"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(s.Root(), indexBackupRelative(feed, infoHash))
+	if err := os.Rename(final, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceIndexVersion(feed, infoHash); err == nil {
+		t.Fatal("ReplaceIndexVersion succeeded without a scratch directory")
+	}
+	if _, err := os.Stat(filepath.Join(backup, "root.txt")); err != nil {
+		t.Fatalf("crash backup was removed: %v", err)
+	}
+}
+
+func TestRestoreIndexVersionRecoversCrashBackup(t *testing.T) {
+	s := openTestStore(t)
+	const feed = "trumpet1-test"
+	const infoHash = "0123456789abcdef0123456789abcdef01234567"
+	final, err := s.IndexVersionDir(feed, infoHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(final, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(final, "root.txt"), []byte("root"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(s.Root(), indexBackupRelative(feed, infoHash))
+	if err := os.Rename(final, backup); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := s.RestoreIndexVersion(feed, infoHash)
+	if err != nil {
+		t.Fatalf("RestoreIndexVersion: %v", err)
+	}
+	if !restored {
+		t.Fatal("crash backup was not restored")
+	}
+	if _, err := os.Stat(filepath.Join(final, "root.txt")); err != nil {
+		t.Fatalf("restored version is missing: %v", err)
+	}
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup still exists after restore: %v", err)
+	}
+}
