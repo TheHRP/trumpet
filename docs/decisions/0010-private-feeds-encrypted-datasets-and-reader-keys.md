@@ -1,13 +1,13 @@
 ---
 title: "Private feeds: encrypted datasets and reader keys"
-status: proposed
+status: accepted
 date: 2026-12-23
 areas: ["private feeds","encryption","keys","class","index layout","recovery"]
 ---
 
 # Private feeds: encrypted datasets and reader keys
 
-This is the TOOT-101 design. It contains no production code and starts none. The maintainer answered its questions on 2026-12-23, and the [answers](#answers-from-the-maintainer) are worked in below. It stays a proposal until the maintainer approves the finished text in writing.
+This is the TOOT-101 design. It contains no production code and starts none. The maintainer answered its questions and accepted it on 2026-12-23; the [answers](#answers-from-the-maintainer) are worked in below.
 
 ## Two things to know first
 
@@ -367,7 +367,7 @@ A private feed protects contents. It does not make anyone anonymous, and it is n
 - Recovering a private feed needs `age` and a key, on top of the usual tools. A secure feed needs a recent `age`.
 - Nothing here may delay `follow`, audit, rescue, eviction, `retrieve` or a release. Building it needs its own plan and tickets.
 
-ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-proposed). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope, `group` entry and encrypted-dataset formats.
+ARCHITECTURE.md lists the [existing rules that differ in a private feed](../../ARCHITECTURE.md#private-feeds-not-built). The plan must still add there: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the exact command flags, including the offline commands that make a history envelope and rebuild a lost cache. The names in this note are suggestions, except the envelope, `group` entry and encrypted-dataset formats.
 
 ## Answers from the maintainer
 
@@ -381,4 +381,4 @@ Given on 2026-12-23.
 6. **Backup.** `publish` refuses a private feed with fewer than two reader keys.
 7. **Word.** "Reader".
 
-These details follow from the answers and were chosen here: one key type per feed, secure as the suggestion, the `group` entry and the operator key signing it, rounding up with a least value of 2, the 30-day wait for a smaller number, the extra check before erasing, and leaving the rescue floor at three.
+These details follow from the answers. They were chosen here, and the main ones were put to the maintainer before the design was accepted: one key type per feed, secure as the suggestion, the `group` entry and the operator key signing it, rounding up with a least value of 2, the 30-day wait for a smaller number, the extra check before erasing, and leaving the rescue floor at three.

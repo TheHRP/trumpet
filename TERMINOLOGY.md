@@ -96,7 +96,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 
 ## Private feeds
 
-Proposed by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). None of this is built.
+Defined by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md). None of this is built.
 
 | Term | Meaning |
 | --- | --- |
