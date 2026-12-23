@@ -117,7 +117,7 @@ is_segment_file() {
 
 check_no_nul() {
     [ -s "$1" ] || return 0
-    grep -I -q '' "$1"
+    grep -I '' "$1" > /dev/null
 }
 
 dir_known() {
@@ -163,7 +163,7 @@ entry_pairs() {
         is_segment_file "$segment" || continue
         check_no_nul "$segment" || die "NUL byte in $segment"
         awk '
-            /^previous=/ { print previous; print; next }
+            /^previous=/ { print previous; print; previous = ""; next }
             { previous = $0 }
         ' "$segment" || exit 1
     done
@@ -176,7 +176,7 @@ entry_bodies() {
         is_segment_file "$segment" || continue
         check_no_nul "$segment" || die "NUL byte in $segment"
         awk '
-            /^previous=/ { print previous "\t" $0; next }
+            /^previous=/ { print previous "\t" $0; previous = ""; next }
             { previous = $0 }
         ' "$segment" || exit 1
     done
@@ -289,6 +289,7 @@ plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
             body = substr($0, split_at + 1)
         }
         if (magic != "trumpet-entry 1") next
+        if (length(body) > 4095) next
         if (body ~ /[^ -~]/ || body ~ /^ / || body ~ / $/ || body ~ /  /) next
         count = split(body, fields, " ")
         field_count = 0
@@ -300,7 +301,11 @@ plan=$(entry_input | awk -F "$tab" -v hash_entries="$has_voids" '
             if (eq == 0) { bad = 1; break }
             key = substr(token, 1, eq - 1)
             value = substr(token, eq + 1)
-            if (key == "" || index(value, "=") != 0) { bad = 1; break }
+            if (key !~ /^[a-z][a-z0-9-]*$/ || value == "" ||
+                value ~ /[^!-~]/ || index(value, "=") != 0) {
+                bad = 1
+                break
+            }
             field_count++
             keys[field_count] = key
             values[field_count] = value

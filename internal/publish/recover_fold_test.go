@@ -560,11 +560,25 @@ func runRawManifestRecovery(t *testing.T, manifest []byte) (string, []byte, erro
 }
 
 func TestRecoverScriptRefusesNULPath(t *testing.T) {
-	manifest := append([]byte(strings.Repeat("ab", 32)+"  a"), 0)
-	manifest = append(manifest, 'b', '\n')
-	out, output, err := runRawManifestRecovery(t, manifest)
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+	contents := []byte("contents\n")
+	sum := sha256.Sum256(contents)
+	hash := fmt.Sprintf("%x", sum)
+	var manifest strings.Builder
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&manifest, "%s  filler-%02d.txt\n", hash, i)
+	}
+	manifest.WriteString(hash + "  late")
+	manifest.WriteByte(0)
+	manifest.WriteString(".txt\n")
+	indexDir, datasetsDir := writeDocTestFixture(t, base, []byte(manifest.String()), map[string][]byte{hash: contents})
+
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("recover.sh accepted a NUL path:\n%s", output)
+		t.Fatalf("recover.sh accepted a NUL path after valid lines:\n%s", output)
 	}
 	if !strings.Contains(string(output), "NUL") {
 		t.Fatalf("recover.sh error does not name the NUL byte:\n%s", output)
@@ -750,7 +764,7 @@ func runRawSegmentRecovery(t *testing.T, segments map[string][]byte, datasets []
 
 func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 	root := strings.Repeat("a", 52)
-	ids := make([]string, 14)
+	ids := make([]string, 17)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%040x", i+1)
 	}
@@ -813,7 +827,14 @@ func TestRecoverScriptIgnoresInvalidEntries(t *testing.T) {
 		"trumpet-entry 1\n" +
 		"previous=" + root + "  kind=add dataset=" + ids[12] + " name=evil-000006 size=1 collection=evil weight=1\n" +
 		"trumpet-entry 1\n" +
-		"previous=" + root + " kind=add dataset=" + ids[13] + " dataset=" + ids[13] + " name=evil-000007 size=1 collection=evil weight=1\n"
+		"previous=" + root + " kind=add dataset=" + ids[13] + " dataset=" + ids[13] + " name=evil-000007 size=1 collection=evil weight=1\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[14] + " name=evil-000008 size=1 collection=evil weight=1 Future=x\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[15] + " name=evil-000009 size=1 collection=evil weight=1 future=\n" +
+		"trumpet-entry 1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[0] + " name=demo-000001 size=1 collection=demo weight=1\n" +
+		"previous=" + root + " kind=add dataset=" + ids[16] + " name=evil-000010 size=1 collection=evil weight=1\n"
 
 	out, output, err := runRawSegmentRecovery(t,
 		map[string][]byte{

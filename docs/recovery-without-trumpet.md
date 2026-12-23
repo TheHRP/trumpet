@@ -122,7 +122,7 @@ is_segment_file() {
 }
 check_no_nul() {
     [ -s "$1" ] || return 0
-    grep -I -q '' "$1" || { echo "NUL byte in $1" >&2; exit 1; }
+    grep -I '' "$1" > /dev/null || { echo "NUL byte in $1" >&2; exit 1; }
 }
 if [ -e "$OUT" ] || [ -h "$OUT" ]; then
     [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
@@ -163,6 +163,7 @@ for s in "$INDEX"/segments/*; do
         /^previous=/ {
             print previous "\t" $0 >> pairs
             print
+            previous = ""
             next
         }
         { previous = $0 }
@@ -301,6 +302,7 @@ awk '
         magic = $1
         body = $2
         if (magic != "trumpet-entry 1") next
+        if (length(body) > 4095) next
         if (body ~ /[^ -~]/ || body ~ /^ / || body ~ / $/ || body ~ /  /) next
         count = split(body, fields, " ")
         field_count = 0
@@ -312,7 +314,11 @@ awk '
             if (eq == 0) { bad = 1; break }
             key = substr(token, 1, eq - 1)
             value = substr(token, eq + 1)
-            if (key == "" || index(value, "=") != 0) { bad = 1; break }
+            if (key !~ /^[a-z][a-z0-9-]*$/ || value == "" ||
+                value ~ /[^!-~]/ || index(value, "=") != 0) {
+                bad = 1
+                break
+            }
             field_count++
             keys[field_count] = key
             values[field_count] = value
