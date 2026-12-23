@@ -141,6 +141,75 @@ func (s *Store) loadFirstSeenLocked() (map[FirstSeenKey]time.Time, FirstSeenStat
 	return records, status, nil
 }
 
+// RecordFirstSeenBatch records first-seen times for many entries or key
+// statements with one read and validation of the log and one atomic write.
+// Existing records keep their original time, and a duplicate key in keys is
+// written once. The returned map contains every record in the resulting log.
+func (s *Store) RecordFirstSeenBatch(keys []FirstSeenKey, now time.Time) (map[FirstSeenKey]time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return nil, err
+	}
+	records, status, err := s.loadFirstSeenLocked()
+	if err != nil {
+		return nil, err
+	}
+	seen := time.Unix(now.Unix(), 0)
+	pending := make(map[FirstSeenKey]bool)
+	var lines []string
+	for _, key := range keys {
+		if !validFirstSeenKind(key.Kind) {
+			return nil, fmt.Errorf("store: unknown first-seen kind %q", key.Kind)
+		}
+		if !validLogHash(key.Hash) {
+			return nil, errors.New("store: invalid first-seen hash")
+		}
+		if _, exists := records[key]; exists {
+			continue
+		}
+		if pending[key] {
+			continue
+		}
+		pending[key] = true
+		records[key] = seen
+		lines = append(lines, "seen="+fmt.Sprintf("%d", seen.Unix())+"\t"+string(key.Kind)+"="+key.Hash)
+	}
+	if len(lines) == 0 {
+		return records, nil
+	}
+	if status.Lost {
+		contents := firstSeenHeader + "\n" + strings.Join(lines, "\n") + "\n"
+		if err := s.replaceFileLocked("first-seen", "first-seen.tmp", []byte(contents)); err != nil {
+			return nil, err
+		}
+		return records, nil
+	}
+	path, err := resolvePath(s.root, "first-seen")
+	if err != nil {
+		return nil, err
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if status.Torn {
+		if status.ValidBytes < 0 || status.ValidBytes > int64(len(existing)) {
+			return nil, errors.New("store: invalid first-seen truncation point")
+		}
+		existing = existing[:status.ValidBytes]
+	}
+	contents := append(existing, []byte(strings.Join(lines, "\n")+"\n")...)
+	if err := s.replaceFileLocked("first-seen", "first-seen.tmp", contents); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
 // RecordFirstSeen records the injected clock's time the first time hash is
 // seen. Recording the same entry or key statement again never changes it.
 func (s *Store) RecordFirstSeen(kind FirstSeenKind, hash string, now time.Time) (time.Time, error) {
@@ -250,12 +319,8 @@ func (s *Store) ObserveFirstSeen(kind FirstSeenKind, hash string, now time.Time)
 // time. Startup passes pending timers here after a first-seen loss; an
 // existing record is never changed.
 func (s *Store) RestoreFirstSeen(keys []FirstSeenKey, now time.Time) error {
-	for _, key := range keys {
-		if _, err := s.RecordFirstSeen(key.Kind, key.Hash, now); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := s.RecordFirstSeenBatch(keys, now)
+	return err
 }
 
 // FirstSeenTime is an alias for FirstSeenAt.

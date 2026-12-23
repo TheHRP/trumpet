@@ -64,6 +64,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Wholes file** | The file named `wholes` in manifest format that records the SHA-256 of the full file behind a part, against the original path. Every dataset holding a part carries it. |
 | **Hard link** | A second directory entry for the same inode. `publish` uses hard links in the archive's work directory so dataset directories share bytes with the originals instead of copying them. |
 | **Index** | The feed's append-only, hash-chained log of entries, published as a torrent that every follower seeds. |
+| **Index version** | One immutable index torrent, named by its info hash. A follower keeps it in `index/<info hash>/`; `index/current` names the one in use after verification. |
 | **Segment** | One file of the index, numbered from 1. A new index version adds a segment and never changes old ones. |
 | **Entry** | One signed body line of the index: add, retire, delete or void. Each entry carries the hash of the one before it, and its signatures cover the magic line and body line. |
 | **Retire** | An operator entry that makes a dataset unwanted while holders keep seeding it. It is not a delete and gives no shortcut around the eviction rules. |
