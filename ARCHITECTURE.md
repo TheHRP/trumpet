@@ -76,6 +76,14 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
 
+### Other programs in this repository
+
+This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) proposes how other programs may be built beside it, and none exists yet. Three things hold whatever is added:
+
+- `trumpet` stays one static binary with the behaviour described here. It contains no **Trombone** package and never starts another process.
+- Nothing in a feed can make a machine run code.
+- Another module never opens Trumpet's data directory, and Trumpet never opens another module's.
+
 ## Data directory
 
 Everything a volunteer's client keeps is in one data directory. This section specifies that directory, the state file, and the durable files that hold what a rescan cannot recover. The byte formats of statements, segments, DHT records and index-swarm messages belong to their own tickets.
@@ -3044,10 +3052,12 @@ Every number below is a first guess to be tuned against a real swarm.
 These are decided in principle but have no exact format. Do not invent one silently; propose it here first.
 
 - The payload of the reserved `tr_stats` index-swarm message. TOOT-68 proposes it before implementation; until then clients do not advertise it.
+- The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs and eviction-credit epochs. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58 and the eviction implementation must propose the versioned records here before coding them.
 
 ## Open questions
 
+- TOOT-104: the Brass family's program, process and identity boundaries are proposed in [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). Its four questions need the maintainer's written answer on the pull request before merge.
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.

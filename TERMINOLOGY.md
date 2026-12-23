@@ -94,6 +94,20 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
 | **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
 
+## The Brass family
+
+Proposed in [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Brass** | The family of programs built from this repository, and the planned `brass` binary that holds all of them. |
+| **Trombone** | The planned module that runs trusted batch jobs. TOOT-105 designs it. |
+| **Module** | One member of the Brass family: Trumpet or Trombone today. Each has its own process, data directory and keys. Say "Go module" for the other meaning. |
+| **Family key** | A person's own key, one for the whole family. It signs key lists and invites and is never held by a module. |
+| **Module key** | A key one module uses on one machine. It counts only while it is on its person's current key list. |
+| **Key list** | A file signed by a family key that names every module key that person uses for one module now. |
+| **Invite** | A file in which one person's family key vouches for another's after they meet. It grants no access by itself. |
+
 ## Which word wins
 
 | Say | Not | Why |

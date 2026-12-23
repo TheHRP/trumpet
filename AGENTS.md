@@ -22,8 +22,8 @@ A new cross-cutting choice gets a new numbered note there, in the same change.
 
 ## Rules that must not break
 
-1. **One static binary.** Pure Go, `CGO_ENABLED=0`, no runtime dependencies. A change that needs cgo, a helper process, a database server or a config file is rejected.
-2. **No server and no phoning home.** The client talks to BitTorrent peers and the DHT only. No telemetry, no update check, no call to any host the archive runs.
+1. **Every program is one static binary.** Pure Go, `CGO_ENABLED=0`, no runtime dependencies. A change that needs cgo, a helper process, a database server or a config file is rejected. One exception, for the Trombone worker only: it may start child processes to run a task, inside a sandbox, on a machine whose person started the worker. `trumpet` contains no Trombone package, and Trumpet code never starts a process, alone or inside `brass`. Do not build `brass` until a second module works. ([0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md))
+2. **No server and no phoning home.** The client talks to BitTorrent peers and the DHT only. No telemetry, no update check, no call to any host the archive runs. One exception, for Trombone only: a worker and the owner of a workstream it joined may connect directly to each other, and each proves its key before anything else is sent. Trumpet code never opens or accepts such a connection, alone or inside `brass`. The bans on telemetry and update checks cover every program here. ([0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md))
 3. **No self-update.** The binary never downloads or replaces itself.
 4. **Trust keys only.** Every instruction the client acts on must verify back to the feed address. Never trust a hostname, a peer's word or an unsigned file.
 5. **Destructive actions are slow; protective actions are immediate.** Signed deletes quarantine for 30 days. Freezes apply at once. Do not add a faster way to erase data, other than the emergency erase and the local drop already in the design.
