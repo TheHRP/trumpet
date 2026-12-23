@@ -40,9 +40,15 @@ The rest of this note is a proposal.
 | **Member** | A person the owner has admitted | Runs one or more workers, and may vouch for others |
 | **Worker** | A Trombone process on a member's machine | Runs jobs for one owner, within its person's limits |
 
-The owner may also be a member, and usually is. An owner can run a workstream with nobody but themselves in it.
+The owner is always a member, from the moment the workstream is created, and needs no vouch. An owner can run a workstream with nobody else in it.
 
-A workstream is named by the owner's family key and a random ID. A **workstream file** holds both, plus the owner machine's module key and an address to connect to. It is not signed and needs no signature: the worker's person compares the family key, the owner's key list proves that the module key belongs to it, and the connection proves that the machine holds that module key. The address only locates the machine; it is never trusted.
+A workstream is named by the owner's family key and a random ID. A **workstream file** holds both, plus the owner machine's module key and an address to connect to. The file is not signed, and nothing in it is trusted because the file says so:
+
+- **The family key** is the one thing a person must check. They compare it with the owner's key as shown to them **face to face**, by the owner or by the member who invited them. A key that arrived with the file, or in a message, does not count. `trombone` asks for this before it accepts a file, because someone who swapped the family key could swap everything else to match.
+- **The module key** must be on a key list signed by that family key, and the connection must prove that the machine holds it.
+- **The address** only locates the machine.
+
+**The owner's process and a worker are always separate**, even on one machine. Each has its own process, data directory, lock and module key, and both keys are on the person's Trombone key list. This narrows decision 0008, which speaks of one data directory per module and one key per machine: for Trombone it is one of each per role on a machine. Otherwise the owner's lock would shut out their own worker, and stealing a worker's key would steal the owner machine's key too. Separate directories do not stop a broken worker reading the other one, so the owner should run them under separate accounts.
 
 A worker accepts one owner machine, the one in the file. Another of the owner's keys, such as one stolen from their own worker, cannot pose as the owner's machine. Moving a workstream to a new machine means handing out a new file, which each worker's person accepts by hand.
 
@@ -53,7 +59,7 @@ A worker accepts one owner machine, the one in the file. Another of the owner's 
 1. Two people meet. The inviter compares the invitee's family key and signs the [invite](0008-brass-family-one-repository-several-static-binaries.md#one-identity-separate-keys).
 2. The invitee creates a module key on each worker machine and signs a key list with their family key.
 3. The owner receives the invite and key list, sees who vouched, and admits the person or does not. A valid invite never admits anyone by itself.
-4. The invitee gets the workstream file from the person who invited them. If they have not met the owner, `trombone` tells them that they are trusting someone they have not met.
+4. The invitee gets the workstream file, and checks the owner's family key in person with whoever invited them. If they have not met the owner, `trombone` tells them that they are trusting someone they have not met.
 5. The invitee starts the worker. Before the first connection it shows the owner's key, the task types allowed, the limits, and what the owner will be able to see.
 
 There is one family key per person and no shared credential, so one person can be removed without disturbing anyone else.
@@ -99,11 +105,12 @@ The software records a review; it cannot force an owner to hold a fair one. Memb
 
 The log is one append-only file in the owner's Trombone data directory, written by one process that holds the directory's lock. Everything else the owner knows is rebuilt by replaying it, as [decision 0002](0002-state-is-the-data-directory-with-no-database.md) requires. There is no database.
 
-It records members, vouches, removals and reviews; the newest key list for each member; tasks added; leases granted and ended; and results received, checked and accepted.
+It records members, vouches, removals and reviews; the newest key list for each member; the ID, type and size of each task added; leases granted and ended; and results received, checked and accepted.
 
-- **Record first, act second.** A record is flushed to disk before anyone is told. A result's bytes are flushed before the record that names them.
+- **Record first, act second.** A record is flushed to disk before anyone is told.
+- **Files before records.** A task's specification, its private inputs and every result are each written under a temporary name, flushed, renamed and made durable in their folder before the log names them. At start, the owner's process checks that every file an unfinished task needs is there and intact. A task with a missing or damaged file stops and is shown to the owner, not offered.
 - **A half-written last record is cut off** at the next start. Damage anywhere else stops the owner's machine from starting, because guessing could bring back a removed member.
-- **The log holds no file contents, file names or human names.** It has keys, hashes, sizes, times and reason codes. A person's own labels for keys are kept in a separate file beside it.
+- **The log holds no file contents, file names, task parameters or human names.** It has keys, task IDs, result hashes, sizes, times and reason codes. Dataset paths and parameters can reveal names, so each full specification is a separate encrypted file, named by its task ID. A person's own labels for keys are kept in a separate file beside it.
 
 ## The link
 
@@ -126,6 +133,7 @@ What encryption does protect is data on the wire, and data on a disk that is los
 
 | Data | On the owner's machine | On a worker |
 | --- | --- | --- |
+| Task specifications | Encrypted, kept as long as the log | In memory only |
 | Private inputs | Encrypted copy, kept until the owner's person erases it | In memory only |
 | Results | Encrypted, kept until the owner's person exports or erases them | In memory only, until the owner has them |
 | Scratch files | None | In memory only, gone when the job ends |
@@ -191,9 +199,11 @@ waiting ──lease──▶ leased ──result──▶ checking ──passes�
 - **Leases, not locks.** A lease lets one worker work on one task until a deadline. The worker renews it while the job runs. If it stops renewing, the task is offered to someone else.
 - **Durations, not clock times.** The owner sends how long a lease lasts. Each side measures it with its own clock, so the two clocks need not agree.
 - **Two workers may do the same task.** This happens when a slow worker comes back after its lease ended. Its result is still welcome if the task is not done yet and the person is still a member, paused or not.
+- **A result must name its lease.** The owner accepts a result only from the worker that was granted that lease for that task, once per lease. The lease may have expired. Anything else is refused unchecked and counts against no task, so a member cannot use up attempts on work they were never given.
 - **The first result that passes the check wins.** It is recorded once. Later ones are thrown away.
-- **Failures are counted.** An expired lease, a crash, a broken limit and a failed check each count as an attempt, and the next one goes to a different worker where possible. After five, the task stops and waits for the owner's person, so one bad task cannot work its way through every machine. A lease handed back under Glissando does not count.
-- **A machine that keeps failing** is offered nothing more after three failed checks in a row, and the owner's person is told. The program never removes anyone; people do.
+- **Failures are counted.** An expired lease, a crashed job, a broken limit and a `fail` verdict each count as one attempt, and the next one goes to a different worker where possible. After five, the task stops and waits for the owner's person, so one bad task cannot work its way through every machine. A job ended by Glissando or by the machine's person never counts.
+- **A broken checker is not a failed result.** If a check crashes or its lease expires, the check is run again and neither the task nor its worker is blamed. After three tries the result is set aside and shown to the owner, because the result itself may be what crashes the checker.
+- **A machine that keeps failing** is offered nothing more after three `fail` verdicts in a row, and the owner's person is told. The program never removes anyone; people do.
 
 ### Checking a result
 
@@ -240,7 +250,7 @@ Linux has limits too. Some distributions block unprivileged user namespaces unti
 
 Glissando protects **the person whose machine it is**. That is not the workstream's owner, who has no say in it and cannot delay it.
 
-1. **Ease.** The person starts using the machine. The worker takes no new tasks and lowers the job's limits.
+1. **Ease.** The person starts using the machine. The worker takes no new tasks and lowers the job's share of the processor. It never lowers the memory limit of a running job, because that would kill the job rather than slow it. If the person needs the memory back, the worker goes straight to handing off.
 2. **Hold.** The machine is still busy. The job is paused and its lease keeps being renewed.
 3. **Hand off.** The hold has gone on too long. The worker gives the lease back so another worker can start at once, and ends the job.
 4. **Slide back up.** The machine has been idle for a while. Limits return and the worker takes tasks again.
@@ -273,11 +283,13 @@ GPU use is off unless the person turns it on, and the first version has no GPU t
 | Worker crashes or loses power | Its lease expires and the task is offered again. The in-memory job folder is gone |
 | Link drops | The job carries on. The worker reconnects and returns the result, even after the lease ended if the task is still open |
 | Worker's machine sleeps | The same as a dropped link |
-| Owner's process or machine restarts | It replays the log. Leases that were live get one full lease length to reconnect. Results that were received but not checked are checked again |
+| Owner's process or machine restarts | The owner's person starts it again and confirms the member list. It replays the log. Leases that were live get one full lease length to reconnect, counted from then. Results that were received but not checked are checked again |
 | Owner is down for a long time | Workers finish what they hold, keep the result in memory and retry about once a minute, so they are back well inside the restart allowance above. No new work is handed out. Nothing takes over |
 | Owner's disk is lost | The workstream is gone unless the owner has a copy of the data directory and the storage key |
-| Owner restores an old copy | Some tasks run twice, which is harmless. **A removed member, or a module key taken off a key list, may be back.** So every start prints the member list and the date of the last record, and the documentation says to check both after a restore |
+| Owner restores an old copy | Some tasks run twice, which is harmless. **A removed member, or a module key taken off a key list, may be back.** So the owner's machine accepts no connection after a start until the owner's person has seen the member list, the key lists and the date of the last record, and confirmed them |
 | Owner's disk fills | It stops granting leases and accepting results until there is space |
+
+The program cannot tell an old copy from the newest one, which is why it asks at every start. The cost is that an owner's machine never comes back unattended after a power cut. It already needs its person to supply the storage key.
 
 The owner's person must never run two copies of one data directory. The lock catches this on one machine but not across two.
 
@@ -314,7 +326,8 @@ These are guesses to begin with. The implementation plan may change them after m
 | --- | --- |
 | Lease length | 5 minutes, renewed every minute |
 | Failed attempts before a task is stuck | 5 |
-| Failed checks in a row before a machine is offered nothing | 3 |
+| `fail` verdicts in a row before a machine is offered nothing | 3 |
+| Tries at a check before its result is set aside | 3 |
 | Vouches a member is prompted to have | 2 |
 | Jobs at once per worker | 1 |
 | Default limits | Half the processor cores, a quarter of the memory, no GPU |
@@ -336,7 +349,7 @@ Decision 0008 left three rules for this note. This pull request adds the sentenc
 
 **Rule 7, stay inside the data directory**, gains:
 
-> Trombone follows the same rule with its own data directory, and a job can write only to its in-memory job folder. It has two exceptions: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file.
+> Each Trombone process follows the same rule with its own data directory, and a job can write only to its in-memory job folder. It has two exceptions: the identity commands write only to the file the user names, like `trumpet keys`, and an owner's export writes only to the folder the user names, through confined paths, never replacing an existing file.
 
 Rules 1 and 2 already have their Trombone exceptions and need no change.
 
@@ -425,4 +438,6 @@ I recommend yes to each. Approval must be written on the pull request before it 
 5. **Outside programs.** May a task type depend on a program each person installs, such as a video encoder? Rule 1 bans runtime dependencies. I read that as covering `trombone` itself, which still runs without one.
 6. **Removal and review.** Are the four reasons right, and should someone outside the workstream review when no neutral member exists?
 7. **Rule text.** Do you approve the additions to rules 4, 5 and 7?
-8. **Words.** Should the five proposed words stay unadopted?
+8. **Separate directories and keys** for the owner's process and a worker on one machine. This narrows decision 0008. Do you agree?
+9. **A person at every start.** The owner's machine waits for its person to confirm the member list, so it does not restart unattended. Acceptable?
+10. **Words.** Should the five proposed words stay unadopted?

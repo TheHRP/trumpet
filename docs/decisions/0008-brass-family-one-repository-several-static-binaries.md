@@ -108,7 +108,7 @@ A ban on a package name passes for free if the name is wrong. So the change that
 
 **One invocation runs one module.** `brass trumpet follow` is a Trumpet process and `brass trombone <command>` is a Trombone process. Someone who wants both runs both. `brass` therefore needs no supervisor and does not re-execute itself to separate modules. A later command that starts several modules at once needs its own decision, and must start each one as a separate process.
 
-**One data directory per module.** Trumpet keeps `~/trumpet-data` exactly as it is. Trombone gets its own directory, marker file and lock. A module never opens another module's directory. If Trombone needs a public dataset that Trumpet already holds, it fetches its own copy over BitTorrent. `brass` itself has no data directory and no config file.
+**One data directory per module.** Trumpet keeps `~/trumpet-data` exactly as it is. Trombone gets its own directory, marker file and lock. ([Decision 0009](0009-trombone-workstreams-membership-and-task-lifecycle.md) narrows this: an owner's process and a worker each get their own, and their own module key.) A module never opens another module's directory. If Trombone needs a public dataset that Trumpet already holds, it fetches its own copy over BitTorrent. `brass` itself has no data directory and no config file.
 
 **Trombone is off until someone runs it.** Installing `brass`, running `brass` with no command, or following a feed never starts it. No feed, entry, class or policy can name a task, and no Trumpet code calls Trombone. Typing the Trombone worker command is the opt-in, so there is no separate switch to store. TOOT-105 decides what the worker must show before it accepts work.
 
