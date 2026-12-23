@@ -741,7 +741,7 @@ func (r *publishRun) packNew() error {
 	r.skipped = append([]dataset.Entry(nil), packed.Skipped...)
 
 	for _, description := range packed.Datasets {
-		torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+		torrent, err := dataset.CreateDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 		if err != nil {
 			return fmt.Errorf("publish: create torrent for %s: %w", description.Name, err)
 		}
@@ -796,6 +796,10 @@ func (r *publishRun) appendCatalogEntries() error {
 	}
 
 	catalogSequence := r.nextSeq[catalog.Collection]
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
 	for chunkIndex, chunk := range r.newDataSegs {
 		segmentNumber := r.oldSegments + chunkIndex + 1
 		sources := make([]catalog.Dataset, 0, len(chunk))
@@ -827,7 +831,7 @@ func (r *publishRun) appendCatalogEntries() error {
 		}
 		catalogSequence += len(built.Datasets)
 		for _, description := range built.Datasets {
-			torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+			torrent, err := dataset.CreateDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 			if err != nil {
 				return fmt.Errorf("publish: create catalog torrent for %s: %w", description.Name, err)
 			}

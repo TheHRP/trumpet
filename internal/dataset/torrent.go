@@ -161,6 +161,22 @@ func MetadataMatchesDatasetID(metadata []byte, expected any) bool {
 // The returned swarm.Torrent carries the raw info hash (the dataset ID) and
 // the exact metadata bytes that were saved.
 func CreateDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, name string, workDir ...string) (swarm.Torrent, error) {
+	return createDatasetTorrent(ctx, client, datasetDir, name, workDir, "")
+}
+
+// CreateDatasetTorrentWithTempDir is CreateDatasetTorrent with the
+// temporary .torrent file staged in tempDir instead of beside its final
+// destination. tempDir must be an existing directory inside workDir. A
+// caller whose recovery owns tempDir can then clean up a crash during the
+// write instead of leaving a .torrent-* file in torrents/.
+func CreateDatasetTorrentWithTempDir(ctx context.Context, client swarm.Client, datasetDir, name, workDir, tempDir string) (swarm.Torrent, error) {
+	if tempDir == "" {
+		return swarm.Torrent{}, errors.New("dataset: temporary directory is empty")
+	}
+	return createDatasetTorrent(ctx, client, datasetDir, name, []string{workDir}, tempDir)
+}
+
+func createDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, name string, workDir []string, tempDir string) (swarm.Torrent, error) {
 	if client == nil {
 		return swarm.Torrent{}, errors.New("dataset: nil swarm client")
 	}
@@ -197,12 +213,23 @@ func CreateDatasetTorrent(ctx context.Context, client swarm.Client, datasetDir, 
 	if pathWithin(resolvedDataset, resolvedWork) {
 		return swarm.Torrent{}, fmt.Errorf("dataset: work directory %s is inside dataset directory %s", work, datasetDir)
 	}
+	if tempDir != "" {
+		tempAbs, err := filepath.Abs(tempDir)
+		if err != nil {
+			return swarm.Torrent{}, err
+		}
+		// A temporary file inside the dataset would change the bytes the
+		// next call hashes, so it is refused like a work directory.
+		if pathWithin(resolvedDataset, resolvePathAllowMissing(tempAbs)) {
+			return swarm.Torrent{}, fmt.Errorf("dataset: temporary directory %s is inside dataset directory %s", tempDir, datasetDir)
+		}
+	}
 
 	created, err := client.CreateNamed(ctx, datasetDir, name, swarm.DefaultPieceLength)
 	if err != nil {
 		return swarm.Torrent{}, err
 	}
-	if _, err := SaveDatasetTorrent(work, created); err != nil {
+	if _, err := SaveDatasetTorrent(work, created, tempDir); err != nil {
 		return swarm.Torrent{}, err
 	}
 	return created, nil
@@ -232,9 +259,20 @@ func CreateDatasetTorrentInWorkDir(ctx context.Context, client swarm.Client, wor
 // SaveDatasetTorrent writes torrent.Metadata to the archive layout's
 // torrents/<dataset ID>.torrent and returns its path. Re-writing an
 // identical file is a no-op; different bytes at the same ID are refused.
-func SaveDatasetTorrent(workDir string, torrent swarm.Torrent) (string, error) {
+//
+// The optional tempDir names an existing directory inside workDir where
+// the temporary file is staged before the rename. Without it, the file is
+// staged beside its destination in torrents/.
+func SaveDatasetTorrent(workDir string, torrent swarm.Torrent, tempDir ...string) (string, error) {
 	if workDir == "" {
 		return "", errors.New("dataset: work directory is empty")
+	}
+	if len(tempDir) > 1 {
+		return "", errors.New("dataset: more than one temporary directory")
+	}
+	staging := ""
+	if len(tempDir) == 1 {
+		staging = tempDir[0]
 	}
 	if err := swarm.VerifyMetadata(torrent.Metadata, torrent.InfoHash); err != nil {
 		return "", fmt.Errorf("dataset: refusing to save inconsistent torrent: %w", err)
@@ -242,15 +280,15 @@ func SaveDatasetTorrent(workDir string, torrent swarm.Torrent) (string, error) {
 	id := FormatDatasetID(torrent.InfoHash)
 	relative := filepath.Join("torrents", id+".torrent")
 	path := filepath.Join(workDir, relative)
-	if err := writeArchiveFile(workDir, relative, torrent.Metadata); err != nil {
+	if err := writeArchiveFileStaged(workDir, staging, relative, torrent.Metadata); err != nil {
 		return "", err
 	}
 	return path, nil
 }
 
 // SaveTorrent is another name for SaveDatasetTorrent.
-func SaveTorrent(workDir string, torrent swarm.Torrent) (string, error) {
-	return SaveDatasetTorrent(workDir, torrent)
+func SaveTorrent(workDir string, torrent swarm.Torrent, tempDir ...string) (string, error) {
+	return SaveDatasetTorrent(workDir, torrent, tempDir...)
 }
 
 // DatasetTorrentPath returns the archive layout's path for id. id may be a
@@ -318,10 +356,18 @@ func datasetIDText(value any) (string, error) {
 	return id.String(), nil
 }
 
-// writeArchiveFile writes relative to the archive work directory. It
-// refuses a path that resolves outside that directory, including through a
-// symbolic link, and leaves an identical existing file untouched.
+// writeArchiveFile writes relative to the archive work directory, staging
+// the temporary file beside its destination.
 func writeArchiveFile(workDir, relative string, data []byte) error {
+	return writeArchiveFileStaged(workDir, "", relative, data)
+}
+
+// writeArchiveFileStaged writes relative to the archive work directory. It
+// refuses a path that resolves outside that directory, including through a
+// symbolic link, and leaves an identical existing file untouched. A non-empty
+// tempDir must be an existing directory inside workDir; the temporary file is
+// staged there and renamed into place.
+func writeArchiveFileStaged(workDir, tempDir, relative string, data []byte) error {
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return fmt.Errorf("dataset: create work directory: %w", err)
 	}
@@ -361,12 +407,22 @@ func writeArchiveFile(workDir, relative string, data []byte) error {
 		return fmt.Errorf("dataset: inspect torrent path: %w", err)
 	}
 
-	temporary, err := os.CreateTemp(filepath.Dir(target), ".torrent-*")
+	temporaryDir := filepath.Dir(target)
+	temporaryRelativeDir := filepath.Dir(relative)
+	if tempDir != "" {
+		staging, stagingRelative, err := resolveTemporaryDir(workDir, tempDir)
+		if err != nil {
+			return err
+		}
+		temporaryDir = staging
+		temporaryRelativeDir = stagingRelative
+	}
+	temporary, err := os.CreateTemp(temporaryDir, ".torrent-*")
 	if err != nil {
 		return fmt.Errorf("dataset: create temporary torrent: %w", err)
 	}
 	temporaryName := temporary.Name()
-	temporaryRelative := filepath.Join("torrents", filepath.Base(temporaryName))
+	temporaryRelative := filepath.Join(temporaryRelativeDir, filepath.Base(temporaryName))
 	committed := false
 	defer func() {
 		_ = temporary.Close()
@@ -388,4 +444,41 @@ func writeArchiveFile(workDir, relative string, data []byte) error {
 	}
 	committed = true
 	return nil
+}
+
+// resolveTemporaryDir resolves tempDir and returns its canonical path and
+// its name relative to workDir. It refuses a directory outside workDir, so
+// a staged write can never leave the archive work directory.
+func resolveTemporaryDir(workDir, tempDir string) (string, string, error) {
+	workAbs, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: resolve work directory: %w", err)
+	}
+	workRoot, err := filepath.EvalSymlinks(workAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: resolve work directory: %w", err)
+	}
+	tempAbs, err := filepath.Abs(tempDir)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: resolve temporary torrent directory: %w", err)
+	}
+	tempRoot, err := filepath.EvalSymlinks(tempAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: resolve temporary torrent directory: %w", err)
+	}
+	info, err := os.Stat(tempRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: inspect temporary torrent directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("dataset: temporary torrent directory %s is not a directory", tempDir)
+	}
+	relative, err := filepath.Rel(workRoot, tempRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("dataset: resolve temporary torrent directory: %w", err)
+	}
+	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return "", "", fmt.Errorf("dataset: temporary torrent directory %s is outside work directory %s", tempDir, workDir)
+	}
+	return tempRoot, relative, nil
 }

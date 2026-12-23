@@ -1143,6 +1143,25 @@ func TestRecoveryLeavesUnmarkedManagedLookalike(t *testing.T) {
 	}
 }
 
+func TestRecoveryRemovesDatasetTorrentTempFromManagedDir(t *testing.T) {
+	root := t.TempDir()
+	managed := managedTempPath(root)
+	writeTestFile(t, filepath.Join(managed, managedTempMarkerName), []byte(managedTempMarkerContent), 0o600)
+	writeTestFile(t, filepath.Join(managed, ".torrent-crashed"), []byte("partial torrent"), 0o600)
+	lookalike := filepath.Join(root, "torrents", ".torrent-unknown")
+	writeTestFile(t, lookalike, []byte("unknown"), 0o600)
+
+	if err := recoverInterruptedCommit(root); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if _, err := os.Stat(managed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("managed temporary directory survived recovery: %v", err)
+	}
+	if _, err := os.Stat(lookalike); err != nil {
+		t.Fatalf("unknown .torrent-* file in torrents was not left alone: %v", err)
+	}
+}
+
 func TestDatasetsSymlinkIsRefused(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
