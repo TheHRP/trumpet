@@ -98,6 +98,15 @@ stored_rel() {
     printf '%s/%s' "${h%"${h#??}"}" "$h"
 }
 
+is_segment_file() {
+    name=${1##*/}
+    case $name in
+        [0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$name" != "000000" ]
+}
+
 make_parent() {
     base=$1
     path=$2
@@ -114,6 +123,7 @@ make_parent() {
 entry_pairs() {
     for segment in "$index"/segments/*; do
         [ -f "$segment" ] || continue
+        is_segment_file "$segment" || continue
         awk '
             /^previous=/ { print previous; print; next }
             { previous = $0 }
@@ -125,6 +135,7 @@ entry_pairs() {
 entry_bodies() {
     for segment in "$index"/segments/*; do
         [ -f "$segment" ] || continue
+        is_segment_file "$segment" || continue
         grep -h '^previous=' "$segment" || [ "$?" -eq 1 ] || exit 1
     done
     printf 'END\n'
@@ -155,9 +166,17 @@ entry_records() {
 # Entries are hashed only when the log has a void to resolve. A large feed
 # therefore does not start one sha256sum process per entry.
 has_voids=0
-if grep -q ' kind=void ' "$index"/segments/* 2>/dev/null; then
-    has_voids=1
-fi
+for segment in "$index"/segments/*; do
+    [ -f "$segment" ] || continue
+    is_segment_file "$segment" || continue
+    if grep -q ' kind=void ' "$segment"; then
+        has_voids=1
+        break
+    else
+        status=$?
+        [ "$status" -eq 1 ] || exit 1
+    fi
+done
 
 entry_input() {
     if [ "$has_voids" -eq 1 ]; then
@@ -474,7 +493,7 @@ actions=$(printf '%s' "$dataset_rows" | awk -F "$tab" -v OFS="$tab" '
         out = ""
         for (i = 1; i <= length(p); i++) {
             ch = substr(p, i, 1)
-            if (ch in ord) out = out sprintf("\\%03o", ord[ch])
+            if (ch in ord) out = out sprintf("\\0%03o", ord[ch])
             else out = out ch
         }
         return out
@@ -624,7 +643,11 @@ while IFS="$tab" read -r kind a b c d e f g; do
             esac
             [ "${#hash}" -eq 64 ] || die "bad hash for $collection/$path"
             make_parent "$out/$collection" "$path"
-            cp "$dir/$(stored_rel "$hash")" "$out/$collection/$path" || exit 1
+            destination=$out/$collection/$path
+            if [ -e "$destination" ] || [ -h "$destination" ]; then
+                die "output path collision: $collection/$path"
+            fi
+            cp "$dir/$(stored_rel "$hash")" "$destination" || exit 1
             checks="$checks$hash  $collection/$path
 "
             ;;
@@ -656,6 +679,9 @@ while IFS="$tab" read -r kind a b c d e f g; do
                 set --
                 make_parent "$out/$collection" "$original"
                 destination=$out/$collection/$original
+                if [ -e "$destination" ] || [ -h "$destination" ]; then
+                    die "output path collision: $collection/$original"
+                fi
             fi
             [ "$#" -gt 0 ] || [ "$number" -eq 1 ] || die "parts out of order for $collection/$original"
             set -- "$@" "$dir/$(stored_rel "$hash")"

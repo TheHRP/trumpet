@@ -72,7 +72,17 @@ LC_ALL=C
 export LC_ALL
 set -eu
 cr=$(printf '\r')
+for folder in "$INDEX" "$DATASETS" "$OUT"; do
+    case $folder in
+        *[[:cntrl:]]*) echo "folder name contains a control character" >&2; exit 1 ;;
+    esac
+done
 [ -f "$INDEX/root.txt" ] || { echo "not an index payload: $INDEX" >&2; exit 1; }
+WORK=${TMPDIR:-/tmp}/trumpet-recover.$$
+case $WORK in
+    *[[:cntrl:]]*) echo "scratch path contains a control character" >&2; exit 1 ;;
+esac
+(umask 077 && mkdir "$WORK") || { echo "scratch directory exists: $WORK" >&2; exit 1; }
 if [ -e "$OUT" ] || [ -h "$OUT" ]; then
     [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
     [ ! -h "$OUT" ] || { echo "output is a symbolic link: $OUT" >&2; exit 1; }
@@ -191,7 +201,7 @@ valid_component() {
 ```
 
 Once the datasets are downloaded, write the active dataset folders in index
-order to `active.list`, one `folder<TAB>collection` per line. This is the
+order to `$WORK/active.list`, one `folder<TAB>collection` per line. This is the
 exact command for that common case:
 
 ```
@@ -208,7 +218,7 @@ while read -r id name collection; do
     [ -d "$dir" ] || dir=$DATASETS/$name
     [ -d "$dir" ] || { echo "missing dataset $id ($name)" >&2; exit 1; }
     printf '%s\t%s\n' "$dir" "$collection"
-done > active.list || { echo "could not build active.list" >&2; exit 1; }
+done > "$WORK/active.list" || { echo "could not build active.list" >&2; exit 1; }
 ```
 
 If a dataset was re-added, list it once, at the position of its latest
@@ -232,7 +242,7 @@ stored_rel() {
 }
 ```
 
-Then copy the ordinary files, in `active.list` order. Later datasets overwrite
+Then copy the ordinary files, in `$WORK/active.list` order. Later datasets overwrite
 earlier ones, which is "later wins" within a collection:
 
 ```
@@ -266,7 +276,7 @@ while IFS="$tab" read -r dir collection; do
         checks="$checks$hash  $collection/$path
 "
     done < "$dir/manifest"
-done < active.list
+done < "$WORK/active.list"
 ```
 
 Each ordinary copy adds a check line. Step 6 keeps only the last line for
@@ -323,7 +333,7 @@ restore_split() {
         split_position=$position
         whole=$h
         total=$t
-    done < active.list
+    done < "$WORK/active.list"
 
     [ "$split_position" -gt "$ordinary_position" ] || return 0
     [ -n "$whole" ] || return 0
@@ -363,7 +373,7 @@ restore_split() {
         fi
         cat "$dir/$(stored_rel "$part_hash")" >> "$destination" || exit 1
         next=$((next + 1))
-    done < active.list
+    done < "$WORK/active.list"
     [ "$next" -gt "$total_num" ] || {
         echo "missing part $next of $total for $collection/$original" >&2
         exit 1
@@ -376,17 +386,19 @@ while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
     [ -f "$dir/wholes" ] || continue
     awk -v c="$collection" '{print c "\t" substr($0, 67)}' "$dir/wholes"
-done < active.list | awk -F "$tab" '!seen[$1 SUBSEP $2]++' > split.list
+done < "$WORK/active.list" | awk '!seen[$0]++' > "$WORK/split.list"
 
-while IFS="$tab" read -r collection original; do
-    [ -n "$collection" ] || continue
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    collection=${line%%"$tab"*}
+    original=${line#*"$tab"}
     valid_component "$collection" || { echo "unsafe collection: $collection" >&2; exit 1; }
     valid_path "$original" || { echo "unsafe wholes path: $original" >&2; exit 1; }
     restore_split "$collection" "$original"
-done < split.list
+done < "$WORK/split.list"
 ```
 
-Run `restore_split` once per distinct original path. It writes only when the
+Run `restore_split` once per distinct original path. The scratch lists stay in `$WORK`; remove that directory after the restore. It writes only when the
 split version is later than any ordinary version of that path. The function
 expects a split version's part datasets to appear in part-number order, as
 `publish` writes them; it stops rather than guess if a re-add breaks that

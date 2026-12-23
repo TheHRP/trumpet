@@ -124,7 +124,11 @@ func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 	writeTestFile(t, filepath.Join(source, "grow.txt"), []byte("small\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "shrink.txt"), bytes.Repeat([]byte("S"), 2500), 0o644)
 	writeTestFile(t, filepath.Join(source, "tab\tname.txt"), []byte("tab\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "tab\t1.txt"), []byte("tab one\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "tab\t7.txt"), []byte("tab seven\n"), 0o644)
 	writeTestFile(t, filepath.Join(source, "del\x7fname.txt"), []byte("del\n"), 0o644)
+	writeTestFile(t, filepath.Join(source, "split\t1.bin"), bytes.Repeat([]byte("1"), 2500), 0o644)
+	writeTestFile(t, filepath.Join(source, "split\t7.bin"), bytes.Repeat([]byte("7"), 2500), 0o644)
 	id := makeIdentity(t, base)
 
 	first, err := Run(t.Context(), id.options(source, work))
@@ -133,6 +137,8 @@ func TestRecoverScriptRestoresPublishedTree(t *testing.T) {
 	}
 	requireContains(t, first.SplitFiles, "b.txt")
 	requireContains(t, first.SplitFiles, "shrink.txt")
+	requireContains(t, first.SplitFiles, "split\t1.bin")
+	requireContains(t, first.SplitFiles, "split\t7.bin")
 
 	// A later run changes one file, adds another, grows one file past the
 	// split threshold and shrinks another below it. Recovery must apply

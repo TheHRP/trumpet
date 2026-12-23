@@ -42,7 +42,7 @@ func writeRecoveryFixtureDataset(t *testing.T, root string, dataset recoveryFixt
 	return int64(len(manifest) + len(dataset.contents))
 }
 
-func runSyntheticRecoveryResult(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) (string, []byte, error) {
+func runSyntheticRecoverySegments(t *testing.T, segments map[string][]index.Entry, datasets []recoveryFixtureDataset) (string, []byte, error) {
 	t.Helper()
 	sh := requireStockRecoveryTools(t)
 	base := t.TempDir()
@@ -53,8 +53,10 @@ func runSyntheticRecoveryResult(t *testing.T, entries []index.Entry, datasets []
 	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), entries); err != nil {
-		t.Fatalf("write segment: %v", err)
+	for name, entries := range segments {
+		if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", name), entries); err != nil {
+			t.Fatalf("write segment %s: %v", name, err)
+		}
 	}
 	datasetsDir := filepath.Join(base, "datasets")
 	if err := os.MkdirAll(datasetsDir, 0o755); err != nil {
@@ -67,6 +69,35 @@ func runSyntheticRecoveryResult(t *testing.T, entries []index.Entry, datasets []
 	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
 	output, err := cmd.CombinedOutput()
 	return out, output, err
+}
+
+func runSyntheticRecoveryResult(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) (string, []byte, error) {
+	t.Helper()
+	return runSyntheticRecoverySegments(t, map[string][]index.Entry{"000001": entries}, datasets)
+}
+
+func writeRecoveryFiles(t *testing.T, root, id string, files map[string][]byte) {
+	t.Helper()
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var manifest strings.Builder
+	for path, contents := range files {
+		sum := sha256.Sum256(contents)
+		hash := fmt.Sprintf("%x", sum)
+		fmt.Fprintf(&manifest, "%s  %s\n", hash, path)
+		stored := filepath.Join(dir, hash[:2], hash)
+		if err := os.MkdirAll(filepath.Dir(stored), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stored, contents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), []byte(manifest.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func runSyntheticRecovery(t *testing.T, entries []index.Entry, datasets []recoveryFixtureDataset) string {
@@ -385,5 +416,102 @@ func TestRecoverScriptMissingDatasetFails(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(out, "demo", "x.txt")); !os.IsNotExist(statErr) {
 		t.Fatalf("recover.sh wrote a partial tree after a missing dataset: %v", statErr)
+	}
+}
+
+func TestRecoverScriptIgnoresNonSegmentFiles(t *testing.T) {
+	feed := testKey(t, 45)
+	operator := testKey(t, 46)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("bb", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("listed\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteX, err := index.NewDelete(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, output, err := runSyntheticRecoverySegments(t,
+		map[string][]index.Entry{
+			"000001":     {addX},
+			"000001.bak": {deleteX},
+		},
+		[]recoveryFixtureDataset{x})
+	if err != nil {
+		t.Fatalf("recover.sh: %v\n%s", err, output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatalf("listed dataset was hidden by an ignored segment file: %v", err)
+	}
+	if string(got) != "listed\n" {
+		t.Fatalf("restored %q, want the listed dataset", got)
+	}
+}
+
+func TestRecoverScriptRefusesCaseCollision(t *testing.T) {
+	sh := requireStockRecoveryTools(t)
+	base := t.TempDir()
+
+	probe := filepath.Join(base, "probe")
+	if err := os.MkdirAll(probe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(probe, "CaseProbe"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, probeErr := os.Stat(filepath.Join(probe, "caseprobe"))
+	caseInsensitive := probeErr == nil
+
+	indexDir := filepath.Join(base, "index")
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(indexDir, "root.txt"), []byte("test root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feed := testKey(t, 47)
+	root := strings.Repeat("a", 52)
+	id := strings.Repeat("cc", 20)
+	add, err := index.NewAdd(root, id, "demo-000001", 1, "demo", 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteSegmentFile(filepath.Join(indexDir, "segments", "000001"), []index.Entry{add}); err != nil {
+		t.Fatal(err)
+	}
+	datasetsDir := filepath.Join(base, "datasets")
+	writeRecoveryFiles(t, datasetsDir, id, map[string][]byte{
+		"README": []byte("same\n"),
+		"Readme": []byte("same\n"),
+	})
+
+	out := filepath.Join(base, "out")
+	cmd := exec.Command(sh, recoverScriptPath, indexDir, datasetsDir, out)
+	output, err := cmd.CombinedOutput()
+	if caseInsensitive {
+		if err == nil {
+			t.Fatalf("recover.sh overwrote a case-colliding path:\n%s", output)
+		}
+		if !strings.Contains(string(output), "collision") {
+			t.Fatalf("recover.sh error does not name the collision:\n%s", output)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("recover.sh on a case-sensitive filesystem: %v\n%s", err, output)
+	}
+	for _, name := range []string{"README", "Readme"} {
+		if _, err := os.Stat(filepath.Join(out, "demo", name)); err != nil {
+			t.Fatalf("%s missing on a case-sensitive filesystem: %v", name, err)
+		}
 	}
 }
