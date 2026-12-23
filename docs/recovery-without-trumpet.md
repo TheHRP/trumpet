@@ -76,6 +76,19 @@ LC_ALL=C
 export LC_ALL
 set -eu
 cr=$(printf '\r')
+[ -n "$OUT" ] || { echo "output folder is empty" >&2; exit 1; }
+case $INDEX in
+    /*) ;;
+    *) INDEX=./$INDEX ;;
+esac
+case $DATASETS in
+    /*) ;;
+    *) DATASETS=./$DATASETS ;;
+esac
+case $OUT in
+    /*) ;;
+    *) OUT=./$OUT ;;
+esac
 for folder in "$INDEX" "$DATASETS" "$OUT"; do
     case $folder in
         *[[:cntrl:]]*) echo "folder name contains a control character" >&2; exit 1 ;;
@@ -101,6 +114,12 @@ is_segment_file() {
     esac
     [ "$name" != "000000" ]
 }
+check_no_nul() {
+    if sed -n 'l' "$1" | grep -q '\\000'; then
+        echo "NUL byte in $1" >&2
+        exit 1
+    fi
+}
 if [ -e "$OUT" ] || [ -h "$OUT" ]; then
     [ -d "$OUT" ] || { echo "output is not a folder: $OUT" >&2; exit 1; }
     [ ! -h "$OUT" ] || { echo "output is a symbolic link: $OUT" >&2; exit 1; }
@@ -118,11 +137,12 @@ fi
 `INDEX` is the folder that contains `root.txt` (and `policy.txt`) and
 `segments/`. `DATASETS` will hold the dataset folders; the script accepts
 either dataset-ID names or the torrent names a stock client creates. Run the
-remaining commands in this same shell. The manual commands also need a
-case-sensitive output filesystem: on a case-insensitive filesystem, two names
-that differ only by case or Unicode normalization would merge, and the shell
-checks could still pass. `scripts/recover.sh` refuses those collisions; use it
-on such a filesystem.
+remaining commands in this same shell. The manual commands also need an
+output filesystem that preserves both case and Unicode normalization. On a
+case-insensitive or normalization-insensitive filesystem, two names can merge
+and the shell checks can still pass. This includes default macOS APFS, even
+in its case-sensitive mode, which still normalizes Unicode. `scripts/recover.sh`
+refuses those collisions; use it on such a filesystem.
 
 Write every entry body line to one ordered stream. Read only valid segment
 names (`000001` through `999999`); the index format ignores every other name,
@@ -133,6 +153,7 @@ index order:
 for s in "$INDEX"/segments/*; do
     [ -f "$s" ] || continue
     is_segment_file "$s" || continue
+    check_no_nul "$s" || exit 1
     grep -h '^previous=' "$s" || [ "$?" -eq 1 ] || exit 1
 done > "$WORK/entries.list"
 ```
@@ -166,6 +187,9 @@ Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
 - `retire` makes a listed dataset retired, or replaces an earlier retire. It
   does nothing while the dataset is deleted or voided. `delete` makes a
   dataset with a prior add deleted.
+- A re-add after a retire or void must repeat the previous add's torrent
+  name, size and collection; only the weight may differ. A re-add that
+  changes them is ignored.
 - `void` names an earlier entry hash, not a dataset ID. Voiding the add in
   force makes the dataset voided. Voiding a retire or delete in force
   restores the state before that entry. A void of an entry that is not in
@@ -317,6 +341,7 @@ tab=$(printf '\t')
 checks=
 while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
+    check_no_nul "$dir/manifest" || exit 1
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             \\*) echo "escaped manifest path; use a real parser" >&2; exit 1 ;;
@@ -417,6 +442,7 @@ restore_split() {
 
     total_num=$(printf '%s' "$total" | sed 's/^0*//')
     [ -n "$total_num" ] || total_num=0
+    [ "$total_num" -ge 1 ] || { echo "bad part total for $collection/$original" >&2; exit 1; }
     parent=${original%/*}
     [ "$parent" = "$original" ] && parent=
     mkdir -p "$OUT/$collection${parent:+/$parent}" || exit 1
@@ -444,6 +470,10 @@ restore_split() {
         [ "$part_total" = "$total" ] || continue
         number_num=$(printf '%s' "$number" | sed 's/^0*//')
         [ -n "$number_num" ] || number_num=0
+        if [ "$number_num" -lt 1 ] || [ "$number_num" -gt "$total_num" ]; then
+            echo "invalid part number $number for $collection/$original" >&2
+            exit 1
+        fi
         if [ "$number_num" -ne "$next" ]; then
             echo "parts out of order; use scripts/recover.sh" >&2
             exit 1
@@ -451,8 +481,8 @@ restore_split() {
         cat "$dir/$(stored_rel "$part_hash")" >> "$destination" || exit 1
         next=$((next + 1))
     done < "$WORK/active.list"
-    [ "$next" -gt "$total_num" ] || {
-        echo "missing part $next of $total for $collection/$original" >&2
+    [ "$next" -eq $((total_num + 1)) ] || {
+        echo "wrong part count for $collection/$original" >&2
         exit 1
     }
     checks="$checks$whole  $collection/$original
@@ -462,8 +492,10 @@ restore_split() {
 while IFS="$tab" read -r dir collection; do
     [ -n "$dir" ] || continue
     [ -f "$dir/wholes" ] || continue
+    check_no_nul "$dir/wholes" || exit 1
     awk -v c="$collection" '{print c "\t" substr($0, 67)}' "$dir/wholes"
-done < "$WORK/active.list" | awk '!seen[$0]++' > "$WORK/split.list"
+done < "$WORK/active.list" > "$WORK/split.all"
+awk '!seen[$0]++' "$WORK/split.all" > "$WORK/split.list"
 
 while IFS= read -r line; do
     [ -n "$line" ] || continue

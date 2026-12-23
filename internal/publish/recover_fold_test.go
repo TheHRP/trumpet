@@ -682,3 +682,39 @@ func TestRecoverScriptRefusesDirectoryCaseCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverScriptReAddAfterRetire(t *testing.T) {
+	feed := testKey(t, 50)
+	operator := testKey(t, 51)
+	root := strings.Repeat("a", 52)
+	x := recoveryFixtureDataset{
+		id:         strings.Repeat("ff", 20),
+		name:       "demo-000001",
+		collection: "demo",
+		path:       "same.txt",
+		contents:   []byte("listed again\n"),
+	}
+	addX, err := index.NewAdd(root, x.id, x.name, 1, x.collection, 1, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireX, err := index.NewRetire(addX.Hash(), x.id, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reAddX, err := index.NewAdd(retireX.Hash(), x.id, x.name, 1, x.collection, 2, feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := runSyntheticRecovery(t,
+		[]index.Entry{addX, retireX, reAddX},
+		[]recoveryFixtureDataset{x})
+	got, err := os.ReadFile(filepath.Join(out, "demo", "same.txt"))
+	if err != nil {
+		t.Fatalf("re-added dataset was not restored: %v", err)
+	}
+	if string(got) != "listed again\n" {
+		t.Fatalf("restored %q, want the re-added dataset", got)
+	}
+}
