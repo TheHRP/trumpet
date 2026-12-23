@@ -1583,25 +1583,13 @@ b62d7de8cdbdc5621add33eecb9cee7d5320cc03171c290ab7e493504bd1a41f  1/demo-000005/
 
 It has 536 stored bytes and a 619-byte manifest, so its size is 1,155 bytes, under the 1,200-byte cap. Its add entry, `catalog-000001` in collection `catalog`, is in segment 2.
 
-The example can be recovered with stock tools. The shell loop handles these simple names; names with spaces or escapes need `trumpet rebuild` or a real `sha256sum`-format parser. Run this in a directory holding the five downloaded dataset directories:
+The example can be recovered with stock tools. The tested procedure is [Recovery without Trumpet](docs/recovery-without-trumpet.md), and `scripts/recover.sh` restores it with:
 
 ```
-rm -rf restored all.manifest wholes
-mkdir restored
-for d in demo-*; do
-  while read -r hash path; do
-    mkdir -p "restored/demo/$(dirname "$path")"
-    cp "$d/${hash:0:2}/$hash" "restored/demo/$path"
-  done < "$d/manifest"
-done
-cat demo-*/manifest > all.manifest
-(cd restored/demo && sha256sum -c ../../all.manifest)
-cat restored/demo/b.txt.part0001of0002 restored/demo/b.txt.part0002of0002 > restored/demo/b.txt
-cp demo-000002/wholes .
-(cd restored/demo && sha256sum -c ../../wholes)
+sh scripts/recover.sh index/ datasets/ restored/
 ```
 
-The first check prints `OK` for the four whole-file paths and the two parts. The second prints `b.txt: OK`. No Trumpet code is involved.
+Here `index/` is the downloaded index payload and `datasets/` holds the five downloaded dataset folders, named by dataset ID or torrent name. The script restores `demo/a.txt`, `demo/c.txt`, `demo/d.txt` and `demo/e/f.txt`, joins the two `b.txt` parts into `demo/b.txt`, and checks every SHA-256. It refuses absolute and `..` paths. Names with escapes need a future `trumpet rebuild` or a real `sha256sum`-format parser. No Trumpet code is involved.
 
 ## Placement
 
@@ -2253,7 +2241,7 @@ The archive's work ends at step 2; everything after runs without it.
 3. **Hold.** Volunteers place, audit, rescue and evict as described under Placement, and re-check every stored piece about every 30 days.
 4. **Measure.** Anyone can run `trumpet survey` to estimate availability per dataset and per split file from DHT peers, full piece claims and optional piece checks. With `--data-dir`, it also shows verified holders from that machine's audit ledger. A survey is a snapshot, not the seven-day rescue estimate, and none of its numbers makes a placement, rescue or eviction decision. Clients may also share self-reported stats with peers in the index swarm. Those feed dashboards and never decisions.
 5. **Take down.** On the ingest machine the operator runs `trumpet publish --export-head <file>`. It writes the head, the operator key and the dataset and entry targets without a private key or network. The operator carries that file to the offline machine and signs `trumpet keys entry retire --dataset <dataset ID> ...`, `trumpet keys entry delete --dataset <dataset ID> ...` or `trumpet keys entry void --entry <entry hash> ...`, each with `--head`, `--key` and `--out`; `--previous <entry file>` chains several entries for one append. The command prints what it will sign and refuses an unknown target or a key other than the handoff's operator. The signed entry files go back to the ingest machine, where `trumpet publish --append <entry file>... [--no-seed]` verifies the chain from the current head, the current operator signature and every target, appends a new segment and writes the new index version. It never reads the operator key. If the head moved, the append is refused with an instruction to export again with `--export-head` and re-sign the entries, and nothing is written. In this build the append is the offline half: use `--no-seed`; an online append is refused until TOOT-38 supplies the archive's long-lived seeding client, so no record points at an index no seeder serves. The online half will reconcile the final log state: stop seeding every dataset that is deleted or voided, seed every listed or retired dataset the archive holds, seed the exact new index before the DHT record, and leave the dataset's files in the working directory while saying so. Each client then applies retire, delete or void when it next reads the feed: a delete stops seeding and erases 30 days later, a retire leaves held copies seeding, and a void of an operative add starts an ordinary quarantine. Nothing confirms that every copy is gone, and no takedown is possible once the operator key is lost.
-6. **Recover.** `trumpet rebuild` restores original names under `<dir>/<collection>/<path>`. Without Trumpet, get the index torrent's info hash from any follower, download the index and the datasets with a stock client, copy each manifest line's file to `<collection>/<path>`, join split parts with `cat`, and check each SHA-256. "Later wins" applies within one collection only. The reserved `catalog` collection is metadata and is not restored.
+6. **Recover.** The planned `trumpet rebuild` command, not implemented in this build, restores original names under `<dir>/<collection>/<path>`. Without Trumpet, get the index torrent's info hash from any follower (this step needs Trumpet or a BEP 44 tool), download the index and the datasets with a stock client, fold the add, retire, delete and void entries in index order, copy each active manifest line's stored file to `<collection>/<path>`, join split parts with `cat`, and check each SHA-256. "Later wins" applies within one collection only. The reserved `catalog` collection is metadata and is not restored. [Recovery without Trumpet](docs/recovery-without-trumpet.md) is the tested step-by-step procedure, and `scripts/recover.sh` is its stock-tool implementation.
 
 ## Retrieving one file
 
