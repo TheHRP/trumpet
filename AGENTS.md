@@ -67,6 +67,7 @@ internal/store/     data directory, state caches, durable records, marker, lock,
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups and one-block requests behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
+internal/follow/    one-shot feed bootstrap, candidate verification, first-seen recording and atomic index adoption
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI and advisory Ergo/Ponytail review
 .github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests

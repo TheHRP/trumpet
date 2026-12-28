@@ -32,6 +32,10 @@ import (
 //     cannot use the store's data-directory confinement, and an unconfined
 //     delete helper in the store would weaken rule 7 more. TOOT-83 records
 //     this private-key output exception.
+//   - internal/follow/ writes a one-shot retrieve/rebuild/survey destination
+//     only after the candidate has verified. Rule 7 makes that destination
+//     an explicit output exception. It refuses a non-empty destination, never
+//     replaces an existing file, and removes only paths its own copy created.
 //
 // Test files are excluded everywhere because test cleanup legitimately
 // removes its own temporary directories.
@@ -42,6 +46,7 @@ var destructiveOperationExemptPaths = []string{
 	"internal/archive/",
 	"cmd/trumpet/publish",
 	"internal/keys/file.go",
+	"internal/follow/",
 }
 
 func TestDestructiveFileOperationsOnlyLiveInStore(t *testing.T) {

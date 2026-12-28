@@ -207,3 +207,42 @@ func TestRecordFirstSeenBatchInvalidKeyChangesNothing(t *testing.T) {
 		t.Fatal("invalid batch changed the first-seen log")
 	}
 }
+
+func TestFirstSeenStatementsSnapshotDoesNotReturnLostCache(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1700000000, 0)
+	key := FirstSeenKey{Kind: FirstSeenStatement, Hash: "statementhash"}
+	if _, err := s.RecordFirstSeenBatch([]FirstSeenKey{key}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadFirstSeenStatementsSnapshot(now); err != nil {
+		t.Fatal(err)
+	}
+	path, err := s.FirstSeenPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same-size damage still changes the mtime; the snapshot must not
+	// return the warmed statement times after the log is lost.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Repeat([]byte("x"), int(info.Size())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed := info.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(path, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	records, status, err := s.LoadFirstSeenStatementsSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Lost {
+		t.Fatalf("status = %+v, want lost", status)
+	}
+	if len(records) != 0 {
+		t.Fatalf("lost snapshot returned %d records, want 0", len(records))
+	}
+}

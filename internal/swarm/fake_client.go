@@ -85,12 +85,13 @@ func (s *FakeSwarm) NewClient(cfg FakeClientConfig) *FakeClient {
 		dataDir = "."
 	}
 	client := &FakeClient{
-		Fake:     s.DHT,
-		swarm:    s,
-		dataDir:  dataDir,
-		port:     port,
-		ip:       ip,
-		torrents: make(map[[20]byte]*fakeClientTorrent),
+		Fake:          s.DHT,
+		swarm:         s,
+		dataDir:       dataDir,
+		port:          port,
+		ip:            ip,
+		torrents:      make(map[[20]byte]*fakeClientTorrent),
+		fetchedPieces: make(map[[20]byte]int),
 	}
 	s.mu.Lock()
 	s.clients[client] = struct{}{}
@@ -115,6 +116,7 @@ type FakeClient struct {
 	blockBehavior FakeBlockBehavior
 	blockRequests []BlockRequest
 	seedMu        sync.Mutex
+	fetchedPieces map[[20]byte]int
 }
 
 type fakeClientTorrent struct {
@@ -129,6 +131,15 @@ var (
 	_ Client         = (*FakeClient)(nil)
 	_ FollowerClient = (*FakeClient)(nil)
 )
+
+// PiecesFetched returns how many piece payloads this client downloaded from
+// peers for infoHash. Pieces already present and verified on disk are not
+// counted, which lets tests prove that immutable index bytes were reused.
+func (c *FakeClient) PiecesFetched(infoHash [20]byte) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.fetchedPieces[infoHash]
+}
 
 // NewClient creates a fake client that shares f's BEP 44 store and the same
 // in-memory swarm as every other client made from f.
@@ -461,7 +472,6 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 			BytesTotal:     total,
 		})
 	}
-	report()
 
 	// The library creates zero-length files when it opens storage. Do the
 	// same before any piece is written.
@@ -482,6 +492,34 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 	}
 
 	needed := layout.neededPieces(selected)
+	// A caller may have placed bytes in dir before fetching (the follower
+	// copies the previous index version's immutable files). Mark a piece
+	// complete when the bytes on disk already match its hash, so they are not
+	// fetched again. The real library reuses by path and length; the fake
+	// checks content as well.
+	for _, piece := range needed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.RLock()
+		have := piece < len(local.pieces) && local.pieces[piece]
+		c.mu.RUnlock()
+		if have {
+			continue
+		}
+		data, err := readPiece(layout, target, piece)
+		if err != nil || sha1.Sum(data) != layout.pieces[piece] {
+			continue
+		}
+		c.mu.Lock()
+		local.pieces[piece] = true
+		c.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	report()
+
 	for _, piece := range needed {
 		c.mu.RLock()
 		have := piece < len(local.pieces) && local.pieces[piece]
@@ -507,6 +545,10 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 		}
 		c.mu.Lock()
 		local.pieces[piece] = true
+		if c.fetchedPieces == nil {
+			c.fetchedPieces = make(map[[20]byte]int)
+		}
+		c.fetchedPieces[infoHash]++
 		c.mu.Unlock()
 		c.connect(infoHash, source)
 		report()
