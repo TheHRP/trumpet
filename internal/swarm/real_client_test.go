@@ -125,9 +125,10 @@ func TestWaitForFilesWaitsForFinalPath(t *testing.T) {
 		t.Fatalf("seeded files = %d, want 1", len(files))
 	}
 
+	var last FetchProgress
 	result := make(chan error, 1)
 	go func() {
-		result <- waitForFiles(ctx, destination, files, nil)
+		result <- waitForFiles(ctx, destination, files, func(p FetchProgress) { last = p })
 	}()
 	select {
 	case err := <-result:
@@ -143,6 +144,9 @@ func TestWaitForFilesWaitsForFinalPath(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("waitForFiles did not return after the final file appeared")
+	}
+	if want := int64(len(data)); last.BytesCompleted != want || last.BytesTotal != want {
+		t.Fatalf("last progress = %+v, want %d of %d", last, want, want)
 	}
 }
 
@@ -273,6 +277,36 @@ func TestRealSeedFetchAndPeers(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("remove left the data file behind: %v", err)
+	}
+}
+
+// Small files share one piece in an index torrent. Each must count only its
+// own bytes, or it never becomes ready and Fetch never returns.
+func TestRealFetchCountsOnlyEachFilesBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	a := newTestReal(t, dirA, nil)
+	b := newTestReal(t, dirB, nil)
+	source := filepath.Join(dirA, "payload")
+	destination := filepath.Join(dirB, "incoming")
+	writeFakeFile(t, source, "a.bin", fakeTestBytes(1000, 1))
+	writeFakeFile(t, source, "b.bin", fakeTestBytes(30000, 2))
+	seeded, err := a.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := fetchReal(t, ctx, b, seeded.InfoHash, destination, nil, a); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	// The torrent is complete now, so a second Fetch only reports progress.
+	var last FetchProgress
+	if err := b.Fetch(ctx, seeded.InfoHash, destination, nil, func(p FetchProgress) { last = p }); err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if last.BytesCompleted != 31000 || last.BytesTotal != 31000 {
+		t.Fatalf("progress = %+v, want 31000 of 31000", last)
 	}
 }
 

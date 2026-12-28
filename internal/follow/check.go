@@ -59,7 +59,11 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 		err := f.load(ctx, now)
 		if errors.Is(err, ErrHeldIndexDamaged) {
 			f.invalidateHeld()
-			if repairErr := f.repairPointer(ctx, now); repairErr != nil {
+			repairErr := f.repairPointer(ctx, now)
+			// The repair can take hours, and the statements fetched below
+			// are first seen after it.
+			now = f.now()
+			if repairErr != nil {
 				err = errors.Join(err, repairErr)
 			} else {
 				f.emit(Event{Kind: EventIndexRepaired, Time: now, InfoHash: f.heldInfoHash, Reason: err.Error()})
@@ -139,6 +143,7 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	}
 
 	adopted, err := f.downloadAndAdopt(ctx, candidateHash, now)
+	now = f.now()
 	if err != nil {
 		result.Reason = err
 		if errors.Is(err, ErrCandidateRejected) {
@@ -494,17 +499,43 @@ func (f *Follower) fetchCandidateMetadata(ctx context.Context, infoHash [20]byte
 	return torrent, nil
 }
 
-func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string) error {
-	fetchCtx, cancel := f.withIndexTimeout(ctx)
+// fetchCandidatePayload downloads one candidate into dir. The index timeout
+// starts again each time indexProgressStep new bytes have arrived, so a slow
+// link can finish while a stalled download, or one that only trickles, ends.
+// upkeep, when not nil, runs at each of those points.
+func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string, upkeep func(context.Context)) error {
+	fetchCtx, cancel := context.WithCancelCause(ctx)
+	startTimeout := func() func(error) {
+		timed, stop := f.withIndexTimeout(ctx)
+		context.AfterFunc(timed, func() {
+			if errors.Is(context.Cause(timed), ErrIndexTimeout) {
+				cancel(ErrIndexTimeout)
+			}
+		})
+		return stop
+	}
+	stopTimeout := startTimeout()
+	// Completed bytes have passed their piece hash, so bad data does not count.
+	// Only a new high does, so a piece fetched twice counts once.
+	var reached int64
 	oversize := false
 	err := f.opts.Client.Fetch(fetchCtx, infoHash, dir, nil, func(progress swarm.FetchProgress) {
 		if max := f.maxIndexBytes(); max > 0 && progress.BytesTotal > max {
 			oversize = true
 			cancel(ErrIndexTooLarge)
 		}
+		if progress.BytesCompleted-reached >= indexProgressStep {
+			reached = progress.BytesCompleted
+			stopTimeout(nil)
+			if upkeep != nil {
+				upkeep(ctx)
+			}
+			stopTimeout = startTimeout()
+		}
 	})
 	cause := context.Cause(fetchCtx)
 	cancel(nil)
+	stopTimeout(nil)
 	switch {
 	case err == nil && (oversize || errors.Is(cause, ErrIndexTooLarge)):
 		return fmt.Errorf("%w: %w", ErrCandidateRejected, ErrIndexTooLarge)
@@ -743,7 +774,17 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		return os.MkdirAll(dir, 0o700)
 	}
 
-	if err := f.fetchCandidatePayload(ctx, infoHash, dir); err != nil {
+	// A slow download can outlast the two hours a DHT node keeps an item, so
+	// re-put due items as it goes. Failed puts stay due, so this runs no more
+	// often than checks do.
+	var lastUpkeep time.Time
+	upkeep := func(ctx context.Context) {
+		if since := f.now().Sub(lastUpkeep); since < 0 || since >= f.opts.CheckInterval {
+			lastUpkeep = f.now()
+			f.republish(ctx)
+		}
+	}
+	if err := f.fetchCandidatePayload(ctx, infoHash, dir, upkeep); err != nil {
 		cleanup()
 		return false, err
 	}
@@ -756,7 +797,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		if err := prepareAgain(); err != nil {
 			return false, err
 		}
-		if err := f.fetchCandidatePayload(ctx, infoHash, dir); err != nil {
+		if err := f.fetchCandidatePayload(ctx, infoHash, dir, upkeep); err != nil {
 			cleanup()
 			return false, err
 		}
@@ -768,6 +809,9 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 			return false, err
 		}
 	}
+	// The download can take hours. Its entries and key statements are first
+	// seen now, so no wait that runs from that time may start earlier.
+	now = f.now()
 	verification, err := f.verifyCandidateDirectory(dir, torrent.Metadata, now, repair, f.hasHeld)
 	if err != nil {
 		cleanup()
@@ -1761,7 +1805,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		}
 	}
 
-	if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging); err != nil {
+	if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging, nil); err != nil {
 		cleanupStaging()
 		return f.oneShotError(result, record.IndexInfoHash, err)
 	}
@@ -1771,7 +1815,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		if err := os.MkdirAll(staging, 0o700); err != nil {
 			return result, err
 		}
-		if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging); err != nil {
+		if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging, nil); err != nil {
 			cleanupStaging()
 			return f.oneShotError(result, record.IndexInfoHash, err)
 		}
@@ -1783,6 +1827,8 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 			return f.oneShotError(result, record.IndexInfoHash, err)
 		}
 	}
+	// As in downloadAndAdopt, what the index carries is first seen now.
+	now = f.now()
 	if _, err := f.verifyCandidateDirectory(staging, torrent.Metadata, now, false, f.hasHeld || f.oneShotAnchor != nil); err != nil {
 		cleanupStaging()
 		return f.oneShotError(result, record.IndexInfoHash, err)
