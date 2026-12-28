@@ -171,11 +171,11 @@ func (f *Follower) Bootstrap(ctx context.Context) (Result, error) { return f.Che
 func (f *Follower) fillResult(result Result) Result {
 	result.Root = f.root
 	result.KeySet = f.keySet
-	if f.hasHeld && f.held != nil {
+	if held := f.currentHeld(); held != nil {
 		result.IndexInfoHash = f.heldInfoHash
 		result.IndexDir = f.heldDir
-		result.Verification = f.held
-		result.Log = f.held.Log
+		result.Verification = held
+		result.Log = held.Log
 	}
 	if record := f.usableRecord(); record != nil {
 		result.Record = record
@@ -513,13 +513,97 @@ func (f *Follower) reauthorizeVerification(verification *index.DirectoryVerifica
 	if err := index.VerifyAuthorization(&verification.Log, merged); err != nil {
 		return err
 	}
-	verification.KeySet = merged
-	verification.Keys = merged
+	adoptAuthorization(verification, merged)
+	return nil
+}
+
+// adoptAuthorization copies the statuses in verification.Log to the fields
+// that repeat them, and records set as the key set in force.
+func adoptAuthorization(verification *index.DirectoryVerification, set keys.KeySet) {
+	verification.KeySet = set
+	verification.Keys = set
 	verification.VerifiedLog = verification.Log
 	verification.Entries = append([]index.Entry(nil), verification.Log.Entries...)
 	verification.Head = verification.Log.Head
 	verification.IgnoredEntries = append([]index.IgnoredEntry(nil), verification.Log.Ignored...)
-	return nil
+	var ignored []index.IgnoredItem
+	for _, item := range verification.Ignored {
+		if item.Kind != "entry" {
+			ignored = append(ignored, item)
+		}
+	}
+	for _, entry := range verification.Log.Ignored {
+		ignored = append(ignored, index.IgnoredItem{
+			Kind:     "entry",
+			Reason:   entry.Reason,
+			Position: entry.Position,
+			Entry:    entry.Entry,
+		})
+	}
+	verification.Ignored = ignored
+	verification.AllIgnored = append([]index.IgnoredItem(nil), ignored...)
+	verification.EverythingIgnored = append([]index.IgnoredItem(nil), ignored...)
+}
+
+// authorizationVersion names everything in set that decides whether an entry
+// counts. A term's Statement ID covers its key and its anchor. Statements
+// that are not applied yet are left out: they change no entry.
+func authorizationVersion(set keys.KeySet) string {
+	parts := []string{keys.EncodePublicKey(set.OperatorKey)}
+	for _, trustee := range set.TrusteeKeys {
+		parts = append(parts, keys.EncodePublicKey(trustee))
+	}
+	for _, term := range set.FeedKeyHistory {
+		parts = append(parts, term.StatementID)
+	}
+	return strings.Join(parts, ",")
+}
+
+// currentHeld returns the held index with its entries authorized under the
+// follower's current key set, or nil when none is held. f.held keeps the keys
+// the index itself carries, because the fork and baseline checks compare
+// them. The result is a copy, so a Result returned earlier does not change.
+func (f *Follower) currentHeld() *index.DirectoryVerification {
+	if !f.hasHeld || f.held == nil {
+		return nil
+	}
+	if !f.haveKeySet {
+		return f.held
+	}
+	version := authorizationVersion(f.keySet)
+	if f.heldCurrent == nil || f.heldCurrentVersion != version {
+		current := *f.held
+		// Checking every entry's signature is slow for a large log. Do it
+		// only when the keys that decide have changed.
+		if version != authorizationVersion(f.held.KeySet) {
+			authorizeHeldLog(&current.Log, f.keySet)
+			adoptAuthorization(&current, f.keySet)
+		}
+		f.heldCurrent = &current
+		f.heldCurrentVersion = version
+	}
+	current := *f.heldCurrent
+	current.KeySet = f.keySet
+	current.Keys = f.keySet
+	return &current
+}
+
+// authorizeHeldLog applies set to a held log. The held log may be older than
+// a rotation, so its anchor can be an entry this client does not hold yet.
+// The feed-key terms before the first anchor that cannot be placed then
+// decide: entries already held keep their effect. Any other failure leaves
+// the log marked invalid, with no authorized entries.
+func authorizeHeldLog(log *index.Log, set keys.KeySet) {
+	held := *log
+	err := index.VerifyAuthorization(log, set)
+	var history *index.KeyHistoryError
+	// Term 1 is anchored at the root, so a failure there is never a log that
+	// is merely behind.
+	if errors.As(err, &history) && history.Term > 1 {
+		set.FeedKeyHistory = set.FeedKeyHistory[:history.Term-1]
+		*log = held
+		_ = index.VerifyAuthorization(log, set)
+	}
 }
 
 func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now time.Time, repair bool, extend bool) (index.DirectoryVerification, error) {
