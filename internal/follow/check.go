@@ -497,7 +497,8 @@ func (f *Follower) fetchCandidateMetadata(ctx context.Context, infoHash [20]byte
 // fetchCandidatePayload downloads one candidate into dir. The index timeout
 // starts again each time indexProgressStep new bytes have arrived, so a slow
 // link can finish while a stalled download, or one that only trickles, ends.
-func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string) error {
+// upkeep, when not nil, runs at each of those points.
+func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string, upkeep func(context.Context)) error {
 	fetchCtx, cancel := context.WithCancelCause(ctx)
 	startTimeout := func() func(error) {
 		timed, stop := f.withIndexTimeout(ctx)
@@ -521,6 +522,9 @@ func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte,
 		if progress.BytesCompleted-reached >= indexProgressStep {
 			reached = progress.BytesCompleted
 			stopTimeout(nil)
+			if upkeep != nil {
+				upkeep(ctx)
+			}
 			stopTimeout = startTimeout()
 		}
 	})
@@ -691,6 +695,9 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		return false, nil
 	}
 
+	// A slow download can outlast the two hours a DHT node keeps an item, so
+	// the payload fetches below re-put due items as they go.
+	//
 	// Fetch the metadata first. It is needed both to bound the download and
 	// to copy only files the candidate actually names, so old segment or
 	// padding files cannot leak into the candidate directory.
@@ -765,7 +772,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		return os.MkdirAll(dir, 0o700)
 	}
 
-	if err := f.fetchCandidatePayload(ctx, infoHash, dir); err != nil {
+	if err := f.fetchCandidatePayload(ctx, infoHash, dir, f.republish); err != nil {
 		cleanup()
 		return false, err
 	}
@@ -778,7 +785,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		if err := prepareAgain(); err != nil {
 			return false, err
 		}
-		if err := f.fetchCandidatePayload(ctx, infoHash, dir); err != nil {
+		if err := f.fetchCandidatePayload(ctx, infoHash, dir, f.republish); err != nil {
 			cleanup()
 			return false, err
 		}
@@ -1783,7 +1790,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		}
 	}
 
-	if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging); err != nil {
+	if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging, nil); err != nil {
 		cleanupStaging()
 		return f.oneShotError(result, record.IndexInfoHash, err)
 	}
@@ -1793,7 +1800,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		if err := os.MkdirAll(staging, 0o700); err != nil {
 			return result, err
 		}
-		if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging); err != nil {
+		if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging, nil); err != nil {
 			cleanupStaging()
 			return f.oneShotError(result, record.IndexInfoHash, err)
 		}

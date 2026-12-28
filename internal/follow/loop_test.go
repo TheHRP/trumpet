@@ -688,6 +688,30 @@ func TestRepublishAtMostHourlyFromLastSuccess(t *testing.T) {
 	check("clock set back", 4, 4, 4)
 }
 
+func TestRepublishDuringSlowIndexDownload(t *testing.T) {
+	f := newFixture(t)
+	first, _, _ := f.adoptOne(t)
+	follower, client := f.restart(t)
+	mustCheck(t, follower)
+	f.publishTwo(t, first)
+
+	// 125 minutes, with 4 MiB of new data every fourth minute.
+	var steps []int64
+	for minute := int64(1); minute <= 125; minute++ {
+		steps = append(steps, minute/4*indexProgressStep)
+	}
+	follower.opts.Client = &progressClient{FollowerClient: client, clock: f.clock, steps: steps, wait: 100 * time.Millisecond}
+	if result := mustCheck(t, follower); !result.Adopted {
+		t.Fatal("slow download was not adopted")
+	}
+	// Each item is put at the start, at 60 and at 120 minutes; the DHT refuses
+	// the old record by then, and is not asked again before the hour. The
+	// record the new index came with is put once after adoption.
+	if got, want := client.putCounts(), []int{3, 3, 4}; !slices.Equal(got, want) {
+		t.Fatalf("puts per item = %v, want %v", got, want)
+	}
+}
+
 func TestSupersededStatementIsNotRepublished(t *testing.T) {
 	f := newFixture(t)
 	first, _, _ := f.adoptOne(t)

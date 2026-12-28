@@ -41,11 +41,9 @@ func (f *Follower) republish(ctx context.Context) {
 			return
 		}
 		err := send(ctx, f.dht(), item)
-		if errors.Is(err, swarm.ErrSequenceNotNewer) {
-			// The DHT holds a newer item, so there is nothing to keep alive.
-			return
-		}
-		if err != nil {
+		// ErrSequenceNotNewer means the DHT holds a newer item, so there is
+		// nothing to keep alive and the next try can wait like any other.
+		if err != nil && !errors.Is(err, swarm.ErrSequenceNotNewer) {
 			failed = errors.Join(failed, err)
 			return
 		}
