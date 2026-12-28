@@ -694,6 +694,7 @@ func TestRepublishDuringSlowIndexDownload(t *testing.T) {
 	follower, client := f.restart(t)
 	mustCheck(t, follower)
 	f.publishTwo(t, first)
+	second := f.entry(first.Hash(), 2)
 
 	// 125 minutes, with 4 MiB of new data every fourth minute.
 	var steps []int64
@@ -704,11 +705,33 @@ func TestRepublishDuringSlowIndexDownload(t *testing.T) {
 	if result := mustCheck(t, follower); !result.Adopted {
 		t.Fatal("slow download was not adopted")
 	}
+	seen, _, err := f.store.FirstSeen(store.FirstSeenEntry, second.Hash())
+	if want := f.clock.Now(); err != nil || !seen.Equal(want) {
+		t.Fatalf("new entry first seen at %v, %v, want %v, when the download ended", seen, err, want)
+	}
 	// Each item is put at the start, at 60 and at 120 minutes; the DHT refuses
 	// the old record by then, and is not asked again before the hour. The
 	// record the new index came with is put once after adoption.
 	if got, want := client.putCounts(), []int{3, 3, 4}; !slices.Equal(got, want) {
 		t.Fatalf("puts per item = %v, want %v", got, want)
+	}
+}
+
+func TestCheckTimeMovesOnAfterSlowRepair(t *testing.T) {
+	f := newFixture(t)
+	_, _, dir := f.adoptOne(t)
+	damageFile(t, filepath.Join(dir, "segments", "000001"))
+	follower, client := f.restart(t)
+	follower.opts.Client = &progressClient{FollowerClient: client, clock: f.clock, steps: []int64{0, 0, 0}}
+	var repaired time.Time
+	follower.opts.OnEvent = func(event Event) {
+		if event.Kind == EventIndexRepaired {
+			repaired = event.Time
+		}
+	}
+	mustCheck(t, follower)
+	if want := f.clock.Now(); !repaired.Equal(want) {
+		t.Fatalf("repaired at %v, want %v, when the download ended", repaired, want)
 	}
 }
 

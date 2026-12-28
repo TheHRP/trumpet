@@ -59,7 +59,11 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 		err := f.load(ctx, now)
 		if errors.Is(err, ErrHeldIndexDamaged) {
 			f.invalidateHeld()
-			if repairErr := f.repairPointer(ctx, now); repairErr != nil {
+			repairErr := f.repairPointer(ctx, now)
+			// The repair can take hours, and the statements fetched below
+			// are first seen after it.
+			now = f.now()
+			if repairErr != nil {
 				err = errors.Join(err, repairErr)
 			} else {
 				f.emit(Event{Kind: EventIndexRepaired, Time: now, InfoHash: f.heldInfoHash, Reason: err.Error()})
@@ -797,6 +801,9 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 			return false, err
 		}
 	}
+	// The download can take hours. Its entries and key statements are first
+	// seen now, so no wait that runs from that time may start earlier.
+	now = f.now()
 	verification, err := f.verifyCandidateDirectory(dir, torrent.Metadata, now, repair, f.hasHeld)
 	if err != nil {
 		cleanup()
@@ -1812,6 +1819,8 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 			return f.oneShotError(result, record.IndexInfoHash, err)
 		}
 	}
+	// As in downloadAndAdopt, what the index carries is first seen now.
+	now = f.now()
 	if _, err := f.verifyCandidateDirectory(staging, torrent.Metadata, now, false, f.hasHeld || f.oneShotAnchor != nil); err != nil {
 		cleanupStaging()
 		return f.oneShotError(result, record.IndexInfoHash, err)

@@ -841,6 +841,20 @@ func TestIndexTimeoutFollowsProgress(t *testing.T) {
 	}
 }
 
+func TestOneShotFirstSeenIsWhenTheDownloadEnded(t *testing.T) {
+	f := newFixture(t)
+	entry := f.entry(f.root.StatementID(), 1)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+	f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: []int64{0, 0, 0}}
+	if _, err := f.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "out")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := f.store.FirstSeen(store.FirstSeenEntry, entry.Hash())
+	if want := f.clock.Now(); err != nil || !got.Equal(want) {
+		t.Fatalf("entry first seen at %v, %v, want %v", got, err, want)
+	}
+}
+
 func TestMetadataRefetchDoesNotDownloadPayload(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
