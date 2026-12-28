@@ -494,17 +494,39 @@ func (f *Follower) fetchCandidateMetadata(ctx context.Context, infoHash [20]byte
 	return torrent, nil
 }
 
+// fetchCandidatePayload downloads one candidate into dir. The index timeout
+// starts again each time indexProgressStep new bytes have arrived, so a slow
+// link can finish while a stalled download, or one that only trickles, ends.
 func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string) error {
-	fetchCtx, cancel := f.withIndexTimeout(ctx)
+	fetchCtx, cancel := context.WithCancelCause(ctx)
+	startTimeout := func() func(error) {
+		timed, stop := f.withIndexTimeout(ctx)
+		context.AfterFunc(timed, func() {
+			if errors.Is(context.Cause(timed), ErrIndexTimeout) {
+				cancel(ErrIndexTimeout)
+			}
+		})
+		return stop
+	}
+	stopTimeout := startTimeout()
+	// Completed bytes fall by one 16 KiB piece when it fails its hash. Only a
+	// new high counts, so bad data sent repeatedly cannot extend the download.
+	var reached int64
 	oversize := false
 	err := f.opts.Client.Fetch(fetchCtx, infoHash, dir, nil, func(progress swarm.FetchProgress) {
 		if max := f.maxIndexBytes(); max > 0 && progress.BytesTotal > max {
 			oversize = true
 			cancel(ErrIndexTooLarge)
 		}
+		if progress.BytesCompleted-reached >= indexProgressStep {
+			reached = progress.BytesCompleted
+			stopTimeout(nil)
+			stopTimeout = startTimeout()
+		}
 	})
 	cause := context.Cause(fetchCtx)
 	cancel(nil)
+	stopTimeout(nil)
 	switch {
 	case err == nil && (oversize || errors.Is(cause, ErrIndexTooLarge)):
 		return fmt.Errorf("%w: %w", ErrCandidateRejected, ErrIndexTooLarge)

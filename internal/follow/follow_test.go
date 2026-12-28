@@ -785,6 +785,56 @@ func TestIndexDownloadTimeoutIsNotRemembered(t *testing.T) {
 	}
 }
 
+// progressClient reports each step's completed bytes one minute apart on the
+// fake clock, then downloads for real.
+type progressClient struct {
+	swarm.FollowerClient
+	clock *fakeClock
+	steps []int64
+}
+
+func (c *progressClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
+	for _, completed := range c.steps {
+		c.clock.Advance(time.Minute)
+		progress(swarm.FetchProgress{BytesCompleted: completed, BytesTotal: DefaultMaxIndexBytes})
+	}
+	// The timeout reaches ctx through goroutines, so give it real time.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+	}
+	return c.FollowerClient.Fetch(ctx, infoHash, dir, files, progress)
+}
+
+func TestIndexTimeoutFollowsProgress(t *testing.T) {
+	const step = indexProgressStep
+	for _, test := range []struct {
+		name  string
+		steps []int64
+		want  error
+	}{
+		{"slow but steady", []int64{0, 0, 0, step, step, step, step, 2 * step, 2 * step, 2 * step, 2 * step, 3 * step}, nil},
+		{"no progress", []int64{0, 0, 0, 0, 0}, ErrIndexTimeout},
+		{"trickle", []int64{1, 2, 3, 4, step - 1}, ErrIndexTimeout},
+		{"same bytes again", []int64{step, 0, step, 0, step, 0}, ErrIndexTimeout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			entry := f.entry(f.root.StatementID(), 1)
+			f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+			f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: test.steps}
+			result, err := f.follow.CheckOnce(context.Background())
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if result.Adopted != (test.want == nil) {
+				t.Fatalf("adopted = %v", result.Adopted)
+			}
+		})
+	}
+}
+
 func TestMetadataRefetchDoesNotDownloadPayload(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)

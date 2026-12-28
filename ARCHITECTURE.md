@@ -665,6 +665,8 @@ The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: 
 
 A record fetched under the resolved feed key names a candidate index. The follower downloads that candidate into a new version directory, reusing the held version's immutable files, and verifies the root, policy, key history, log and append-only extension before adopting it. A candidate must name a feed key, and its complete authorized key-statement history must extend the history already verified, including replacement statements and every fork alternative; a divergent or fork-settling history is not adopted. An index for another feed, a rewritten history, a truncated log, a malformed layout or an index over the configured size limit is rejected and the held version stays current. A deterministic rejection, including a deterministic torrent-layout error, is remembered in the follower so the same candidate is not downloaded again; network, timeout and local filesystem failures are not remembered. A record with the held sequence and a different value is reported as a conflict.
 
+An index download ends when 5 minutes pass without 4 MiB of new data, not after a fixed total time, so a slow link can finish a large index. The minimum is about 14 kB/s, and the largest index accepted takes at most 11 hours. An index smaller than 4 MiB must arrive within the 5 minutes. Bytes lost to a failed piece and fetched again are not new data. The held index stays current and seeding meanwhile, but the check waits for the download, so re-puts and newly published key statements wait too. A download that times out is discarded and starts again at the next check.
+
 A key statement can arrive from the DHT before an index that carries it. The follower then applies the new feed-key terms to the held log before it returns that log as current, so an add by the old key after a new anchor inside the held log is ignored. If an anchor is not in the held log, or is before the previous anchor, only the terms before that statement are applied: entries already held keep their effect, and the exact rule applies once the client holds a log with the anchor.
 
 After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
@@ -675,7 +677,7 @@ After verification the follower records every new entry and key-statement first-
 
 `Run` makes one check at once and then one check 30 minutes after each check ends, on the injected clock. One check, in order: loads the held index if it is not loaded, refreshes the key set, fetches the record, adopts a newer index, re-puts the DHT items that are due, and removes old index versions. A failed check changes nothing that was verified. The held index stays current and seeding, and the next check tries again; there is no faster retry.
 
-Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata or payload fetch at the 5-minute index timeout, so a stalled network cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
+Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
 
 What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed.
 
@@ -3115,7 +3117,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
 | Feed-check DHT lookup and put timeout | 60 seconds |
-| Index metadata or payload fetch timeout | 5 minutes |
+| Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Index-record message maximum payload | 1,280 bytes |
 | Index-record invalid messages before peer ignore | 3 in 10 minutes |
