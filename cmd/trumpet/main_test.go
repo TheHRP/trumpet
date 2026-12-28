@@ -17,10 +17,10 @@ import (
 
 func TestRunPrintsUsage(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"follow"}, &stdout, &stderr); code != 2 {
+	if code := run([]string{"survey"}, &stdout, &stderr); code != 2 {
 		t.Errorf("exit code = %d, want 2", code)
 	}
-	for _, want := range []string{"usage: trumpet", `"follow" is not implemented yet`} {
+	for _, want := range []string{"usage: trumpet", `"survey" is not implemented yet`} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr lacks %q:\n%s", want, stderr.String())
 		}

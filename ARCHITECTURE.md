@@ -62,7 +62,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 | Command | Who runs it | What it does |
 | --- | --- | --- |
-| `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
+| `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. This build follows the index only; downloading datasets waits for TOOT-50 |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT |
 | `trumpet publish --append <entry file>... [--work-dir <path>] [--feed-key <file>] [--no-seed]` | Archive | Verifies offline-signed retire, delete and void entries against the current head, operator key and targets, appends them as a new segment and writes the new index version. `--no-seed` stops before the DHT record; the online form waits for TOOT-38's seeding client and is refused in this build |
@@ -75,6 +75,18 @@ wget <release URL>/trumpet && chmod +x trumpet
 `trumpet keys` never opens a network connection or a data directory. Its statement commands are `keys statement feed-key`, `keys statement trustee` and `keys statement operator`; each reads a root statement and writes a new unsigned statement without overwriting one. `keys sign --key <private key file> --in <statement> --out <statement>` adds one signature, prints what is being signed, and refuses to replace a file unless `--in` and `--out` are the same file and `--in-place` is given. `keys entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <file>` and `keys entry void --entry <entry hash> --head <file> --key <operator key file> --out <file>` sign one operator entry offline; `--previous <entry file>` chains a batch. Each prints the feed, head, kind and dataset, or the entry being voided, before it writes, and refuses a key that is not the operator named in the handoff. `keys show <file>` prints a root statement or key statement in plain words: its kind, fields, Statement ID, feed address when a feed key hint is available, and each signature as `valid` or `INVALID`; with `--root` and any earlier `--statement` files it also reports whether the statement's threshold is met. It also displays an entry file: kind, entry hash, previous hash, target and signature validity. The `--sequence`, `--previous`, `--after` and `--activation` flags carry the version-1 fields of the same names.
 
 `follow` takes `--only` and `--skip` with collection names. A volunteer can decline a collection but cannot pick datasets by popularity, which would leave obscure data with no copies. Each followed feed has its own disk budget, so one feed cannot crowd out another.
+
+`follow` starts in this order, and any failure stops it with a non-zero exit code:
+
+1. Parse and check every argument, before touching the disk or the network. `--space` is a whole number directly followed by a decimal unit, `G` or `T` (`GB` and `TB` mean the same). A missing unit, a fraction, a binary unit such as `GiB` and a budget under the minimum are refused.
+2. Open the data directory and read the durable files.
+3. Make one feed check. If the feed is not in the DHT yet, or the DHT cannot be reached, and no verified index is held, wait and try again as [When the DHT is unreachable](#when-the-dht-is-unreachable) says. Any other failure that leaves no verified index stops the command, because there is then no verified policy to show.
+4. Print the feed address, the class and the whole content policy.
+5. Apply the class gate, described under [Trust](#trust). Nothing but the index has been fetched.
+6. Print what a volunteer should know: the IP address is visible to peers, the volunteer carries the responsibility for what the feed lists, and `trumpet drop` removes any dataset at once.
+7. Record the budget and collection choices, then run the feed check loop until interrupted.
+
+An interrupt stops the client cleanly and releases the data directory. A second interrupt ends the process at once.
 
 ### Other programs in this repository
 
@@ -220,6 +232,8 @@ Each following line is one record: a record type, an optional key, then tab-sepa
 | root `state` | `dataset <dataset ID>` | `bytes=<n>`, `complete=yes` or `no`, `last-check=<unix seconds>` | Presence and size of an active dataset, and when its pieces last passed a full check. `bytes` is logical file size, which is physical size while hard links are out of scope |
 | per-feed `state` | `index <index info hash>` | `sequence=<n>`, `checked=<unix seconds>` | Last verified index and when it was checked |
 | per-feed `state` | `record` | `key=<feed key>`, `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record for that feed key |
+| per-feed `state` | `budget` | `bytes=<n>` | The `--space` of the last `follow` that passed the class gate. A record only: `follow` never reads a budget from here |
+| per-feed `state` | `only <collection>`, `skip <collection>` | none | One record for each `--only` and `--skip` of that same `follow`. A record only, replaced as a whole by the next one |
 | per-feed `state` | `quarantine <dataset ID>` | `entry=<entry hash>` | Which delete entry explains a quarantined dataset for this feed; rebuilt from the index where possible |
 
 The `key` in a `record` is the feed public key in the common base32 encoding. It makes the cached sequence specific to one feed key. A verified feed-key change leaves the old key's record in the cache but makes its sequence inapplicable to the new key.
@@ -261,7 +275,7 @@ The implementation uses `flock(2)` on Linux, macOS and FreeBSD and `LockFileEx` 
 
 The append happens before the erase in both cases. A crash can therefore leave a dropped dataset on disk, but it can never make the client fetch it again. Two concurrent drops append whole lines with one flushed append each. The dataset ID is validated as one dataset ID before any path is built; a path-like ID is refused before anything is written.
 
-A second `follow <address> --space <budget>` while one is running uses the same handoff: it writes a request, the running client adds or updates that feed and acknowledges, and the short-lived process exits. This is how one process follows several feeds without a config file. After a restart the volunteer repeats the `follow` commands; the data directory supplies the history, not the budgets.
+A second `follow <address> --space <budget>` while one is running uses the same handoff: it writes a request, the running client adds or updates that feed and acknowledges, and the short-lived process exits. This is how one process follows several feeds without a config file. After a restart the volunteer repeats the `follow` commands; the data directory supplies the history, not the budgets. This handoff is not built yet: a second `follow` on a data directory in use is refused, and one `follow` process follows one feed.
 
 ### More than one feed (question 6)
 
@@ -339,7 +353,7 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 **Getting the address.** The hash in the feed address is the root of all trust, so it should arrive through an offline channel: a user group, a conference, someone met in person. Key statements are small files, so trustees can sign on offline machines and exchange keys on physical media alone.
 
-**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, and refuses any class other than `open` unless the volunteer passes `--accept-class`. Feeds of different classes use fully separate roots: their own address, operator key and trustees. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a second class, `private`, whose datasets are encrypted before they are packed. It changes no key rule and no root format.
+**Class.** Each feed declares a class in its root statement, such as `open`. The hash in the address commits to that statement, so the class and the policy cannot be changed or hidden later. `follow` shows both, then applies the class gate. Each release has one list of the classes it implements; today it holds only `open`. A class that is not on the list is refused, and no flag, file or environment variable changes that. A class that is on the list but is not `open` is refused unless `--accept-class` names exactly that class. Feeds of different classes use fully separate roots: their own address, operator key and trustees. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines a second class, `private`, whose datasets are encrypted before they are packed. It changes no key rule and no root format.
 
 **Succession.** If the operator is gone, more than half of the trustees sign a statement naming a new operator key. Each client starts a 30-day timer when it first holds the statement with enough valid signatures, measured on its own clock. A veto signed by the old operator key cancels it. A living operator vetoes; a dead one cannot, and the new key takes over. A client that joins mid-succession, or long after, runs its own full 30 days as well before the new key can add or take away anything. Slow is the accepted price of caution. [Compromise and fork](#compromise-and-fork) has the exact rules.
 
@@ -411,7 +425,7 @@ trustee=<key> trustee=<key> trustee=<key> trustee=<key> trustee=<key> operator=<
 
 The five trustee keys must be distinct. Their order is fixed by the bytes but has no priority. Thresholds count trustee keys, never signatures by one key repeated. The operator key is separate from the five. There is no feed key, sequence number, timestamp, signature or policy text in this file. Unknown fields follow the common rule: they have no version-1 meaning and cannot alter the key set. Adding a field with authorization meaning needs a new root format and therefore a new feed identity. TOOT-72 proposes `trumpet-root 2` for forks and for 3 to 9 trustees, under [Thresholds](#thresholds).
 
-The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` is implemented today. `follow` shows it and refuses any other class unless `--accept-class` is given, as described under Trust.
+The class matches `[a-z][a-z0-9-]{0,31}` and is case-sensitive. Only `open` is implemented today. `follow` shows the class and refuses one this release does not implement, whatever `--accept-class` says, as described under [Trust](#trust).
 
 The root Statement ID is SHA-256 over the complete root file. It is the feed's identity and the hash part of its feed address. The root needs no signature: possessing a root file whose ID equals that hash is the proof. A different line ending, field order or spelling is a different feed.
 
@@ -803,7 +817,7 @@ The receiver decodes the same `k`, salt, sequence, signature and `v`, checks the
 
 #### When the DHT is unreachable
 
-- **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the root-item lookup with backoff capped at the normal 30-minute feed-check interval and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 3, 4, 6 and 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
+- **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the root-item lookup with backoff, 1 minute at first and doubling, capped at the normal 30-minute feed-check interval, and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 3, 4, 6 and 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
 - **At start, with a cached verified index.** A returning follower loads that index, root and key history, keeps seeding, and joins the index swarm at once. It can receive a newer record from a peer even with no DHT. It retries the DHT in the background.
 - **After running.** Keep the last verified index, key state, seeding and ordinary local behaviour. Do not interpret silence as a delete, freeze, key replacement or permission to erase. Keep the last verified record for re-put attempts, accept records received through the index swarm under the same checks, and retry the DHT at the next feed check. A later successful check resumes the normal sequence and conflict rules; it never rolls back a verified higher sequence.
 
@@ -811,7 +825,7 @@ The receiver decodes the same `k`, salt, sequence, signature and `v`, checks the
 
 The content policy is `policy.txt` at the root of the index torrent. TOOT-25 must preserve that path and the paths `root.txt` and `key-statements/` when it specifies the rest of the index layout. The policy file is UTF-8 without a byte-order mark. Its bytes are hashed exactly as stored: no newline conversion, Unicode normalization or trimming. The root's `policy` field is SHA-256 of those bytes.
 
-`follow` verifies the policy before displaying it. A missing file, invalid UTF-8 or hash mismatch means the index does not satisfy its root and is rejected. The terminal display may escape control characters for safety; that is a display concern and does not alter the bytes.
+`follow` verifies the policy before displaying it. A missing file, invalid UTF-8 or hash mismatch means the index does not satisfy its root and is rejected. The terminal display may escape control characters for safety; that is a display concern and does not alter the bytes. `follow` prints the policy byte for byte unless it holds a control character other than a tab or line break, or a character that changes text direction. It prints those as `\uNNNN` and says so.
 
 ### Private key files
 
@@ -1647,7 +1661,7 @@ Here `index/` is the downloaded index payload and `datasets/` holds the five dow
 | Catalogs hold readable manifests | Catalogs are encrypted too |
 | The index payload is the list under [The index torrent layout](#the-index-torrent-layout-question-7), with `padding/<S>-<K>` | It also has `envelopes/<NNNNNN>.age`, and padding is `padding/<S>-<K>-<E>` |
 | The append-only test compares entries and key statements | It also compares envelopes |
-| `follow` accepts any class with `--accept-class` | It also refuses a class it does not implement |
+| `follow` needs no flag for the class `open` | A release that does not implement `private` refuses the feed, whatever `--accept-class` says. One that does needs `--accept-class private` |
 | `retrieve` and `rebuild` need no key | They need `--identity <file>` to restore original files |
 | Eviction and seed and leave need 5 other verified holders, and audits aim for 6. The final check is stop-and-check: stop serving the dataset, audit answers included, audit the others again, and erase or leave only if 5 pass | They need two thirds of the group, rounded up and at least 2, and audits aim for one more if the group has that many other machines. The same stop-and-check applies before erasing or leaving |
 | Entry kinds are `add`, `retire`, `delete` and `void` | `group` is added. It states the size of the group, and the operator key signs it |
@@ -2540,7 +2554,7 @@ Retired and deleted datasets are not crawled, shown or counted by default. `--al
 
 **Proposal: yes, use the same `--accept-class` gate as `follow`.** A survey under either question 1 option joins dataset swarms as a peer, so it must not do so unknowingly for a non-open feed.
 
-Bootstrap verifies the class and content policy first and displays them; in TSV mode those displays go to stderr so the report on stdout stays parseable. If the class is not `open`, survey stops unless `--accept-class` carries exactly that class. A different value also stops. The gate passes before any dataset DHT lookup, peer connection, piece check or catalog data fetch; only the verified bootstrap and index work happens before it. Acceptance is per invocation and is not stored. An `open` feed needs no flag.
+Bootstrap verifies the class and content policy first and displays them; in TSV mode those displays go to stderr so the report on stdout stays parseable. If this release does not implement the class, survey stops, whatever `--accept-class` says. If it does and the class is not `open`, survey stops unless `--accept-class` carries exactly that class. A different value also stops. The gate passes before any dataset DHT lookup, peer connection, piece check or catalog data fetch; only the verified bootstrap and index work happens before it. Acceptance is per invocation and is not stored. An `open` feed needs no flag.
 
 ### 10. Self-reported stats (question 10)
 
@@ -3112,6 +3126,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Age a replaced operator key needs for an emergency erase | 30 days in force on this client |
 | Key-statement messages accepted | 64 per peer address in 10 minutes |
 | Feed check interval | 30 minutes |
+| First wait before `follow` retries a feed it cannot find | 1 minute, doubling up to the feed check interval |
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
 | Feed-check DHT lookup and put timeout | 60 seconds |
