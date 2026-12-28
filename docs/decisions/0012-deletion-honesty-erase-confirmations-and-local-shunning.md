@@ -25,8 +25,8 @@ An archive that asks for a takedown also wants to hear back. An answer is useful
 1. **Every text keeps two things apart:** what this client did to its own disk, and what was asked of others. [Wording](#wording).
 2. A volunteer may let their client send an **erase confirmation**: a signed message that says "I erased my copy after this entry". It is off by default. [Format](#the-erase-confirmation).
 3. Whoever collects confirmations may run a **reverse audit**: a check whether the address that sent one still offers the dataset. It can show that a confirmation looks false. It can never show that one is true. [Reverse audit](#reverse-audit).
-4. A person may **shun** an address: their own client stops connecting to it for 30 days. Only a person starts it, and no list is shared. [Shunning](#shunning).
-5. **None of this decides anything about data.** Confirmations, silence and conflicts never affect an erase, an eviction, a rescue or a takedown. A shun never affects a takedown either. It has one side effect on eviction and rescue, always toward keeping data, described [below](#what-a-shun-does-to-copies).
+4. A person may **shun** an address: their own client exchanges no datasets with it for 30 days. The feed's index still flows. Only a person starts it, and no list is shared. [Shunning](#shunning).
+5. **None of this decides anything about data.** Confirmations, silence and conflicts never affect an erase, an eviction, a rescue or a takedown. A shun does not affect a takedown either. It never causes an erase, but it can get in the way of making a new copy, as described [below](#what-a-shun-does-to-copies).
 
 ## Wording
 
@@ -34,12 +34,12 @@ The entry kind stays `delete`, and TERMINOLOGY.md keeps the word. What changes i
 
 | Moment | Say | Never say |
 | --- | --- | --- |
-| The operator signs or appends a delete | "This asks everyone who follows the feed to forget `<name>`. Clients that obey stop seeding at their next feed check and erase their copy at least 30 days later. Copies held by anyone else are out of reach." | "Deleted", "removed from the network", "taken down everywhere" |
-| A trustee co-signs an emergency erase | "Emergency erase: this skips the 30-day quarantine. Clients that obey erase their copy at their next feed check. It cannot be undone there, and it does not reach copies held by anyone else." | "Erases every copy" |
+| The operator signs or appends a delete | "This asks everyone who follows the feed to forget `<name>`. Clients that obey stop seeding when they next read the feed, and erase their copy at least 30 days later. A client keeps its copy if another feed it follows still lists the data. Copies held by anyone else are out of reach." | "Deleted", "removed from the network", "taken down everywhere" |
+| A trustee co-signs an emergency erase | "Emergency erase: this skips the 30-day quarantine. Clients that obey erase their copy as soon as they next read the feed, and cannot undo it. A client keeps its copy if another feed it follows still lists the data, or is still waiting out its own delete. Copies held by anyone else are out of reach." | "Erases every copy" |
 | A client starts a quarantine | "The feed asked to forget `<dataset>`. Seeding stopped. Your copy is still on this disk and will be erased no earlier than `<date>`." | "Deleted" |
 | A client has erased | "Erased your copy of `<dataset>` from Trumpet's folder." | "`<dataset>` is gone" |
 | A volunteer drops a dataset | The line above, and "Trumpet will not fetch it again. Other people's copies are not affected." | |
-| The operator looks at the answers | "7 clients say they erased their copy. This is not a count of the copies that are left, and nobody can make one." | "7 of 12 erased", a percentage, a progress bar, "complete", a green tick |
+| The operator looks at the answers | "7 erase confirmations, from 7 different keys. One machine can make many keys. This is not a count of people, of machines, or of the copies that are left." | "7 clients erased it", "7 of 12", a percentage, a progress bar, "complete", a green tick |
 | Nobody answered | "No confirmations. That is normal, and it tells you nothing about who still has a copy." | "Nobody complied" |
 
 "Erased" is itself a limited word. It means that the client removed the files from its data directory. It does not cover backups, disk snapshots, traces that recovery tools can find, or files that someone restored elsewhere with `retrieve` or `rebuild`. Help text for `drop` says so once.
@@ -99,7 +99,7 @@ A client that never held the dataset, evicted it or dropped it before the entry,
 ### How it travels
 
 - **Over the index swarm**, as a BEP 10 extension message named `tr_erase_confirmation`. The payload is the exact bytes of the file. There is no wrapper.
-- **Only a collector advertises the name.** That is a process whose person asked it to collect, normally the archive's running `publish`. A client sends the confirmations it holds once after the handshake to a peer that advertises the name, and a new one when it is written.
+- **Only a collector advertises the name.** That is a process whose person asked it to collect, normally the archive's running `publish`. A client sends to a peer that advertises the name, one message every 30 seconds while they are connected. It starts at a random place in its list and goes round once per connection. So a client with a long list makes progress on every connection, and stays far below the collector's limit.
 - **Nobody relays them.** Relaying would spread the news that someone held the data, and would make flooding cheap. An archive that is offline hears nothing. The file can also be handed over by hand.
 - **Anyone can pretend to be a collector.** A crawler in the index swarm can advertise the name and learn that an address held the dataset. That is the main cost to a volunteer and the reason the setting is off by default. The setting's text says: "Anyone in this feed's swarm can ask your client which deleted datasets it erased, and will see your IP address."
 
@@ -110,10 +110,10 @@ In this order. A failure drops the message.
 1. At most 1,280 bytes, at most 64 messages per peer address in 10 minutes, and the usual limits on malformed messages.
 2. It parses, has a known version and has exactly one signature line, which verifies.
 3. `feed` is the feed of this index swarm.
-4. `entry` is a delete or a void in the collector's own verified log, it applies to `dataset`, and it still counts. An entry the collector does not know yet is not an error. The client sends again on its next connection.
+4. In the collector's own verified log, `dataset` is `deleted` or `voided` now, and `entry` is a delete of it that still counts or the void of its operative add. A void of a delete or of a retire is refused, because it restores data. So is anything about a listed or retired dataset. An entry the collector does not know yet is not an error, because the client offers the confirmation again later.
 5. The same key has not already confirmed the same dataset. The recommended emergency procedure signs two deletes in a row, so the tally is per dataset and not per entry.
 
-It keeps at most 10,000 confirmations per dataset, and then shows "10,000 or more". If a later entry or a freeze makes the delete stop counting, or the dataset is listed again, the collector drops its confirmations for it.
+**Limits on the whole collector.** It keeps at most 10,000 confirmations per dataset, 1,000 per network group (IPv4 /24 or IPv6 /32) and 100,000 in all, which is at most 128 MB. When a limit is reached it drops new ones and says that the list is incomplete. Someone with enough networks can fill it with junk, and then real answers are missing. That costs information, never data. If a later entry or a freeze makes the delete stop counting, or the dataset is listed again, the collector drops its confirmations for it.
 
 ### Worked test vector
 
@@ -137,6 +137,8 @@ signature j7zikvke56nyqcezp2xknhi3c7lgagd454umxnc2ieuuvetpqjoa wm5gz724hgb4c3qbo
 An ordinary audit asks "do you still have it?" and hopes for yes. A reverse audit asks the same of an address that said no.
 
 For each confirmation that came over the swarm, the collector picks up to three random moments in the next 30 days. The address to check is the sender's IP address with the listening port from its BEP 10 handshake. At each moment the collector makes one connection to it for the dataset's info hash. It claims no pieces and does not announce itself in the DHT.
+
+The collector makes at most one such connection a minute in all, and one an hour to the same address. When more are due, it picks at random and skips the rest. A confirmation that was never checked is shown as **not checked**.
 
 | What happens | Shown as | What it means |
 | --- | --- | --- |
@@ -176,32 +178,35 @@ So for an ordinary delete the operator's screen adds: "Clients wait at least 30 
 
 ## Shunning
 
-**To shun** is to tell your own client to have nothing to do with one address.
+**To shun** is to tell your own client to exchange no datasets with one address.
 
 | Question | Answer |
 | --- | --- |
 | Who decides | The person who runs the client, with a command, one address at a time |
 | What is named | One IPv4 address, or one IPv6 /64, which is usually one home |
-| What it does | The client closes its BitTorrent connections with that address, opens none and accepts none, in every swarm. Audits and reverse audits included |
+| What it does | In every dataset swarm, the client closes its connections with that address, opens none and accepts none. Audits and reverse audits included. It also sends it no erase confirmations |
+| What it leaves alone | **The index swarm and the DHT.** Otherwise someone who shuns the only peers that have a new index would miss new datasets, deletes and emergency erases |
 | How long | 30 days, then it ends by itself, because addresses move to other people. The person can end it sooner or shun again |
 | Who learns of it | Nobody. The client does not announce it. The other side sees only refused connections |
-| Where it is kept | In a durable file in the data directory. If the file is lost, the shuns are forgotten and the client says so |
+| Where it is kept | In a file in the data directory. If the file is lost, the shuns are forgotten, and the client may not notice. The person can list the shuns in force |
 
 **No automatic bans.** Nothing starts, extends or suggests a shun: not a conflict, not silence, not a failed audit, not a count. Two existing protections stay and are not shuns, because they are short, mechanical and say nothing about a person: ignoring a peer's extension messages for up to an hour after malformed ones, and the BitTorrent library's own refusal, until restart, of an address that sent corrupt pieces.
 
 **No global blocklist.** There is no import, no export, no message that carries a shun, and no field for one in a feed. The operator and the trustees cannot shun on anyone's behalf. We cannot stop someone from writing a script around the command, but Trumpet gives such a list no format and no way to spread. A shared list would let one mistaken or hostile person cut a volunteer off from everyone, and would let a thief split a swarm.
 
-**What it does not do.** It takes nothing back. The shunned person can change address, or get the data from anybody else. The DHT is untouched, so freezes and other key statements still arrive even if someone shuns far too much.
+**What it does not do.** It takes nothing back. The shunned person can change address, or get the data from anybody else. They can still read the index, also from this client.
 
 ### What a shun does to copies
 
-A shunned address cannot be audited or counted. This only ever makes the client keep more:
+**A shun never causes an erase.** A shunned address cannot be audited or counted, so this client only becomes more careful with what it holds:
 
 - It is not a verified holder for this client. When a shun starts, the client removes the ledger entry for that address's whole network group, also in the middle of a stop-and-check. So an eviction, or the archive's seed-and-leave, gets harder and never easier.
 - The holder samples miss it, so this client may join a rescue that it would otherwise have skipped.
 - The shunned client cannot audit this one either, so it also keeps its copy longer.
 
-In a small private feed that can mean no eviction at all. With three machines, two others must pass. After one shun, only one can. The command says so.
+**A shun can prevent a new copy.** This client cannot fetch from the shunned address, and that address cannot fetch from this client. If one of the two has the only copy that the other can reach, a rescue between them waits until the shun ends. In a small feed that is a real loss of safety, and the command says so before it starts.
+
+In a small private feed a shun can also mean no eviction at all. With three machines, two others must pass. After one shun, only one can.
 
 ## Private feeds: who gets keys
 
@@ -209,7 +214,7 @@ Shunning an address and withholding keys are two different acts, and only the se
 
 | Act | Who can do it | Effect on dataset keys |
 | --- | --- | --- |
-| **Shun an address** | Anyone, for their own client | **None.** Key envelopes travel in the index, which the shunned person can get from any other follower |
+| **Shun an address** | Anyone, for their own client | **None.** Key envelopes travel in the index, which a shun leaves alone |
 | **Remove a reader** | The archive, by taking their key out of its reader file | New datasets are not readable by them, from the next publish. **Everything older stays readable, for good** |
 | **Ask everyone to forget a dataset** | The operator | **None.** Its key stays in the append-only index. Anyone who kept the encrypted copy and a reader key can still open it |
 
@@ -240,14 +245,14 @@ TOOT-51 and TOOT-73 can be built without the rest of this note. Only the wording
 | --- | --- | --- |
 | **A client that confirms and keeps a quiet copy** | Nothing | **It cannot be detected.** The wording never claims otherwise |
 | **A client that confirms and keeps seeding from the same address** | A reverse audit shows a conflict | It can switch address, or refuse the collector |
-| **One machine with a thousand keys** | The count is labelled as "clients say", never as people or copies. 64 messages per address in 10 minutes, 10,000 per dataset | A large, meaningless number |
+| **One machine with a thousand keys** | The screen counts keys, and says that they are not people, machines or copies. The collector's limits | A large, meaningless number, and real answers crowded out |
 | **Someone who replays another client's confirmation** to make them look like a liar | A conflict names the address, lists this reason and has no automatic result | A person may still draw the wrong conclusion |
 | **A crawler that collects confirmations** to learn who held deleted data | Off by default. No relay. No address, time or shared key in the message. The setting warns | A volunteer who turns it on shows their address and what they held. Someone who watched the swarm before the delete knew already |
 | **Pressure on people who did not confirm** | Silence is the default and has many causes. There is no "refused" message | People can still pressure each other |
 | **A stolen operator key** that deletes everything and collects the answers | The quarantine, and a freeze. No confirmation is sent before an erase | It learns nothing new during those 30 days, except from volunteers who drop the data themselves |
 | **An operator who reads many confirmations as "gone"** | The wording, with no total and no percentage | They may believe it anyway |
 | **A campaign to shun an honest volunteer** | No shared list, one address at a time, 30 days | Each person who joins in does stop serving them. The others still do |
-| **Someone tricked into shunning many holders** | Shuns only make the client keep more. The DHT still delivers freezes | Slower downloads, and no evictions, until the shuns end |
+| **Someone tricked into shunning many holders** | A shun never causes an erase. The index and the DHT still deliver new entries and freezes | No evictions, and new copies that wait or fail, until the shuns end |
 | **A removed reader** | New dataset keys | Everything they could already read, for good |
 | **A thief with a volunteer's disk** | Confirmation files go after 90 days | The confirmation key and the shunned addresses. The disk already shows which datasets were dropped or deleted |
 
@@ -266,7 +271,7 @@ TOOT-51 and TOOT-73 can be built without the rest of this note. Only the wording
 ## Consequences
 
 - Screens and help text become longer and less comforting.
-- There is one new small signed format, one new index-swarm message, one new key per feed for people who opt in, and one new durable file. No existing format changes.
+- There is one new small signed format, one new index-swarm message, one new key per feed for people who opt in, and one new file for shuns. No existing format changes.
 - The rule that a seeding client answers the first block request of *every* incoming peer gets one exception: a shunned address.
 - An operator gets a list of what people say, and no answer to "is it gone?", because there is none.
 - Nothing here may delay `follow`, TOOT-51, TOOT-73 or a release. Building confirmations or shunning needs its own tickets.

@@ -127,7 +127,7 @@ Proposed by [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmat
 | **Reverse audit** | A collector's check whether the address that sent an erase confirmation still offers the dataset. It can find a conflict. It never shows that a copy is gone. |
 | **Conflict** | A reverse audit that found the dataset still offered or served. It is evidence about an address, not a verdict on a person. |
 | **Quiet copy** | A copy that nobody offers. It cannot be detected. |
-| **Shun** | To tell one's own client to refuse one address for 30 days. Only a person does it, only for their own client, and it is never shared. It takes back no data and no keys. |
+| **Shun** | To tell one's own client to exchange no datasets with one address for 30 days. The index still flows. Only a person does it, only for their own client, and it is never shared. It takes back no data and no keys. |
 
 ## The Brass family
 

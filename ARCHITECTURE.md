@@ -3024,9 +3024,9 @@ Trumpet can erase its own copy. It can only ask about everyone else's. [Decision
 
 - **Erase confirmation.** A volunteer may let their client tell the archive that it erased its copy. This is off by default. It is a signed statement, not proof.
 - **Reverse audit.** The collector checks whether the address that sent a confirmation still offers the dataset. This can cast doubt on a confirmation and can never prove one. A copy that nobody offers cannot be found.
-- **Shun.** A person tells their own client to refuse one address for 30 days. Nothing shuns automatically and no list is shared.
+- **Shun.** A person tells their own client to exchange no datasets with one address for 30 days. The index swarm and the DHT are left alone. Nothing shuns automatically and no list is shared.
 
-None of them changes when a deleted dataset is erased. A shunned address does not count as a holder for that client, so an eviction gets harder there and never easier. One rule above would change: a seeding client answers the first block request of every incoming peer, except a shunned address.
+None of them changes when a deleted dataset is erased. A shunned address does not count as a holder for that client, so an eviction gets harder there and never easier. The two also cannot copy datasets from each other, which can hold up a rescue in a small feed. One rule above would change: a seeding client answers the first block request of every incoming peer, except a shunned address.
 
 ## Threats and known weaknesses
 
@@ -3038,7 +3038,7 @@ No single machine, domain, person or key can destroy the data. The worst a stole
 | The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days, or four at once. After a three-trustee succession, each new follower waits its own 30 days before the successor's entries count, unless four confirm it |
 | Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key. A freeze stops all updates until the operator names a new feed key |
 | Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days. A freeze undoes those deletes at once. The thief can still veto three trustees, so four trustees or a fork replace the key |
-| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees makes every client that obeys the feed erase its copy at its next feed read, and any volunteer can drop it at once. Other copies are out of reach. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
+| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees makes every client that obeys the feed erase its copy at its next feed read, unless another feed it follows still lists the dataset or is waiting out its own delete. Any volunteer can drop it at once. Other copies are out of reach. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
 | One or two trustees collude, or their keys are stolen | Nothing; no threshold is reached |
 | Three trustees collude | A false succession or a false trustee replacement is vetoed within 30 days, and replacing a trustee first gains no time. If the operator is gone or not watching, they succeed after 30 days. A false freeze cannot be vetoed: it blocks takedowns, can undo earlier ones or unlist datasets back to the cutoff they choose, and lasts until a fork or a new key. It erases nothing |
 | Four trustees collude | They take the operator key at once and can replace the remaining trustee. Ordinary deletes still wait 30 days, and their new operator key cannot make an emergency erase for 30 days, which leaves time to fork |
