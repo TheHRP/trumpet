@@ -566,11 +566,25 @@ func TestStockToolReadsDatasetTorrent(t *testing.T) {
 	}
 }
 
+func TestStockToolInfoHash(t *testing.T) {
+	want := strings.Repeat("ab", 20)
+	for _, label := range []string{"Hash", "Hash v1", "Info Hash"} {
+		output := "GENERAL\n\n  Name: dataset\n  " + label + ": " + want + "\n  Piece Count: 1\n"
+		if got, ok := stockToolInfoHash(output); !ok || got != want {
+			t.Errorf("label %q: got %q, %v; want %q", label, got, ok, want)
+		}
+	}
+	if got, ok := stockToolInfoHash("  Hash v2: " + strings.Repeat("ab", 32) + "\n"); ok {
+		t.Errorf("v2 hash accepted as a v1 info hash: %q", got)
+	}
+}
+
 func stockToolInfoHash(output string) (string, bool) {
 	for _, line := range strings.Split(output, "\n") {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
-		if !strings.HasPrefix(lower, "hash:") && !strings.HasPrefix(lower, "info hash:") {
+		// transmission-show prints "Hash:" before 4.0 and "Hash v1:" from 4.0; aria2c prints "Info Hash:".
+		if !strings.HasPrefix(lower, "hash:") && !strings.HasPrefix(lower, "hash v1:") && !strings.HasPrefix(lower, "info hash:") {
 			continue
 		}
 		fields := strings.Fields(trimmed)
