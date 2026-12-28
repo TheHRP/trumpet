@@ -1097,10 +1097,9 @@ func TestUnverifiedPointerBlocksDifferentHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := f.currentDir(t)
-	stray := filepath.Join(current, ".DS_Store")
-	if err := os.WriteFile(stray, []byte("junk"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Damage the held version and leave no peer that could repair it.
+	undo := damageFile(t, filepath.Join(current, "segments", "000001"))
+	f.stopSource(t, firstHash, 1)
 
 	second := f.entry(first.Hash(), 2)
 	secondDir := t.TempDir()
@@ -1125,9 +1124,7 @@ func TestUnverifiedPointerBlocksDifferentHistory(t *testing.T) {
 		t.Fatal("failed startup load was marked loaded")
 	}
 
-	if err := os.Remove(stray); err != nil {
-		t.Fatal(err)
-	}
+	undo()
 	result, err = fresh.CheckOnce(ctx)
 	if err != nil {
 		t.Fatalf("repair check: %v", err)
@@ -2452,11 +2449,11 @@ func TestHeldIndexWithoutRecordCacheIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestDeletedPointerClearsRepairState(t *testing.T) {
+func TestDeletedPointerIsRecoveredFromTheVersionOnDisk(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	entry := f.entry(f.root.StatementID(), 1)
-	f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+	infoHash := f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
 	if _, err := f.follow.CheckOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -2474,8 +2471,8 @@ func TestDeletedPointerClearsRepairState(t *testing.T) {
 	if err := fresh.load(ctx, f.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if fresh.pointerHash != "" || fresh.pointerUnverified {
-		t.Fatalf("pointer state after deletion: hash=%q unverified=%v", fresh.pointerHash, fresh.pointerUnverified)
+	if fresh.pointerHash != infoHashText(infoHash) || fresh.pointerUnverified {
+		t.Fatalf("pointer state after recovery: hash=%q unverified=%v", fresh.pointerHash, fresh.pointerUnverified)
 	}
 }
 

@@ -21,12 +21,22 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// CheckOnce performs one bootstrap/adoption pass. A failure never changes the
-// current pointer: the held index stays current and seeding continues. The
-// returned error reports why the check did not complete.
+// CheckOnce performs one feed check: it loads or repairs the held index,
+// refreshes the key set, adopts a newer index, re-puts the DHT items that are
+// due and removes old versions. A failure never changes the current pointer:
+// the held index stays current and seeding continues. The returned error
+// reports why the check did not complete.
 func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 	f.mu.Lock()
 	result, err := f.checkOnceLocked(ctx)
+	if ctx.Err() == nil {
+		// A rejected candidate has already been reported as one.
+		if err != nil && !errors.Is(err, ErrCandidateRejected) {
+			f.emit(Event{Kind: EventCheckFailed, Reason: err.Error(), Err: err})
+		}
+		f.republish(ctx)
+		f.cleanupVersions()
+	}
 	f.mu.Unlock()
 	f.flushEvents()
 	return result, err
@@ -36,20 +46,32 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	now := f.now()
 	result := Result{Address: f.address, RootID: f.address.RootStatementID(), RootStatementID: f.address.RootStatementID(), FeedID: f.address.RootStatementID(), Now: now}
 	var checkErr error
-	if !f.loaded {
-		if err := f.load(ctx, now); err != nil {
+	if f.hasHeld && !f.seeded {
+		if err := f.ensureSeeding(ctx); errors.Is(err, ErrHeldIndexDamaged) {
+			// Only proven damage gives up the held index. The load below
+			// then finds the same damage and repairs it.
+			f.invalidateHeld()
+		} else if err != nil {
 			checkErr = errors.Join(checkErr, err)
 		}
+	}
+	if !f.loaded {
+		err := f.load(ctx, now)
+		if errors.Is(err, ErrHeldIndexDamaged) {
+			f.invalidateHeld()
+			if repairErr := f.repairPointer(ctx, now); repairErr != nil {
+				err = errors.Join(err, repairErr)
+			} else {
+				f.emit(Event{Kind: EventIndexRepaired, Time: now, InfoHash: f.heldInfoHash, Reason: err.Error()})
+				result.Adopted = true
+				err = nil
+			}
+		}
+		checkErr = errors.Join(checkErr, err)
 	} else {
 		f.loadFirstSeen(now)
 	}
 	hadVerifiedState := f.hasHeld
-
-	if f.hasHeld && !f.seeded {
-		if err := f.ensureSeeding(ctx); err != nil {
-			checkErr = errors.Join(checkErr, err)
-		}
-	}
 
 	// 1. Bootstrap or refresh the key set. A missing root-item cache is not
 	// allowed to block this when the verified root is already held.
@@ -70,7 +92,6 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	if err != nil {
 		result.Reason = err
 		checkErr = errors.Join(checkErr, err)
-		f.emit(Event{Kind: EventCheckFailed, Time: now, Reason: err.Error(), Err: err})
 	}
 	record := f.usableRecord()
 	if err == nil && found {
@@ -85,10 +106,10 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	result.Record = record
 
 	// A pointer whose directory did not verify still protects the history it
-	// names. Only the same info hash may be re-downloaded to repair it; a
-	// different, even internally valid, history must wait.
+	// names. The load above retries and repairs that exact version; any
+	// other, even internally valid, history must wait.
 	candidateHash := record.IndexInfoHash
-	if f.pointerUnverified && f.pointerHash != infoHashText(candidateHash) {
+	if f.pointerUnverified {
 		err := fmt.Errorf("%w: current pointer is %q", ErrUnverifiedIndex, f.pointerHash)
 		result.Reason = err
 		return f.fillResult(result), errors.Join(checkErr, err)
@@ -117,21 +138,21 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 		return f.fillResult(result), checkErr
 	}
 
-	adopted, err := f.downloadAndAdopt(ctx, record, now)
+	adopted, err := f.downloadAndAdopt(ctx, candidateHash, now)
 	if err != nil {
 		result.Reason = err
 		if errors.Is(err, ErrCandidateRejected) {
 			result.Rejected = true
 			f.rememberRejection(candidateHash, err)
+			f.emit(Event{
+				Kind:     EventCandidateRejected,
+				Time:     now,
+				InfoHash: candidateHash,
+				Sequence: record.Sequence(),
+				Reason:   err.Error(),
+				Err:      err,
+			})
 		}
-		f.emit(Event{
-			Kind:     EventCandidateRejected,
-			Time:     now,
-			InfoHash: candidateHash,
-			Sequence: record.Sequence(),
-			Reason:   err.Error(),
-			Err:      err,
-		})
 		return f.fillResult(result), errors.Join(checkErr, err)
 	}
 	if adopted {
@@ -289,9 +310,9 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		err    error
 	)
 	if f.haveRoot {
-		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.opts.Client, held, staged, now)
+		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now)
 	} else {
-		result, err = feed.Bootstrap(ctx, f.storeAddress, f.opts.Client, held, staged, now)
+		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}
 	if err != nil && len(result.KeySet.OperatorKey) != keys.PublicKeySize {
 		// The DHT fetch can fail before the resolver runs. The statements
@@ -352,7 +373,7 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 	// The root item is a rebuildable locator cache. Recover it best-effort
 	// without making its absence block the key refresh above.
 	if err == nil && f.haveRoot && !f.haveRootItem {
-		if item, found, getErr := feed.GetRootItem(ctx, f.opts.Client, f.address); getErr == nil && found {
+		if item, found, getErr := feed.GetRootItem(ctx, f.dht(), f.address); getErr == nil && found {
 			if root, verifyErr := feed.VerifyRootItem(item, f.address); verifyErr == nil {
 				f.root = root
 				f.haveRoot = true
@@ -391,7 +412,7 @@ func (f *Follower) usableRecord() *feed.Record {
 }
 
 func (f *Follower) fetchRecord(ctx context.Context) (feed.Record, bool, error) {
-	record, found, err := feed.GetRecordDetailed(ctx, f.opts.Client, f.address.RootHash, f.keySet.FeedKey, f.keyCurrentRecord())
+	record, found, err := feed.GetRecordDetailed(ctx, f.dht(), f.address.RootHash, f.keySet.FeedKey, f.keyCurrentRecord())
 	if errors.Is(err, feed.ErrSequenceRollback) {
 		// Ordinary stale DHT data: keep the verified record and report no
 		// newer record rather than failing the whole check.
@@ -416,13 +437,19 @@ func (f *Follower) canSeed() bool {
 }
 
 // verifyAndSeed re-hashes every piece and, when the client supports it,
-// starts seeding from the verified metadata.
+// starts seeding from the verified metadata. ErrHeldIndexDamaged means a piece
+// failed its hash; any other error proves nothing about the files.
 func (f *Follower) verifyAndSeed(ctx context.Context, infoHash [20]byte, metadata []byte, dir string) error {
+	var err error
 	if f.canSeed() {
-		_, err := f.seedTorrent(ctx, metadata, dir)
-		return err
+		_, err = f.seedTorrent(ctx, metadata, dir)
+	} else {
+		err = f.verifyPieces(ctx, infoHash)
 	}
-	return f.verifyPieces(ctx, infoHash)
+	if errors.Is(err, swarm.ErrPieceMismatch) {
+		return fmt.Errorf("%w: %w", ErrHeldIndexDamaged, err)
+	}
+	return err
 }
 
 func (f *Follower) verifyPieces(ctx context.Context, infoHash [20]byte) error {
@@ -448,6 +475,9 @@ func (f *Follower) fetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.
 }
 
 func (f *Follower) fetchCandidateMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
+	if metadata, ok := f.cachedMetadata(infoHashText(infoHash), infoHash); ok {
+		return swarm.Torrent{InfoHash: infoHash, Metadata: metadata}, nil
+	}
 	fetchCtx, cancel := f.withIndexTimeout(ctx)
 	torrent, err := f.opts.Client.FetchMetadata(fetchCtx, infoHash)
 	cause := context.Cause(fetchCtx)
@@ -633,8 +663,7 @@ func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now tim
 // downloadAndAdopt fetches, verifies and makes one candidate current. The
 // atomic pointer write is the commit point. Every step before it leaves the
 // held version current.
-func (f *Follower) downloadAndAdopt(ctx context.Context, record *feed.Record, now time.Time) (bool, error) {
-	infoHash := record.IndexInfoHash
+func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now time.Time) (bool, error) {
 	infoHashHex := infoHashText(infoHash)
 	if f.hasHeld && infoHash == f.heldInfoHash {
 		return false, nil
@@ -786,6 +815,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, record *feed.Record, no
 		f.seededHash = infoHash
 		_ = f.opts.Store.SaveIndexTorrent(f.storeAddress, torrent.Metadata)
 		_ = f.opts.Store.WriteCurrentIndex(f.storeAddress, infoHashHex)
+		f.loaded = true
 		return true, nil
 	}
 

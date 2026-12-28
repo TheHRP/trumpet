@@ -1,11 +1,11 @@
-// Package follow bootstraps one feed and adopts one verified index version.
+// Package follow bootstraps one feed and keeps one verified index current.
 //
 // A Follower parses the feed address, loads the per-feed caches, resolves the
 // key history, fetches the feed key's DHT record, downloads the index it names
 // and verifies it against the address and, when a log is already held, as an
 // append-only extension. Only a fully verified candidate becomes current.
-// This package starts no timer and prints nothing; the periodic feed loop is
-// a separate concern.
+// CheckOnce does that once; Run repeats it on the injected clock. The package
+// prints nothing: a caller learns what happened from Result and Options.OnEvent.
 package follow
 
 import (
@@ -25,10 +25,14 @@ import (
 )
 
 const (
-	// DefaultCheckInterval is the approved feed-check interval. The loop that
-	// uses it belongs to a later ticket; the constant lives here so callers can
-	// share the design's starting value.
+	// DefaultCheckInterval is the approved feed-check interval.
 	DefaultCheckInterval = 30 * time.Minute
+	// RepublishInterval is the least time between two successful puts of one
+	// DHT item.
+	RepublishInterval = time.Hour
+	// DHTTimeout bounds one DHT lookup or put, so a stalled DHT cannot stop
+	// the loop.
+	DHTTimeout = 60 * time.Second
 	// DefaultIndexTimeout bounds one index download.
 	DefaultIndexTimeout = 5 * time.Minute
 	// DefaultMaxIndexBytes bounds the index size a follower will download.
@@ -72,8 +76,13 @@ var (
 	// never be valid, so retrying the same info hash cannot help.
 	errUnsafeIndexMetadata = errors.New("follow: unsafe index metadata")
 	// ErrHeldIndexDamaged means the held index's files no longer match their
-	// verified torrent metadata. Restart repair policy is a separate concern.
+	// verified torrent metadata. It is the only error that clears held state.
 	ErrHeldIndexDamaged = errors.New("follow: held index files do not match their torrent")
+	// ErrAmbiguousIndex means the current pointer is lost and the versions on
+	// disk do not extend one another, so none can be chosen safely.
+	ErrAmbiguousIndex = errors.New("follow: several index versions verify and none extends the others")
+	// ErrDHTTimeout means one DHT lookup or put did not finish in DHTTimeout.
+	ErrDHTTimeout = errors.New("follow: DHT operation timed out")
 )
 
 // Clock is the follower's source of time and timers. Index timeouts use it,
@@ -114,9 +123,7 @@ func (c ClockFunc) After(d time.Duration) <-chan time.Time {
 	return c.AfterFunc(d)
 }
 
-// EventKind names a feed event. The periodic loop and its reporting are not
-// part of this package's one-shot work; the small callback surface is kept so
-// that later loop work can report without changing Options.
+// EventKind names a feed event.
 type EventKind string
 
 const (
@@ -124,10 +131,19 @@ const (
 	EventIndexAdopted EventKind = "index-adopted"
 	// EventNewVersion is an alias for EventIndexAdopted.
 	EventNewVersion = EventIndexAdopted
-	// EventCandidateRejected means a candidate was not adopted.
+	// EventIndexRepaired means the version the current pointer names was
+	// damaged on disk and has been rebuilt and verified. Reason says what was
+	// wrong with it.
+	EventIndexRepaired EventKind = "index-repaired"
+	// EventCandidateRejected means a candidate failed verification. It is not
+	// downloaded again while the follower runs and key history is unchanged.
 	EventCandidateRejected EventKind = "candidate-rejected"
-	// EventCheckFailed means a check could not complete.
+	// EventCheckFailed means a check could not complete. The held index is
+	// kept and the next check tries again.
 	EventCheckFailed EventKind = "check-failed"
+	// EventUpkeepFailed means a re-put or the removal of an old version
+	// failed. The next check tries again.
+	EventUpkeepFailed EventKind = "upkeep-failed"
 )
 
 // Event is one callback report. It is data; the caller decides what to print.
@@ -199,8 +215,8 @@ type Options struct {
 	Store *store.Store
 	// Clock is injected. Nil uses RealClock.
 	Clock Clock
-	// CheckInterval is retained for the later feed loop. One-shot checks do
-	// not read it.
+	// CheckInterval is the wait between two checks in Run. Zero or a negative
+	// value uses DefaultCheckInterval.
 	CheckInterval time.Duration
 	// IndexTimeout bounds one index download. Zero uses DefaultIndexTimeout;
 	// a negative value disables the timeout.
@@ -208,8 +224,7 @@ type Options struct {
 	// MaxIndexBytes bounds the index torrent size. Zero uses
 	// DefaultMaxIndexBytes; a negative value disables the limit.
 	MaxIndexBytes int64
-	// OnEvent receives adoption and rejection events when non-nil. This
-	// package never prints.
+	// OnEvent receives every Event when non-nil. This package never prints.
 	OnEvent func(Event)
 	// FirstSeen overrides Store as the first-seen recorder. Nil uses Store.
 	// It may implement the batch interface, the single-record interface, or
@@ -217,17 +232,17 @@ type Options struct {
 	FirstSeen any
 }
 
-// Follower is one feed's one-shot check state. A caller serializes calls to
-// CheckOnce; the value is not safe for concurrent checks.
+// Follower is one feed's check state. Its methods take turns on one lock. Use
+// one Follower per feed and data directory: it removes index versions and
+// scratch folders that are not its own.
 type Follower struct {
 	opts         Options
 	clock        Clock
 	address      keys.FeedAddress
 	storeAddress string
 
-	mu      sync.Mutex
-	loaded  bool
-	loadErr error
+	mu     sync.Mutex
+	loaded bool
 
 	eventMu sync.Mutex
 	events  []Event
@@ -258,6 +273,9 @@ type Follower struct {
 	statements     map[string]keys.Statement
 	rejected       map[[20]byte]error
 	firstSeen      map[store.FirstSeenKey]time.Time
+	// lastPut holds the time of each DHT item's last successful put, by the
+	// item's signature, which covers its salt, sequence and value.
+	lastPut map[[64]byte]time.Time
 
 	oneShotBaseline          *index.DirectoryVerification
 	oneShotBaselineHash      [20]byte
@@ -288,7 +306,7 @@ func New(opts Options) (*Follower, error) {
 	if clock == nil {
 		clock = RealClock{}
 	}
-	if opts.CheckInterval == 0 {
+	if opts.CheckInterval <= 0 {
 		opts.CheckInterval = DefaultCheckInterval
 	}
 	if opts.IndexTimeout == 0 {
@@ -308,6 +326,7 @@ func New(opts Options) (*Follower, error) {
 		statements:     make(map[string]keys.Statement),
 		rejected:       make(map[[20]byte]error),
 		firstSeen:      make(map[store.FirstSeenKey]time.Time),
+		lastPut:        make(map[[64]byte]time.Time),
 	}, nil
 }
 
@@ -431,12 +450,18 @@ func (f *Follower) withIndexTimeout(ctx context.Context) (context.Context, func(
 		plain, cancel := context.WithCancel(ctx)
 		return plain, func(error) { cancel() }
 	}
+	return f.withTimeout(ctx, timeout, ErrIndexTimeout)
+}
+
+// withTimeout returns a context cancelled with cause when the injected clock
+// passes timeout.
+func (f *Follower) withTimeout(ctx context.Context, timeout time.Duration, cause error) (context.Context, func(error)) {
 	timed, cancel := context.WithCancelCause(ctx)
 	timer := f.clock.After(timeout)
 	go func() {
 		select {
 		case <-timer:
-			cancel(ErrIndexTimeout)
+			cancel(cause)
 		case <-timed.Done():
 		}
 	}()

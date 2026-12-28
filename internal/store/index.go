@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -19,11 +20,17 @@ const (
 	CurrentIndexTempName = "current.tmp"
 
 	currentIndexHeader = "trumpet-index-pointer 1"
+	indexScratchPrefix = ".scratch-"
+	indexBackupPrefix  = ".previous-"
 )
 
 // ErrInvalidIndexInfoHash means an index info hash is not 40 lower-case
 // hexadecimal characters.
 var ErrInvalidIndexInfoHash = errors.New("invalid index info hash")
+
+// ErrMalformedIndexPointer means the current-index pointer was read but does
+// not name an index version.
+var ErrMalformedIndexPointer = errors.New("store: malformed current index pointer")
 
 func validIndexInfoHash(infoHash string) bool {
 	return ValidDatasetID(infoHash)
@@ -287,7 +294,7 @@ func (s *Store) ReadCurrentIndex(feedAddress string) (infoHash string, found boo
 	}
 	lines := strings.Split(string(contents), "\n")
 	if len(lines) != 3 || lines[2] != "" || lines[0] != currentIndexHeader || !validIndexInfoHash(lines[1]) {
-		return "", false, errors.New("store: malformed current index pointer")
+		return "", false, ErrMalformedIndexPointer
 	}
 	return lines[1], true, nil
 }
@@ -352,6 +359,44 @@ func (s *Store) IndexVersionNames(feedAddress string) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// IndexVersionHashes lists, sorted and without duplicates, the info hash of
+// every index version that has anything in the feed's index area: a version
+// directory, a crash-leftover scratch or previous directory, or a metadata
+// sidecar. Unknown names are left out.
+func (s *Store) IndexVersionHashes(feedAddress string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	if !validPathComponent(feedAddress) {
+		return nil, fmt.Errorf("%w: feed address must be one path component", ErrInvalidPath)
+	}
+	dir, err := s.confinedDirectory(indexRelative(feedAddress, ""), false)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var infoHashes []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			name = strings.TrimPrefix(strings.TrimPrefix(name, indexScratchPrefix), indexBackupPrefix)
+		} else {
+			name = strings.TrimSuffix(name, ".torrent")
+		}
+		if validIndexInfoHash(name) {
+			infoHashes = append(infoHashes, name)
+		}
+	}
+	slices.Sort(infoHashes)
+	return slices.Compact(infoHashes), nil
 }
 
 // RestoreIndexVersion recovers a version directory left missing by a crash
@@ -476,7 +521,7 @@ func (s *Store) RemoveIndexVersion(feedAddress, infoHash string) error {
 }
 
 func indexScratchRelative(feedAddress, infoHash string) string {
-	return indexRelative(feedAddress, ".scratch-"+infoHash)
+	return indexRelative(feedAddress, indexScratchPrefix+infoHash)
 }
 
 // IndexScratchDir returns a temporary index-version directory for a candidate
@@ -515,7 +560,7 @@ func (s *Store) RemoveIndexScratch(feedAddress, infoHash string) error {
 }
 
 func indexBackupRelative(feedAddress, infoHash string) string {
-	return indexRelative(feedAddress, ".previous-"+infoHash)
+	return indexRelative(feedAddress, indexBackupPrefix+infoHash)
 }
 
 // ReplaceIndexVersion moves the verified scratch directory for infoHash into
