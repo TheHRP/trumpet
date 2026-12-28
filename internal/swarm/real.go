@@ -181,6 +181,17 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 	}, nil
 }
 
+// ListeningPort returns the BitTorrent TCP/DHT UDP port the client is
+// using, or 0 when the client is not running.
+func (r *Real) ListeningPort() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.torrent == nil {
+		return 0
+	}
+	return r.torrent.LocalPort()
+}
+
 // Close stops the client and releases its port. Files stay on disk.
 func (r *Real) Close() {
 	r.mu.Lock()

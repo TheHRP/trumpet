@@ -164,8 +164,8 @@ func TestTOOT39OnlineAppendRequiresSeedingClientBeforeWriting(t *testing.T) {
 		t.Fatalf("keys entry exit = %d; stderr:\n%s", code, stderr)
 	}
 	code, _, stderr := toot39Run(t, "publish", "--append", entryPath, "--work-dir", work)
-	if code != 1 || !strings.Contains(stderr, "online append needs the archive's seeding client") {
-		t.Fatalf("online append without the seeding client exit = %d, stderr:\n%s", code, stderr)
+	if code != 1 || !strings.Contains(stderr, "--feed-key is required for an online append") {
+		t.Fatalf("online append without the feed key exit = %d, stderr:\n%s", code, stderr)
 	}
 	after := toot39Verify(t, work, id)
 	if after.Log.Head != verified.Log.Head {

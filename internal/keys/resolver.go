@@ -108,7 +108,12 @@ type KeySet struct {
 	TrusteeKeys    []ed25519.PublicKey
 	Ignored        []IgnoredStatement
 	FeedKeyHistory []FeedKeyTerm
-	Err            error
+	// ChainStatements is the gapless chain of authorized statements from
+	// the root, in key-history order, including kinds this resolver does
+	// not apply yet. It is the authoritative chain-link result: a
+	// statement with a bad previous link is not in it.
+	ChainStatements []Statement
+	Err             error
 }
 
 // OK reports whether the resolver had a valid root statement to work from.
@@ -313,6 +318,7 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 		link := links[0]
 		previousSequence = sequence
 		previousID = link.id
+		set.ChainStatements = append(set.ChainStatements, link.statement)
 		if link.kind != KindNewFeedKey {
 			// Recognised and reported as "not applied yet" by classify.
 			continue

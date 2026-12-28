@@ -147,7 +147,8 @@ func openVerifiedIndex(workDir string, now time.Time) (work *WorkDir, verified i
 
 	// The state is a cache: a wrong feed's address must not block the
 	// verified index. Keep a matching address for its hint, and rebuild
-	// any other one from the verified root and current feed key.
+	// any other one from the verified root and the original feed key
+	// hint in key history, not from the current key after a rotation.
 	address = verifyAddress
 	usedState := false
 	if haveState {
@@ -156,10 +157,14 @@ func openVerifiedIndex(workDir string, now time.Time) (work *WorkDir, verified i
 			usedState = true
 		}
 	}
-	if !usedState && len(verified.KeySet.FeedKey) == keys.PublicKeySize {
-		address, err = keys.NewFeedAddress(rootBytes, verified.KeySet.FeedKey)
-		if err != nil {
-			return nil, verified, address, fmt.Errorf("publish: build feed address: %w", err)
+	if !usedState {
+		if cached, ok := addressFromRootItem(work, rootBytes); ok {
+			address = cached
+		} else if len(verified.KeySet.FeedKey) == keys.PublicKeySize {
+			address, err = keys.NewFeedAddress(rootBytes, verified.KeySet.FeedKey)
+			if err != nil {
+				return nil, verified, address, fmt.Errorf("publish: build feed address: %w", err)
+			}
 		}
 	}
 	release = false

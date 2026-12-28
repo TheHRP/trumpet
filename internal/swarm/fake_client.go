@@ -170,6 +170,13 @@ func (c *FakeClient) Close() {
 	c.swarm.mu.Unlock()
 }
 
+// ListeningPort returns the fake client's configured port.
+func (c *FakeClient) ListeningPort() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.port
+}
+
 func (c *FakeClient) checkOpen() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
