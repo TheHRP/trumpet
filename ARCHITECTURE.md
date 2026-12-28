@@ -3020,6 +3020,17 @@ A later add does not list the dataset again. Only two things do: a void of the d
 2. Export the head and stop publishing. The operator signs a second delete of the same dataset, and each trustee runs `keys entry cosign`, one after another or on copies.
 3. `publish --append` joins the signatures and appends. If the head moved, it refuses, and everyone signs again.
 
+### Asking others to erase (proposed, not built)
+
+Trumpet can erase its own copy. It can only ask about everyone else's. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) (TOOT-102) proposes how to say that on screen, and three things around it. Nothing implements them yet.
+
+- **Erase confirmation.** A volunteer may let their client tell the archive that it erased its copy. This is off by default. It is a signed statement, not proof.
+  Its key would be the one private key kept inside the data directory.
+- **Reverse audit.** The collector checks whether the address that sent a confirmation still offers the dataset. This can cast doubt on a confirmation and can never prove one. A copy that nobody offers cannot be found.
+- **Shun.** A person tells their own client to exchange no datasets with one address for 30 days. The index swarm and the DHT are left alone. Nothing shuns automatically and no list is shared.
+
+None of them changes when a deleted dataset is erased. A shunned address does not count as a holder for that client, so an eviction gets harder there and never easier. The two also cannot copy datasets from each other, which can hold up a rescue in a small feed. One rule above would change: a seeding client answers the first block request of every incoming peer, except a shunned address.
+
 ## Threats and known weaknesses
 
 No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it. Trustees are the exception that no threshold can remove: careful human vetting of who holds those keys is the real defence, and the thresholds only limit the damage when it fails. The numbers below are for five trustees.
@@ -3030,7 +3041,7 @@ No single machine, domain, person or key can destroy the data. The worst a stole
 | The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days, or four at once. After a three-trustee succession, each new follower waits its own 30 days before the successor's entries count, unless four confirm it |
 | Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key. A freeze stops all updates until the operator names a new feed key |
 | Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days. A freeze undoes those deletes at once. The thief can still veto three trustees, so four trustees or a fork replace the key |
-| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees removes it at the next feed read, and any volunteer can drop it at once. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
+| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees makes every client that obeys the feed erase its copy at its next feed read, unless another feed it follows still lists the dataset, is waiting out its own delete or cannot be read. Any volunteer can drop it at once. Other copies are out of reach. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
 | One or two trustees collude, or their keys are stolen | Nothing; no threshold is reached |
 | Three trustees collude | A false succession or a false trustee replacement is vetoed within 30 days, and replacing a trustee first gains no time. If the operator is gone or not watching, they succeed after 30 days. A false freeze cannot be vetoed: it blocks takedowns, can undo earlier ones or unlist datasets back to the cutoff they choose, and lasts until a fork or a new key. It erases nothing |
 | Four trustees collude | They take the operator key at once and can replace the remaining trustee. Ordinary deletes still wait 30 days, and their new operator key cannot make an emergency erase for 30 days, which leaves time to fork |
@@ -3051,7 +3062,7 @@ Known weaknesses:
 - The keys of replaced trustees keep some power. A freeze is judged by the trustees at the place it hangs from, so a majority of any earlier trustee set can still sign a false freeze. Replaced trustees should destroy their keys.
 - A freeze with too early a cutoff undoes legitimate deletes, emergency erases included, and clients may fetch that data again until a new operator key signs them again. It cannot bring back what an emergency erase already destroyed: that path waits for no check, so only a copy someone still holds can return.
 - No one has an exact count of copies. Surveys estimate, and two surveys can disagree. A full-claim peer can lie about its piece set, and a peer can pass a piece check by relaying or caching one piece. A survey's evidence columns are never proof of independent copies.
-- Takedowns are best effort and unconfirmed.
+- Takedowns are best effort and unconfirmed. Nothing can show that every copy is gone.
 - Volunteers behind home routers are hard to audit and may not reach each other.
 - Placement ignores geography and network diversity.
 - Reading the DHT record needs a tool that speaks BEP 44. Stock clients take over only from the index torrent onward.
@@ -3139,11 +3150,13 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
+- The erase confirmation and its index-swarm message `tr_erase_confirmation`. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) proposes the exact bytes. Still missing are the changes to the data directory's layout and loss tables, the layout of the shun file, how a collector stores confirmations, and the command names and flags.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
 
 ## Open questions
 
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
+- TOOT-102: the wording for deletes, erase confirmations, reverse audits and shunning are proposed in [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md). Its six questions need the maintainer's written answer on the pull request before merge.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.
