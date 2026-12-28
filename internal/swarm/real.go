@@ -6,7 +6,6 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -54,6 +53,7 @@ type Real struct {
 	defaultStorage storage.ClientImplCloser
 	dirs           map[[20]byte]string
 	storages       map[[20]byte]storage.ClientImplCloser
+	messages       *extensionMessages
 	seedMu         sync.Mutex
 	closed         bool
 }
@@ -137,6 +137,8 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 	if tune != nil {
 		tune(torrentConfig)
 	}
+	messages := newExtensionMessages()
+	messages.install(&torrentConfig.Callbacks)
 	configureDHT := torrentConfig.ConfigureAnacrolixDhtServer
 	torrentConfig.ConfigureAnacrolixDhtServer = func(serverConfig *dht.ServerConfig) {
 		if configureDHT != nil {
@@ -178,6 +180,7 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 		defaultStorage: defaultStorage,
 		dirs:           make(map[[20]byte]string),
 		storages:       make(map[[20]byte]storage.ClientImplCloser),
+		messages:       messages,
 	}, nil
 }
 
@@ -482,6 +485,7 @@ func (r *Real) Fetch(ctx context.Context, infoHash [20]byte, dir string, files [
 			r.addPeersFromDHT(lookupCtx, tr, infoHash)
 		}()
 	}
+	addPeerAddresses(tr, r.messages.hinted(infoHash))
 
 	select {
 	case <-tr.GotInfo():
@@ -542,6 +546,7 @@ func (r *Real) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, e
 		defer cancelLookup()
 		go r.addPeersFromDHT(lookupCtx, tr, infoHash)
 	}
+	addPeerAddresses(tr, r.messages.hinted(infoHash))
 
 	select {
 	case <-tr.GotInfo():
@@ -801,15 +806,7 @@ func (r *Real) addPeersFromDHT(ctx context.Context, tr *torrent.Torrent, infoHas
 	if err != nil {
 		return
 	}
-	peers := make([]torrent.PeerInfo, 0, len(addresses))
-	for _, address := range addresses {
-		addr, err := net.ResolveTCPAddr("tcp", address)
-		if err != nil {
-			continue
-		}
-		peers = append(peers, torrent.PeerInfo{Addr: addr})
-	}
-	tr.AddPeers(peers)
+	addPeerAddresses(tr, addresses)
 }
 
 func (r *Real) torrentFor(infoHash [20]byte) (*torrent.Torrent, error) {

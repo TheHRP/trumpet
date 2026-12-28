@@ -940,6 +940,9 @@ func (f *Follower) seedTorrent(ctx context.Context, metadata []byte, dir string)
 	if !ok {
 		return swarm.Torrent{}, errors.New("follow: swarm client cannot seed an index from metadata")
 	}
+	if infoHash, err := swarm.MetadataInfoHash(metadata); err == nil {
+		f.listen(infoHash)
+	}
 	return client.SeedTorrent(ctx, metadata, dir)
 }
 

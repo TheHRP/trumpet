@@ -55,6 +55,7 @@ type FakeSwarm struct {
 	torrents map[[20]byte]*fakeSwarmTorrent
 	dhtPeers map[[20]byte]map[string]struct{}
 	conns    map[fakeConn]struct{}
+	links    map[fakeLink]struct{}
 }
 
 // NewFakeSwarm returns an empty in-memory swarm.
@@ -65,6 +66,7 @@ func NewFakeSwarm() *FakeSwarm {
 		torrents: make(map[[20]byte]*fakeSwarmTorrent),
 		dhtPeers: make(map[[20]byte]map[string]struct{}),
 		conns:    make(map[fakeConn]struct{}),
+		links:    make(map[fakeLink]struct{}),
 	}
 	s.DHT.swarmOnce.Do(func() { s.DHT.swarmNet = s })
 	return s
@@ -92,6 +94,7 @@ func (s *FakeSwarm) NewClient(cfg FakeClientConfig) *FakeClient {
 		ip:            ip,
 		torrents:      make(map[[20]byte]*fakeClientTorrent),
 		fetchedPieces: make(map[[20]byte]int),
+		handlers:      make(map[[20]byte]map[string]MessageHandler),
 	}
 	s.mu.Lock()
 	s.clients[client] = struct{}{}
@@ -117,6 +120,7 @@ type FakeClient struct {
 	blockRequests []BlockRequest
 	seedMu        sync.Mutex
 	fetchedPieces map[[20]byte]int
+	handlers      map[[20]byte]map[string]MessageHandler
 }
 
 type fakeClientTorrent struct {
@@ -173,6 +177,11 @@ func (c *FakeClient) Close() {
 	for conn := range c.swarm.conns {
 		if conn.a == c || conn.b == c {
 			delete(c.swarm.conns, conn)
+		}
+	}
+	for link := range c.swarm.links {
+		if link.a == c || link.b == c {
+			delete(c.swarm.links, link)
 		}
 	}
 	for _, torrent := range c.swarm.torrents {
@@ -398,6 +407,7 @@ func (c *FakeClient) register(t Torrent, info *metainfo.Info, layout *torrentLay
 		}
 	}
 	c.mu.Unlock()
+	c.meet(t.InfoHash)
 	return nil
 }
 
@@ -459,6 +469,7 @@ func (c *FakeClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 		local.seeding = true
 	}
 	c.mu.Unlock()
+	c.meet(infoHash)
 
 	report := func() {
 		if progress == nil {
@@ -712,6 +723,11 @@ func (c *FakeClient) detach(infoHash [20]byte) {
 	for conn := range c.swarm.conns {
 		if conn.infoHash == infoHash && (conn.a == c || conn.b == c) {
 			delete(c.swarm.conns, conn)
+		}
+	}
+	for link := range c.swarm.links {
+		if link.infoHash == infoHash && (link.a == c || link.b == c) {
+			delete(c.swarm.links, link)
 		}
 	}
 	c.swarm.mu.Unlock()

@@ -34,6 +34,7 @@ func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 		if err != nil && !errors.Is(err, ErrCandidateRejected) {
 			f.emit(Event{Kind: EventCheckFailed, Reason: err.Error(), Err: err})
 		}
+		f.syncMessages()
 		f.republish(ctx)
 		f.cleanupVersions()
 	}
@@ -138,35 +139,45 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 		return f.fillResult(result), checkErr
 	}
 
-	adopted, err := f.downloadAndAdopt(ctx, candidateHash, now)
+	adopted, err := f.adoptRecord(ctx, record, now)
 	if err != nil {
 		result.Reason = err
-		if errors.Is(err, ErrCandidateRejected) {
-			result.Rejected = true
-			f.rememberRejection(candidateHash, err)
-			f.emit(Event{
-				Kind:     EventCandidateRejected,
-				Time:     now,
-				InfoHash: candidateHash,
-				Sequence: record.Sequence(),
-				Reason:   err.Error(),
-				Err:      err,
-			})
-		}
+		result.Rejected = errors.Is(err, ErrCandidateRejected)
 		return f.fillResult(result), errors.Join(checkErr, err)
 	}
 	if adopted {
-		f.record = record
-		f.saveRecord()
 		result.Adopted = true
+	}
+	return f.fillResult(result), checkErr
+}
+
+// adoptRecord downloads, verifies and adopts the index an accepted record
+// names, wherever the record came from, and reports the outcome.
+func (f *Follower) adoptRecord(ctx context.Context, record *feed.Record, now time.Time) (bool, error) {
+	adopted, err := f.downloadAndAdopt(ctx, record.IndexInfoHash, now)
+	if errors.Is(err, ErrCandidateRejected) {
+		f.rememberRejection(record.IndexInfoHash, err)
 		f.emit(Event{
-			Kind:     EventIndexAdopted,
+			Kind:     EventCandidateRejected,
 			Time:     now,
 			InfoHash: record.IndexInfoHash,
 			Sequence: record.Sequence(),
+			Reason:   err.Error(),
+			Err:      err,
 		})
 	}
-	return f.fillResult(result), checkErr
+	if err != nil || !adopted {
+		return false, err
+	}
+	f.record = record
+	f.saveRecord()
+	f.emit(Event{
+		Kind:     EventIndexAdopted,
+		Time:     now,
+		InfoHash: record.IndexInfoHash,
+		Sequence: record.Sequence(),
+	})
+	return true, nil
 }
 
 // Check is an alias for CheckOnce.
@@ -668,6 +679,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 	if f.hasHeld && infoHash == f.heldInfoHash {
 		return false, nil
 	}
+	f.listen(infoHash)
 
 	// Fetch the metadata first. It is needed both to bound the download and
 	// to copy only files the candidate actually names, so old segment or
@@ -842,9 +854,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 			f.seededHash = infoHash
 			_ = f.opts.Store.SaveIndexTorrent(f.storeAddress, torrent.Metadata)
 			if hadOld && oldInfoHash != infoHash {
-				_ = f.stopSeedingFrom(oldInfoHash, oldDir)
-				_ = f.removeFrom(oldInfoHash, oldDir)
-				_ = f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHashText(oldInfoHash))
+				f.retire(oldInfoHash, oldDir)
 			}
 			return true, nil
 		}
@@ -860,9 +870,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 	_ = f.opts.Store.SaveIndexTorrent(f.storeAddress, torrent.Metadata)
 
 	if hadOld && oldInfoHash != infoHash {
-		_ = f.stopSeedingFrom(oldInfoHash, oldDir)
-		_ = f.removeFrom(oldInfoHash, oldDir)
-		_ = f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHashText(oldInfoHash))
+		f.retire(oldInfoHash, oldDir)
 	}
 	return true, nil
 }

@@ -13,14 +13,32 @@ import (
 
 // Run checks the feed at once and then again one check interval after each
 // check ends, until ctx is cancelled. A failed check is reported through
-// OnEvent and retried at the next one.
+// OnEvent and retried at the next one. Between checks it passes the DHT record
+// to and from the peers of the index swarm, and adopts a newer index one of
+// them names.
 func (f *Follower) Run(ctx context.Context) error {
+	messages, stop := f.startMessages(ctx)
+	defer stop()
 	for {
 		_, _ = f.CheckOnce(ctx)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-f.clock.After(f.opts.CheckInterval):
+		// A record from a peer that this check could not settle, for example
+		// because the DHT did not answer.
+		f.checkPeerRecord(ctx, messages)
+		next := f.clock.After(f.opts.CheckInterval)
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-next:
+				waiting = false
+			case <-messages.found:
+				f.checkPeerRecord(ctx, messages)
+			case <-f.nextRetirement():
+				f.mu.Lock()
+				f.cleanupVersions()
+				f.mu.Unlock()
+				f.flushEvents()
+			}
 		}
 	}
 }
@@ -85,14 +103,19 @@ func (f *Follower) mayRepublish(item feed.StatementItem) bool {
 }
 
 // cleanupVersions removes every index version, crash leftover and metadata
-// sidecar except the held version's. It does nothing until the held version
-// has verified and the pointer names it, so it never removes the only copy.
+// sidecar except the held version's and those still retiring. It does nothing
+// until the held version has verified and the pointer names it, so it never
+// removes the only copy.
 func (f *Follower) cleanupVersions() {
 	if !f.loaded || !f.hasHeld || f.pointerUnverified {
 		return
 	}
+	f.closeDue()
 	infoHashes, err := f.opts.Store.IndexVersionHashes(f.storeAddress)
 	for _, infoHash := range infoHashes {
+		if _, retiring := f.retiring[[20]byte(mustInfoHash(infoHash))]; retiring {
+			continue
+		}
 		if infoHash == infoHashText(f.heldInfoHash) {
 			err = errors.Join(err, f.opts.Store.CleanupIndexVersion(f.storeAddress, infoHash))
 		} else {

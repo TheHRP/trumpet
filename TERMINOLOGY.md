@@ -71,6 +71,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Void** | An operator entry that cancels an earlier add, retire or delete by entry hash. Voiding the operative add makes the dataset voided and starts an ordinary quarantine; voiding a retire or delete restores the state that entry replaced. |
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
 | **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
+| **Record message** | The BitTorrent extension message `tr_dht_record`, with which peers of the index swarm pass the DHT record to each other. It carries the whole signed item and gets the same checks as one from the DHT. |
 | **Weight** | A decimal integer from 1 through 1,000,000 on an add entry. A collection at weight 2 gets about twice the copies. |
 
 ## Client behaviour
