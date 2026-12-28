@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -14,8 +13,9 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/dataset"
+	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/keys"
-	"github.com/TheHRP/trumpet/internal/retrieve"
+	"github.com/TheHRP/trumpet/internal/publish"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -42,38 +42,115 @@ func TestRetrieveRejectsBadRegex(t *testing.T) {
 	}
 }
 
-func testFeedAddress(t *testing.T) string {
-	t.Helper()
-	trustees := make([]ed25519.PublicKey, keys.RootTrusteeCount)
-	for i := range trustees {
-		trustees[i] = ed25519.PublicKey(bytes.Repeat([]byte{byte(i + 1)}, ed25519.PublicKeySize))
+func TestRetrieveRejectsWrongFirstArgument(t *testing.T) {
+	id := strings.Repeat("0", dataset.DatasetIDLength)
+	for _, args := range [][]string{
+		{"retrieve", "trumpet1-short", ".*", t.TempDir()},
+		{"retrieve", strings.ToUpper(id[:39] + "a"), ".*", t.TempDir()},
+		{"retrieve", "--collection", "demo", id, ".*", t.TempDir()},
+		{"retrieve", "--accept-class", "open", id, ".*", t.TempDir()},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%v: exit code = %d, want 2; stderr:\n%s", args, code, stderr.String())
+		}
 	}
-	operator := ed25519.PublicKey(bytes.Repeat([]byte{9}, ed25519.PublicKeySize))
-	feedKey := ed25519.PublicKey(bytes.Repeat([]byte{10}, ed25519.PublicKeySize))
-	policy := sha256.Sum256([]byte("policy"))
-	root, err := keys.NewRootStatement(trustees, operator, "open", policy[:])
-	if err != nil {
-		t.Fatalf("NewRootStatement: %v", err)
-	}
-	address, err := keys.NewFeedAddress(root.Bytes(), feedKey)
-	if err != nil {
-		t.Fatalf("NewFeedAddress: %v", err)
-	}
-	text, err := address.Text()
-	if err != nil {
-		t.Fatalf("address text: %v", err)
-	}
-	return text
 }
 
-func TestRetrieveFeedAddressIsNotImplementedYet(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	code := run([]string{"retrieve", testFeedAddress(t), ".*", t.TempDir()}, &stdout, &stderr)
-	if code != 2 {
-		t.Fatalf("exit code = %d, want 2", code)
+// useFakeSwarm makes the retrieve command a client of fake.
+func useFakeSwarm(t *testing.T, fake *swarm.FakeSwarm) {
+	t.Helper()
+	old := openRetrieveClient
+	t.Cleanup(func() { openRetrieveClient = old })
+	openRetrieveClient = func(dataDir string, port int) (swarm.FollowerClient, func(), error) {
+		client := fake.NewClient(swarm.FakeClientConfig{DataDir: dataDir, Port: 4202, IP: "10.0.0.2"})
+		return client, func() { client.Close() }, nil
 	}
-	if !strings.Contains(stderr.String(), "not implemented yet") {
-		t.Fatalf("stderr lacks not-implemented message:\n%s", stderr.String())
+}
+
+func TestRetrieveFromFeed(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	id := toot39IdentityFor(t, base)
+	toot39WriteFile(t, filepath.Join(base, "source", "docs", "xyz.pdf"), []byte("the pdf"), 0o644)
+	toot39WriteFile(t, filepath.Join(base, "source", "a.txt"), []byte("a"), 0o644)
+	toot39Publish(t, filepath.Join(base, "source"), work, id)
+
+	fake := swarm.NewFakeSwarm()
+	useFakeSwarm(t, fake)
+	seeder := fake.NewClient(swarm.FakeClientConfig{DataDir: base, Port: 4201, IP: "10.0.0.1"})
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed := func(torrentPath, dir string) [20]byte {
+		t.Helper()
+		metadata, err := os.ReadFile(torrentPath)
+		must(err)
+		torrent, err := seeder.SeedTorrent(ctx, metadata, dir)
+		must(err)
+		return torrent.InfoHash
+	}
+	address := id.address.String()
+	dest := filepath.Join(t.TempDir(), "out")
+	retrieveInto := func(args ...string) (int, string, string) {
+		t.Helper()
+		code, stdout, stderr := toot39Run(t, append([]string{"retrieve"}, args...)...)
+		if left, _ := filepath.Glob(filepath.Join(dest, ".trumpet-retrieve-*")); len(left) != 0 {
+			t.Errorf("temporary data left behind: %v", left)
+		}
+		return code, stdout, stderr
+	}
+
+	if code, _, stderr := retrieveInto(address, `xyz\.pdf$`, dest); code != retrieveExitUnverified {
+		t.Fatalf("feed not in the DHT: exit code = %d, want %d; stderr:\n%s", code, retrieveExitUnverified, stderr)
+	}
+
+	var data [20]byte
+	for _, row := range toot39Verify(t, work, id).Log.State().Datasets {
+		infoHash := seed(filepath.Join(work, "torrents", row.DatasetID+".torrent"), filepath.Join(work, "datasets", row.DatasetID))
+		if row.Collection == "demo" {
+			data = infoHash
+		}
+	}
+	indexHash := seed(filepath.Join(work, publish.IndexTorrentFile), filepath.Join(work, publish.IndexDirectory))
+	rootItem, err := feed.SignRootItem(id.address, id.root, id.feed)
+	must(err)
+	must(feed.PutRootItem(ctx, fake.DHT, rootItem))
+	statement, err := os.ReadFile(id.stmtPath)
+	must(err)
+	salt, err := feed.StatementSalt(id.address.RootHash, keys.KindNewFeedKey)
+	must(err)
+	item := feed.Item{Salt: salt, Sequence: 1, Value: feed.EncodeStatementValue(statement)}
+	copy(item.Key[:], id.operator.PublicKey())
+	copy(item.Signature[:], id.operator.Sign(swarm.SigningBytes(salt, 1, item.Value)))
+	must(feed.PutStatementItem(ctx, fake.DHT, item))
+	record, err := feed.SignRecord(id.address.RootHash, indexHash, 1, id.feed)
+	must(err)
+	must(feed.PutRecord(ctx, fake.DHT, record.Item))
+
+	code, stdout, stderr := retrieveInto("--list", address, `xyz\.pdf$`, dest)
+	if want := "docs/xyz.pdf\t7\tdemo\t" + dataset.FormatDatasetID(data) + "\n"; code != 0 || stdout != want {
+		t.Fatalf("--list: exit code = %d, stdout = %q, want %q; stderr:\n%s", code, stdout, want, stderr)
+	}
+	code, stdout, stderr = retrieveInto(address, `xyz\.pdf$`, dest)
+	if code != 0 || stdout != "demo/docs/xyz.pdf\nwrote 1 file(s)\n" {
+		t.Fatalf("exit code = %d, stdout = %q; stderr:\n%s", code, stdout, stderr)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "demo", "docs", "xyz.pdf"))
+	must(err)
+	if string(got) != "the pdf" {
+		t.Fatalf("output = %q", got)
+	}
+	if code, _, _ := retrieveInto(address, `nothing`, dest); code != retrieveExitNoMatch {
+		t.Errorf("no match: exit code = %d, want %d", code, retrieveExitNoMatch)
+	}
+	must(seeder.StopSeeding(data))
+	if code, _, stderr := retrieveInto(address, `a\.txt$`, dest); code != retrieveExitPartial || !strings.Contains(stderr, "demo/a.txt") {
+		t.Errorf("no holder: exit code = %d, want %d; stderr:\n%s", code, retrieveExitPartial, stderr)
 	}
 }
 
@@ -137,7 +214,7 @@ func TestRetrieveInterruptRemovesTemporaryFolder(t *testing.T) {
 	retrieveSignalContext = func() (context.Context, context.CancelFunc) {
 		return ctx, func() {}
 	}
-	openRetrieveClient = func(dataDir string, port int) (retrieve.Client, func(), error) {
+	openRetrieveClient = func(dataDir string, port int) (swarm.FollowerClient, func(), error) {
 		client := fake.NewClient(swarm.FakeClientConfig{DataDir: dataDir, Port: 4202, IP: "10.0.0.2"})
 		return &blockingRetrieveClient{FakeClient: client, started: started}, func() { client.Close() }, nil
 	}

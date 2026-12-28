@@ -1,11 +1,12 @@
-// Package retrieve fetches chosen files of one dataset under their original
-// names. It does not follow a feed, open a data directory or keep state.
+// Package retrieve fetches chosen files of one dataset, or of a whole feed,
+// under their original names. It does not follow a feed or keep state.
 //
-// A retrieve downloads only the dataset's torrent metadata, then its manifest
-// and wholes file, then the stored files that cover the matching paths. Every
-// output is written through a root confined to the destination folder and is
+// A retrieve from one dataset downloads only the dataset's torrent metadata,
+// then its manifest and wholes file, then the stored files that cover the
+// matching paths. Every output is written through a root confined to the destination folder and is
 // checked against the SHA-256 recorded in the dataset's manifest or wholes
-// file.
+// file. RetrieveFeed finds the datasets through the feed's verified index and
+// catalogs first.
 package retrieve
 
 import (
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -100,90 +102,20 @@ func Retrieve(ctx context.Context, client Client, id dataset.DatasetID, dest str
 	if opts.Pattern == nil {
 		return result, errors.New("retrieve: nil path regular expression")
 	}
-	if dest == "" {
-		return result, errors.New("retrieve: empty destination folder")
-	}
-	if opts.WorkDir == "" {
-		return result, errors.New("retrieve: empty temporary work directory")
-	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-
-	destAbs, err := filepath.Abs(dest)
-	if err != nil {
-		return result, fmt.Errorf("retrieve: destination path: %w", err)
-	}
-	workAbs, err := filepath.Abs(opts.WorkDir)
-	if err != nil {
-		return result, fmt.Errorf("retrieve: work path: %w", err)
-	}
-	workRel, err := filepath.Rel(destAbs, workAbs)
-	if err != nil || workRel == ".." || strings.HasPrefix(workRel, ".."+string(filepath.Separator)) || filepath.IsAbs(workRel) {
-		return result, ErrWorkDir
-	}
-	if err := os.MkdirAll(destAbs, 0o755); err != nil {
-		return result, fmt.Errorf("retrieve: create destination: %w", err)
-	}
-	if err := os.MkdirAll(workAbs, 0o755); err != nil {
-		return result, fmt.Errorf("retrieve: create temporary work directory: %w", err)
-	}
-	resolvedDest, err := filepath.EvalSymlinks(destAbs)
-	if err != nil {
-		return result, fmt.Errorf("retrieve: resolve destination: %w", err)
-	}
-	resolvedWork, err := filepath.EvalSymlinks(workAbs)
-	if err != nil {
-		return result, fmt.Errorf("retrieve: resolve temporary work directory: %w", err)
-	}
-	resolvedRel, err := filepath.Rel(resolvedDest, resolvedWork)
-	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRel) {
-		return result, ErrWorkDir
-	}
-
-	metadata, err := client.FetchMetadata(ctx, id.InfoHash())
-	if err != nil {
-		return result, fmt.Errorf("retrieve: fetch metadata for dataset %s: %w", id, err)
-	}
-	if err := dataset.CheckTorrent(metadata.Metadata, id); err != nil {
-		return result, fmt.Errorf("retrieve: dataset metadata: %w", err)
-	}
-	info, err := swarm.ReadMetadata(metadata.Metadata)
-	if err != nil {
-		return result, fmt.Errorf("retrieve: read dataset metadata: %w", err)
-	}
-	if !info.V1 || info.V2 {
-		return result, errors.New("retrieve: dataset torrent is not a BitTorrent v1 torrent")
-	}
-	if len(info.Files) != len(info.FileSizes) {
-		return result, errors.New("retrieve: dataset metadata has no size for every file")
-	}
-	sizes := make(map[string]int64, len(info.Files))
-	for i, name := range info.Files {
-		sizes[name] = info.FileSizes[i]
-	}
-
-	if _, ok := sizes["manifest"]; !ok {
-		return result, errors.New("retrieve: dataset has no manifest")
-	}
-	metadataFiles := []string{"manifest"}
-	_, hasWholes := sizes["wholes"]
-	if hasWholes {
-		metadataFiles = append(metadataFiles, "wholes")
-	}
-	if err := client.Fetch(ctx, id.InfoHash(), workAbs, metadataFiles, nil); err != nil {
-		return result, fmt.Errorf("retrieve: fetch manifest: %w", err)
-	}
-	manifestEntries, err := readManifestFile(filepath.Join(workAbs, "manifest"))
+	destAbs, workAbs, err := prepareFolders(dest, opts.WorkDir)
 	if err != nil {
 		return result, err
 	}
-	var wholeEntries []dataset.Entry
-	if hasWholes {
-		wholeEntries, err = readWholesFile(filepath.Join(workAbs, "wholes"))
-		if err != nil {
-			return result, err
-		}
+	sizes, err := readSizes(ctx, client, id)
+	if err != nil {
+		return result, err
+	}
+	manifestEntries, wholeEntries, err := readListing(ctx, client, id, workAbs, sizes)
+	if err != nil {
+		return result, err
 	}
 
 	plans, needsFeed, err := planFiles(manifestEntries, wholeEntries, sizes, opts.Pattern)
@@ -201,24 +133,8 @@ func Retrieve(ctx context.Context, client Client, id dataset.DatasetID, dest str
 		return result, nil
 	}
 
-	finals := make([]finalFile, 0, len(plans))
-	seenOutput := make(map[string]string, len(plans))
-	for _, plan := range plans {
-		absolute, err := dataset.SafeJoin(destAbs, plan.path)
-		if err != nil {
-			return result, fmt.Errorf("retrieve: unsafe output path %q: %w", plan.path, err)
-		}
-		rel, err := filepath.Rel(destAbs, absolute)
-		if err != nil {
-			return result, fmt.Errorf("retrieve: output path %q: %w", plan.path, err)
-		}
-		if previous, exists := seenOutput[rel]; exists {
-			return result, fmt.Errorf("retrieve: %q and %q both write %q", previous, plan.path, rel)
-		}
-		seenOutput[rel] = plan.path
-		finals = append(finals, finalFile{plannedFile: plan, rel: rel})
-	}
-	if err := checkOutputCollisions(finals); err != nil {
+	finals, err := planOutputs(destAbs, plans)
+	if err != nil {
 		return result, err
 	}
 
@@ -261,6 +177,129 @@ func Retrieve(ctx context.Context, client Client, id dataset.DatasetID, dest str
 		}
 	}
 	return result, nil
+}
+
+// prepareFolders creates the destination and the temporary work directory and
+// returns both with symbolic links resolved. The work directory must be inside
+// the destination.
+func prepareFolders(dest, work string) (string, string, error) {
+	if dest == "" {
+		return "", "", errors.New("retrieve: empty destination folder")
+	}
+	if work == "" {
+		return "", "", errors.New("retrieve: empty temporary work directory")
+	}
+	destAbs, err := filepath.Abs(dest)
+	if err != nil {
+		return "", "", fmt.Errorf("retrieve: destination path: %w", err)
+	}
+	workAbs, err := filepath.Abs(work)
+	if err != nil {
+		return "", "", fmt.Errorf("retrieve: work path: %w", err)
+	}
+	if !inside(destAbs, workAbs) {
+		return "", "", ErrWorkDir
+	}
+	if err := os.MkdirAll(destAbs, 0o755); err != nil {
+		return "", "", fmt.Errorf("retrieve: create destination: %w", err)
+	}
+	if err := os.MkdirAll(workAbs, 0o755); err != nil {
+		return "", "", fmt.Errorf("retrieve: create temporary work directory: %w", err)
+	}
+	destAbs, err = filepath.EvalSymlinks(destAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("retrieve: resolve destination: %w", err)
+	}
+	workAbs, err = filepath.EvalSymlinks(workAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("retrieve: resolve temporary work directory: %w", err)
+	}
+	if !inside(destAbs, workAbs) {
+		return "", "", ErrWorkDir
+	}
+	return destAbs, workAbs, nil
+}
+
+func inside(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// readSizes fetches one dataset's torrent metadata, checks it against the
+// dataset ID and returns the size of every stored file.
+func readSizes(ctx context.Context, client Client, id dataset.DatasetID) (map[string]int64, error) {
+	metadata, err := client.FetchMetadata(ctx, id.InfoHash())
+	if err != nil {
+		return nil, fmt.Errorf("retrieve: fetch metadata for dataset %s: %w", id, err)
+	}
+	if err := dataset.CheckTorrent(metadata.Metadata, id); err != nil {
+		return nil, fmt.Errorf("retrieve: dataset metadata: %w", err)
+	}
+	info, err := swarm.ReadMetadata(metadata.Metadata)
+	if err != nil {
+		return nil, fmt.Errorf("retrieve: read dataset metadata: %w", err)
+	}
+	if !info.V1 || info.V2 {
+		return nil, errors.New("retrieve: dataset torrent is not a BitTorrent v1 torrent")
+	}
+	if len(info.Files) != len(info.FileSizes) {
+		return nil, errors.New("retrieve: dataset metadata has no size for every file")
+	}
+	sizes := make(map[string]int64, len(info.Files))
+	for i, name := range info.Files {
+		sizes[name] = info.FileSizes[i]
+	}
+	return sizes, nil
+}
+
+// readListing fetches only a dataset's manifest and, when it has one, its
+// wholes file into dir, and parses both with the path safety rules.
+func readListing(ctx context.Context, client Client, id dataset.DatasetID, dir string, sizes map[string]int64) (manifest, wholes []dataset.Entry, err error) {
+	if _, ok := sizes["manifest"]; !ok {
+		return nil, nil, errors.New("retrieve: dataset has no manifest")
+	}
+	files := []string{"manifest"}
+	_, hasWholes := sizes["wholes"]
+	if hasWholes {
+		files = append(files, "wholes")
+	}
+	if err := client.Fetch(ctx, id.InfoHash(), dir, files, nil); err != nil {
+		return nil, nil, fmt.Errorf("retrieve: fetch manifest: %w", err)
+	}
+	manifest, err = readManifestFile(filepath.Join(dir, "manifest"))
+	if err != nil {
+		return nil, nil, err
+	}
+	if hasWholes {
+		wholes, err = readWholesFile(filepath.Join(dir, "wholes"))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return manifest, wholes, nil
+}
+
+// planOutputs resolves every output path inside the destination and refuses
+// two outputs that need the same name.
+func planOutputs(dest string, plans []plannedFile) ([]finalFile, error) {
+	finals := make([]finalFile, 0, len(plans))
+	seen := make(map[string]string, len(plans))
+	for _, plan := range plans {
+		absolute, err := dataset.SafeJoin(dest, plan.path)
+		if err != nil {
+			return nil, fmt.Errorf("retrieve: unsafe output path %q: %w", plan.path, err)
+		}
+		rel, err := filepath.Rel(dest, absolute)
+		if err != nil {
+			return nil, fmt.Errorf("retrieve: output path %q: %w", plan.path, err)
+		}
+		if previous, exists := seen[rel]; exists {
+			return nil, fmt.Errorf("retrieve: %q and %q both write %q", previous, plan.path, rel)
+		}
+		seen[rel] = plan.path
+		finals = append(finals, finalFile{plannedFile: plan, rel: rel})
+	}
+	return finals, checkOutputCollisions(finals)
 }
 
 // readManifestFile parses manifest with the path safety rules. A refusal
@@ -517,19 +556,25 @@ func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) err
 
 	hash := sha256.New()
 	writer := io.MultiWriter(staged, hash)
-	for _, source := range file.sources {
+	for i, source := range file.sources {
 		sourcePath := filepath.Join(workDir, filepath.FromSlash(source))
 		input, err := os.Open(sourcePath)
 		if err != nil {
 			return fmt.Errorf("retrieve: open fetched file for %q: %w", file.path, err)
 		}
-		_, copyErr := io.Copy(writer, input)
+		part := sha256.New()
+		_, copyErr := io.Copy(io.MultiWriter(writer, part), input)
 		closeErr := input.Close()
 		if copyErr != nil {
 			return fmt.Errorf("retrieve: assemble %q: %w", file.path, copyErr)
 		}
 		if closeErr != nil {
 			return fmt.Errorf("retrieve: close fetched file for %q: %w", file.path, closeErr)
+		}
+		// A stored file is named by its SHA-256, so a bad part is named here
+		// rather than only failing the whole-file check below.
+		if actual, want := hex.EncodeToString(part.Sum(nil)), path.Base(source); actual != want {
+			return fmt.Errorf("%w: %s: stored file %d of %d: got %s, want %s", ErrHashMismatch, file.path, i+1, len(file.sources), actual, want)
 		}
 	}
 	if err := staged.Close(); err != nil {
