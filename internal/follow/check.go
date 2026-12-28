@@ -143,6 +143,7 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	}
 
 	adopted, err := f.downloadAndAdopt(ctx, candidateHash, now)
+	now = f.now()
 	if err != nil {
 		result.Reason = err
 		if errors.Is(err, ErrCandidateRejected) {
@@ -699,9 +700,6 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		return false, nil
 	}
 
-	// A slow download can outlast the two hours a DHT node keeps an item, so
-	// the payload fetches below re-put due items as they go.
-	//
 	// Fetch the metadata first. It is needed both to bound the download and
 	// to copy only files the candidate actually names, so old segment or
 	// padding files cannot leak into the candidate directory.
@@ -776,7 +774,17 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		return os.MkdirAll(dir, 0o700)
 	}
 
-	if err := f.fetchCandidatePayload(ctx, infoHash, dir, f.republish); err != nil {
+	// A slow download can outlast the two hours a DHT node keeps an item, so
+	// re-put due items as it goes. Failed puts stay due, so this runs no more
+	// often than checks do.
+	var lastUpkeep time.Time
+	upkeep := func(ctx context.Context) {
+		if since := f.now().Sub(lastUpkeep); since < 0 || since >= f.opts.CheckInterval {
+			lastUpkeep = f.now()
+			f.republish(ctx)
+		}
+	}
+	if err := f.fetchCandidatePayload(ctx, infoHash, dir, upkeep); err != nil {
 		cleanup()
 		return false, err
 	}
@@ -789,7 +797,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		if err := prepareAgain(); err != nil {
 			return false, err
 		}
-		if err := f.fetchCandidatePayload(ctx, infoHash, dir, f.republish); err != nil {
+		if err := f.fetchCandidatePayload(ctx, infoHash, dir, upkeep); err != nil {
 			cleanup()
 			return false, err
 		}

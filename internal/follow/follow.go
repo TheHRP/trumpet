@@ -279,8 +279,7 @@ type Follower struct {
 	statements     map[string]keys.Statement
 	rejected       map[[20]byte]error
 	firstSeen      map[store.FirstSeenKey]time.Time
-	// lastPut holds the time of each DHT item's last put that succeeded or was
-	// refused because the DHT holds a newer item, by the
+	// lastPut holds the time of each DHT item's last successful put, by the
 	// item's signature, which covers its salt, sequence and value.
 	lastPut map[[64]byte]time.Time
 
