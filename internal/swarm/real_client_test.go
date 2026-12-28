@@ -125,9 +125,10 @@ func TestWaitForFilesWaitsForFinalPath(t *testing.T) {
 		t.Fatalf("seeded files = %d, want 1", len(files))
 	}
 
+	var last FetchProgress
 	result := make(chan error, 1)
 	go func() {
-		result <- waitForFiles(ctx, destination, files, nil)
+		result <- waitForFiles(ctx, destination, files, func(p FetchProgress) { last = p })
 	}()
 	select {
 	case err := <-result:
@@ -143,6 +144,9 @@ func TestWaitForFilesWaitsForFinalPath(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("waitForFiles did not return after the final file appeared")
+	}
+	if want := int64(len(data)); last.BytesCompleted != want || last.BytesTotal != want {
+		t.Fatalf("last progress = %+v, want %d of %d", last, want, want)
 	}
 }
 

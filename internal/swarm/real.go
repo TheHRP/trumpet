@@ -903,14 +903,9 @@ func waitForFiles(ctx context.Context, dir string, files []*torrent.File, progre
 		var completed int64
 		done := true
 		for _, file := range files {
-			n := file.BytesCompleted()
-			if n > file.Length() {
-				n = file.Length()
-			}
-			completed += n
-			if !fileReady(dir, file) {
-				done = false
-			}
+			verified, ready := fileProgress(dir, file)
+			completed += verified
+			done = done && ready
 		}
 		if progress != nil {
 			progress(FetchProgress{BytesCompleted: completed, BytesTotal: total})
@@ -926,19 +921,22 @@ func waitForFiles(ctx context.Context, dir string, files []*torrent.File, progre
 	}
 }
 
-// fileReady reports whether every piece covering file is complete and storage
-// has promoted the file from its .part name to the final path. BytesCompleted
-// also counts dirty chunks in incomplete pieces, so it can reach the file
-// length before that rename happens.
-func fileReady(dir string, file *torrent.File) bool {
+// fileProgress returns the bytes of file in pieces that passed their hash
+// check, and whether every piece covering file is complete and storage has
+// promoted the file from its .part name to the final path. It does not use the
+// library's BytesCompleted, which also counts chunks not yet checked.
+func fileProgress(dir string, file *torrent.File) (verified int64, ready bool) {
 	for _, piece := range file.State() {
-		if !piece.Ok || !piece.Complete {
-			return false
+		if piece.Ok && piece.Complete {
+			verified += piece.Bytes
 		}
+	}
+	if verified != file.Length() {
+		return verified, false
 	}
 	path := filepath.Join(dir, filepath.FromSlash(file.DisplayPath()))
 	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() == file.Length()
+	return verified, err == nil && info.Mode().IsRegular() && info.Size() == file.Length()
 }
 
 func settlePieces(ctx context.Context, tr *torrent.Torrent) error {

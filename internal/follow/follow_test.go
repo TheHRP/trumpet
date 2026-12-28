@@ -791,6 +791,9 @@ type progressClient struct {
 	swarm.FollowerClient
 	clock *fakeClock
 	steps []int64
+	// wait is the real time a timeout gets to reach the fetch, because it
+	// travels through goroutines.
+	wait time.Duration
 }
 
 func (c *progressClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
@@ -798,11 +801,10 @@ func (c *progressClient) Fetch(ctx context.Context, infoHash [20]byte, dir strin
 		c.clock.Advance(time.Minute)
 		progress(swarm.FetchProgress{BytesCompleted: completed, BytesTotal: DefaultMaxIndexBytes})
 	}
-	// The timeout reaches ctx through goroutines, so give it real time.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(c.wait):
 	}
 	return c.FollowerClient.Fetch(ctx, infoHash, dir, files, progress)
 }
@@ -823,7 +825,11 @@ func TestIndexTimeoutFollowsProgress(t *testing.T) {
 			f := newFixture(t)
 			entry := f.entry(f.root.StatementID(), 1)
 			f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
-			f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: test.steps}
+			wait := 10 * time.Second
+			if test.want == nil {
+				wait = 100 * time.Millisecond
+			}
+			f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: test.steps, wait: wait}
 			result, err := f.follow.CheckOnce(context.Background())
 			if !errors.Is(err, test.want) {
 				t.Fatalf("error = %v, want %v", err, test.want)

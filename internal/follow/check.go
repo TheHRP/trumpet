@@ -509,8 +509,8 @@ func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte,
 		return stop
 	}
 	stopTimeout := startTimeout()
-	// Completed bytes fall by one 16 KiB piece when it fails its hash. Only a
-	// new high counts, so bad data sent repeatedly cannot extend the download.
+	// Completed bytes have passed their piece hash, so bad data does not count.
+	// Only a new high does, so a piece fetched twice counts once.
 	var reached int64
 	oversize := false
 	err := f.opts.Client.Fetch(fetchCtx, infoHash, dir, nil, func(progress swarm.FetchProgress) {
