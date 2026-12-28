@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,4 +206,53 @@ func markerModTime(t *testing.T, path string) time.Time {
 		t.Fatal(err)
 	}
 	return info.ModTime()
+}
+
+// A deleted folder and the empty mount point an unplugged disk leaves behind
+// must both stay as they are.
+func TestDisappearedDirectoryIsNotRecreated(t *testing.T) {
+	for name, mountPoint := range map[string]bool{"deleted": false, "empty mount point": true} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			now := time.Unix(1700000000, 0)
+			if _, err := s.LoadDurable(now); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			if mountPoint {
+				if err := os.Mkdir(s.Root(), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			hash := strings.Repeat("a", 40)
+			for operation, run := range map[string]func() error{
+				"CheckPresent":  s.CheckPresent,
+				"SaveState":     func() error { return s.SaveState(NewState()) },
+				"SaveFeedState": func() error { return s.SaveFeedState("feed", NewState()) },
+				"SaveRootItem":  func() error { return s.SaveRootItem("feed", []byte("item")) },
+				"WriteCurrent":  func() error { return s.WriteCurrentIndex("feed", hash) },
+				"LoadDurable":   func() error { _, err := s.LoadDurable(now); return err },
+				"IndexVersion":  func() error { _, err := s.IndexVersionDir("feed", hash); return err },
+				"DeleteDataset": func() error { return s.DeleteDataset(hash) },
+			} {
+				if err := run(); !errors.Is(err, ErrDirectoryGone) {
+					t.Errorf("%s = %v, want ErrDirectoryGone", operation, err)
+				}
+			}
+			if mountPoint {
+				if names := directoryNames(t, s.Root()); len(names) != 0 {
+					t.Fatalf("files were written: %v", names)
+				}
+			} else if _, err := os.Lstat(s.Root()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the folder was recreated: %v", err)
+			}
+		})
+	}
 }

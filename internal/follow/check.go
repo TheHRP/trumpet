@@ -497,7 +497,15 @@ func (f *Follower) fetchCandidateMetadata(ctx context.Context, infoHash [20]byte
 func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte, dir string) error {
 	fetchCtx, cancel := f.withIndexTimeout(ctx)
 	oversize := false
+	var gone error
 	err := f.opts.Client.Fetch(fetchCtx, infoHash, dir, nil, func(progress swarm.FetchProgress) {
+		// The BitTorrent library creates missing folders as it writes, so a
+		// download must end when the data directory disappears.
+		if err := f.opts.Store.CheckPresent(); err != nil {
+			gone = err
+			cancel(err)
+			return
+		}
 		if max := f.maxIndexBytes(); max > 0 && progress.BytesTotal > max {
 			oversize = true
 			cancel(ErrIndexTooLarge)
@@ -506,6 +514,8 @@ func (f *Follower) fetchCandidatePayload(ctx context.Context, infoHash [20]byte,
 	cause := context.Cause(fetchCtx)
 	cancel(nil)
 	switch {
+	case gone != nil:
+		return gone
 	case err == nil && (oversize || errors.Is(cause, ErrIndexTooLarge)):
 		return fmt.Errorf("%w: %w", ErrCandidateRejected, ErrIndexTooLarge)
 	case err == nil:
@@ -691,7 +701,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		dir, err = f.opts.Store.IndexScratchDir(f.storeAddress, infoHashHex)
 		if err == nil {
 			_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHashHex)
-			err = os.MkdirAll(dir, 0o700)
+			err = f.makeDir(dir)
 		}
 		if err == nil {
 			if finalDir, pathErr := f.opts.Store.IndexVersionDir(f.storeAddress, infoHashHex); pathErr == nil {
@@ -709,7 +719,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 			err = f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHashHex)
 		}
 		if err == nil {
-			err = os.MkdirAll(dir, 0o700)
+			err = f.makeDir(dir)
 		}
 		if err == nil && f.hasHeld && f.heldDir != "" {
 			err = copyMatchingIndexFiles(f.heldDir, dir, torrent.Metadata)
@@ -740,7 +750,7 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		} else {
 			_ = f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHashHex)
 		}
-		return os.MkdirAll(dir, 0o700)
+		return f.makeDir(dir)
 	}
 
 	if err := f.fetchCandidatePayload(ctx, infoHash, dir); err != nil {
@@ -1463,7 +1473,7 @@ func (f *Follower) copyHeldRecordOneShot(ctx context.Context, dir string, destin
 		return result, err
 	}
 	_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHashHex)
-	if err := os.MkdirAll(staging, 0o700); err != nil {
+	if err := f.makeDir(staging); err != nil {
 		return result, err
 	}
 	cleanup := func() { _ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHashHex) }
@@ -1742,7 +1752,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		return result, errors.New("follow: one-shot destination is the staging directory")
 	}
 	_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHashHex)
-	if err := os.MkdirAll(staging, 0o700); err != nil {
+	if err := f.makeDir(staging); err != nil {
 		return result, err
 	}
 	cleanupStaging := func() {
@@ -1768,7 +1778,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 	if err := f.verifyStagingPieces(ctx, record.IndexInfoHash, torrent.Metadata, staging); err != nil {
 		cleanupStaging()
 		_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHashHex)
-		if err := os.MkdirAll(staging, 0o700); err != nil {
+		if err := f.makeDir(staging); err != nil {
 			return result, err
 		}
 		if err := f.fetchCandidatePayload(ctx, record.IndexInfoHash, staging); err != nil {

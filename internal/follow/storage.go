@@ -21,8 +21,13 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-func (f *Follower) ensureParent(path string) error {
-	return os.MkdirAll(filepath.Dir(path), 0o700)
+// makeDir creates a folder inside the data directory, but never the data
+// directory itself once that has disappeared.
+func (f *Follower) makeDir(dir string) error {
+	if err := f.opts.Store.CheckPresent(); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
 }
 
 // load reads the rebuildable per-feed caches and, when possible, the index
@@ -304,7 +309,7 @@ func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, 
 	}
 	_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash)
 	defer func() { _ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash) }()
-	if err := os.MkdirAll(scratch, 0o700); err != nil {
+	if err := f.makeDir(scratch); err != nil {
 		return index.DirectoryVerification{}, err
 	}
 	if err := copyMatchingIndexFiles(dir, scratch, metadata); err != nil {
@@ -853,7 +858,7 @@ func (f *Follower) saveStatementItems(items []feed.StatementItem) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := f.makeDir(dir); err != nil {
 		return
 	}
 	for _, item := range items {
@@ -896,7 +901,7 @@ func (f *Follower) saveStatementItems(items []feed.StatementItem) {
 		}
 		if writeTransport {
 			f.statementItems[key] = item
-			if err := f.ensureParent(path); err == nil {
+			if err := f.makeDir(filepath.Dir(path)); err == nil {
 				_ = feed.SaveItem(path, item.Item)
 			}
 		}
@@ -939,6 +944,10 @@ func (f *Follower) seedTorrent(ctx context.Context, metadata []byte, dir string)
 	client, ok := f.opts.Client.(seedTorrentClient)
 	if !ok {
 		return swarm.Torrent{}, errors.New("follow: swarm client cannot seed an index from metadata")
+	}
+	// Opening a torrent creates its empty files and their folders.
+	if err := f.opts.Store.CheckPresent(); err != nil {
+		return swarm.Torrent{}, err
 	}
 	return client.SeedTorrent(ctx, metadata, dir)
 }

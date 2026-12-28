@@ -37,6 +37,10 @@ var (
 	ErrInvalidPath = errors.New("invalid data-directory path")
 	// ErrClosed means an operation was attempted after Close.
 	ErrClosed = errors.New("data directory is closed")
+	// ErrDirectoryGone means the marker is no longer there: the folder was
+	// deleted or moved, or its disk was unplugged. It is final; the client
+	// stops rather than writing a replacement.
+	ErrDirectoryGone = errors.New("data directory has disappeared")
 )
 
 // Store is an open, locked data directory.
@@ -342,9 +346,28 @@ func sameLocation(a, b string) bool {
 	return aErr == nil && bErr == nil && os.SameFile(aInfo, bInfo)
 }
 
+// CheckPresent fails with ErrDirectoryGone when the data directory has
+// disappeared since Open. Every Store method checks this itself. A caller that
+// writes to a path the store gave it checks again before it creates a folder.
+func (s *Store) CheckPresent() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checkOpenLocked()
+}
+
+// checkOpenLocked is the gate every operation passes. It only looks for the
+// marker and does not read it, so running out of file descriptors cannot make
+// the folder look gone.
 func (s *Store) checkOpenLocked() error {
 	if s.closed {
 		return ErrClosed
+	}
+	info, err := os.Lstat(filepath.Join(s.root, MarkerName))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrDirectoryGone, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s in %s is not a regular file", ErrDirectoryGone, MarkerName, s.root)
 	}
 	return nil
 }

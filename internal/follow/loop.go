@@ -13,10 +13,15 @@ import (
 
 // Run checks the feed at once and then again one check interval after each
 // check ends, until ctx is cancelled. A failed check is reported through
-// OnEvent and retried at the next one.
+// OnEvent and retried at the next one. The exception is a data directory that
+// has disappeared: Run then returns store.ErrDirectoryGone, and the caller
+// must stop the client.
 func (f *Follower) Run(ctx context.Context) error {
 	for {
 		_, _ = f.CheckOnce(ctx)
+		if err := f.opts.Store.CheckPresent(); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
