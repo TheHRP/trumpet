@@ -58,8 +58,9 @@ type Torrent struct {
 	Metadata []byte
 }
 
-// FetchProgress reports a fetch's completed bytes and its total. The total is
-// the sum of the lengths of the selected files.
+// FetchProgress reports a fetch's completed bytes and its total. Bytes are
+// completed when their piece has passed its hash check. The total is the sum of
+// the lengths of the selected files.
 type FetchProgress struct {
 	BytesCompleted int64
 	BytesTotal     int64

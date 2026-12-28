@@ -34,7 +34,12 @@ const (
 	// the loop.
 	DHTTimeout = 60 * time.Second
 	// DefaultIndexTimeout bounds one index download.
+	// It starts again for each indexProgressStep of new data.
 	DefaultIndexTimeout = 5 * time.Minute
+	// indexProgressStep is the new data that starts the index timeout again.
+	// With the default timeout and size limit it asks for about 14 kB/s and
+	// ends the slowest download within 11 hours.
+	indexProgressStep = 4 * 1024 * 1024
 	// DefaultMaxIndexBytes bounds the index size a follower will download.
 	DefaultMaxIndexBytes int64 = 512 * 1024 * 1024
 	// MaxIndexFiles bounds the number of files a candidate may name.
@@ -218,7 +223,8 @@ type Options struct {
 	// CheckInterval is the wait between two checks in Run. Zero or a negative
 	// value uses DefaultCheckInterval.
 	CheckInterval time.Duration
-	// IndexTimeout bounds one index download. Zero uses DefaultIndexTimeout;
+	// IndexTimeout bounds one index metadata fetch, and the time an index
+	// download may go without enough progress. Zero uses DefaultIndexTimeout;
 	// a negative value disables the timeout.
 	IndexTimeout time.Duration
 	// MaxIndexBytes bounds the index torrent size. Zero uses
