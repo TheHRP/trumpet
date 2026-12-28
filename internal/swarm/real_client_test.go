@@ -280,6 +280,36 @@ func TestRealSeedFetchAndPeers(t *testing.T) {
 	}
 }
 
+// Small files share one piece in an index torrent. Each must count only its
+// own bytes, or it never becomes ready and Fetch never returns.
+func TestRealFetchCountsOnlyEachFilesBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	a := newTestReal(t, dirA, nil)
+	b := newTestReal(t, dirB, nil)
+	source := filepath.Join(dirA, "payload")
+	destination := filepath.Join(dirB, "incoming")
+	writeFakeFile(t, source, "a.bin", fakeTestBytes(1000, 1))
+	writeFakeFile(t, source, "b.bin", fakeTestBytes(30000, 2))
+	seeded, err := a.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := fetchReal(t, ctx, b, seeded.InfoHash, destination, nil, a); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	// The torrent is complete now, so a second Fetch only reports progress.
+	var last FetchProgress
+	if err := b.Fetch(ctx, seeded.InfoHash, destination, nil, func(p FetchProgress) { last = p }); err != nil {
+		t.Fatalf("second fetch: %v", err)
+	}
+	if last.BytesCompleted != 31000 || last.BytesTotal != 31000 {
+		t.Fatalf("progress = %+v, want 31000 of 31000", last)
+	}
+}
+
 func TestRealPartialFetch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

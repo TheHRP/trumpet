@@ -928,6 +928,7 @@ func waitForFiles(ctx context.Context, dir string, files []*torrent.File, progre
 func fileProgress(dir string, file *torrent.File) (verified int64, ready bool) {
 	for _, piece := range file.State() {
 		if piece.Ok && piece.Complete {
+			// Bytes is only the part of the piece that lies in this file.
 			verified += piece.Bytes
 		}
 	}
