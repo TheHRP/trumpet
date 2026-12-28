@@ -274,7 +274,7 @@ func (o *Online) loadIdentity(ctx context.Context) error {
 	// index/. Rebuild it from the verified directory before seeding, and
 	// reload the state the repair wrote. This also recreates a lost or
 	// malformed publish-state cache.
-	if _, _, _, err := repairWorkIndex(ctx, o.work, root, address, o.feedKey, o.stderr); err != nil {
+	if err := repairWorkIndex(ctx, o.work, root, address, o.feedKey, o.stderr); err != nil {
 		return fmt.Errorf("publish: repair index metadata: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -547,10 +547,6 @@ func (o *Online) openClient() (swarm.Client, error) {
 	return client, nil
 }
 
-// seedDatasets seeds every listed or retired dataset the work directory
-// holds. It keeps going after an error, so one bad dataset does not stop
-// the others. Missing dataset directories are reported and skipped: the
-// archive can only seed what it holds.
 // datasetFingerprint is a cheap change detector for the reconciliation
 // pass: relative names, sizes, modes and modification times. It avoids
 // re-hashing every dataset hourly while still noticing deleted, added or
@@ -595,6 +591,10 @@ func (o *Online) markSeeded(id, dir string) {
 	o.seededFingerprints[id] = fingerprint
 }
 
+// seedDatasets seeds every listed or retired dataset the work directory
+// holds. It keeps going after an error, so one bad dataset does not stop
+// the others. Missing dataset directories are reported and skipped: the
+// archive can only seed what it holds.
 func (o *Online) seedDatasets(ctx context.Context) (int, error) {
 	if o.seededIDs == nil {
 		o.seededIDs = make(map[string]bool)

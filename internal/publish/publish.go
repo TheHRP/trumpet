@@ -1052,7 +1052,7 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 // verified index directory after an interrupted commit. It is the same
 // repair path a no-op publish uses, exposed for the online half so
 // seed-only never serves a stale index.torrent beside a newer index.
-func repairWorkIndex(ctx context.Context, work *WorkDir, root keys.RootStatement, address keys.FeedAddress, feedKey keys.Key, stderr io.Writer) (swarm.Torrent, string, int64, error) {
+func repairWorkIndex(ctx context.Context, work *WorkDir, root keys.RootStatement, address keys.FeedAddress, feedKey keys.Key, stderr io.Writer) error {
 	run := &publishRun{
 		ctx:     ctx,
 		work:    work,
@@ -1065,10 +1065,7 @@ func repairWorkIndex(ctx context.Context, work *WorkDir, root keys.RootStatement
 	// tells repairMetadata to preserve the sequence and reservation
 	// already in publish-state, including a max-sequence record that is
 	// still current and only needs a keyless re-put.
-	if err := run.repairMetadata(); err != nil {
-		return swarm.Torrent{}, "", 0, err
-	}
-	return run.indexTorrent, run.indexInfoText, run.nextRecord, nil
+	return run.repairMetadata()
 }
 
 // writeNextRecordSequence updates the sequence in an already repaired
