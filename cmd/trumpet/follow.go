@@ -258,15 +258,8 @@ func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer)
 		if err == nil {
 			err = follow.ErrNoVerifiedIndex
 		}
-		// Name the one cause: the full error also says what a check without a
-		// root could not find out.
-		var cause error
-		switch {
-		case errors.Is(err, feed.ErrFeedNotFound):
-			cause = feed.ErrFeedNotFound
-		case errors.Is(err, feed.ErrDHTUnavailable):
-			cause = feed.ErrDHTUnavailable
-		default:
+		cause := waitCause(err)
+		if cause == nil {
 			return index.DirectoryVerification{}, err
 		}
 		fmt.Fprintf(stderr, "trumpet follow: waiting for the feed; next try in %s: %v\n", wait, cause)
@@ -276,6 +269,43 @@ func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer)
 		case <-followClock.After(wait):
 		}
 	}
+}
+
+// waitCause returns the reason a failed check is worth waiting for: the feed
+// or the DHT could not be found. It returns nil when err holds any other
+// failure, so a local problem is never hidden behind a wait.
+func waitCause(err error) error {
+	parts := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		parts = joined.Unwrap()
+		if parts[0] == feed.ErrDHTUnavailable {
+			// One lookup failure followed by its transport error.
+			return feed.ErrDHTUnavailable
+		}
+	}
+	var cause error
+	for _, part := range parts {
+		if _, ok := part.(interface{ Unwrap() []error }); ok {
+			reason := waitCause(part)
+			if reason == nil {
+				return nil
+			}
+			cause = reason
+			continue
+		}
+		switch {
+		case errors.Is(part, feed.ErrFeedNotFound):
+			cause = feed.ErrFeedNotFound
+		case errors.Is(part, feed.ErrDHTUnavailable):
+			cause = feed.ErrDHTUnavailable
+		case errors.Is(part, feed.ErrNoFeedKeyNamed):
+			// A check adds this whenever it has no key history, so it says
+			// nothing beside a failed lookup. Alone, it is not waited for.
+		default:
+			return nil
+		}
+	}
+	return cause
 }
 
 // printFeed shows the feed address, class and content policy. The index

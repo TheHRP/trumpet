@@ -34,13 +34,18 @@ type followHarness struct {
 	dataDir string
 	publish func()
 
+	recordSalt []byte
+
 	mu      sync.Mutex
 	opened  int
 	port    int
 	fetched [][20]byte
-	// onAfter sees every timer before the default behaviour, which is to
-	// interrupt follow once the feed loop waits for its next check.
-	onAfter func(time.Duration) <-chan time.Time
+	// waits counts the waits for a feed not found yet. Each one ends at once,
+	// after onWait has seen its number and length.
+	waits  int
+	onWait func(n int, d time.Duration)
+	// recordFaults is how many lookups of the DHT record fail.
+	recordFaults int
 	// blockFetch makes the index download hang until it is cancelled.
 	blockFetch bool
 	stdout     lockedBuffer
@@ -75,6 +80,14 @@ func (c *followTestClient) record(infoHash [20]byte) {
 	c.harness.mu.Lock()
 	defer c.harness.mu.Unlock()
 	c.harness.fetched = append(c.harness.fetched, infoHash)
+}
+
+func (c *followTestClient) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	if c.harness.recordFaults > 0 && bytes.Equal(salt, c.harness.recordSalt) {
+		c.harness.recordFaults--
+		return nil, 0, [64]byte{}, errors.New("no answer")
+	}
+	return c.FakeClient.GetMutable(ctx, publicKey, salt)
 }
 
 func (c *followTestClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
@@ -124,6 +137,8 @@ func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *fol
 		swarm:   swarm.NewFakeSwarm(),
 		address: address.String(),
 		dataDir: filepath.Join(t.TempDir(), "data"),
+
+		recordSalt: feed.RecordSalt(address.RootHash),
 	}
 	sourceDir := t.TempDir()
 	source := h.swarm.NewClient(swarm.FakeClientConfig{DataDir: sourceDir, Port: 43001, IP: "10.0.0.1"})
@@ -190,10 +205,18 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 	followClock = follow.ClockFunc{
 		NowFunc: func() time.Time { return time.Unix(1_800_000_000, 0) },
 		AfterFunc: func(d time.Duration) <-chan time.Time {
-			if h.onAfter != nil {
-				if fired := h.onAfter(d); fired != nil {
-					return fired
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			// A wait is announced before its timer is set, so the count of
+			// announcements tells it from a DHT timeout.
+			if h.waits < 5 && strings.Count(h.stderr.String(), "waiting for the feed") > h.waits {
+				h.waits++
+				if h.onWait != nil {
+					h.onWait(h.waits, d)
 				}
+				fired := make(chan time.Time, 1)
+				fired <- time.Time{}
+				return fired
 			}
 			if d == follow.DefaultCheckInterval {
 				cancel()
@@ -481,35 +504,54 @@ func TestFollowReportsACorruptStateFile(t *testing.T) {
 func TestFollowWaitsForAFeedNotYetInTheDHT(t *testing.T) {
 	h := newFollowHarness(t, "open", testPolicy, false)
 	h.swarm.DHT.LoseAll()
-	waits := 0
-	h.onAfter = func(d time.Duration) <-chan time.Time {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		// The wait is announced before its timer is set, so the count of
-		// announcements tells a retry wait from a DHT timeout.
-		if strings.Count(h.stderr.String(), "waiting for the feed") == waits {
-			return nil
+	h.onWait = func(n int, d time.Duration) {
+		if want := time.Duration(n) * time.Minute; d != want {
+			t.Errorf("wait %d = %s, want %s", n, d, want)
 		}
-		waits++
-		if want := time.Duration(waits) * time.Minute; d != want {
-			t.Errorf("wait %d = %s, want %s", waits, d, want)
-		}
-		if waits == 2 {
+		if n == 2 {
 			h.publish()
 		}
-		fired := make(chan time.Time, 1)
-		fired <- time.Time{}
-		return fired
 	}
 	code, stdout, stderr := h.run("--space", "200G")
-	if code != 0 || waits != 2 {
-		t.Fatalf("exit code = %d, waits = %d; want 0 and 2; stderr:\n%s", code, waits, stderr)
+	if code != 0 || h.waits != 2 {
+		t.Fatalf("exit code = %d, waits = %d; want 0 and 2; stderr:\n%s", code, h.waits, stderr)
 	}
 	wantText(t, "stdout", stdout, testPolicy, "following the feed")
 	wantText(t, "stderr", stderr, "next try in 1m0s: feed not found in the DHT yet\n")
 	if strings.Contains(stderr, "no feed key named") {
 		t.Errorf("the waiting message names a second cause:\n%s", stderr)
 	}
+}
+
+func TestFollowWaitsWhenOnlyTheRecordLookupFails(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	h.recordFaults = 1
+	code, stdout, stderr := h.run("--space", "200G")
+	if code != 0 || h.waits != 1 {
+		t.Fatalf("exit code = %d, waits = %d; want 0 and 1; stderr:\n%s", code, h.waits, stderr)
+	}
+	wantText(t, "stdout", stdout, "following the feed")
+}
+
+func TestFollowDoesNotHideALocalErrorBehindAWait(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	if code, _, stderr := h.run("--space", "200G"); code != 0 {
+		t.Fatalf("first run: exit code = %d; stderr:\n%s", code, stderr)
+	}
+	// The pointer to the held index cannot be read, and the DHT is down.
+	pointer := filepath.Join(h.dataDir, "feeds", h.address, "index", "current")
+	if err := os.Remove(pointer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(pointer, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.swarm.DHT.SetFault(errors.New("network down"))
+	code, stdout, stderr := h.run("--space", "200G")
+	if code != 1 || h.waits != 0 || strings.Contains(stdout, "class:") {
+		t.Errorf("exit code = %d, waits = %d; want 1 and 0; stdout:\n%s\nstderr:\n%s", code, h.waits, stdout, stderr)
+	}
+	wantText(t, "stderr", stderr, "current")
 }
 
 func TestFollowInterruptDuringTheFirstFetch(t *testing.T) {
