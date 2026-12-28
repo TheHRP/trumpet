@@ -137,7 +137,7 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 - "trumpet drop <dataset>" removes any dataset from your disk at once, with no one's permission.
 `)
 
-	if err := saveFollowChoices(data, cfg); err != nil {
+	if err := saveFollowChoices(data, cfg, stderr); err != nil {
 		return fail("record the budget and collection choices: %v", err)
 	}
 	fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
@@ -258,10 +258,18 @@ func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer)
 		if err == nil {
 			err = follow.ErrNoVerifiedIndex
 		}
-		if !errors.Is(err, feed.ErrFeedNotFound) && !errors.Is(err, feed.ErrDHTUnavailable) {
+		// Name the one cause: the full error also says what a check without a
+		// root could not find out.
+		var cause error
+		switch {
+		case errors.Is(err, feed.ErrFeedNotFound):
+			cause = feed.ErrFeedNotFound
+		case errors.Is(err, feed.ErrDHTUnavailable):
+			cause = feed.ErrDHTUnavailable
+		default:
 			return index.DirectoryVerification{}, err
 		}
-		fmt.Fprintf(stderr, "trumpet follow: waiting for the feed; next try in %s: %s\n", wait, printable(err.Error()))
+		fmt.Fprintf(stderr, "trumpet follow: waiting for the feed; next try in %s: %v\n", wait, cause)
 		select {
 		case <-ctx.Done():
 			return index.DirectoryVerification{}, ctx.Err()
@@ -302,30 +310,16 @@ func checkClass(class, acceptClass string) error {
 // saveFollowChoices records the feed's budget and collection filters in its
 // state cache. They are a record only: the next run takes them from its own
 // arguments.
-func saveFollowChoices(data *store.Store, cfg followConfig) error {
+func saveFollowChoices(data *store.Store, cfg followConfig, stderr io.Writer) error {
 	state, err := data.LoadFeedState(cfg.address)
 	if err != nil {
 		return err
 	}
-	records := []store.StateRecord{{
-		Type:   "budget",
-		Fields: []store.StateField{{Name: "bytes", Value: strconv.FormatInt(cfg.budget, 10)}},
-	}}
-	for _, name := range cfg.only {
-		records = append(records, store.StateRecord{Type: "only", Key: name})
+	if status := state.Report.Status; status == store.StateCorrupt || status == store.StateUnreadable {
+		fmt.Fprintf(stderr, "trumpet follow: warning: the feed's state file was %s and is replaced: %v\n", status, state.Report.Err)
 	}
-	for _, name := range cfg.skip {
-		records = append(records, store.StateRecord{Type: "skip", Key: name})
-	}
-	for _, old := range state.Records() {
-		if old.Type == "only" || old.Type == "skip" {
-			state.RemoveRecord(old.Type, old.Key)
-		}
-	}
-	for _, record := range records {
-		if err := state.PutRecord(record); err != nil {
-			return err
-		}
+	if err := state.SetFollowChoices(cfg.budget, cfg.only, cfg.skip); err != nil {
+		return err
 	}
 	return data.SaveFeedState(cfg.address, state)
 }

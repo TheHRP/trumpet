@@ -435,6 +435,13 @@ func TestFollowRestart(t *testing.T) {
 		t.Errorf("recorded choices = %q, want %q", got, want)
 	}
 
+	// A newer release added a field and a record. They must survive.
+	statePath := filepath.Join(h.dataDir, "feeds", h.address, "state")
+	newer := "trumpet-state 1\nbudget\tbytes=200000000000\tfuture=keep\nfuture x\nonly data\nskip a,b\nskip data\tfuture=keep\n"
+	if err := os.WriteFile(statePath, []byte(newer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// The second run has no DHT. The held index is enough to show the policy
 	// and go on, and the new choices replace the old ones.
 	h.swarm.DHT.SetFault(errors.New("network down"))
@@ -447,7 +454,26 @@ func TestFollowRestart(t *testing.T) {
 	if clientID() != first {
 		t.Error("the client ID changed on restart")
 	}
-	if got, want := h.feedState(), "trumpet-state 1\nbudget\tbytes=300000000000\nskip data\n"; got != want {
+	if got, want := h.feedState(), "trumpet-state 1\nbudget\tbytes=300000000000\tfuture=keep\nfuture x\nskip data\tfuture=keep\n"; got != want {
+		t.Errorf("recorded choices = %q, want %q", got, want)
+	}
+}
+
+func TestFollowReportsACorruptStateFile(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	if code, _, stderr := h.run("--space", "200G"); code != 0 {
+		t.Fatalf("first run: exit code = %d; stderr:\n%s", code, stderr)
+	}
+	statePath := filepath.Join(h.dataDir, "feeds", h.address, "state")
+	if err := os.WriteFile(statePath, []byte("trumpet-state 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := h.run("--space", "200G")
+	if code != 0 {
+		t.Fatalf("exit code = %d; stderr:\n%s", code, stderr)
+	}
+	wantText(t, "stderr", stderr, "state file was corrupt")
+	if got, want := h.feedState(), "trumpet-state 1\nbudget\tbytes=200000000000\n"; got != want {
 		t.Errorf("recorded choices = %q, want %q", got, want)
 	}
 }
@@ -480,6 +506,10 @@ func TestFollowWaitsForAFeedNotYetInTheDHT(t *testing.T) {
 		t.Fatalf("exit code = %d, waits = %d; want 0 and 2; stderr:\n%s", code, waits, stderr)
 	}
 	wantText(t, "stdout", stdout, testPolicy, "following the feed")
+	wantText(t, "stderr", stderr, "next try in 1m0s: feed not found in the DHT yet\n")
+	if strings.Contains(stderr, "no feed key named") {
+		t.Errorf("the waiting message names a second cause:\n%s", stderr)
+	}
 }
 
 func TestFollowInterruptDuringTheFirstFetch(t *testing.T) {
