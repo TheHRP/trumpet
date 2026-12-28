@@ -35,7 +35,7 @@ The entry kind stays `delete`, and TERMINOLOGY.md keeps the word. What changes i
 | Moment | Say | Never say |
 | --- | --- | --- |
 | The operator signs or appends a delete | "This asks everyone who follows the feed to forget `<name>`. Clients that obey stop seeding when they next read the feed, and erase their copy at least 30 days later. A client keeps its copy if another feed it follows still lists the data. Copies held by anyone else are out of reach." | "Deleted", "removed from the network", "taken down everywhere" |
-| A trustee co-signs an emergency erase | "Emergency erase: this skips the 30-day quarantine. Clients that obey erase their copy as soon as they next read the feed, and cannot undo it. A client keeps its copy if another feed it follows still lists the data, or is still waiting out its own delete. Copies held by anyone else are out of reach." | "Erases every copy" |
+| A trustee co-signs an emergency erase | "Emergency erase: this skips the 30-day quarantine. Clients that obey erase their copy as soon as they next read the feed, and cannot undo it. A client keeps its copy if another feed it follows still lists the data, is still waiting out its own delete, or cannot be read. Copies held by anyone else are out of reach." | "Erases every copy" |
 | A client starts a quarantine | "The feed asked to forget `<dataset>`. Seeding stopped. Your copy is still on this disk and will be erased no earlier than `<date>`." | "Deleted" |
 | A client has erased | "Erased your copy of `<dataset>` from Trumpet's folder." | "`<dataset>` is gone" |
 | A volunteer drops a dataset | The line above, and "Trumpet will not fetch it again. Other people's copies are not affected." | |
@@ -79,6 +79,7 @@ signature <confirmation key> <signature>
 
 - It is an Ed25519 key that the client makes when the volunteer turns confirmations on, one **for each feed**. Two feeds cannot link a volunteer by it.
 - It is stored in the data directory as `feeds/<feed address>/confirmation-key`, in the usual private key file format. It never doubles as any other key, gives no authority, and is never a reader key.
+- **It is an exception to a rule.** Every other private key file lives outside the data directory. This one is inside because `follow` makes and uses it without asking for a key. Someone who copies the data directory can sign false confirmations with it, and nothing else.
 - Losing it does no harm. The client makes a new one and looks like a different client.
 - **Keys are free, so counting keys does not count people.** One machine can make a thousand.
 - In a private feed two people can compare a key's text in person, and the collector can then label it with a name on its own machine. Without that step, a key is a stranger.
@@ -88,18 +89,18 @@ signature <confirmation key> <signature>
 Only when all of these hold:
 
 1. The volunteer turned confirmations on for this feed.
-2. The dataset's status in this feed is `deleted` or `voided`, and the client still held some of its data when that entry first counted.
+2. The dataset's status in this feed is `deleted` or `voided`, and the client held a complete copy when that entry first counted. A partial download is erased too, but it is not confirmed.
 3. The client then erased it: at the end of the quarantine, by an emergency erase, or because the volunteer dropped it.
 4. The store's delete function reported success, and the data directory holds no active, quarantined or partial copy.
 
 The client writes the file after the erase. A crash between the two leaves silence, never a false confirmation. It keeps the file in `feeds/<feed address>/` for 90 days and then removes it. It removes it sooner if the entry stops counting or the client starts to fetch the dataset again. What was already sent cannot be called back, so **a confirmation can become outdated**.
 
-A client that never held the dataset, evicted it or dropped it before the entry, or keeps it for another feed, writes nothing.
+A client that never held the whole dataset, evicted it or dropped it before the entry, or keeps it for another feed, writes nothing.
 
 ### How it travels
 
 - **Over the index swarm**, as a BEP 10 extension message named `tr_erase_confirmation`. The payload is the exact bytes of the file. There is no wrapper.
-- **Only a collector advertises the name.** That is a process whose person asked it to collect, normally the archive's running `publish`. A client sends to a peer that advertises the name, one message every 30 seconds while they are connected. It starts at a random place in its list and goes round once per connection. So a client with a long list makes progress on every connection, and stays far below the collector's limit.
+- **Only a collector advertises the name.** That is a process whose person asked it to collect, normally the archive's running `publish`. A client sends to a peer that advertises the name, one message every 30 seconds while they are connected. It starts at a random place in its list, goes round once, and starts another round at a later feed check while the connection lasts. So a client with a long list makes progress, a confirmation the collector could not use yet is offered again, and the collector's limit is never reached.
 - **Nobody relays them.** Relaying would spread the news that someone held the data, and would make flooding cheap. An archive that is offline hears nothing. The file can also be handed over by hand.
 - **Anyone can pretend to be a collector.** A crawler in the index swarm can advertise the name and learn that an address held the dataset. That is the main cost to a volunteer and the reason the setting is off by default. The setting's text says: "Anyone in this feed's swarm can ask your client which deleted datasets it erased, and will see your IP address."
 
@@ -171,7 +172,7 @@ Silence is the normal case, and it has too many causes to read anything into it:
 | Another feed the client follows still lists the dataset | **Yes**, and it seeds it, rightly |
 | It is a stock BitTorrent client, or an old or changed Trumpet | Perhaps |
 | It erased, but never met the collector while both were online | No |
-| It never held the dataset, or evicted or dropped it earlier | No |
+| It never held the whole dataset, or evicted or dropped it earlier | No |
 | Someone chose to keep it | **Yes** |
 
 So for an ordinary delete the operator's screen adds: "Clients wait at least 30 days, so expect no answers before `<date>`. Many will come later or never." The date is 30 days after the entry was appended. A confirmation can come sooner, from a volunteer who dropped the dataset.
@@ -276,7 +277,7 @@ TOOT-51 and TOOT-73 can be built without the rest of this note. Only the wording
 - An operator gets a list of what people say, and no answer to "is it gone?", because there is none.
 - Nothing here may delay `follow`, TOOT-51, TOOT-73 or a release. Building confirmations or shunning needs its own tickets.
 
-Before code, ARCHITECTURE.md must still get: the byte layout of the shun file, how a collector stores confirmations and results in its work directory, and the command names and flags.
+Before code, ARCHITECTURE.md must still get: the new files in the data directory layout and loss tables, the byte layout of the shun file, how a collector stores confirmations and results in its work directory, and the command names and flags.
 
 ## Questions for the maintainer
 
