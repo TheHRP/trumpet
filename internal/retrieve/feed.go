@@ -169,8 +169,8 @@ func fetchFeedLog(ctx context.Context, client swarm.FollowerClient, address, wor
 	return feed.Log, nil
 }
 
-// printable drops control characters, so a feed's policy text cannot drive
-// the terminal it is shown on.
+// printable drops control characters, so text from a feed cannot drive the
+// terminal it is shown on.
 func printable(text string) string {
 	return strings.TrimSpace(strings.Map(func(r rune) rune {
 		if r != '\n' && !unicode.IsPrint(r) {
@@ -197,7 +197,7 @@ func (r *feedRun) search(ctx context.Context, state index.LogState) ([]catalog.S
 				return nil, ctx.Err()
 			}
 			if err != nil {
-				fmt.Fprintf(r.opts.Stderr, "catalog %s (%s) cannot be used, so its datasets' own manifests are read instead: %v\n", row.Name, row.DatasetID, err)
+				fmt.Fprintf(r.opts.Stderr, "catalog %s (%s) cannot be used, so its datasets' own manifests are read instead: %s\n", row.Name, row.DatasetID, printable(err.Error()))
 				continue
 			}
 			catalogs = append(catalogs, read)
@@ -403,6 +403,7 @@ func (r *feedRun) write(ctx context.Context, dest string, plans []feedPlan) erro
 	}
 
 	needed := make(map[string][]string)
+	asked := make(map[string]bool)
 	var order []string
 	for _, plan := range plans {
 		for i, id := range plan.datasets {
@@ -410,7 +411,8 @@ func (r *feedRun) write(ctx context.Context, dest string, plans []feedPlan) erro
 			if needed[id] == nil {
 				order = append(order, id)
 			}
-			if !slices.Contains(needed[id], stored) {
+			if !asked[plan.sources[i]] {
+				asked[plan.sources[i]] = true
 				needed[id] = append(needed[id], stored)
 			}
 		}

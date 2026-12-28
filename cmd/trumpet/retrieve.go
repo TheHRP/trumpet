@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/keys"
@@ -189,14 +190,14 @@ func reportFeedRetrieve(result retrieve.FeedResult, err error, list bool, patter
 			if match.Size >= 0 {
 				size = fmt.Sprint(match.Size)
 			}
-			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", match.Path, size, match.Collection, strings.Join(match.Datasets, ","))
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", oneLine(match.Path), size, oneLine(match.Collection), strings.Join(match.Datasets, ","))
 		}
 	}
 	for _, path := range result.Written {
-		fmt.Fprintln(stdout, path)
+		fmt.Fprintln(stdout, oneLine(path))
 	}
 	for _, problem := range result.Problems {
-		fmt.Fprintf(stderr, "trumpet retrieve: %s\n", problem)
+		fmt.Fprintf(stderr, "trumpet retrieve: %s\n", oneLine(problem))
 	}
 	if err != nil {
 		return retrieveFailure(err, pattern, stderr)
@@ -210,6 +211,17 @@ func reportFeedRetrieve(result retrieve.FeedResult, err error, list bool, patter
 	return 0
 }
 
+// oneLine shows control characters as '?', so a path from a feed cannot drive
+// the terminal or forge a line of output.
+func oneLine(text string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, text)
+}
+
 // retrieveFailure prints why a retrieve stopped and returns the exit code.
 func retrieveFailure(err error, pattern string, stderr io.Writer) int {
 	switch {
@@ -220,7 +232,7 @@ func retrieveFailure(err error, pattern string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "trumpet retrieve: interrupted")
 		return 130
 	}
-	fmt.Fprintf(stderr, "trumpet retrieve: %v\n", err)
+	fmt.Fprintf(stderr, "trumpet retrieve: %s\n", oneLine(strings.ReplaceAll(err.Error(), "\n", "; ")))
 	if errors.Is(err, retrieve.ErrUnverifiedFeed) {
 		return retrieveExitUnverified
 	}

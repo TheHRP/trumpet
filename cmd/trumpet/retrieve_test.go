@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/publish"
+	"github.com/TheHRP/trumpet/internal/retrieve"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -151,6 +153,23 @@ func TestRetrieveFromFeed(t *testing.T) {
 	must(seeder.StopSeeding(data))
 	if code, _, stderr := retrieveInto(address, `a\.txt$`, dest); code != retrieveExitPartial || !strings.Contains(stderr, "demo/a.txt") {
 		t.Errorf("no holder: exit code = %d, want %d; stderr:\n%s", code, retrieveExitPartial, stderr)
+	}
+}
+
+// A feed chooses its paths, so they must not reach the terminal as they are.
+func TestRetrieveHidesControlCharacters(t *testing.T) {
+	const bad = "a\x1b[2J\nwrote 9 file(s)\u202e.txt"
+	result := retrieve.FeedResult{
+		Matches:  []retrieve.FeedMatch{{Collection: "demo", Path: bad}},
+		Written:  []string{"demo/" + bad},
+		Problems: []string{"demo/" + bad + ": no holder"},
+	}
+	var stdout, stderr bytes.Buffer
+	reportFeedRetrieve(result, fmt.Errorf("%w: %s", retrieve.ErrOutputExists, bad), true, "x", &stdout, &stderr)
+	for _, output := range []string{stdout.String(), stderr.String()} {
+		if strings.ContainsAny(output, "\x1b\u202e") || strings.Count(output, "\n") != 2 || !strings.Contains(output, "a?[2J?wrote 9 file(s)?.txt") {
+			t.Errorf("output = %q", output)
+		}
 	}
 }
 

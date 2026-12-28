@@ -563,7 +563,11 @@ func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) err
 			return fmt.Errorf("retrieve: open fetched file for %q: %w", file.path, err)
 		}
 		part := sha256.New()
-		_, copyErr := io.Copy(io.MultiWriter(writer, part), input)
+		target := writer
+		if len(file.sources) > 1 {
+			target = io.MultiWriter(writer, part)
+		}
+		_, copyErr := io.Copy(target, input)
 		closeErr := input.Close()
 		if copyErr != nil {
 			return fmt.Errorf("retrieve: assemble %q: %w", file.path, copyErr)
@@ -572,8 +576,9 @@ func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) err
 			return fmt.Errorf("retrieve: close fetched file for %q: %w", file.path, closeErr)
 		}
 		// A stored file is named by its SHA-256, so a bad part is named here
-		// rather than only failing the whole-file check below.
-		if actual, want := hex.EncodeToString(part.Sum(nil)), path.Base(source); actual != want {
+		// rather than only failing the whole-file check below. That check is
+		// enough for a file with one source.
+		if actual, want := hex.EncodeToString(part.Sum(nil)), path.Base(source); len(file.sources) > 1 && actual != want {
 			return fmt.Errorf("%w: %s: stored file %d of %d: got %s, want %s", ErrHashMismatch, file.path, i+1, len(file.sources), actual, want)
 		}
 	}

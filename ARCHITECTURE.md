@@ -2416,7 +2416,8 @@ PDF out of the feed.
    dataset's own manifest, and `wholes` for a part, must have the line the
    catalog gave. `--list` prints the original path, size, collection and dataset
    ID and stops after the metadata; a split file lists one dataset ID per part,
-   separated by commas, and a size that cannot be learnt is `unknown`.
+   separated by commas, and a size that cannot be learnt is `unknown`. Output
+   shows a control character in a path as `?`.
 5. **Fetch and assemble.** It downloads from each dataset only the stored files
    the matches need, and joins the parts of a split file in part order. It
    checks the SHA-256 of every part and of every written file, and writes to
