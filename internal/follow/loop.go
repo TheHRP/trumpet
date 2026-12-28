@@ -102,12 +102,16 @@ func (f *Follower) mayRepublish(item feed.StatementItem) bool {
 	return true
 }
 
+// mayCleanUp reports whether a verified version is held and the pointer names
+// it, so that removing any other version cannot remove the only copy.
+func (f *Follower) mayCleanUp() bool {
+	return f.loaded && f.hasHeld && !f.pointerUnverified
+}
+
 // cleanupVersions removes every index version, crash leftover and metadata
-// sidecar except the held version's and those still retiring. It does nothing
-// until the held version has verified and the pointer names it, so it never
-// removes the only copy.
+// sidecar except the held version's and those still retiring.
 func (f *Follower) cleanupVersions() {
-	if !f.loaded || !f.hasHeld || f.pointerUnverified {
+	if !f.mayCleanUp() {
 		return
 	}
 	f.closeDue()

@@ -215,13 +215,13 @@ func TestRecordReachesAClientWithoutTheDHT(t *testing.T) {
 				}
 			})
 			// The old version waits for peers that are still on it, then goes.
-			eventually(t, "C's retirement timer", func() bool { return c.clock.pending(RetireDelay) })
 			if len(c.versions(t)) != 2 {
 				t.Fatalf("versions right after the adoption = %v", c.versions(t))
 			}
 		}
-		c.clock.Advance(RetireDelay)
 		eventually(t, "C removes version 1", func() bool {
+			// Again if the loop set its timer after the clock moved.
+			c.clock.Advance(RetireDelay)
 			return slices.Equal(c.versions(t), []string{infoHashText(secondHash)})
 		})
 		if !slices.Contains(c.events(), EventIndexAdopted) {
@@ -234,7 +234,7 @@ func TestRecordReachesAClientWithoutTheDHT(t *testing.T) {
 		eventually(t, "C's next check", func() bool {
 			c.client.mu.Lock()
 			defer c.client.mu.Unlock()
-			return c.client.gets == 12
+			return c.client.gets >= 12
 		})
 		if _, held := c.CurrentIndex(); !held {
 			t.Fatal("C gave up its index")

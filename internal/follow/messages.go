@@ -531,20 +531,18 @@ func (f *Follower) closeDue() {
 }
 
 // nextRetirement returns a channel that fires when a retiring version is to be
-// closed, or nil. One already due waits for the next check: closing it did not
-// go through because the held version is in doubt.
+// closed, or nil. While the held version is in doubt nothing is closed, so
+// there is nothing to wait for before the next check.
 func (f *Follower) nextRetirement() <-chan time.Time {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	now := f.now()
-	var next time.Duration
-	for _, retired := range f.retiring {
-		if left := retired.until.Sub(now); left > 0 && (next == 0 || left < next) {
-			next = left
-		}
-	}
-	if next == 0 {
+	if len(f.retiring) == 0 || !f.mayCleanUp() {
 		return nil
+	}
+	now := f.now()
+	next := RetireDelay
+	for _, retired := range f.retiring {
+		next = min(next, retired.until.Sub(now))
 	}
 	return f.clock.After(next)
 }
