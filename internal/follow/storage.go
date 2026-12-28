@@ -183,6 +183,7 @@ func (f *Follower) invalidateHeld() {
 	}
 	f.hasHeld = false
 	f.held = nil
+	f.heldCurrent = nil
 	f.seeded = false
 	f.loaded = false
 }
@@ -324,6 +325,7 @@ func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
 
 func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoHash string) {
 	f.held = verification
+	f.heldCurrent = nil
 	f.heldDir = dir
 	f.hasHeld = true
 	f.pointerHash = infoHash

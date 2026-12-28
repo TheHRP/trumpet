@@ -249,6 +249,9 @@ type Follower struct {
 	pointerUnverified bool
 	seeded            bool
 	seededHash        [20]byte
+	// heldCurrent caches currentHeld for the key history heldCurrentVersion.
+	heldCurrent        *index.DirectoryVerification
+	heldCurrentVersion string
 
 	statementItems map[string]feed.StatementItem
 	statements     map[string]keys.Statement
@@ -327,14 +330,16 @@ func (f *Follower) RootID() string { return f.RootStatementID() }
 // paths in the data directory.
 func (f *Follower) StoreAddress() string { return f.storeAddress }
 
-// CurrentIndex returns the verified held index, if any.
+// CurrentIndex returns the verified held index, if any, with its entries
+// authorized under the follower's current key set.
 func (f *Follower) CurrentIndex() (index.DirectoryVerification, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.hasHeld || f.held == nil {
+	held := f.currentHeld()
+	if held == nil {
 		return index.DirectoryVerification{}, false
 	}
-	return *f.held, true
+	return *held, true
 }
 
 func (f *Follower) now() time.Time {

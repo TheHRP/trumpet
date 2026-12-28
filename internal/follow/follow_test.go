@@ -2751,3 +2751,142 @@ func TestFreshFollowerStopsAtFork(t *testing.T) {
 		t.Fatal("fresh follower adopted an index while key history was forked")
 	}
 }
+
+// putRotation puts a new-feed-key statement for sequence 2 in the DHT, and
+// nowhere else, and returns the key it names and the statement.
+func (f *fixture) putRotation(after string) (keys.Key, keys.Statement) {
+	f.t.Helper()
+	next, err := keys.NewFromSeed(bytes.Repeat([]byte{0x91}, 32))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	statement, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.statement.StatementID(), next.PublicKey(), after)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	statement = statement.AddSignature(f.operator)
+	salt, err := feed.StatementSalt(f.address.RootHash, keys.KindNewFeedKey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	value := feed.EncodeStatementValue(statement.Encode())
+	item := feed.Item{Salt: salt, Sequence: 2, Value: value}
+	copy(item.Signature[:], f.operator.Sign(swarm.SigningBytes(salt, 2, value)))
+	copy(item.Key[:], f.operator.PublicKey())
+	if err := feed.PutStatementItem(context.Background(), f.dht, item); err != nil {
+		f.t.Fatal(err)
+	}
+	return next, statement
+}
+
+// checkOnlyFirstAuthorized requires e1 to count and e2 to be ignored, in the
+// log and in every field of the verification that repeats its statuses.
+func checkOnlyFirstAuthorized(t *testing.T, name string, log index.Log, verification *index.DirectoryVerification, feedKey keys.Key) {
+	t.Helper()
+	if !log.OK() || len(log.EntryInfo) != 2 {
+		t.Fatalf("%s: log ok=%v err=%v with %d statuses", name, log.OK(), log.Err, len(log.EntryInfo))
+	}
+	if !log.EntryInfo[0].OK() || log.EntryInfo[1].OK() {
+		t.Fatalf("%s: e1 ok=%v, e2 ok=%v; want only e1", name, log.EntryInfo[0].OK(), log.EntryInfo[1].OK())
+	}
+	if len(verification.VerifiedLog.AuthorizedEntries()) != 1 || len(verification.IgnoredEntries) != 1 ||
+		len(verification.Ignored) != 1 || len(verification.AllIgnored) != 1 {
+		t.Fatalf("%s: verification still reports the old statuses", name)
+	}
+	if !bytes.Equal(verification.KeySet.FeedKey, feedKey.PublicKey()) {
+		t.Fatalf("%s: verification feed key = %s, want K2", name, verification.KeySet.FeedKeyStatus())
+	}
+}
+
+func TestRotationAnchorInsideHeldLogReauthorizesIt(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	e2 := f.entry(e1.Hash(), 2)
+	infoHash := f.publish(t.TempDir(), f.log(t, []index.Entry{e1, e2}), 1)
+	before, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.Log.AuthorizedEntries()) != 2 {
+		t.Fatal("both entries should count under K1")
+	}
+
+	keyK2, statementK2 := f.putRotation(e1.Hash())
+	result, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "CheckOnce", result.Log, result.Verification, keyK2)
+	current, ok := f.follow.CurrentIndex()
+	if !ok {
+		t.Fatal("held index was dropped")
+	}
+	checkOnlyFirstAuthorized(t, "CurrentIndex", current.Log, &current, keyK2)
+	if len(before.Log.AuthorizedEntries()) != 2 || len(before.Verification.Log.AuthorizedEntries()) != 2 {
+		t.Fatal("the rotation changed an earlier result")
+	}
+
+	// The new key's record still names the held index, which does not carry
+	// the statement. A one-shot copy must use the rotated keys too.
+	record, err := feed.SignRecord(f.address.RootHash, infoHash, 2, keyK2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.PutRecord(ctx, f.dht, record.Item); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := f.follow.OneShot(ctx, filepath.Join(t.TempDir(), "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "OneShot", copied.Log, copied.Verification, keyK2)
+
+	// A restart loads the index with its own K1 history, then learns K2.
+	restarted, err := New(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = restarted.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "restart", result.Log, result.Verification, keyK2)
+
+	// An index that carries the statement replaces the re-authorized view.
+	e3, err := index.NewAdd(e2.Hash(), strings.Repeat("3", 40), "data-000003", 1003, "data", 1, keyK2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := f.publishIndex(t.TempDir(), []keys.Statement{f.statement, statementK2}, f.log(t, []index.Entry{e1, e2}, []index.Entry{e3}), 3, keyK2)
+	result, err = restarted.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Adopted || result.IndexInfoHash != next || len(result.Log.EntryInfo) != 3 ||
+		result.Log.EntryInfo[1].OK() || !result.Log.EntryInfo[2].OK() {
+		t.Fatalf("index after the rotation: adopted=%v statuses=%+v", result.Adopted, result.Log.EntryInfo)
+	}
+}
+
+func TestRotationAnchorAheadOfHeldLogKeepsHeldEntries(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	e2 := f.entry(e1.Hash(), 2)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{e1}), 1)
+	if _, err := f.follow.CheckOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	keyK2, _ := f.putRotation(e2.Hash())
+	result, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Log.OK() || len(result.Log.AuthorizedEntries()) != 1 {
+		t.Fatalf("held entry lost its effect: ok=%v err=%v", result.Log.OK(), result.Log.Err)
+	}
+	if !bytes.Equal(result.KeySet.FeedKey, keyK2.PublicKey()) {
+		t.Fatalf("feed key = %s, want K2", result.KeySet.FeedKeyStatus())
+	}
+}
