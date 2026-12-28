@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/dataset"
@@ -797,44 +796,24 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 		}
 	}
 	items := r.onlineItems()
-	items.putRootAndStatements(r.ctx)
+	putRecord := func() bool {
+		if !indexSeeded || r.options.FeedKeyPath == "" {
+			return false
+		}
+		if err := r.publishRecord(infoHash); err != nil {
+			fmt.Fprintf(r.stderr, "trumpet publish: re-put DHT record: %v; will retry\n", err)
+			return true
+		}
+		return false
+	}
+	itemsFailed := items.putRootAndStatements(r.ctx)
 
 	// A dataset pass can take hours. Keep the root item, key-statement
 	// items and record fresh while it runs, not only between datasets.
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		interval := r.options.RepublishInterval
-		if interval <= 0 {
-			interval = DefaultRepublishInterval
-		}
-		ticker := r.clock.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-r.ctx.Done():
-				return
-			case <-ticker.C():
-				items.putRootAndStatements(r.ctx)
-				if indexSeeded && r.options.FeedKeyPath != "" {
-					if err := r.publishRecord(infoHash); err != nil {
-						fmt.Fprintf(r.stderr, "trumpet publish: re-put DHT record: %v; will retry\n", err)
-					}
-				}
-			}
-		}
-	}()
-	var stopOnce sync.Once
-	stopTicker := func() {
-		stopOnce.Do(func() {
-			close(stop)
-			wg.Wait()
-		})
-	}
+	stopTicker := startPutTicker(r.ctx, r.clock, r.options.RepublishInterval, itemsFailed || !r.recordPut, func() bool {
+		itemsFailed := items.putRootAndStatements(r.ctx)
+		return putRecord() || itemsFailed
+	})
 	defer stopTicker()
 
 	for i := range r.seedResumes {
@@ -886,11 +865,7 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 	// cannot overlap this final refresh on the same item state.
 	stopTicker()
 	items.putRootAndStatements(r.ctx)
-	if indexSeeded && r.options.FeedKeyPath != "" {
-		if err := r.publishRecord(infoHash); err != nil {
-			fmt.Fprintf(r.stderr, "trumpet publish: re-put DHT record: %v; will retry\n", err)
-		}
-	}
+	putRecord()
 	return firstErr
 }
 

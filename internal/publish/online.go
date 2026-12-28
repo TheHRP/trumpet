@@ -136,8 +136,10 @@ type Online struct {
 	record     feed.Record
 	haveRecord bool
 	recordPut  bool
-	rootItem   feed.Item
-	haveRoot   bool
+	// putFailed is whether any put in the last republish pass failed.
+	putFailed bool
+	rootItem  feed.Item
+	haveRoot  bool
 
 	seededDatasets     int
 	seededIDs          map[string]bool
@@ -411,17 +413,14 @@ func (o *Online) Run(ctx context.Context) error {
 
 // Wait runs the re-put loop after Start. It returns nil when ctx is done.
 func (o *Online) Wait(ctx context.Context) error {
-	interval := o.options.RepublishInterval
-	if interval <= 0 {
-		interval = DefaultRepublishInterval
-	}
-	ticker := o.clock.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		ticker := o.clock.NewTicker(putWait(o.options.RepublishInterval, o.putFailed))
 		select {
 		case <-ctx.Done():
+			ticker.Stop()
 			return nil
 		case <-ticker.C():
+			ticker.Stop()
 			o.republish(ctx)
 			// Reconciliation can re-hash many restored datasets. Keep
 			// the items fresh during that pass too.
@@ -435,37 +434,57 @@ func (o *Online) Wait(ctx context.Context) error {
 	}
 }
 
+// putWait is the time to the next put. After a failure it is half the
+// interval, which is the design's 30-minute retry for an hourly re-put: a
+// storage node may expire an item after two hours, so a retry an hour after
+// a failed hourly re-put would come too late.
+func putWait(interval time.Duration, failed bool) time.Duration {
+	if interval <= 0 {
+		interval = DefaultRepublishInterval
+	}
+	if failed {
+		return interval / 2
+	}
+	return interval
+}
+
+// startPutTicker calls put on the re-put interval, sooner after a failure,
+// until ctx ends or the returned stop function is called. put reports
+// whether it failed. stop waits for a running put and may be called twice.
+func startPutTicker(ctx context.Context, clock Clock, interval time.Duration, failed bool, put func() bool) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			ticker := clock.NewTicker(putWait(interval, failed))
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				return
+			case <-ticker.C():
+				ticker.Stop()
+				failed = put()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // withRepublishTicker runs fn while re-putting the root item, key-statement
 // items and record on the republish interval. A single dataset or a restored
 // set can take longer than the DHT item expiry, so the ticker runs
 // concurrently with fn rather than between its steps.
 func (o *Online) withRepublishTicker(ctx context.Context, fn func() error) error {
-	interval := o.options.RepublishInterval
-	if interval <= 0 {
-		interval = DefaultRepublishInterval
-	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := o.clock.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C():
-				o.republish(ctx)
-			}
-		}
-	}()
-	err := fn()
-	close(stop)
-	wg.Wait()
-	return err
+	stop := startPutTicker(ctx, o.clock, o.options.RepublishInterval, o.putFailed, func() bool {
+		o.republish(ctx)
+		return o.putFailed
+	})
+	defer stop()
+	return fn()
 }
 
 // reconcileDatasets retries dataset stop and seed reconciliation after an
@@ -899,8 +918,9 @@ type recordPlan struct {
 }
 
 // putRootAndStatements re-puts the root item and every current ready-made
-// key-statement item. It holds no private key and writes no record state.
-func (o *Online) putRootAndStatements(ctx context.Context) {
+// key-statement item, and reports whether a put failed. It holds no private
+// key and writes no record state.
+func (o *Online) putRootAndStatements(ctx context.Context) (failed bool) {
 	if !o.haveRoot {
 		// A transient read or save failure at startup must not disable
 		// root-item publication for the life of the process.
@@ -911,13 +931,16 @@ func (o *Online) putRootAndStatements(ctx context.Context) {
 	if o.haveRoot {
 		if err := feed.PutRootItem(ctx, o.client, o.rootItem); err != nil {
 			fmt.Fprintf(o.stderr, "trumpet publish: put root item: %v; will retry\n", err)
+			failed = true
 		}
 	}
 	for _, item := range o.statementItems() {
 		if err := feed.PutStatementItem(ctx, o.client, item); err != nil {
 			fmt.Fprintf(o.stderr, "trumpet publish: put key-statement item: %v; will retry\n", err)
+			failed = true
 		}
 	}
+	return failed
 }
 
 // planRecord works out the record for the current index. A re-put of the
@@ -1147,10 +1170,16 @@ func loadRecordForFeed(work *WorkDir, root keys.RootStatement, feedKey keys.Key)
 
 // republish puts the root item, the ready-made key-statement items and the
 // record. A failed put is reported on stderr and retried at the next tick;
-// seeding continues. The sequence is written only after a successful put.
+// seeding continues.
 func (o *Online) republish(ctx context.Context) {
-	o.putRootAndStatements(ctx)
+	itemsFailed := o.putRootAndStatements(ctx)
+	o.putRecord(ctx)
+	o.putFailed = itemsFailed || !o.recordPut
+}
 
+// putRecord plans, reserves, puts and saves the record, and leaves the
+// outcome in recordPut. The sequence is written only after a successful put.
+func (o *Online) putRecord(ctx context.Context) {
 	plan, err := planRecord(ctx, o.client, o.work, o.state, o.root, o.feedKey, o.indexInfo)
 	if err != nil {
 		if !o.haveRecord {

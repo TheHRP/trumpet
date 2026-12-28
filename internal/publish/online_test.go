@@ -373,6 +373,76 @@ func TestTOOT38DHTOutageKeepsSeedingAndRetries(t *testing.T) {
 	assertLastSequence(t, work, 1, published.IndexInfoText)
 }
 
+// intervalClock hands each new ticker's interval to the test, which then
+// decides when it fires.
+type intervalClock struct {
+	intervals chan time.Duration
+	ch        chan time.Time
+}
+
+func (c *intervalClock) Now() time.Time { return testNow }
+
+func (c *intervalClock) NewTicker(d time.Duration) Ticker {
+	c.intervals <- d
+	return &onlineTestTicker{ch: c.ch}
+}
+
+// TestTOOT38OutageIsRetriedSooner recovers inside one running process, and
+// checks the design's timing: 30 minutes after a failed put, an hour after a
+// successful one.
+func TestTOOT38OutageIsRetriedSooner(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	fakeSwarm := swarm.NewFakeSwarm()
+	client := fakeSwarm.NewClient(swarm.FakeClientConfig{DataDir: work})
+	fakeSwarm.DHT.SetFault(errors.New("DHT unreachable"))
+	var stdout, stderr bytes.Buffer
+	online := startOnlineForTest(t, work, id.keyPath, client, &onlineTestClock{now: testNow}, &stdout, &stderr)
+	defer online.Close()
+	fakeSwarm.DHT.SetFault(nil)
+
+	clock := &intervalClock{intervals: make(chan time.Duration), ch: make(chan time.Time)}
+	online.clock = clock
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- online.Wait(ctx) }()
+	next := func() time.Duration {
+		t.Helper()
+		select {
+		case d := <-clock.intervals:
+			return d
+		case <-time.After(10 * time.Second):
+			t.Fatal("no new ticker")
+			return 0
+		}
+	}
+	if got := next(); got != 30*time.Minute {
+		t.Fatalf("wait after a failed put = %v, want 30m", got)
+	}
+	clock.ch <- testNow
+	// The dataset pass and then the main loop both start a ticker.
+	for _, name := range []string{"dataset pass", "main loop"} {
+		if got := next(); got != time.Hour {
+			t.Fatalf("%s wait after a successful put = %v, want 1h", name, got)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	record, found, err := feed.GetRecord(context.Background(), client, id.root.RootHash(), id.feed.PublicKey(), nil)
+	if err != nil || !found || record.Sequence() != 1 {
+		t.Fatalf("record after recovery: sequence=%d found=%v err=%v", record.Sequence(), found, err)
+	}
+}
+
 func TestTOOT38RunStopsCleanly(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
