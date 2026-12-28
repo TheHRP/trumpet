@@ -299,7 +299,7 @@ func (s *Store) ensureParentDirLocked(relative string) error {
 	if err != nil {
 		return err
 	}
-	return os.MkdirAll(resolved, 0o700)
+	return s.makeDirLocked(resolved)
 }
 
 // MarshalText returns the canonical state-file bytes: the version header,

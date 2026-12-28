@@ -208,10 +208,19 @@ func markerModTime(t *testing.T, path string) time.Time {
 	return info.ModTime()
 }
 
-// A deleted folder and the empty mount point an unplugged disk leaves behind
-// must both stay as they are.
+// Nothing is written to whatever is left at the path: no folder, the empty
+// mount point of an unplugged disk, or another data directory.
 func TestDisappearedDirectoryIsNotRecreated(t *testing.T) {
-	for name, mountPoint := range map[string]bool{"deleted": false, "empty mount point": true} {
+	for name, leave := range map[string]func(root string) error{
+		"deleted":           func(string) error { return nil },
+		"empty mount point": func(root string) error { return os.Mkdir(root, 0o700) },
+		"another data directory": func(root string) error {
+			if err := os.Mkdir(root, 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(root, MarkerName), []byte(MarkerContents), 0o600)
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
 			s, err := Open(filepath.Join(t.TempDir(), "data"))
 			if err != nil {
@@ -222,18 +231,20 @@ func TestDisappearedDirectoryIsNotRecreated(t *testing.T) {
 			if _, err := s.LoadDurable(now); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.RemoveAll(s.Root()); err != nil {
+			// Keep the original, so its identity cannot be reused.
+			moved := s.Root() + "-moved"
+			if err := os.Rename(s.Root(), moved); err != nil {
 				t.Fatal(err)
 			}
-			if mountPoint {
-				if err := os.Mkdir(s.Root(), 0o700); err != nil {
-					t.Fatal(err)
-				}
+			if err := leave(s.Root()); err != nil {
+				t.Fatal(err)
 			}
+			before, _ := os.ReadDir(s.Root())
 
 			hash := strings.Repeat("a", 40)
 			for operation, run := range map[string]func() error{
 				"CheckPresent":  s.CheckPresent,
+				"MakeDir":       func() error { return s.MakeDir(filepath.Join(s.Root(), "feeds")) },
 				"SaveState":     func() error { return s.SaveState(NewState()) },
 				"SaveFeedState": func() error { return s.SaveFeedState("feed", NewState()) },
 				"SaveRootItem":  func() error { return s.SaveRootItem("feed", []byte("item")) },
@@ -246,12 +257,24 @@ func TestDisappearedDirectoryIsNotRecreated(t *testing.T) {
 					t.Errorf("%s = %v, want ErrDirectoryGone", operation, err)
 				}
 			}
-			if mountPoint {
-				if names := directoryNames(t, s.Root()); len(names) != 0 {
-					t.Fatalf("files were written: %v", names)
+			if after, _ := os.ReadDir(s.Root()); len(after) != len(before) {
+				t.Fatalf("files were written: %v", after)
+			}
+			if name == "deleted" {
+				if _, err := os.Lstat(s.Root()); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the folder was recreated: %v", err)
 				}
-			} else if _, err := os.Lstat(s.Root()); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("the folder was recreated: %v", err)
+			}
+
+			// The original coming back does not revive this store.
+			if err := os.RemoveAll(s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(moved, s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CheckPresent(); !errors.Is(err, ErrDirectoryGone) {
+				t.Fatalf("CheckPresent after the folder came back = %v", err)
 			}
 		})
 	}

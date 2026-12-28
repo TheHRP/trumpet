@@ -21,15 +21,6 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// makeDir creates a folder inside the data directory, but never the data
-// directory itself once that has disappeared.
-func (f *Follower) makeDir(dir string) error {
-	if err := f.opts.Store.CheckPresent(); err != nil {
-		return err
-	}
-	return os.MkdirAll(dir, 0o700)
-}
-
 // load reads the rebuildable per-feed caches and, when possible, the index
 // named by the current pointer. A pointer is only a locator: its version is
 // used as the held log only after the directory, metadata, complete file set
@@ -309,7 +300,7 @@ func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, 
 	}
 	_ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash)
 	defer func() { _ = f.opts.Store.RemoveIndexScratch(f.storeAddress, infoHash) }()
-	if err := f.makeDir(scratch); err != nil {
+	if err := f.opts.Store.MakeDir(scratch); err != nil {
 		return index.DirectoryVerification{}, err
 	}
 	if err := copyMatchingIndexFiles(dir, scratch, metadata); err != nil {
@@ -858,7 +849,7 @@ func (f *Follower) saveStatementItems(items []feed.StatementItem) {
 	if err != nil {
 		return
 	}
-	if err := f.makeDir(dir); err != nil {
+	if err := f.opts.Store.MakeDir(dir); err != nil {
 		return
 	}
 	for _, item := range items {
@@ -901,7 +892,7 @@ func (f *Follower) saveStatementItems(items []feed.StatementItem) {
 		}
 		if writeTransport {
 			f.statementItems[key] = item
-			if err := f.makeDir(filepath.Dir(path)); err == nil {
+			if err := f.opts.Store.MakeDir(filepath.Dir(path)); err == nil {
 				_ = feed.SaveItem(path, item.Item)
 			}
 		}
@@ -991,6 +982,12 @@ func copyMatchingIndexFiles(from, to string, metadata []byte) error {
 	if len(info.Files) != len(info.FileSizes) {
 		return fmt.Errorf("%w: file sizes are inconsistent", errUnsafeIndexMetadata)
 	}
+	// Work from the open folder, so a copy never recreates one that vanished.
+	target, err := os.OpenRoot(to)
+	if err != nil {
+		return err
+	}
+	defer target.Close()
 	for i, name := range info.Files {
 		if name == "" || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || len(name) >= 3 && name[:3] == "../" {
 			return fmt.Errorf("%w: unsafe path %q", errUnsafeIndexMetadata, name)
@@ -1006,15 +1003,15 @@ func copyMatchingIndexFiles(from, to string, metadata []byte) error {
 		if !fileInfo.Mode().IsRegular() || fileInfo.Size() != info.FileSizes[i] {
 			continue
 		}
-		destination := filepath.Join(to, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+		destination := filepath.FromSlash(name)
+		if err := target.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 			return err
 		}
 		in, err := os.Open(source)
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		out, err := target.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			_ = in.Close()
 			return err

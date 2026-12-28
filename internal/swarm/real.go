@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,8 +32,8 @@ var (
 
 // Config configures a Client. Port 0 uses DefaultPort.
 type Config struct {
-	// DataDir is the client's one data directory. Every file the client
-	// writes is inside it.
+	// DataDir is the client's one data directory. It must exist. Every file
+	// the client writes is inside it.
 	DataDir string
 	// Port is the BitTorrent and DHT port. The same number is used for TCP
 	// and UDP.
@@ -51,6 +52,7 @@ type Real struct {
 	mu             sync.Mutex
 	torrent        *torrent.Client
 	dataDir        string
+	dataDirInfo    os.FileInfo
 	defaultStorage storage.ClientImplCloser
 	dirs           map[[20]byte]string
 	storages       map[[20]byte]storage.ClientImplCloser
@@ -106,6 +108,13 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 	if err != nil {
 		return nil, err
 	}
+	dataDirInfo, err := os.Stat(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("swarm: data directory: %w", err)
+	}
+	// On Windows the file's identity is read at the first comparison. Read it
+	// now, while the folder is certainly the right one.
+	os.SameFile(dataDirInfo, dataDirInfo)
 
 	torrentConfig := torrent.NewDefaultClientConfig()
 	torrentConfig.DataDir = dataDir
@@ -175,6 +184,7 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 		server:         server,
 		torrent:        client,
 		dataDir:        dataDir,
+		dataDirInfo:    dataDirInfo,
 		defaultStorage: defaultStorage,
 		dirs:           make(map[[20]byte]string),
 		storages:       make(map[[20]byte]storage.ClientImplCloser),
@@ -282,7 +292,7 @@ func (r *Real) seed(ctx context.Context, dir, name string, pieceLength int64) (T
 		return Torrent{}, err
 	}
 
-	torrentStorage := newFileStorage(target)
+	torrentStorage := r.newStorage(target)
 	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
 		InfoHash:  metainfo.Hash(t.InfoHash),
 		InfoBytes: infoBytes,
@@ -398,7 +408,7 @@ func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (To
 		return Torrent{}, fmt.Errorf("%w: torrent is already open in %s", ErrTorrentNotFound, existingDir)
 	}
 
-	torrentStorage := newFileStorage(target)
+	torrentStorage := r.newStorage(target)
 	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
 		InfoHash:  infoHash,
 		InfoBytes: mi.InfoBytes,
@@ -460,7 +470,7 @@ func (r *Real) Fetch(ctx context.Context, infoHash [20]byte, dir string, files [
 		return fmt.Errorf("swarm: torrent is already open in %s", existingDir)
 	}
 
-	torrentStorage := newFileStorage(target)
+	torrentStorage := r.newStorage(target)
 	tr, isNew := client.AddTorrentOpt(torrent.AddTorrentOpts{
 		InfoHash:         metainfo.Hash(infoHash),
 		Storage:          torrentStorage,
@@ -843,6 +853,63 @@ func (r *Real) forget(infoHash [20]byte) {
 	if storage != nil {
 		_ = storage.Close()
 	}
+}
+
+// newStorage is newFileStorage for a folder inside the data directory. The
+// library creates missing folders as it writes, so every write first checks
+// that the data directory is still the one the client started with.
+func (r *Real) newStorage(dir string) storage.ClientImplCloser {
+	return presentStorage{newFileStorage(dir), r.checkDataDir}
+}
+
+func (r *Real) checkDataDir() error {
+	info, err := os.Stat(r.dataDir)
+	if err != nil {
+		return fmt.Errorf("swarm: data directory has disappeared: %w", err)
+	}
+	if !os.SameFile(info, r.dataDirInfo) {
+		return fmt.Errorf("swarm: data directory %s was replaced", r.dataDir)
+	}
+	return nil
+}
+
+type presentStorage struct {
+	storage.ClientImplCloser
+	check func() error
+}
+
+func (s presentStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	if err := s.check(); err != nil {
+		return storage.TorrentImpl{}, err
+	}
+	opened, err := s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
+	if err != nil {
+		return opened, err
+	}
+	piece := opened.Piece
+	opened.Piece = func(p metainfo.Piece) storage.PieceImpl {
+		return presentPiece{piece(p).(filePiece), s.check}
+	}
+	return opened, nil
+}
+
+// filePiece is what the library's file storage returns. WriterTo is its
+// optional fast path for hashing.
+type filePiece interface {
+	storage.PieceImpl
+	io.WriterTo
+}
+
+type presentPiece struct {
+	filePiece
+	check func() error
+}
+
+func (p presentPiece) WriteAt(data []byte, offset int64) (int, error) {
+	if err := p.check(); err != nil {
+		return 0, err
+	}
+	return p.filePiece.WriteAt(data, offset)
 }
 
 func newFileStorage(dir string) storage.ClientImplCloser {
