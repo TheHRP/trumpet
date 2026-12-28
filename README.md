@@ -58,6 +58,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository. `CLAUDE.md` is a symlink to it.
 - [docs/open-model-feed.md](docs/open-model-feed.md): a draft content policy and publishing plan for a feed of openly licensed AI models. Not in force; nothing is published.
 - [docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md): the advisory Ergo/Ponytail pull-request review, its local entry point, and the GitHub/AWS permissions, secrets and setup it needs.
+- [docs/recovery-without-trumpet.md](docs/recovery-without-trumpet.md): the tested procedure for restoring a feed with a stock BitTorrent client and shell tools, without the Trumpet binary.
 
 ## Credit
 
