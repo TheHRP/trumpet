@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -70,18 +71,12 @@ func TestPublishSeedOnlyTakesNoDirectoryAndNeedsAFeedKey(t *testing.T) {
 	}
 }
 
-func TestReorderPublishArgsSeedOnlyIsABooleanFlag(t *testing.T) {
-	positional, flags := reorderPublishArgs([]string{"--seed-only", "--work-dir", "work", "--port", "1234"})
-	if len(positional) != 0 {
-		t.Fatalf("positional = %v, want none", positional)
-	}
-	want := []string{"--seed-only", "--work-dir", "work", "--port", "1234"}
-	if len(flags) != len(want) {
-		t.Fatalf("flags = %v, want %v", flags, want)
-	}
-	for i := range want {
-		if flags[i] != want[i] {
-			t.Fatalf("flags = %v, want %v", flags, want)
+func TestReorderPublishArgsModeFlagsAreBoolean(t *testing.T) {
+	for _, mode := range []string{"--seed-only", "--repair-root-item"} {
+		args := []string{mode, "--work-dir", "work", "--feed-key", "feed.key"}
+		positional, flags := reorderPublishArgs(args)
+		if len(positional) != 0 || !slices.Equal(flags, args) {
+			t.Fatalf("reorder %v = %v, %v; want the flags unchanged", args, positional, flags)
 		}
 	}
 }

@@ -815,8 +815,8 @@ func TestTOOT38SupersededStatementItemsAreNotReput(t *testing.T) {
 		root: id.root,
 		verified: index.DirectoryVerification{
 			KeySet: keys.KeySet{
-				FeedKeyHistory:  terms,
-				ChainStatements: []keys.Statement{oldStatement, newStatement},
+				FeedKeyHistory:       terms,
+				KeyHistoryStatements: []keys.Statement{oldStatement, newStatement},
 			},
 			KeyStatements: []keys.Statement{oldStatement, newStatement},
 		},
@@ -884,7 +884,7 @@ func TestTOOT38IgnoredStatementDoesNotSuppressValidItem(t *testing.T) {
 				FeedKeyHistory: []keys.FeedKeyTerm{{
 					Statement: valid, StatementID: valid.StatementID(), Sequence: valid.Sequence, FeedKey: id.feed.PublicKey(),
 				}},
-				ChainStatements: []keys.Statement{valid},
+				KeyHistoryStatements: []keys.Statement{valid},
 			},
 			KeyStatements: []keys.Statement{valid, bad},
 		},
@@ -1465,9 +1465,9 @@ func TestTOOT38ForeignStatementDoesNotSuppressValidItem(t *testing.T) {
 		root: id.root,
 		verified: index.DirectoryVerification{
 			KeySet: keys.KeySet{
-				OperatorKey:     id.root.OperatorKey,
-				TrusteeKeys:     id.root.TrusteeKeys,
-				ChainStatements: []keys.Statement{local},
+				OperatorKey:          id.root.OperatorKey,
+				TrusteeKeys:          id.root.TrusteeKeys,
+				KeyHistoryStatements: []keys.Statement{local},
 			},
 			KeyStatements: []keys.Statement{local, foreign},
 		},
@@ -2053,6 +2053,9 @@ func TestTOOT38ReissuedHintIsPreserved(t *testing.T) {
 		IndexInfoHash:      second.IndexInfoText,
 		NextRecordSequence: 2,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFeedAddress(workDir, staleAddress.String()); err != nil {
 		t.Fatal(err)
 	}
 	// The reissued address is only usable after the rotation if the
@@ -2686,7 +2689,7 @@ func TestTOOT38ChainInvalidStatementDoesNotSuppressValidItem(t *testing.T) {
 		{Statement: id.statement, FirstSeen: testNow},
 		{Statement: bad, FirstSeen: testNow},
 	}, testNow)
-	for _, statement := range set.ChainStatements {
+	for _, statement := range set.KeyHistoryStatements {
 		if statement.StatementID() == bad.StatementID() {
 			t.Fatal("chain-invalid statement is in the resolver's chain")
 		}
@@ -2778,7 +2781,7 @@ func TestTOOT38LookupFailureKeepsHigherReservation(t *testing.T) {
 	}
 }
 
-func TestTOOT38AppendRecoversHintFromRootItem(t *testing.T) {
+func TestTOOT38AppendRecoversHintFromFeedAddress(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
@@ -2838,7 +2841,7 @@ func TestTOOT38AppendRecoversHintFromRootItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(address.FeedKeyHint, id.feed.PublicKey()) {
-		t.Fatalf("append hint = %s, want root.item's key", keys.EncodePublicKey(address.FeedKeyHint))
+		t.Fatalf("append hint = %s, want the original feed key", keys.EncodePublicKey(address.FeedKeyHint))
 	}
 }
 
@@ -3826,6 +3829,23 @@ func TestTOOT38RepairRootItemRestoresRotatedAddress(t *testing.T) {
 	rootPath := filepath.Join(work, rootItemFileName)
 	if err := os.Remove(rootPath); err != nil {
 		t.Fatal(err)
+	}
+	// The rotation is done, so the lost item is a warning: neither a
+	// publish nor a takedown may depend on a key that may be gone.
+	var stderr bytes.Buffer
+	rotated.Stderr = &stderr
+	writeTestFile(t, filepath.Join(source, "new.txt"), []byte("new"), 0o644)
+	if _, err := Run(context.Background(), rotated); err != nil {
+		t.Fatalf("publish after the rotation: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "--repair-root-item") {
+		t.Fatalf("stderr does not name the repair: %s", stderr.String())
+	}
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	entryPath := filepath.Join(base, "delete.entry")
+	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindDelete, head.Head, head.Datasets[0].DatasetID, id.operator))
+	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryPaths: []string{entryPath}, NoSeed: true, Now: testNow}); err != nil {
+		t.Fatalf("delete after the rotation: %v", err)
 	}
 	if err := RepairRootItem(RepairRootItemOptions{WorkDir: work, FeedKeyPath: id.keyPath}); err != nil {
 		t.Fatal(err)

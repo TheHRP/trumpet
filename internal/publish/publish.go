@@ -22,6 +22,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
+// createDatasetTorrentWithTempDir is the dataset writer publish uses. It is
+// indirected so tests can verify that every dataset torrent is staged in
+// the managed temporary directory.
+var createDatasetTorrentWithTempDir = dataset.CreateDatasetTorrentWithTempDir
+
 // Options are the inputs of one offline publish run. File paths are read
 // exactly as the command-line flags name them.
 type Options struct {
@@ -124,10 +129,6 @@ type publishRun struct {
 	newStmts     []keys.Statement
 	nextSeq      map[string]int
 	nextRecord   int64
-
-	// seedOnlyRepair lets the online half start without a root item it
-	// cannot sign; offline publish and append keep the strict check.
-	seedOnlyRepair bool
 
 	dataPlans    []plannedDataset
 	catalogPlans []plannedDataset
@@ -390,10 +391,13 @@ func workDirIsFirstMode(path string, recover bool) (bool, error) {
 		return false, err
 	}
 	if indexEntries == 0 {
-		// A publish-state or signed record names a feed whose index must
-		// exist. Refuse to replace that history with a fresh first run.
-		if fileExists(filepath.Join(path, PublishStateFile)) || fileExists(filepath.Join(path, "dht-record.item")) {
-			return false, fmt.Errorf("publish: work directory has publish state but no index directory")
+		// A publish-state, feed-address or signed record names a feed
+		// whose index must exist. Refuse to replace that history with a
+		// fresh first run.
+		if fileExists(filepath.Join(path, PublishStateFile)) ||
+			fileExists(filepath.Join(path, FeedAddressFile)) ||
+			fileExists(filepath.Join(path, "dht-record.item")) {
+			return false, fmt.Errorf("publish: work directory has publish state or a feed address but no index directory")
 		}
 		return true, nil
 	}
@@ -496,44 +500,16 @@ func (r *publishRun) loadIdentity() error {
 
 	// Later runs take the root and policy from the verified index. The
 	// flags may repeat them, but must not change them.
-	state, haveState, stateErr := readPublishState(r.work)
-	if stateErr != nil {
-		// publish-state is a cache: the verified index can rebuild it.
-		haveState = false
+	rootBytes, err := readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read existing root statement: %w", err)
 	}
-	address := keys.FeedAddress{}
-	var rootBytes []byte
-	if haveState {
-		address, err = keys.ParseFeedAddress(state.Address)
-		if err != nil {
-			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
-		}
-		rootBytes, err = readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
-		if err != nil {
-			return fmt.Errorf("publish: read existing root statement: %w", err)
-		}
-		if address.RootHash != sha256.Sum256(rootBytes) {
-			// A cache for another feed must not block this one.
-			haveState = false
-		}
+	if _, err := keys.ParseRootStatement(rootBytes); err != nil {
+		return fmt.Errorf("publish: parse existing root statement: %w", err)
 	}
-	if !haveState {
-		if rootBytes == nil {
-			rootBytes, err = readFileIfRegular(filepath.Join(r.work.IndexDir(), index.IndexRootFile))
-			if err != nil {
-				return fmt.Errorf("publish: read existing root statement: %w", err)
-			}
-		}
-		if _, err := keys.ParseRootStatement(rootBytes); err != nil {
-			return fmt.Errorf("publish: parse existing root statement: %w", err)
-		}
-		address, err = keys.NewFeedAddress(rootBytes, feedKey.PublicKey())
-		if err != nil {
-			return fmt.Errorf("publish: build feed address: %w", err)
-		}
-		if cached, ok := addressFromRootItem(r.work, rootBytes); ok {
-			address = cached
-		}
+	address, err := requireDurableFeedAddress(r.work, sha256.Sum256(rootBytes))
+	if err != nil {
+		return err
 	}
 	r.address = address
 	r.supplied = supplied
@@ -760,7 +736,7 @@ func (r *publishRun) packNew() error {
 	r.skipped = append([]dataset.Entry(nil), packed.Skipped...)
 
 	for _, description := range packed.Datasets {
-		torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+		torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 		if err != nil {
 			return fmt.Errorf("publish: create torrent for %s: %w", description.Name, err)
 		}
@@ -815,6 +791,10 @@ func (r *publishRun) appendCatalogEntries() error {
 	}
 
 	catalogSequence := r.nextSeq[catalog.Collection]
+	managed, err := r.work.ManagedTempDir()
+	if err != nil {
+		return err
+	}
 	for chunkIndex, chunk := range r.newDataSegs {
 		segmentNumber := r.oldSegments + chunkIndex + 1
 		sources := make([]catalog.Dataset, 0, len(chunk))
@@ -846,7 +826,7 @@ func (r *publishRun) appendCatalogEntries() error {
 		}
 		catalogSequence += len(built.Datasets)
 		for _, description := range built.Datasets {
-			torrent, err := dataset.CreateDatasetTorrent(r.ctx, r.client, description.Directory, description.Name, r.work.Root)
+			torrent, err := createDatasetTorrentWithTempDir(r.ctx, r.client, description.Directory, description.Name, r.work.Root, managed)
 			if err != nil {
 				return fmt.Errorf("publish: create catalog torrent for %s: %w", description.Name, err)
 			}
@@ -1068,23 +1048,18 @@ func (r *publishRun) noNewResult(result Result) (Result, error) {
 	return result, nil
 }
 
-// repairMetadata makes the index torrent and publish-state agree with the
-// verified index. It is what makes an interrupted commit or a deleted cache
-// harmless on a run that has nothing new to publish: unchanged files are
-// left byte-for-byte alone, and a missing or stale one is rewritten.
 // repairWorkIndex rebuilds index.torrent and publish-state from the
 // verified index directory after an interrupted commit. It is the same
 // repair path a no-op publish uses, exposed for the online half so
 // seed-only never serves a stale index.torrent beside a newer index.
 func repairWorkIndex(ctx context.Context, work *WorkDir, root keys.RootStatement, address keys.FeedAddress, feedKey keys.Key, stderr io.Writer) (swarm.Torrent, string, int64, error) {
 	run := &publishRun{
-		ctx:            ctx,
-		work:           work,
-		root:           root,
-		address:        address,
-		feedKey:        feedKey,
-		stderr:         stderr,
-		seedOnlyRepair: true,
+		ctx:     ctx,
+		work:    work,
+		root:    root,
+		address: address,
+		feedKey: feedKey,
+		stderr:  stderr,
 	}
 	// The online half does not need a new-sequence floor here. A zero
 	// tells repairMetadata to preserve the sequence and reservation
@@ -1118,6 +1093,10 @@ func (r *publishRun) writeNextRecordSequence() error {
 	return nil
 }
 
+// repairMetadata makes the index torrent, feed-address copy and publish-state
+// agree with the verified index. It is what makes an interrupted commit or a
+// deleted cache harmless on a run that has nothing new to publish: unchanged
+// files are left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
 	order, authoritative, err := r.currentIndexOrder()
 	if err != nil {
@@ -1158,13 +1137,16 @@ func (r *publishRun) repairMetadata() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
+	if err := committedWriteError(r.stderr, repairFeedAddress(r.work, addressText)); err != nil {
+		return fmt.Errorf("publish: repair feed address: %w", err)
+	}
 	desired := publishState{
 		Address:            addressText,
 		FeedKey:            r.feedKey.PublicKeyText(),
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
 	}
-	state, ok, err := readPublishState(r.work)
+	state, ok, err := readPublishStateForRoot(r.work, r.root.RootHash())
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
@@ -1173,10 +1155,6 @@ func (r *publishRun) repairMetadata() error {
 			// still hold the only reservation this run has.
 			return fmt.Errorf("publish: read publish state: %w", err)
 		}
-		ok = false
-	}
-	if ok && !state.matchesRoot(r.root.RootHash()) {
-		// A cache for another feed is not evidence for this one.
 		ok = false
 	}
 	if desired.NextRecordSequence < 1 {
@@ -1221,10 +1199,8 @@ func (r *publishRun) repairMetadata() error {
 	if desired.NextRecordIndex != "" && reservedSequence <= desired.LastRecordSequence {
 		desired.NextRecordIndex = ""
 	}
-	if err := writeHintRootItem(r.work, r.stderr, r.root, r.address, r.feedKey); err != nil {
-		if !r.seedOnlyRepair || !errors.Is(err, errRootItemHintUnavailable) {
-			return err
-		}
+	if err := r.ensureRootItem(); err != nil {
+		return err
 	}
 	if !ok || state != desired {
 		if err := writePublishState(r.work, desired); err != nil {
@@ -1528,7 +1504,7 @@ type recordedIndexHashes struct {
 // record is only a fallback because it can lag behind the index on disk.
 func (r *publishRun) recordedIndexHashes() recordedIndexHashes {
 	var recorded recordedIndexHashes
-	if state, ok, err := readPublishState(r.work); err == nil && ok && state.matchesRoot(r.root.RootHash()) {
+	if state, ok, err := readPublishStateForRoot(r.work, r.address.RootHash); err == nil && ok {
 		if id, err := dataset.ParseDatasetID(state.IndexInfoHash); err == nil {
 			recorded.state = [20]byte(id)
 			recorded.hasState = true
@@ -1586,7 +1562,7 @@ func (r *publishRun) computeNextRecordSequence() error {
 // A malformed state file is a cache miss, exactly as it is for
 // nextRecordSequence.
 func lastRecordForFeed(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, string, error) {
-	state, ok, err := readPublishState(work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
@@ -1594,7 +1570,7 @@ func lastRecordForFeed(work *WorkDir, feedKeyText string, rootHash [32]byte) (in
 		}
 		ok = false
 	}
-	if !ok || state.FeedKey != feedKeyText || !state.matchesRoot(rootHash) {
+	if !ok || state.FeedKey != feedKeyText {
 		return 0, "", nil
 	}
 	return state.LastRecordSequence, state.LastRecordIndex, nil
@@ -1622,7 +1598,7 @@ func reportNextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]by
 // sequence it was about to put. The offline half preserves it so a new
 // index cannot reuse a sequence that may already have been put.
 func nextRecordIndex(work *WorkDir, feedKeyText string, rootHash [32]byte) (string, error) {
-	state, ok, err := readPublishState(work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
@@ -1630,7 +1606,7 @@ func nextRecordIndex(work *WorkDir, feedKeyText string, rootHash [32]byte) (stri
 		}
 		ok = false
 	}
-	if !ok || state.FeedKey != feedKeyText || !state.matchesRoot(rootHash) {
+	if !ok || state.FeedKey != feedKeyText {
 		return "", nil
 	}
 	if state.NextRecordIndex == "" {
@@ -1663,16 +1639,13 @@ func nextRecordIndex(work *WorkDir, feedKeyText string, rootHash [32]byte) (stri
 // record, so a lost or malformed state file never lowers it.
 func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte, currentIndexText string) (int64, error) {
 	next := int64(1)
-	state, ok, err := readPublishState(work)
+	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
 		var parseErr *publishStateParseError
 		if !errors.As(err, &parseErr) {
 			// A path escape or an I/O failure is not a cache miss.
 			return 0, err
 		}
-		ok = false
-	}
-	if ok && !state.matchesRoot(rootHash) {
 		ok = false
 	}
 	if ok && state.FeedKey == feedKeyText && state.LastRecordSequence == math.MaxInt64 &&
@@ -1770,9 +1743,32 @@ func (r *publishRun) commitHook(point string) error {
 }
 
 // errRootItemHintUnavailable marks a root item that cannot be created
-// because the address hint key is not held. Seed-only may continue without
-// it; an offline publish or append must not advance the feed.
+// because the address hint key is not held. Only a run that changes the feed
+// key stops on it; every other run warns and continues.
 var errRootItemHintUnavailable = errors.New("root item hint key unavailable")
+
+// ensureRootItem writes root.item while the hint key is held. A run that
+// changes the feed key is refused without it, because the old key is about
+// to be put away. After the change a lost item is only a warning: the old
+// key may be gone for good, and that must not block the archive.
+func (r *publishRun) ensureRootItem() error {
+	err := writeHintRootItem(r.work, r.stderr, r.root, r.address, r.feedKey)
+	rotates := r.existing != nil && !bytes.Equal(r.existing.KeySet.FeedKey, r.feedKey.PublicKey())
+	if rotates {
+		return err
+	}
+	return warnRootItemHintUnavailable(r.stderr, err)
+}
+
+func warnRootItemHintUnavailable(stderr io.Writer, err error) error {
+	if !errors.Is(err, errRootItemHintUnavailable) {
+		return err
+	}
+	if stderr != nil {
+		fmt.Fprintf(stderr, "trumpet publish: warning: %v; new clients cannot find the feed from its address until then\n", err)
+	}
+	return nil
+}
 
 // writeHintRootItem creates the root item while the offline publisher
 // still holds the address hint key. The first offline publish writes it, so
@@ -1845,6 +1841,18 @@ func (r *publishRun) commit() error {
 			rollback()
 		}
 	}()
+	var stagedAddress string
+	if r.first {
+		addressText, err := r.address.Text()
+		if err != nil {
+			return fmt.Errorf("publish: encode feed address: %w", err)
+		}
+		stagedAddress, err = stageFeedAddress(r.work, addressText)
+		if err != nil {
+			return fmt.Errorf("publish: stage feed address: %w", err)
+		}
+		defer func() { _ = os.Remove(stagedAddress) }()
+	}
 	for _, plan := range append(append([]plannedDataset(nil), r.dataPlans...), r.catalogPlans...) {
 		final := filepath.Join(r.work.DatasetsDir(), plan.id)
 		same, err := commitDatasetDirectory(plan.description.Directory, final)
@@ -1937,8 +1945,23 @@ func (r *publishRun) commit() error {
 	if err != nil {
 		return fmt.Errorf("publish: read publish state: %w", err)
 	}
-	if err := writeHintRootItem(r.work, r.stderr, r.root, r.address, r.feedKey); err != nil {
+	if err := r.ensureRootItem(); err != nil {
 		return err
+	}
+	addressExisted := fileExists(r.work.FeedAddressPath())
+	removeNewAddress := func() {
+		if !addressExisted {
+			_ = os.Remove(r.work.FeedAddressPath())
+		}
+	}
+	if r.first {
+		if err := os.Rename(stagedAddress, r.work.FeedAddressPath()); err != nil {
+			removeNewAddress()
+			return fmt.Errorf("publish: install feed address: %w", err)
+		}
+	} else if err := committedWriteError(r.stderr, repairFeedAddress(r.work, addressText)); err != nil {
+		removeNewAddress()
+		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, publishState{
 		Address:            addressText,
@@ -1950,6 +1973,7 @@ func (r *publishRun) commit() error {
 		NextRecordIndex:    nextRecordIndex,
 	}); err != nil {
 		if warn := committedWriteError(r.stderr, err); warn != nil {
+			removeNewAddress()
 			return fmt.Errorf("publish: write publish state: %w", warn)
 		}
 	}

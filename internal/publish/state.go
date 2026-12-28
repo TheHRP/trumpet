@@ -66,6 +66,26 @@ func readPublishState(work *WorkDir) (publishState, bool, error) {
 	return state, true, nil
 }
 
+// readPublishStateForRoot returns publish-state only when its address belongs
+// to rootHash. A state copied from another feed is a lost cache for this feed:
+// its sequence and index identity must not influence this one.
+func readPublishStateForRoot(work *WorkDir, rootHash [keys.RootHashSize]byte) (publishState, bool, error) {
+	state, ok, err := readPublishState(work)
+	if err != nil || !ok {
+		return state, ok, err
+	}
+	address, err := keys.ParseFeedAddress(state.Address)
+	if err != nil {
+		return publishState{}, false, &publishStateParseError{
+			err: fmt.Errorf("publish: %s: invalid feed address: %w", PublishStateFile, err),
+		}
+	}
+	if address.RootHash != rootHash {
+		return publishState{}, false, nil
+	}
+	return state, true, nil
+}
+
 func parsePublishState(data []byte) (publishState, error) {
 	var state publishState
 	lines := strings.Split(string(data), "\n")
@@ -182,16 +202,6 @@ func hexNibble(c byte) (byte, bool) {
 		return c - 'a' + 10, true
 	}
 	return 0, false
-}
-
-// matchesRoot reports whether the state's address names rootHash. A
-// cache file for another feed is not evidence for this feed.
-func (s publishState) matchesRoot(rootHash [32]byte) bool {
-	address, err := keys.ParseFeedAddress(s.Address)
-	if err != nil {
-		return false
-	}
-	return address.RootHash == rootHash
 }
 
 func (s publishState) encode() []byte {

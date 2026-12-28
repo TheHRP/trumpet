@@ -33,11 +33,15 @@ func RepairRootItem(options RepairRootItemOptions) error {
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	work, verified, address, err := openVerifiedIndex(options.WorkDir, time.Now().UTC())
+	work, verified, err := openVerifiedIndex(options.WorkDir, time.Now().UTC())
 	if err != nil {
 		return err
 	}
 	defer work.Unlock()
+	address, err := requireDurableFeedAddress(work, verified.Root.RootHash())
+	if err != nil {
+		return err
+	}
 	feedKey, err := keys.Load(options.FeedKeyPath)
 	if err != nil {
 		return fmt.Errorf("publish: read feed key: %w", err)

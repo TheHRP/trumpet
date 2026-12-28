@@ -230,8 +230,8 @@ func OpenOnlineContext(ctx context.Context, options OnlineOptions) (*Online, err
 
 // loadIdentity reads the work-directory state, verifies the index and loads
 // the feed key's current identity. It opens no network connection. A missing
-// or malformed publish-state is a cache miss: the index and root item supply
-// the facts needed to rebuild it.
+// or malformed publish-state is a cache miss: the index and the durable
+// feed-address copy supply the facts needed to rebuild it.
 func (o *Online) loadIdentity(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -244,36 +244,9 @@ func (o *Online) loadIdentity(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("publish: parse existing root statement: %w", err)
 	}
-	state, stateOK, stateErr := readPublishState(o.work)
-	if stateErr != nil {
-		var parseErr *publishStateParseError
-		if !errors.As(stateErr, &parseErr) {
-			return fmt.Errorf("publish: read publish state: %w", stateErr)
-		}
-		stateOK = false
-	}
-	address := keys.FeedAddress{}
-	cachedAddress, hasCachedAddress := o.addressFromRootItem(rootBytes)
-	if stateOK {
-		address, err = keys.ParseFeedAddress(state.Address)
-		if err != nil {
-			return fmt.Errorf("publish: %s: %w", PublishStateFile, err)
-		}
-		if !address.VerifyRootStatement(rootBytes) {
-			// A valid state file for another feed is a cache miss, not a
-			// reason to refuse the work directory.
-			stateOK = false
-		}
-	}
-	if !stateOK {
-		if hasCachedAddress {
-			address = cachedAddress
-		} else {
-			address, err = o.recoverAddress(rootBytes)
-			if err != nil {
-				return err
-			}
-		}
+	address, err := requireDurableFeedAddress(o.work, root.RootHash())
+	if err != nil {
+		return err
 	}
 	indexInfo, err := os.Lstat(o.work.IndexDir())
 	if err != nil {
@@ -305,7 +278,7 @@ func (o *Online) loadIdentity(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	state, stateOK, err = readPublishState(o.work)
+	state, stateOK, err := readPublishState(o.work)
 	if err != nil {
 		return fmt.Errorf("publish: read repaired publish state: %w", err)
 	}
@@ -344,43 +317,6 @@ func (o *Online) loadIdentity(ctx context.Context) error {
 	o.indexInfo = info.InfoHash
 	o.indexText = text
 	return nil
-}
-
-// addressFromRootItem returns the address whose hint is the root item's
-// key. It keeps the old hint across a feed-key rotation or a state rebuild,
-// so a cached root item is never replaced by one for a different hint.
-func (o *Online) addressFromRootItem(rootBytes []byte) (keys.FeedAddress, bool) {
-	return addressFromRootItem(o.work, rootBytes)
-}
-
-func addressFromRootItem(work *WorkDir, rootBytes []byte) (keys.FeedAddress, bool) {
-	item, err := feed.LoadItem(work.Path(rootItemFileName))
-	if err != nil {
-		return keys.FeedAddress{}, false
-	}
-	address, err := keys.NewFeedAddress(rootBytes, item.Key[:])
-	if err != nil {
-		return keys.FeedAddress{}, false
-	}
-	if _, err := feed.VerifyRootItem(item, address); err != nil {
-		return keys.FeedAddress{}, false
-	}
-	return address, true
-}
-
-// recoverAddress rebuilds the feed address after publish-state is lost. The
-// root item names the hint key; when it is unavailable the feed key is the
-// only remaining hint candidate, which is correct for a feed that has not
-// rotated its key.
-func (o *Online) recoverAddress(rootBytes []byte) (keys.FeedAddress, error) {
-	if address, ok := o.addressFromRootItem(rootBytes); ok {
-		return address, nil
-	}
-	address, err := keys.NewFeedAddress(rootBytes, o.feedKey.PublicKey())
-	if err != nil {
-		return keys.FeedAddress{}, fmt.Errorf("publish: rebuild feed address: %w", err)
-	}
-	return address, nil
 }
 
 // Start opens the swarm client, seeds every dataset the index lists and the
@@ -1395,7 +1331,12 @@ func (o *Online) statementItems() []feed.Item {
 // suppress a valid signer's current item.
 func (o *Online) authorizedStatements() []keys.Statement {
 	var statements []keys.Statement
-	for _, statement := range o.verified.KeySet.ChainStatements {
+	set := o.verified.KeySet
+	for _, statement := range set.KeyHistoryStatements {
+		if set.Forked && statement.Sequence >= set.ForkSequence {
+			// Neither side of a fork is in force.
+			continue
+		}
 		if statement.Feed == o.root.StatementID() {
 			statements = append(statements, statement)
 		}

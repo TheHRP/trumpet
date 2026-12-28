@@ -461,7 +461,7 @@ func publishFlagTakesValue(arg string) bool {
 		name = name[:equals]
 	}
 	switch name {
-	case "copy", "no-seed", "seed-only", "append", "h", "help":
+	case "copy", "no-seed", "seed-only", "repair-root-item", "append", "h", "help":
 		return false
 	}
 	return true

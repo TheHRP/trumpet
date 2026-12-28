@@ -437,6 +437,9 @@ func TestEvictionReasonTextUsesTerminology(t *testing.T) {
 	if !strings.Contains(string(ReasonTooFewVerifiedHolders), "verified holder") {
 		t.Errorf("holder reason %q does not say verified holder", ReasonTooFewVerifiedHolders)
 	}
+	if strings.Contains(string(ReasonTooFewVerifiedHolders), "this week") {
+		t.Errorf("holder reason %q ties the final check to a week", ReasonTooFewVerifiedHolders)
+	}
 }
 
 func TestEvictionMulDivMatchesBigInt(t *testing.T) {

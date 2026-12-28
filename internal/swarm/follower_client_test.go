@@ -329,3 +329,78 @@ func TestOfflineFollowerClient(t *testing.T) {
 		t.Fatalf("Release error = %v, want ErrOffline", err)
 	}
 }
+
+func TestFakeFetchReusesMatchingPiecesAlreadyOnDisk(t *testing.T) {
+	ctx := context.Background()
+	swarm := NewFakeSwarm()
+	sourceDir := t.TempDir()
+	destinationDir := t.TempDir()
+	source := swarm.NewClient(FakeClientConfig{DataDir: sourceDir, Port: 4331, IP: "10.0.4.1"})
+	destination := swarm.NewClient(FakeClientConfig{DataDir: destinationDir, Port: 4332, IP: "10.0.4.2"})
+	t.Cleanup(func() {
+		source.Close()
+		destination.Close()
+	})
+
+	a := fakeTestBytes(16, 1)
+	b := fakeTestBytes(16, 2)
+	if err := os.WriteFile(filepath.Join(sourceDir, "a"), a, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceDir, "b"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	torrent, err := BuildOrderedTorrent(ctx, sourceDir, "reuse", 16, []string{"a", "b"})
+	if err != nil {
+		t.Fatalf("BuildOrderedTorrent: %v", err)
+	}
+	if _, err := source.SeedTorrent(ctx, torrent.Metadata, sourceDir); err != nil {
+		t.Fatalf("SeedTorrent: %v", err)
+	}
+
+	// One of the two pieces is already present and correct. It must not be
+	// downloaded again, and its bytes must be left alone.
+	if err := os.WriteFile(filepath.Join(destinationDir, "a"), a, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := destination.Fetch(ctx, torrent.InfoHash, destinationDir, nil, nil); err != nil {
+		t.Fatalf("Fetch with one existing piece: %v", err)
+	}
+	if got := destination.PiecesFetched(torrent.InfoHash); got != 1 {
+		t.Fatalf("PiecesFetched = %d, want 1", got)
+	}
+	gotA, err := os.ReadFile(filepath.Join(destinationDir, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotA, a) {
+		t.Fatal("the pre-existing piece's bytes were changed")
+	}
+
+	// A corrupt copy does not count as reuse: only the corrupt piece is
+	// fetched again.
+	secondDir := t.TempDir()
+	second := swarm.NewClient(FakeClientConfig{DataDir: secondDir, Port: 4333, IP: "10.0.4.3"})
+	t.Cleanup(second.Close)
+	corrupt := append([]byte(nil), a...)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(filepath.Join(secondDir, "a"), corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secondDir, "b"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Fetch(ctx, torrent.InfoHash, secondDir, nil, nil); err != nil {
+		t.Fatalf("Fetch with a corrupt piece: %v", err)
+	}
+	if got := second.PiecesFetched(torrent.InfoHash); got != 1 {
+		t.Fatalf("PiecesFetched with corrupt copy = %d, want 1", got)
+	}
+	gotA, err = os.ReadFile(filepath.Join(secondDir, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotA, a) {
+		t.Fatal("the corrupt piece was not repaired from the swarm")
+	}
+}

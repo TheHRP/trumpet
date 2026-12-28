@@ -186,8 +186,25 @@ func PutRecord(ctx context.Context, dht swarm.DHT, item Item) error {
 // GetRecord fetches the DHT record for currentFeedKey under the record salt
 // derived from root. It returns found=false and a nil error when the DHT has
 // no acceptable record, including when the item lapsed or fails acceptance.
-// held is the record already verified, or nil.
+// held is the record already verified, or nil. Callers that need the reason
+// an item was not accepted use GetRecordDetailed.
 func GetRecord(ctx context.Context, dht swarm.DHT, root [32]byte, currentFeedKey ed25519.PublicKey, held *Record) (Record, bool, error) {
+	record, found, err := GetRecordDetailed(ctx, dht, root, currentFeedKey, held)
+	if err != nil {
+		if found {
+			// An item that fails acceptance is not a usable record. Keep the
+			// held record and the historical GetRecord contract.
+			return Record{}, false, nil
+		}
+		return Record{}, false, err
+	}
+	return record, found, nil
+}
+
+// GetRecordDetailed is GetRecord with the acceptance failure exposed. found
+// is true when the DHT returned an item, even if AcceptRecord rejected it;
+// err then carries the reason, such as ErrSequenceConflict.
+func GetRecordDetailed(ctx context.Context, dht swarm.DHT, root [32]byte, currentFeedKey ed25519.PublicKey, held *Record) (Record, bool, error) {
 	if len(currentFeedKey) != keys.PublicKeySize {
 		return Record{}, false, ErrWrongKey
 	}
@@ -210,9 +227,7 @@ func GetRecord(ctx context.Context, dht swarm.DHT, root [32]byte, currentFeedKey
 	}
 	record, err := AcceptRecord(item, root, currentFeedKey, held)
 	if err != nil {
-		// An item that fails acceptance is not a usable record. Keep the
-		// held record; callers that need the reason call AcceptRecord.
-		return Record{}, false, nil
+		return Record{}, true, err
 	}
 	return record, true, nil
 }

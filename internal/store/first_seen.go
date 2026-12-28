@@ -50,9 +50,79 @@ func validLogHash(hash string) bool {
 	return true
 }
 
+type firstSeenCacheEntry struct {
+	valid            bool
+	exists           bool
+	size             int64
+	modTime          int64
+	records          map[FirstSeenKey]time.Time
+	statementRecords map[FirstSeenKey]time.Time
+	status           FirstSeenStatus
+}
+
+func cloneFirstSeen(records map[FirstSeenKey]time.Time) map[FirstSeenKey]time.Time {
+	clone := make(map[FirstSeenKey]time.Time, len(records))
+	for key, seen := range records {
+		clone[key] = seen
+	}
+	return clone
+}
+
+// firstSeenSnapshotLocked returns the process-wide first-seen snapshot.
+// Existence, size and modification time are checked so a lost or replaced
+// file is read again; every Store write also invalidates the cache. Callers
+// that need a direct read use LoadFirstSeen.
+func (s *Store) firstSeenSnapshotLocked(now time.Time) (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	path, err := resolvePath(s.root, "first-seen")
+	if err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	exists := false
+	var size, modTime int64
+	if info, statErr := os.Stat(path); statErr == nil {
+		exists = true
+		size = info.Size()
+		modTime = info.ModTime().UnixNano()
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, FirstSeenStatus{}, statErr
+	}
+	if cache := &s.firstSeenCache; cache.valid && cache.exists == exists && cache.size == size && cache.modTime == modTime {
+		return cache.records, cache.status, nil
+	}
+	records, status, err := s.loadFirstSeenLocked()
+	if err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	statements := make(map[FirstSeenKey]time.Time)
+	for key, seen := range records {
+		if key.Kind == FirstSeenStatement {
+			statements[key] = seen
+		}
+	}
+	if status.Lost {
+		// Do not cache a transient read failure. The next snapshot call
+		// retries, so a readable file can recover without a restart.
+		return records, status, nil
+	}
+	s.firstSeenCache = firstSeenCacheEntry{
+		valid:            true,
+		exists:           exists,
+		size:             size,
+		modTime:          modTime,
+		records:          records,
+		statementRecords: statements,
+		status:           status,
+	}
+	return records, status, nil
+}
+
 // LoadFirstSeen reads the durable entry and key-statement first-seen times.
 // A torn final line is ignored; any other invalid line invalidates the whole
-// log, so no old timer can be trusted.
+// log, so no old timer can be trusted. The returned map is private to the
+// caller.
 func (s *Store) LoadFirstSeen(now time.Time) (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -63,7 +133,32 @@ func (s *Store) LoadFirstSeen(now time.Time) (map[FirstSeenKey]time.Time, FirstS
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return nil, FirstSeenStatus{}, err
 	}
-	return s.loadFirstSeenLocked()
+	records, status, err := s.loadFirstSeenLocked()
+	if err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	return cloneFirstSeen(records), status, nil
+}
+
+// LoadFirstSeenSnapshot returns the store-wide shared first-seen snapshot.
+// The caller must not mutate it. It lets one process with several followers
+// keep one full copy of the log; a follower can retain only the key-statement
+// subset it needs.
+func (s *Store) LoadFirstSeenSnapshot(now time.Time) (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	records, status, err := s.firstSeenSnapshotLocked(now)
+	if err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	if status.Lost {
+		return map[FirstSeenKey]time.Time{}, status, nil
+	}
+	return records, status, nil
 }
 
 func (s *Store) loadFirstSeenLocked() (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
@@ -141,6 +236,25 @@ func (s *Store) loadFirstSeenLocked() (map[FirstSeenKey]time.Time, FirstSeenStat
 	return records, status, nil
 }
 
+// LoadFirstSeenStatementsSnapshot returns only the key-statement times from
+// the shared snapshot. The caller must not mutate the returned map.
+func (s *Store) LoadFirstSeenStatementsSnapshot(now time.Time) (map[FirstSeenKey]time.Time, FirstSeenStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	_, status, err := s.firstSeenSnapshotLocked(now)
+	if err != nil {
+		return nil, FirstSeenStatus{}, err
+	}
+	if status.Lost {
+		return map[FirstSeenKey]time.Time{}, status, nil
+	}
+	return s.firstSeenCache.statementRecords, status, nil
+}
+
 // RecordFirstSeenBatch records first-seen times for many entries or key
 // statements with one read and validation of the log and one atomic write.
 // Existing records keep their original time, and a duplicate key in keys is
@@ -155,6 +269,7 @@ func (s *Store) RecordFirstSeenBatch(keys []FirstSeenKey, now time.Time) (map[Fi
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return nil, err
 	}
+	s.firstSeenCache.valid = false
 	records, status, err := s.loadFirstSeenLocked()
 	if err != nil {
 		return nil, err
@@ -228,6 +343,7 @@ func (s *Store) RecordFirstSeen(kind FirstSeenKind, hash string, now time.Time) 
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return time.Time{}, err
 	}
+	s.firstSeenCache.valid = false
 	records, status, err := s.loadFirstSeenLocked()
 	if err != nil {
 		return time.Time{}, err

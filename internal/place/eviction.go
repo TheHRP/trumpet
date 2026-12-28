@@ -214,8 +214,8 @@ const (
 	// downloaded and verified in the reserve.
 	ReasonReplacementNotVerified EvictionReason = "replacement not yet downloaded and verified"
 	// ReasonTooFewVerifiedHolders means the candidate has fewer than five
-	// other verified holders in the window.
-	ReasonTooFewVerifiedHolders EvictionReason = "fewer than 5 other verified holders this week"
+	// other verified holders in the supplied count.
+	ReasonTooFewVerifiedHolders EvictionReason = "fewer than 5 other verified holders"
 	// ReasonWeeklyLimitReached means the eviction would exceed the rolling
 	// allowance, or the large-batch exception's credit condition.
 	ReasonWeeklyLimitReached EvictionReason = "weekly limit reached"
