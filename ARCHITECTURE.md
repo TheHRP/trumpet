@@ -661,7 +661,7 @@ The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: 
 
 #### One-shot bootstrap and adoption
 
-`internal/follow` implements one bootstrap/adoption pass. It parses the address, loads the rebuildable root-item, DHT-record, key-statement and first-seen caches, and verifies the current pointer's directory before using it as the held log. A typed address is stored under its canonical lower-case text; the root Statement ID remains the feed's storage identity. When a verified root is already held, key refresh does not depend on the root-item cache. Otherwise the client performs the root-item bootstrap from TOOT-46. Missing metadata is refetched without re-downloading the payload. A pointer whose directory does not verify blocks adoption of a different history until that same version is repaired or verified; the failed load is retried on the next check.
+`internal/follow` implements one bootstrap/adoption pass, `CheckOnce`, and the loop that repeats it, described under [The feed check loop](#the-feed-check-loop). A pass parses the address, loads the rebuildable root-item, DHT-record, key-statement and first-seen caches, and verifies the current pointer's directory before using it as the held log. A typed address is stored under its canonical lower-case text; the root Statement ID remains the feed's storage identity. When a verified root is already held, key refresh does not depend on the root-item cache. Otherwise the client performs the root-item bootstrap from TOOT-46. Missing metadata is refetched without re-downloading the payload. A pointer whose directory does not verify blocks adoption of a different history until that same version is repaired or verified; the failed load is retried on the next check, as [Startup and recovery](#startup-and-recovery) describes.
 
 A record fetched under the resolved feed key names a candidate index. The follower downloads that candidate into a new version directory, reusing the held version's immutable files, and verifies the root, policy, key history, log and append-only extension before adopting it. A candidate must name a feed key, and its complete authorized key-statement history must extend the history already verified, including replacement statements and every fork alternative; a divergent or fork-settling history is not adopted. An index for another feed, a rewritten history, a truncated log, a malformed layout or an index over the configured size limit is rejected and the held version stays current. A deterministic rejection, including a deterministic torrent-layout error, is remembered in the follower so the same candidate is not downloaded again; network, timeout and local filesystem failures are not remembered. A record with the held sequence and a different value is reported as a conflict.
 
@@ -669,7 +669,31 @@ A key statement can arrive from the DHT before an index that carries it. The fol
 
 After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
 
-`OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it. The periodic feed check, event loop and hourly re-put are separate work.
+`OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it.
+
+#### The feed check loop
+
+`Run` makes one check at once and then one check 30 minutes after each check ends, on the injected clock. One check, in order: loads the held index if it is not loaded, refreshes the key set, fetches the record, adopts a newer index, re-puts the DHT items that are due, and removes old index versions. A failed check changes nothing that was verified. The held index stays current and seeding, and the next check tries again; there is no faster retry.
+
+Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata or payload fetch at the 5-minute index timeout, so a stalled network cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
+
+What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed.
+
+The time of each item's last successful put is kept in memory only. A restart therefore puts each held item once more; it does not wait for an hour it cannot prove. If the clock is set back, the item is due again.
+
+#### Startup and recovery
+
+`index/current` is never trusted by itself. A version is used as the held log, and its first-seen times are restored, only after its log verifies, its metadata hashes to the info hash, its files are exactly the ones the metadata names, and every piece matches. Loading a version ends in one of three ways:
+
+- **Verified.** It is held and seeded.
+- **Proven damaged.** The directory is missing, its file set is wrong, or a piece fails its hash. That exact version is rebuilt in scratch from the files that still match and from peers, whether or not the DHT record still names it. The damaged copy stays in place until the replacement has verified. If no peer has that version, the follower keeps the damaged copy, holds nothing, reports the failure and tries again at the next check. It does not adopt a newer version in the meantime, because it could not show that the newer log extends the one it lost.
+- **Unresolved.** The metadata is unavailable, the client could not seed, or a file could not be read. Nothing is proven, so nothing is used, downloaded or removed, and the next check tries again. The same holds when the bytes are exactly the ones the info hash names but the log does not verify.
+
+While running, only a failed piece or file check clears the held index; a transient seeding error does not. The held files are hashed when they are loaded and when seeding has to be started again, not at every check, so damage that happens in between is found at the next restart.
+
+If `index/current` is missing or malformed, the follower looks at every version directory, and at a scratch or previous copy whose version directory a crash left missing. It picks the version whose log and key history extend all others that verify, and writes the pointer again. If two verified versions do not extend one another, or a copy is unresolved, it adopts nothing and keeps them all; a person must remove the wrong one. Copies proven damaged, and partial downloads that have no metadata and are not a valid index, do not count. If none is left, the follower starts as a new client does. A pointer that exists but cannot be read is an I/O error, not a lost pointer, and is retried.
+
+Old versions are removed only while a verified version is held and the pointer names it. Every other version directory, scratch or previous copy and metadata sidecar in the feed's `index/` is then removed, including those an earlier crash or a failed removal left; names that are not index versions are left alone. One follower owns a feed's `index/` folder.
 
 #### What a client accepts
 
@@ -688,7 +712,7 @@ A follower also treats the index as the authority for statement history. A DHT i
 
 #### Republishing
 
-BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry.
+BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry. A put the DHT refuses because it holds a higher sequence is not a failure.
 
 - **Record.** The archive and every follower re-put the current verified record under the current feed key. The re-put uses only `k`, `salt`, `seq`, `v` and `sig`; it needs no feed private key.
 - **Key statements.** The online machine that received a ready-to-put file re-puts it about hourly for as long as that signer's statement is current or its succession or protective timer is still live. Followers that hold the complete transport item do the same. A follower re-put uses the same keyless fields. A statement file in the index alone is not enough to reconstruct the transport signature.
@@ -3079,6 +3103,8 @@ Every number below is a first guess to be tuned against a real swarm.
 | Feed check interval | 30 minutes |
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
+| Feed-check DHT lookup and put timeout | 60 seconds |
+| Index metadata or payload fetch timeout | 5 minutes |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Index-record message maximum payload | 1,280 bytes |
 | Index-record invalid messages before peer ignore | 3 in 10 minutes |

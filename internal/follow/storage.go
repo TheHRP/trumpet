@@ -28,12 +28,14 @@ func (f *Follower) ensureParent(path string) error {
 // load reads the rebuildable per-feed caches and, when possible, the index
 // named by the current pointer. A pointer is only a locator: its version is
 // used as the held log only after the directory, metadata, complete file set
-// and pieces all verify.
+// and pieces all verify. ErrHeldIndexDamaged means the named copy is proven
+// bad and that exact version must be rebuilt; any other error is retried at
+// the next check with every file left in place.
 func (f *Follower) load(ctx context.Context, now time.Time) error {
 	f.loadCaches(now)
-	f.loadErr = nil
-	f.loaded = f.loadCurrent(ctx, now)
-	return f.loadErr
+	err := f.loadCurrent(ctx, now)
+	f.loaded = err == nil
+	return err
 }
 
 // loadFirstSeen refreshes only the key-statement times this follower keeps.
@@ -95,34 +97,74 @@ func (f *Follower) loadCaches(now time.Time) {
 	f.loadStatementFiles()
 }
 
-// loadCurrent verifies the directory named by index/current before it becomes
-// the held log. If any step fails, the pointer is left alone for the restart
-// repair path, and the directory is not used for extension checks.
-func (f *Follower) loadCurrent(ctx context.Context, now time.Time) bool {
+// indexVersion is one version directory that verified in full.
+type indexVersion struct {
+	infoHash     [20]byte
+	dir          string
+	verification index.DirectoryVerification
+}
+
+// extends reports whether v carries everything other does, so that choosing v
+// loses no entry and no key statement.
+func (v *indexVersion) extends(other *indexVersion) bool {
+	return index.IsAppendOnly(other.verification.Log, v.verification.Log) &&
+		keySetContains(v.verification.KeySet, other.verification.KeySet)
+}
+
+// loadCurrent makes the version index/current names the held log, or the one
+// recoverVersion finds when that pointer is missing or malformed. On an error
+// the pointer and every directory are left alone, and no other history can be
+// adopted.
+func (f *Follower) loadCurrent(ctx context.Context, now time.Time) error {
 	infoHash, found, err := f.opts.Store.ReadCurrentIndex(f.storeAddress)
-	if err != nil {
-		// A pointer that cannot be read is not proof that no index is held.
-		// Keep the follower from adopting a different history until a load
-		// succeeds.
-		f.pointerUnverified = true
-		f.pointerHash = ""
-		return false
-	}
-	if !found {
-		f.pointerUnverified = false
-		f.pointerHash = ""
-		return true
-	}
 	f.pointerHash = infoHash
 	f.pointerUnverified = true
-	if _, err := f.opts.Store.RestoreIndexVersion(f.storeAddress, infoHash); err != nil {
-		return false
+	if err != nil && !errors.Is(err, store.ErrMalformedIndexPointer) {
+		// A pointer that cannot be read is not proof that no index is held.
+		return fmt.Errorf("%w: %w", ErrUnverifiedIndex, err)
 	}
-	dir, err := f.opts.Store.IndexVersionDir(f.storeAddress, infoHash)
+	var version *indexVersion
+	if found {
+		version, err = f.verifyVersion(ctx, infoHash, now)
+	} else {
+		version, err = f.recoverVersion(ctx, now)
+	}
 	if err != nil {
-		return false
+		return err
 	}
-	verification, err := f.verifyDirectory(dir, now, false)
+	if version == nil {
+		f.pointerUnverified = false
+		return nil
+	}
+	infoHash = infoHashText(version.infoHash)
+	if !found {
+		if err := f.opts.Store.WriteCurrentIndex(f.storeAddress, infoHash); err != nil {
+			_ = f.release(version.infoHash, version.dir)
+			return err
+		}
+	}
+	f.setHeld(&version.verification, version.dir, infoHash)
+	f.seeded = true
+	f.seededHash = version.infoHash
+	return f.recordCandidateFirstSeen(&version.verification, now)
+}
+
+// verifyVersion proves that a version directory holds exactly the index its
+// info hash names, and leaves it seeding. ErrHeldIndexDamaged means the copy
+// on disk is proven bad. Any other error, such as unavailable metadata, a
+// client failure or an I/O error, leaves the question open.
+func (f *Follower) verifyVersion(ctx context.Context, infoHashHex string, now time.Time) (*indexVersion, error) {
+	if _, err := f.opts.Store.RestoreIndexVersion(f.storeAddress, infoHashHex); err != nil {
+		return nil, err
+	}
+	dir, err := f.opts.Store.IndexVersionDir(f.storeAddress, infoHashHex)
+	if err != nil {
+		return nil, err
+	}
+	version := &indexVersion{dir: dir}
+	copy(version.infoHash[:], mustInfoHash(infoHashHex))
+	verification, directoryErr := f.verifyDirectory(dir, now, false)
+	version.verification = verification
 	// The root is authenticated by the address even if a later verification
 	// step or the metadata cache fails. Keeping it lets key refresh continue
 	// without the root item.
@@ -130,53 +172,114 @@ func (f *Follower) loadCurrent(ctx context.Context, now time.Time) bool {
 		f.root = verification.Root
 		f.haveRoot = true
 	}
-	if err != nil {
-		return false
+	if directoryErr == nil && !(verification.KeySet.OK() && verification.KeySet.HasFeedKey()) {
+		directoryErr = feed.ErrNoFeedKeyNamed
 	}
-	if !verification.KeySet.OK() || !verification.KeySet.HasFeedKey() {
-		return false
-	}
-	for _, statement := range verification.KeyStatements {
-		if statement.BelongsToFeed(f.address) {
-			f.rememberStatement(statement)
+	if directoryErr == nil {
+		// Each statement carries its own signatures, so it can serve key
+		// refresh while the directory as a whole is still unproven.
+		for _, statement := range verification.KeyStatements {
+			if statement.BelongsToFeed(f.address) {
+				f.rememberStatement(statement)
+			}
 		}
 	}
-	var hash [20]byte
-	copy(hash[:], mustInfoHash(infoHash))
-	metadata, ok := f.cachedMetadata(infoHash, hash)
+
+	metadata, ok := f.cachedMetadata(infoHashHex, version.infoHash)
 	if !ok {
+		// A partial download that a crash left behind has no metadata yet. It
+		// is not an index, whatever its metadata would say.
+		if err := damageError(directoryErr); errors.Is(err, ErrHeldIndexDamaged) {
+			return nil, err
+		}
 		// The sidecars are rebuildable caches. A missing or damaged cache is
 		// not a reason to leave a valid index unusable: fetch only the
-		// metadata, verify it against the pointer's info hash, and continue.
-		torrent, err := f.fetchMetadata(ctx, hash)
-		if err != nil || swarm.VerifyMetadata(torrent.Metadata, hash) != nil {
-			return false
+		// metadata, verify it against the info hash, and continue.
+		metadata, err = f.metadataForInfoHash(ctx, version.infoHash)
+		if err != nil {
+			return nil, fmt.Errorf("%w: metadata: %w", ErrUnverifiedIndex, err)
 		}
-		metadata = torrent.Metadata
-		_ = f.opts.Store.SaveIndexVersionTorrent(f.storeAddress, infoHash, metadata)
+		_ = f.opts.Store.SaveIndexVersionTorrent(f.storeAddress, infoHashHex, metadata)
 	}
 	if err := verifyIndexFileSet(dir, metadata); err != nil {
-		return false
+		return nil, damageError(err)
 	}
-	if err := f.verifyAndSeed(ctx, hash, metadata, dir); err != nil {
-		return false
+	if err := f.verifyAndSeed(ctx, version.infoHash, metadata, dir); err != nil {
+		return nil, err
 	}
-	f.setHeld(&verification, dir, infoHash)
-	f.seeded = true
-	f.seededHash = hash
-	f.pointerUnverified = false
-	if err := f.recordCandidateFirstSeen(&verification, now); err != nil {
-		f.loadErr = err
-		return false
+	if directoryErr != nil {
+		// These are the exact bytes the info hash names, so a new download
+		// cannot help. Fail closed and keep them.
+		_ = f.release(version.infoHash, dir)
+		return nil, fmt.Errorf("%w: %w", ErrUnverifiedIndex, directoryErr)
 	}
-	_ = f.opts.Store.CleanupIndexVersion(f.storeAddress, infoHash)
-	return true
+	return version, nil
 }
 
-// loadVerifiedRoot reads the root and key statements from the index named by
-// the current pointer without seeding it or making its log the held log. The
-// root hash is authenticated by the address, so this is safe even when the
-// rest of the directory or the metadata cache is unavailable.
+// damageError marks a deterministic verification failure as damage. I/O,
+// permission and cancellation errors are returned unchanged.
+func damageError(err error) error {
+	if errors.Is(candidateVerificationError(err), ErrCandidateRejected) {
+		return fmt.Errorf("%w: %w", ErrHeldIndexDamaged, err)
+	}
+	return err
+}
+
+// recoverVersion looks for the held index when index/current does not name
+// one. It returns the version that extends every other version that verifies,
+// or nil when no copy on disk is a valid index. It removes nothing. A
+// copy that can be neither verified nor proven bad stops the recovery, because
+// it may be the longest history this client has seen.
+func (f *Follower) recoverVersion(ctx context.Context, now time.Time) (*indexVersion, error) {
+	infoHashes, err := f.opts.Store.IndexVersionHashes(f.storeAddress)
+	if err != nil {
+		return nil, err
+	}
+	var newest *indexVersion
+	for _, infoHash := range infoHashes {
+		version, err := f.verifyVersion(ctx, infoHash, now)
+		if errors.Is(err, ErrHeldIndexDamaged) {
+			continue
+		}
+		if err == nil && newest != nil {
+			if version.extends(newest) {
+				newest, version = version, newest
+			} else if !newest.extends(version) {
+				err = ErrAmbiguousIndex
+			}
+			_ = f.release(version.infoHash, version.dir)
+		} else if err == nil {
+			newest = version
+		}
+		if err != nil {
+			if newest != nil {
+				_ = f.release(newest.infoHash, newest.dir)
+			}
+			return nil, err
+		}
+	}
+	return newest, nil
+}
+
+// repairPointer rebuilds the exact version index/current names after its copy
+// was proven bad. It needs peers of that version, not a DHT record. The bad
+// copy stays in place until the replacement has verified.
+func (f *Follower) repairPointer(ctx context.Context, now time.Time) error {
+	var infoHash [20]byte
+	copy(infoHash[:], mustInfoHash(f.pointerHash))
+	err, rejected := f.rejected[infoHash]
+	if !rejected {
+		_, err = f.downloadAndAdopt(ctx, infoHash, now)
+		f.rememberRejection(infoHash, err)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: repair of %s: %v", ErrUnverifiedIndex, f.pointerHash, err)
+	}
+	return nil
+}
+
+// invalidateHeld stops using the held index and makes the next load verify the
+// current pointer again. It deletes nothing.
 func (f *Follower) invalidateHeld() {
 	if f.hasHeld && f.heldDir != "" {
 		_ = f.release(f.heldInfoHash, f.heldDir)
@@ -225,6 +328,10 @@ func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, 
 	return verification, nil
 }
 
+// loadVerifiedRoot reads the root and key statements from the index named by
+// the current pointer without seeding it or making its log the held log. The
+// root hash is authenticated by the address, so this is safe even when the
+// rest of the directory or the metadata cache is unavailable.
 func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
 	f.oneShotBaseline = nil
 	f.oneShotAnchor = nil
@@ -329,6 +436,7 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 	f.heldDir = dir
 	f.hasHeld = true
 	f.pointerHash = infoHash
+	f.pointerUnverified = false
 	copy(f.heldInfoHash[:], mustInfoHash(infoHash))
 	if verification.Root.StatementID() != "" {
 		f.root = verification.Root

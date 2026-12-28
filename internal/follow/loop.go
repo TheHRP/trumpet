@@ -1,0 +1,137 @@
+package follow
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"maps"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// Run checks the feed at once and then again one check interval after each
+// check ends, until ctx is cancelled. A failed check is reported through
+// OnEvent and retried at the next one.
+func (f *Follower) Run(ctx context.Context) error {
+	for {
+		_, _ = f.CheckOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-f.clock.After(f.opts.CheckInterval):
+		}
+	}
+}
+
+// republish re-puts the held record, the root item and the allowed statement
+// items whose last successful put is an hour old. No private key is needed.
+// The times are kept in memory only, so a restart puts each item once more.
+func (f *Follower) republish(ctx context.Context) {
+	now := f.now()
+	maps.DeleteFunc(f.lastPut, func(_ [64]byte, last time.Time) bool {
+		elapsed := now.Sub(last)
+		// A clock that was set back must not silence re-puts.
+		return elapsed < 0 || elapsed >= RepublishInterval
+	})
+	var failed error
+	put := func(item feed.Item, send func(context.Context, swarm.DHT, feed.Item) error) {
+		if _, recent := f.lastPut[item.Signature]; recent || errors.Is(failed, ErrDHTTimeout) {
+			return
+		}
+		err := send(ctx, f.dht(), item)
+		if errors.Is(err, swarm.ErrSequenceNotNewer) {
+			// The DHT holds a newer item, so there is nothing to keep alive.
+			return
+		}
+		if err != nil {
+			failed = errors.Join(failed, err)
+			return
+		}
+		f.lastPut[item.Signature] = f.now()
+	}
+	if record := f.usableRecord(); record != nil {
+		put(record.Item, feed.PutRecord)
+	}
+	if f.haveRootItem {
+		put(f.rootItem, feed.PutRootItem)
+	}
+	for _, item := range f.statementItems {
+		if f.mayRepublish(item) {
+			put(item.Item, feed.PutStatementItem)
+		}
+	}
+	f.emitUpkeep("re-put", failed)
+}
+
+// mayRepublish reports whether a statement item belongs to the verified key
+// history and no later statement of the same signer and kind replaces it.
+func (f *Follower) mayRepublish(item feed.StatementItem) bool {
+	if !f.haveKeySet || !hasStatementID(f.keySet.KeyHistoryStatements, item.Statement.StatementID()) {
+		return false
+	}
+	for _, statement := range f.keySet.KeyHistoryStatements {
+		if statement.Kind != item.Statement.Kind || statement.Sequence <= item.Statement.Sequence {
+			continue
+		}
+		for _, signature := range statement.Signatures {
+			if bytes.Equal(signature.Signer, item.Item.Key[:]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// cleanupVersions removes every index version, crash leftover and metadata
+// sidecar except the held version's. It does nothing until the held version
+// has verified and the pointer names it, so it never removes the only copy.
+func (f *Follower) cleanupVersions() {
+	if !f.loaded || !f.hasHeld || f.pointerUnverified {
+		return
+	}
+	infoHashes, err := f.opts.Store.IndexVersionHashes(f.storeAddress)
+	for _, infoHash := range infoHashes {
+		if infoHash == infoHashText(f.heldInfoHash) {
+			err = errors.Join(err, f.opts.Store.CleanupIndexVersion(f.storeAddress, infoHash))
+		} else {
+			err = errors.Join(err, f.opts.Store.RemoveIndexVersion(f.storeAddress, infoHash))
+		}
+	}
+	f.emitUpkeep("remove old index versions", err)
+}
+
+func (f *Follower) emitUpkeep(what string, err error) {
+	if err != nil {
+		f.emit(Event{Kind: EventUpkeepFailed, Reason: what + ": " + err.Error(), Err: err})
+	}
+}
+
+// timedDHT bounds each mutable-item lookup and put on the injected clock.
+type timedDHT struct {
+	swarm.DHT
+	follower *Follower
+}
+
+func (f *Follower) dht() swarm.DHT { return timedDHT{DHT: f.opts.Client, follower: f} }
+
+func (d timedDHT) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	ctx, cancel := d.follower.withTimeout(ctx, DHTTimeout, ErrDHTTimeout)
+	defer cancel(nil)
+	value, sequence, signature, err := d.DHT.GetMutable(ctx, publicKey, salt)
+	return value, sequence, signature, dhtError(ctx, err)
+}
+
+func (d timedDHT) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, sequence int64, value []byte, signature [64]byte) error {
+	ctx, cancel := d.follower.withTimeout(ctx, DHTTimeout, ErrDHTTimeout)
+	defer cancel(nil)
+	return dhtError(ctx, d.DHT.PutMutable(ctx, publicKey, salt, sequence, value, signature))
+}
+
+func dhtError(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), ErrDHTTimeout) {
+		return ErrDHTTimeout
+	}
+	return err
+}
