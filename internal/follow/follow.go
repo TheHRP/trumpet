@@ -249,7 +249,8 @@ type Follower struct {
 	pointerUnverified bool
 	seeded            bool
 	seededHash        [20]byte
-	// heldCurrent caches currentHeld for the key history heldCurrentVersion.
+	// heldCurrent caches currentHeld's entry statuses for the keys named by
+	// heldCurrentVersion.
 	heldCurrent        *index.DirectoryVerification
 	heldCurrentVersion string
 

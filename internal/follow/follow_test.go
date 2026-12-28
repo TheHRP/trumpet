@@ -2890,3 +2890,21 @@ func TestRotationAnchorAheadOfHeldLogKeepsHeldEntries(t *testing.T) {
 		t.Fatalf("feed key = %s, want K2", result.KeySet.FeedKeyStatus())
 	}
 }
+
+func TestCurrentIndexReportsKeySetWithoutRecheckingEntries(t *testing.T) {
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{e1}), 1)
+	if _, err := f.follow.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A change that moves no feed-key term, such as a fork after the last one.
+	f.follow.keySet.Forked = true
+	current, ok := f.follow.CurrentIndex()
+	if !ok || !current.KeySet.Forked || !current.Keys.Forked {
+		t.Fatalf("current index hides the current key set: ok=%v", ok)
+	}
+	if &current.Log.EntryInfo[0] != &f.follow.held.Log.EntryInfo[0] {
+		t.Fatal("entries were checked again although no deciding key changed")
+	}
+}

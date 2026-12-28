@@ -545,6 +545,20 @@ func adoptAuthorization(verification *index.DirectoryVerification, set keys.KeyS
 	verification.EverythingIgnored = append([]index.IgnoredItem(nil), ignored...)
 }
 
+// authorizationVersion names everything in set that decides whether an entry
+// counts. A term's Statement ID covers its key and its anchor. Statements
+// that are not applied yet are left out: they change no entry.
+func authorizationVersion(set keys.KeySet) string {
+	parts := []string{keys.EncodePublicKey(set.OperatorKey)}
+	for _, trustee := range set.TrusteeKeys {
+		parts = append(parts, keys.EncodePublicKey(trustee))
+	}
+	for _, term := range set.FeedKeyHistory {
+		parts = append(parts, term.StatementID)
+	}
+	return strings.Join(parts, ",")
+}
+
 // currentHeld returns the held index with its entries authorized under the
 // follower's current key set, or nil when none is held. f.held keeps the keys
 // the index itself carries, because the fork and baseline checks compare
@@ -553,18 +567,25 @@ func (f *Follower) currentHeld() *index.DirectoryVerification {
 	if !f.hasHeld || f.held == nil {
 		return nil
 	}
-	version := keyHistoryVersion(f.keySet)
-	if !f.haveKeySet || version == keyHistoryVersion(f.held.KeySet) {
+	if !f.haveKeySet {
 		return f.held
 	}
+	version := authorizationVersion(f.keySet)
 	if f.heldCurrent == nil || f.heldCurrentVersion != version {
 		current := *f.held
-		authorizeHeldLog(&current.Log, f.keySet)
-		adoptAuthorization(&current, f.keySet)
+		// Checking every entry's signature is slow for a large log. Do it
+		// only when the keys that decide have changed.
+		if version != authorizationVersion(f.held.KeySet) {
+			authorizeHeldLog(&current.Log, f.keySet)
+			adoptAuthorization(&current, f.keySet)
+		}
 		f.heldCurrent = &current
 		f.heldCurrentVersion = version
 	}
-	return f.heldCurrent
+	current := *f.heldCurrent
+	current.KeySet = f.keySet
+	current.Keys = f.keySet
+	return &current
 }
 
 // authorizeHeldLog applies set to a held log. The held log may be older than
