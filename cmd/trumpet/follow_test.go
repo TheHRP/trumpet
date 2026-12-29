@@ -166,6 +166,13 @@ func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *fol
 		must(os.WriteFile(filepath.Join(indexDir, index.IndexPolicyFile), bytes.Repeat([]byte{'x'}, len(policy)), 0o600))
 	}
 
+	if class == "private" {
+		// Decision 0010 adds envelopes, which the open index layout refuses.
+		must(os.Mkdir(filepath.Join(indexDir, "envelopes"), 0o700))
+		must(os.WriteFile(filepath.Join(indexDir, "envelopes", "000001.age"), []byte("envelope"), 0o600))
+		written.Files = append(written.Files, "envelopes/000001.age")
+	}
+
 	ctx := context.Background()
 	built, err := swarm.BuildOrderedTorrent(ctx, indexDir, "trumpet-index-"+root.StatementID(), index.IndexPieceSize, written.Files)
 	must(err)
@@ -432,13 +439,27 @@ func TestFollowClassGate(t *testing.T) {
 	}
 }
 
+// The index of an unimplemented class may not verify at all. The volunteer must
+// still be told the class, not that the feed is damaged.
+func TestFollowNamesAnUnsupportedClassWhoseIndexIsUnreadable(t *testing.T) {
+	h := newFollowHarness(t, "private", testPolicy, false)
+	code, stdout, stderr := h.run("--space", "200G", "--accept-class", "private")
+	if code != 1 || strings.Contains(stdout, "following the feed") {
+		t.Errorf("exit code = %d, want 1; stdout:\n%s", code, stdout)
+	}
+	wantText(t, "stderr", stderr, `trumpet follow: this feed's class is "private", which this release does not support`)
+	if strings.Contains(stderr, "could not be verified") {
+		t.Errorf("an unsupported class is reported as a damaged feed:\n%s", stderr)
+	}
+}
+
 func TestFollowStopsOnPolicyMismatch(t *testing.T) {
 	h := newFollowHarness(t, "open", testPolicy, true)
 	code, stdout, stderr := h.run("--space", "200G")
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
-	wantText(t, "stderr", stderr, "content policy could not be verified")
+	wantText(t, "stderr", stderr, "the feed could not be verified", "content policy does not hash to the root statement's policy field")
 	if strings.Contains(stdout, "class:") || strings.Contains(stdout, "following") {
 		t.Errorf("follow went on without a verified policy:\n%s", stdout)
 	}

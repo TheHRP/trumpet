@@ -126,7 +126,7 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return 130
 	}
 	if err != nil {
-		return fail("the feed's content policy could not be verified, so the feed is not followed: %v", err)
+		return fail("%v", err)
 	}
 
 	printFeed(stdout, cfg.address, held)
@@ -244,10 +244,12 @@ func parseSpace(text string) (int64, error) {
 }
 
 // startFeed checks the feed until a verified index is held. Only a feed or DHT
-// that cannot be found yet is waited for; any other failure is returned.
+// that cannot be found yet is waited for; any other failure is returned. A
+// class this release does not implement is named even when no index verifies,
+// because such a class can have an index layout this release refuses.
 func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer) (index.DirectoryVerification, error) {
 	for wait := followFirstRetry; ; wait = min(2*wait, follow.DefaultCheckInterval) {
-		_, err := follower.CheckOnce(ctx)
+		result, err := follower.CheckOnce(ctx)
 		if ctx.Err() != nil {
 			return index.DirectoryVerification{}, ctx.Err()
 		}
@@ -257,12 +259,15 @@ func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer)
 			}
 			return held, nil
 		}
+		if class := result.Root.Class; class != "" && !slices.Contains(implementedClasses, class) {
+			return index.DirectoryVerification{}, checkClass(class, "")
+		}
 		if err == nil {
 			err = follow.ErrNoVerifiedIndex
 		}
 		cause := waitCause(err)
 		if cause == nil {
-			return index.DirectoryVerification{}, err
+			return index.DirectoryVerification{}, fmt.Errorf("the feed could not be verified, so it is not followed: %w", err)
 		}
 		fmt.Fprintf(stderr, "trumpet follow: waiting for the feed; next try in %s: %v\n", wait, cause)
 		select {
