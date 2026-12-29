@@ -923,6 +923,7 @@ else process.exit(1);
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /Looks good\. Ship\./);
     assert.match(run.stdout, /Not checked:.*later chunks were not reviewed/);
+    assert.match(run.stderr, /Pi exited with status 1 \(chunk 2\/\d\)/);
     assert.match(run.stderr, /Partial review: chunk/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

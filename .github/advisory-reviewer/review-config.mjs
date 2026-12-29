@@ -19,7 +19,8 @@ export const MAX_REVIEW_CHUNKS = 4;
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 export const LOCAL_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 export const REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
-export const LOCAL_REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
+// An 81 KB diff kept a healthy review busy for more than 10 minutes.
+export const LOCAL_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
 // Pi 1.10.0 puts no timeout on a Bedrock request, so a dead stream would hang
 // until the limit above. Ergo thinks without emitting events: a healthy review
 // has been seen silent for over 30 seconds at a time, so keep this well above that.

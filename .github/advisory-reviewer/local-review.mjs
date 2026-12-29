@@ -791,12 +791,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       if (failure.kind === "timeout") {
         throw new ReviewSetupError(
+          (run.stalled
+            ? `Pi was stopped after sending no event for ${LOCAL_REVIEW_IDLE_TIMEOUT_MS / 60_000} minutes${chunkLabel}. `
+            : `Pi review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes${chunkLabel}. `) +
+            describePiProgress(run.stdout),
           run.stalled
-            ? `Pi stalled: no event for ${LOCAL_REVIEW_IDLE_TIMEOUT_MS / 60_000} minutes${chunkLabel}`
-            : `Pi review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes${chunkLabel}`,
-          `${describePiProgress(run.stdout)}\nNo review was produced. ` + (run.stalled
-            ? "The model service or connection stopped answering; the diff size is not the likely cause. Re-run the review."
-            : "Pi was still working at its deadline; re-run with a smaller diff or a larger timeout in review-config.mjs."),
+            ? "No review was produced. Either the request died or the model was thinking for unusually long; re-run, and if it repeats raise LOCAL_REVIEW_IDLE_TIMEOUT_MS in review-config.mjs."
+            : "No review was produced. Pi was still sending events; re-run with a smaller diff or a larger LOCAL_REVIEW_TIMEOUT_MS in review-config.mjs.",
           "timeout",
         );
       }
@@ -875,6 +876,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
             error.kind === "credential_guard") {
           throw error;
         }
+        console.error(error.message);
         partialNote = `chunk ${chunk.index + 1} of ${chunk.count} failed (${error.kind}); later chunks were not reviewed.`;
         break;
       }
