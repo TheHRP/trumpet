@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/swarm"
@@ -217,9 +218,8 @@ func SaveItem(path string, item Item) error {
 // LoadItem reads a version-1 ready-to-put item file, checks its target and
 // verifies its signature.
 func LoadItem(path string) (Item, error) {
-	// Lstat before opening: a FIFO would block os.Open until a writer
-	// appears, and a symbolic link can name a file outside the work
-	// directory. Only a regular cache file is read.
+	// A symbolic link can name a file outside the work directory. Only a
+	// regular cache file is read.
 	info, err := os.Lstat(path)
 	if err != nil {
 		return Item{}, err
@@ -227,17 +227,25 @@ func LoadItem(path string) (Item, error) {
 	if !info.Mode().IsRegular() {
 		return Item{}, fmt.Errorf("feed: item file %q is not a regular file", path)
 	}
-	file, err := os.Open(path)
+	return loadCheckedItem(path, info)
+}
+
+// loadCheckedItem opens path and reads it only if it is still the regular
+// file that checked describes. The path can be swapped after the check:
+// O_NONBLOCK keeps a FIFO from blocking the open until a writer appears, and
+// SameFile refuses a symbolic link to another file.
+func loadCheckedItem(path string, checked os.FileInfo) (Item, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return Item{}, err
 	}
 	defer file.Close()
 
-	info, err = file.Stat()
+	info, err := file.Stat()
 	if err != nil {
 		return Item{}, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !os.SameFile(checked, info) {
 		return Item{}, fmt.Errorf("feed: item file %q is not a regular file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxItemFileSize+1))

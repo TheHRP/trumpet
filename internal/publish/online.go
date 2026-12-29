@@ -398,9 +398,10 @@ func (o *Online) Start(ctx context.Context) error {
 func (o *Online) Run(ctx context.Context) error {
 	defer o.Close()
 	if err := o.Start(ctx); err != nil {
-		// Only the cancellation itself is a clean stop. An interrupt must
-		// not hide a real failure that happened at the same time.
-		if errors.Is(err, context.Canceled) {
+		// Only this run's own cancellation is a clean stop. An interrupt must
+		// not hide a real failure that happened at the same time, and a
+		// client's own cancelled context is a failure.
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return nil
 		}
 		return err
@@ -440,7 +441,7 @@ func putWait(interval time.Duration, failed bool) time.Duration {
 		interval = DefaultRepublishInterval
 	}
 	if failed {
-		return interval / 2
+		return max(interval/2, 1) // a ticker panics on a zero interval
 	}
 	return interval
 }
@@ -963,7 +964,7 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 	// archive holds the same key, and a reservation may have been used by
 	// another writer. The lookup is also what makes a same-index re-put
 	// safe: a higher DHT sequence is used instead of a losing lower one.
-	dhtSequence, dhtIndex, dhtFound, err := currentDHTRecord(ctx, dht, root, feedKey)
+	held, dhtIndex, dhtFound, err := currentDHTRecord(ctx, dht, root, feedKey)
 	if err != nil {
 		// A same-index re-put needs no new sequence, so a failed lookup
 		// must not stop the refresh when the saved record or publish-state
@@ -990,6 +991,7 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 		plan.save = true
 		return plan, nil
 	}
+	dhtSequence := held.Sequence()
 	if dhtFound {
 		switch {
 		case dhtSequence > highest:
@@ -1015,12 +1017,23 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 		if sequence > maxRecordSequence {
 			return plan, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", sequence)
 		}
+		plan.sequence = sequence
+		// Re-put a record already signed at this sequence exactly as it is.
+		// It can carry a field this version does not know, and BEP 44 refuses
+		// different bytes at the same sequence.
+		if dhtFound && dhtSequence == sequence {
+			plan.record = held
+			return plan, nil
+		}
+		if existingOK && existing.Sequence() == sequence {
+			plan.record = existing
+			return plan, nil
+		}
 		record, err := feed.SignRecord(root.RootHash(), indexInfo, sequence, feedKey)
 		if err != nil {
 			return plan, err
 		}
 		plan.record = record
-		plan.sequence = sequence
 		return plan, nil
 	}
 
@@ -1047,34 +1060,35 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 
 // currentDHTRecord reads the record target for root and feedKey. found is
 // false only for a real not-found answer. A malformed value still reports
-// its sequence: that sequence is consumed and must not be reused.
-func currentDHTRecord(ctx context.Context, dht swarm.DHT, root keys.RootStatement, feedKey keys.Key) (sequence int64, indexText string, found bool, err error) {
+// its sequence, with an empty indexText: that sequence is consumed and must
+// not be reused.
+func currentDHTRecord(ctx context.Context, dht swarm.DHT, root keys.RootStatement, feedKey keys.Key) (record feed.Record, indexText string, found bool, err error) {
 	if dht == nil {
-		return 0, "", false, nil
+		return feed.Record{}, "", false, nil
 	}
 	public := feedKey.PublicKey()
 	if len(public) != keys.PublicKeySize {
-		return 0, "", false, errors.New("feed key has no public key")
+		return feed.Record{}, "", false, errors.New("feed key has no public key")
 	}
-	var key [keys.PublicKeySize]byte
-	copy(key[:], public)
-	value, sequence, _, err := dht.GetMutable(ctx, key, feed.RecordSalt(root.RootHash()))
+	item := feed.Item{Salt: feed.RecordSalt(root.RootHash())}
+	copy(item.Key[:], public)
+	item.Value, item.Sequence, item.Signature, err = dht.GetMutable(ctx, item.Key, item.Salt)
 	if errors.Is(err, swarm.ErrNotFound) {
-		return 0, "", false, nil
+		return feed.Record{}, "", false, nil
 	}
 	if err != nil {
-		return 0, "", false, err
+		return feed.Record{}, "", false, err
 	}
-	if sequence < 1 {
-		return 0, "", false, fmt.Errorf("DHT record has invalid sequence %d", sequence)
+	if item.Sequence < 1 {
+		return feed.Record{}, "", false, fmt.Errorf("DHT record has invalid sequence %d", item.Sequence)
 	}
-	infoHash, err := feed.ParseRecordValue(value)
+	record, err = feed.ParseRecord(item)
 	if err != nil {
 		// The sequence is still consumed even when the value cannot be
 		// interpreted. Do not reuse it for a different value.
-		return sequence, "", true, nil
+		return feed.Record{Item: item}, "", true, nil
 	}
-	return sequence, dataset.FormatDatasetID(infoHash), true, nil
+	return record, dataset.FormatDatasetID(record.IndexInfoHash), true, nil
 }
 
 const maxRecordSequence = int64(1<<63 - 1)

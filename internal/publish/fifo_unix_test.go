@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/TheHRP/trumpet/internal/feed"
 )
 
 func TestTOOT38SeedOnlyDoesNotBlockOnFIFOCache(t *testing.T) {
@@ -30,19 +32,30 @@ func TestTOOT38SeedOnlyDoesNotBlockOnFIFOCache(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := OpenOnline(OnlineOptions{
+		online, err := OpenOnline(OnlineOptions{
 			WorkDir:     work,
 			FeedKeyPath: id.keyPath,
-			Client:      nil,
 		})
-		done <- err
+		if err != nil {
+			done <- err
+			return
+		}
+		defer online.Close()
+		// prepareRootItem is the step of Start that reads root.item. This
+		// machine holds the hint key, so it replaces the FIFO.
+		done <- online.prepareRootItem()
 	}()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("OpenOnline blocked on a FIFO root.item")
+		t.Fatal("seed-only blocked on a FIFO root.item")
 	}
-	_ = os.Remove(rootPath)
+	if _, err := feed.LoadItem(rootPath); err != nil {
+		t.Fatalf("root.item was not rebuilt: %v", err)
+	}
 }
 
 func TestTOOT38RepairDoesNotReplaceUnreadableState(t *testing.T) {

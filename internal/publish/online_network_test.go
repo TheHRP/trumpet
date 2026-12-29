@@ -35,7 +35,8 @@ func TestTOOT38PublishPublicDHTAndReadFromSecondNode(t *testing.T) {
 	}
 	putStatementItem(t, work, id)
 
-	publisher, err := swarm.NewClient(swarm.Config{DataDir: work})
+	// Not the default port: a seeder may already run on this machine.
+	publisher, err := swarm.NewClient(swarm.Config{DataDir: work, Port: freeLoopbackPortForRecovery(t)})
 	if err != nil {
 		t.Fatalf("starting publisher: %v", err)
 	}
