@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -607,6 +608,29 @@ func TestFollowWaitsForAFeedThatIsStillBeingPublished(t *testing.T) {
 		t.Fatalf("exit code = %d, waits = %d; want 0 and 2; stderr:\n%s", code, h.waits, stderr)
 	}
 	wantText(t, "stdout", stdout, "following the feed")
+}
+
+func TestFollowStopsWaitingWhenTheDataDirectoryIsGone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not move a folder with open files")
+	}
+	h := newFollowHarness(t, "open", testPolicy, false)
+	h.swarm.DHT.LoseAll()
+	h.onWait = func(n int, _ time.Duration) {
+		if n == 1 {
+			if err := os.Rename(h.dataDir, h.dataDir+"-moved"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	code, _, stderr := h.run("--space", "200G")
+	if code != 1 || h.waits != 1 {
+		t.Errorf("exit code = %d, waits = %d; want 1 and 1", code, h.waits)
+	}
+	wantText(t, "stderr", stderr, "data directory has disappeared")
+	if _, err := os.Stat(h.dataDir); err == nil {
+		t.Error("follow recreated the data directory")
+	}
 }
 
 func TestFollowRestartWithoutTheMetadataCache(t *testing.T) {

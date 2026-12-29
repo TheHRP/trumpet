@@ -120,7 +120,7 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 
 	// Peers met in the first check must be able to pass records later.
 	follower.PassRecords()
-	held, err := startFeed(ctx, follower, stderr)
+	held, err := startFeed(ctx, follower, data, stderr)
 	if ctx.Err() != nil {
 		fmt.Fprintf(stderr, "%s: interrupted\n", command)
 		return 130
@@ -248,11 +248,15 @@ func parseSpace(text string) (int64, error) {
 // is returned. A class this release does not implement is named even when no
 // index verifies, because such a class can have an index layout this release
 // refuses.
-func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer) (index.DirectoryVerification, error) {
+func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store, stderr io.Writer) (index.DirectoryVerification, error) {
 	for wait := followFirstRetry; ; wait = min(2*wait, follow.DefaultCheckInterval) {
 		result, err := follower.CheckOnce(ctx)
 		if ctx.Err() != nil {
 			return index.DirectoryVerification{}, ctx.Err()
+		}
+		// As in the feed loop, a data directory that has gone is final.
+		if err := data.CheckPresent(); err != nil {
+			return index.DirectoryVerification{}, err
 		}
 		if held, ok := follower.CurrentIndex(); ok {
 			if err != nil {
