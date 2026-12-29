@@ -376,6 +376,31 @@ func TestDroppedDatasetGetsNoRound(t *testing.T) {
 	}
 }
 
+func TestRecordAfterAFailedSaveIsNotPutOff(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	bad, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.checking = true
+	v.holder.saveState()
+
+	// A folder in the place of the state file makes the save fail.
+	state := filepath.Join(v.dir, "state")
+	f.check(os.Rename(state, state+".kept"))
+	f.check(os.MkdirAll(filepath.Join(state, "x"), 0o700))
+	v.holder.record(bad, false)
+	wantReason(t, v.reasons(EventHoldProblem), "", "save the state file")
+	f.check(os.RemoveAll(state))
+	f.check(os.Rename(state+".kept", state))
+
+	v.holder.record(other, true)
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if record, ok := saved.Dataset(bad); !ok || record.Complete {
+		t.Errorf("saved as %+v", record)
+	}
+}
+
 func TestLastBlocksAreForgottenOneAtATime(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID

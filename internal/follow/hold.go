@@ -851,6 +851,7 @@ func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
 	err := h.store.SaveState(h.state)
 	if err != nil {
+		h.saved = time.Time{} // so that the next record does not wait
 		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
 	return err == nil

@@ -141,13 +141,21 @@ func TestCountNeverExceedsTheGroupsThatPassed(t *testing.T) {
 	}
 }
 
-func TestReloadedPassNeedsAPort(t *testing.T) {
+func TestReloadedPassNeedsAPortAndATime(t *testing.T) {
 	id := [20]byte{1}
-	for peer, want := range map[string]int{"45.33.1.1:1": 1, "45.33.1.1:0": 0} {
-		pass := PassRecord{DatasetID: id, Peer: netip.MustParseAddrPort(peer), Time: ledgerStart}
+	for _, tc := range []struct {
+		peer string
+		time time.Time
+		want int
+	}{
+		{"45.33.1.1:1", ledgerStart.Add(time.Millisecond), 1},
+		{"45.33.1.1:0", ledgerStart, 0},
+		{"45.33.1.1:1", time.Time{}, 0},
+	} {
+		pass := PassRecord{DatasetID: id, Peer: netip.MustParseAddrPort(tc.peer), Time: tc.time}
 		l := NewLedger([]PassRecord{pass}, map[[20]byte]Tally{id: {}})
-		if got, _ := l.VerifiedHolders(id, ledgerStart); got.Int() != want {
-			t.Errorf("a saved pass from %s counts %d, want %d", peer, got.Int(), want)
+		if got, _ := l.VerifiedHolders(id, ledgerStart); got.Int() != tc.want || len(l.Passes()) != tc.want {
+			t.Errorf("a saved pass from %s at %v counts %d, want %d", tc.peer, tc.time, got.Int(), tc.want)
 		}
 	}
 }

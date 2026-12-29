@@ -51,8 +51,8 @@ type passKey struct {
 
 // NewLedger returns a ledger with the given saved contents. A pass from an
 // address that is not public or has no port is left out, because no audit can
-// have asked it. So is a pass for a dataset without a tally: the ledger does not
-// cover that dataset.
+// have asked it, and so is one without a time. A pass for a dataset without a tally is left out too:
+// the ledger does not cover that dataset.
 func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 	l := &Ledger{
 		passes:  make(map[passKey]PassRecord),
@@ -61,7 +61,8 @@ func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 	}
 	for _, pass := range passes {
 		_, covered := tallies[pass.DatasetID]
-		if group, ok := Group(pass.Peer.Addr()); ok && covered && pass.Peer.Port() != 0 {
+		if group, ok := Group(pass.Peer.Addr()); ok && covered && pass.Peer.Port() != 0 && clockSet(pass.Time) {
+			pass.Time = wholeSeconds(pass.Time)
 			l.passes[passKey{pass.DatasetID, group}] = pass
 		}
 	}
