@@ -23,7 +23,7 @@ import (
 func (f *Follower) Run(ctx context.Context) error {
 	messages, stop := f.startMessages(ctx)
 	defer stop()
-	hold, stopHold := f.startHold(ctx)
+	hold, stopHold := f.startHold(ctx, messages)
 	defer stopHold()
 	hold(time.Time{})
 	for {
@@ -34,12 +34,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
-		checked := completedCheck(result, checkErr)
-		if record, _ := messages.newest(); record != nil {
-			// It names a newer index that could not be had yet.
-			checked = time.Time{}
-		}
-		hold(checked)
+		hold(completedCheck(result, checkErr))
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {

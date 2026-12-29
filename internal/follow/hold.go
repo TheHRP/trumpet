@@ -148,7 +148,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 // not hold up downloads. notify hands it the held index and the start of the
 // feed check that has just completed, or zero; stop ends it and waits for its
 // downloads to end.
-func (f *Follower) startHold(ctx context.Context) (notify func(checked time.Time), stop func()) {
+func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (notify func(checked time.Time), stop func()) {
 	if f.opts.Hold == nil {
 		return func(time.Time) {}, func() {}
 	}
@@ -176,6 +176,7 @@ func (f *Follower) startHold(ctx context.Context) (notify func(checked time.Time
 		if !ok {
 			return
 		}
+		log.outdated = func() bool { return f.outdated(held, messages) }
 		select {
 		case logs <- log:
 		case <-ctx.Done():
@@ -185,6 +186,17 @@ func (f *Follower) startHold(ctx context.Context) (notify func(checked time.Time
 		cancel()
 		<-done
 	}
+}
+
+// outdated reports whether the follower has moved on from held, or knows of a
+// newer record from a peer whose index it could not get yet. Either may list a
+// deleted dataset again.
+func (f *Follower) outdated(held index.DirectoryVerification, messages *recordMessages) bool {
+	if record, _ := messages.newest(); record != nil {
+		return true
+	}
+	current, ok := f.CurrentIndex()
+	return !ok || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet)
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
@@ -565,6 +577,8 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		h.checking = false
 		h.running--
 		h.saveState()
+		// A dataset that came back from quarantine in the meantime waits for this.
+		h.replan(ctx)
 		return
 	}
 	jobs := h.downloads

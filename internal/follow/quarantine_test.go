@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/swarm"
@@ -119,6 +120,7 @@ func (f *orderFixture) held(checked time.Time) heldLog {
 	if !ok {
 		f.t.Fatal("the log is not authorized")
 	}
+	held.outdated = func() bool { return false }
 	return held
 }
 
@@ -528,14 +530,26 @@ func TestDeleteStopsSeedingBehindALink(t *testing.T) {
 		f.delete(id)
 		v.apply(f)
 		reader := f.volunteer(9, roomForAll)
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		if err := reader.client.FakeClient.Fetch(ctx, datasetInfoHash(id), filepath.Join(reader.dir, "fetched"), nil, nil); err == nil {
+		fetch := func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			return reader.client.FakeClient.Fetch(ctx, datasetInfoHash(id), filepath.Join(reader.dir, "fetched"), nil, nil)
+		}
+		if fetch() == nil {
 			t.Errorf("inside=%v: the deleted dataset is still uploaded", inside)
 		}
-		cancel()
 		if _, err := os.Stat(filepath.Join(target, "manifest")); err != nil {
 			t.Errorf("inside=%v: %v", inside, err)
 		}
+		// Put back and listed again, it is seeded again without a restart.
+		f.check(os.Remove(filepath.Join(v.dir, id)))
+		f.check(os.Rename(target, filepath.Join(v.dir, id)))
+		f.list(f.datasets[0])
+		v.apply(f)
+		if err := fetch(); err != nil {
+			t.Errorf("inside=%v: not uploaded again: %v", inside, err)
+		}
+		v.wantHeld(id)
 	}
 }
 
@@ -581,15 +595,23 @@ func TestCompletedCheck(t *testing.T) {
 // TestFollowAppliesADelete is the whole path: the loop reads a signed delete
 // from the feed, and only a completed check 30 days later erases the dataset.
 func TestFollowAppliesADelete(t *testing.T) {
-	f := newOrderFixture(t, 1)
+	f := newOrderFixture(t, 2)
 	k := f.keys
-	id := f.datasets[0].DatasetID
+	id, relisted := f.datasets[0].DatasetID, f.datasets[1].DatasetID
 	k.follow.opts.Hold = &HoldOptions{Budget: 1_000_000}
 	source := k.swarm.NewClient(swarm.FakeClientConfig{DataDir: f.root, Port: 43009, IP: "127.0.0.9"})
-	_, err := source.Seed(context.Background(), filepath.Join(f.root, f.datasets[0].Name), holdPiece)
-	f.check(err)
+	for _, dataset := range f.datasets {
+		_, err := source.Seed(context.Background(), filepath.Join(f.root, dataset.Name), holdPiece)
+		f.check(err)
+	}
 	events := make(chan Event, 1000)
-	k.follow.opts.OnEvent = func(event Event) { events <- event }
+	goOn := make(chan struct{})
+	k.follow.opts.OnEvent = func(event Event) {
+		events <- event
+		if event.Kind == EventDatasetErased {
+			<-goOn
+		}
+	}
 	// next returns the kinds reported up to and including kind.
 	next := func(kind EventKind) []EventKind {
 		t.Helper()
@@ -618,6 +640,7 @@ func TestFollowAppliesADelete(t *testing.T) {
 		<-done
 	}()
 	next(EventDatasetCompleted)
+	next(EventDatasetCompleted)
 
 	advance := func(d time.Duration) {
 		t.Helper()
@@ -625,8 +648,9 @@ func TestFollowAppliesADelete(t *testing.T) {
 		k.clock.Advance(d)
 	}
 	f.delete(id)
+	f.delete(relisted)
 	copyTree(t, k.versionDir(1), k.versionDir(2))
-	k.publish(k.versionDir(2), k.log(t, f.entries[:1], f.entries[1:]), 2)
+	k.publish(k.versionDir(2), k.log(t, f.entries[:2], f.entries[2:]), 2)
 	advance(DefaultCheckInterval)
 	next(EventDatasetQuarantined)
 	next(EventHoldSummary)
@@ -647,6 +671,60 @@ func TestFollowAppliesADelete(t *testing.T) {
 	if _, err := os.Stat(quarantine); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the dataset is still in quarantine: %v", err)
 	}
+
+	// The hold step is between the two erases when an index arrives that lists
+	// the second dataset again. It must see that in time.
+	f.list(f.datasets[1])
+	copyTree(t, k.versionDir(2), k.versionDir(3))
+	k.publish(k.versionDir(3), k.log(t, f.entries[:2], f.entries[2:4], f.entries[4:]), 3)
+	_, err = k.follow.CheckOnce(ctx)
+	close(goOn)
+	f.check(err)
+	if kinds := next(EventHoldSummary); slices.Contains(kinds, EventDatasetErased) {
+		t.Fatal("a dataset was erased although a newer index lists it again")
+	}
+	advance(DefaultCheckInterval)
+	next(EventDatasetRestored)
+}
+
+func TestOutdated(t *testing.T) {
+	o := newOrderFixture(t, 1)
+	f := o.keys
+	f.publish(f.versionDir(1), f.log(t, o.entries), 1)
+	if _, err := f.follow.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	held, _ := f.follow.CurrentIndex()
+	if f.follow.outdated(held, &recordMessages{}) {
+		t.Error("the held index is outdated by itself")
+	}
+	if !f.follow.outdated(held, &recordMessages{candidate: &feed.Record{}}) {
+		t.Error("a newer record from a peer does not count")
+	}
+	held.Log.Head = "older"
+	if !f.follow.outdated(held, &recordMessages{}) {
+		t.Error("a newer held index does not count")
+	}
+}
+
+// A dataset that was refused gets a new piece check when it is restored, and one
+// restored during a piece check does not wait for the next feed check.
+func TestARestoredDatasetIsCheckedAnew(t *testing.T) {
+	f := newOrderFixture(t, 2)
+	refused, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	deleted := f.delete(refused)
+	v.apply(f)
+	v.restart()
+	v.holder.refused[refused] = true
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
+	if !v.holder.checking {
+		t.Fatal("the other dataset is not being opened")
+	}
+	f.void(deleted)
+	v.apply(f)
+	v.wantHeld(refused, other)
 }
 
 // A deleted dataset whose erase had to be skipped waits for the next completed

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/index"
@@ -24,6 +25,9 @@ type heldLog struct {
 	// checked is when the last feed check started, if it completed. It is zero
 	// after any other check, and then nothing is erased.
 	checked time.Time
+	// outdated reports whether a newer index has arrived since. The hold step
+	// runs beside the feed loop, so that can happen in the middle of it.
+	outdated func() bool
 }
 
 // newHeldLog reports false for a log whose entries the current keys could not
@@ -88,16 +92,16 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) error {
 	quarantined := make(map[string]bool)
 	onDisk := make(map[string]bool)
-	for id := range h.seeding {
-		onDisk[id] = true
-	}
-	active, err := h.store.ActiveDatasets()
+	// active holds the datasets that may still be seeded or have to be moved.
+	active := maps.Clone(h.seeding)
+	folders, err := h.store.ActiveDatasets()
 	if err != nil {
 		h.problemOnce("", fmt.Errorf("list the dataset folders: %w", err))
 	}
-	for _, id := range active {
-		onDisk[id] = true
+	for _, id := range folders {
+		active[id] = true
 	}
+	maps.Copy(onDisk, active)
 	ids, listErr := h.store.QuarantinedDatasets()
 	if listErr != nil {
 		h.problemOnce("", fmt.Errorf("nothing is downloaded while the quarantined datasets cannot be listed: %w", listErr))
@@ -136,7 +140,7 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 			if len(running) != 0 {
 				continue
 			}
-			if err := h.takeDown(dataset); err != nil {
+			if err := h.takeDown(dataset, active[id]); err != nil {
 				h.problemOnce(id, fmt.Errorf("%s in this feed's index: %w", dataset.Status, err))
 			}
 			continue
@@ -161,30 +165,22 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 	return listErr
 }
 
-// takeDown stops seeding a deleted or voided dataset, moves it to quarantine/
-// and erases it when its time has come.
-func (h *holder) takeDown(dataset index.Dataset) error {
+// takeDown stops seeding a deleted or voided dataset and moves it to
+// quarantine/ if it is active, and erases it when its time has come.
+func (h *holder) takeDown(dataset index.Dataset, active bool) error {
 	id := dataset.DatasetID
-	// First without a path, so that a folder replaced by a link cannot keep the
-	// upload going.
-	if err := h.client.StopSeeding(datasetInfoHash(id)); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
-		return fmt.Errorf("stop seeding: %w", err)
-	}
-	dir, err := h.store.DatasetDir(id)
-	if err != nil {
-		return err
-	}
-	if err := h.client.Release(datasetInfoHash(id), dir); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
-		return fmt.Errorf("close the torrent: %w", err)
-	}
-	delete(h.seeding, id)
 	// A failed move does not hold back the erase: that takes every copy.
 	var moveErr error
-	if err := h.store.QuarantineDataset(id); err != nil {
-		moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
-	} else {
-		// Not saved for each one: a rescan forgets a folder that has moved.
-		h.state.RemoveRecord("dataset", id)
+	if active {
+		if err := h.stopSeeding(id); err != nil {
+			return err
+		}
+		if err := h.store.QuarantineDataset(id); err != nil {
+			moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
+		} else {
+			// Not saved for each one: a rescan forgets a folder that has moved.
+			h.state.RemoveRecord("dataset", id)
+		}
 	}
 	action, until, err := h.decide(dataset)
 	if err != nil {
@@ -205,6 +201,23 @@ func (h *holder) takeDown(dataset index.Dataset) error {
 		h.emit(event)
 	}
 	return moveErr
+}
+
+func (h *holder) stopSeeding(id string) error {
+	// First without a path, so that a folder replaced by a link cannot keep the
+	// upload going.
+	if err := h.client.StopSeeding(datasetInfoHash(id)); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
+		return fmt.Errorf("stop seeding: %w", err)
+	}
+	delete(h.seeding, id)
+	dir, err := h.store.DatasetDir(id)
+	if err != nil {
+		return err
+	}
+	if err := h.client.Release(datasetInfoHash(id), dir); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
+		return fmt.Errorf("close the torrent: %w", err)
+	}
+	return nil
 }
 
 func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
@@ -232,17 +245,18 @@ func (h *holder) orderSeen(hash string) (time.Time, error) {
 }
 
 // erase is the only code that erases a dataset after a delete or void. It reads
-// the first-seen time and the clock again, so nothing is erased on an old
-// decision. This is not an eviction: the operator asked for it, so it needs no
+// the first-seen time and the clock again, and asks whether the log is still the
+// newest, so nothing is erased on an old decision. This is not an eviction: the operator asked for it, so it needs no
 // verified holders and uses none of the eviction allowance.
 func (h *holder) erase(dataset index.Dataset) error {
-	if action, _, err := h.decide(dataset); err != nil || action != eraseNow {
+	if action, _, err := h.decide(dataset); err != nil || action != eraseNow || h.log.outdated() {
 		return err
 	}
 	if err := h.store.DeleteDataset(dataset.DatasetID); err != nil {
 		return fmt.Errorf("erase after quarantine: %w", err)
 	}
 	h.state.RemoveRecord("dataset", dataset.DatasetID)
+	delete(h.refused, dataset.DatasetID)
 	h.emit(datasetEvent(EventDatasetErased, dataset, nil))
 	return nil
 }
@@ -258,6 +272,8 @@ func (h *holder) restore(id string) error {
 	if err := h.store.RestoreDataset(id); err != nil {
 		return err
 	}
+	// Its files are checked anew, also after an earlier check that failed.
+	delete(h.refused, id)
 	h.record(id, false)
 	return nil
 }
