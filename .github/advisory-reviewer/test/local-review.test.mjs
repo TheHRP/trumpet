@@ -951,6 +951,7 @@ test("local review runs chunks at once up to the limit and prints them in chunk 
 // The first batch finishes in reverse order, and only once it is all running.
 if (chunk === ${LOCAL_REVIEW_CONCURRENCY}) await until(() => lines().filter((line) => line.startsWith("start")).length >= chunk);
 else if (chunk < ${LOCAL_REVIEW_CONCURRENCY}) await until(() => lines().includes("end " + (chunk + 1)));
+else await until(() => lines().includes("end 1"));
 `);
   assert.equal(run.status, 0, run.stderr);
 

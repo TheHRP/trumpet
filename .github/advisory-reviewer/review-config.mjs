@@ -17,9 +17,9 @@ export const LOCAL_MODEL_MAX_OUTPUT_TOKENS = 64 * 1024;
 export const MAX_DIFF_BYTES = 256 * 1024;
 export const MAX_REVIEW_CHUNKS = 4;
 // Local reviews use smaller chunks and run them at the same time. CI does not
-// read these. Reviewing PR 73 (304 KB) as eight 48 KiB chunks at once took 16
-// minutes. Two neighbouring chunks always hold more than one chunk's worth, so
-// 48 chunks cover any diff that fits CI's 1 MiB.
+// read these. Reviewing PR 73 (325 KB) as eight 48 KiB chunks at once took 16
+// to 21 minutes. Two neighbouring chunks always hold more than one chunk's
+// worth, so 48 chunks cover any diff that fits CI's 1 MiB.
 export const LOCAL_MAX_DIFF_BYTES = 48 * 1024;
 export const LOCAL_MAX_REVIEW_CHUNKS = 48;
 export const LOCAL_REVIEW_CONCURRENCY = 8;

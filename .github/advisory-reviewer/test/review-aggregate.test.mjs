@@ -264,7 +264,7 @@ test("aggregateReviewTexts keeps a full local run of long reviews within the loc
       ].join("\n"),
     }));
     const result = aggregateReviewTexts(reviews, {
-      ...LOCAL_MERGED_REVIEW_LIMITS, failures, hardLimited: true,
+      ...LOCAL_MERGED_REVIEW_LIMITS, failures,
     });
     assert.equal(result.ok, true, result.detail);
     assert.ok(result.text.includes(`Not checked: ${failures[0]}`));
