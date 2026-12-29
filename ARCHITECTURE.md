@@ -2408,8 +2408,8 @@ it downloads from.
    original path. For a split file the original path is the path before
    `.partNNNNofMMMM`, and a part path also selects that part. The expression
    is unanchored unless the caller anchors it with `^` or `$`. `--list`
-   prints the matching paths and sizes and stops. No match exits with a
-   distinct non-zero code.
+   prints the matching paths and sizes and stops. Output shows a control
+   character in a path as `?`. No match exits with a distinct non-zero code.
 3. **Fetch.** It downloads only the stored files the matches need. Two paths
    with the same content share one stored file and therefore one download.
    A stored data file lives at `<first two hex>/<full SHA-256>` in the
