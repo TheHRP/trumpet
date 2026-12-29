@@ -33,7 +33,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
 | `trumpet retrieve <feed address or dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from a feed, or from one dataset, under their original names |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
-| `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
+| `trumpet rebuild <feed address> <dir>` | Anyone | Restores every file to its original name, from the swarm or from datasets already on disk |
 | `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
 
 ## Design goals
