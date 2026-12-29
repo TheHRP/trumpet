@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/feed"
@@ -532,5 +533,90 @@ func TestTOOT132ManagedTempDirIsFlushed(t *testing.T) {
 		if _, err := ensureManagedTempDir(root); err != nil {
 			t.Fatalf("retry after failed flush %d: %v", failAt, err)
 		}
+	}
+}
+
+// expiredClock fires every DHT time limit at once and no re-put ticker.
+type expiredClock struct{ onlineTestClock }
+
+func (c *expiredClock) NewTicker(d time.Duration) Ticker {
+	ch := make(chan time.Time, 1)
+	if d == dhtTimeout {
+		ch <- c.now
+	}
+	return &onlineTestTicker{ch: ch}
+}
+
+// stalledClient answers a DHT call only when its context ends. Its lookup
+// then says "not found", the most dangerous answer to a cut-short lookup.
+type stalledClient struct {
+	*swarm.FakeClient
+	calls int
+}
+
+func (c *stalledClient) GetMutable(ctx context.Context, _ [32]byte, _ []byte) ([]byte, int64, [64]byte, error) {
+	c.calls++
+	<-ctx.Done()
+	return nil, 0, [64]byte{}, swarm.ErrNotFound
+}
+
+func (c *stalledClient) PutMutable(ctx context.Context, _ [32]byte, _ []byte, _ int64, _ []byte, _ [64]byte) error {
+	c.calls++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTOOT134StalledDHTDoesNotStopRePuts(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	putStatementItem(t, work, id)
+	client := swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})
+	clock := &onlineTestClock{now: testNow}
+	var stdout, stderr bytes.Buffer
+	online := startOnlineForTest(t, work, id.keyPath, client, clock, &stdout, &stderr)
+	defer online.Close()
+	if online.putFailed {
+		t.Fatalf("first puts failed: %s", stderr.String())
+	}
+
+	stalled := &stalledClient{FakeClient: client}
+	online.client, online.clock = stalled, &expiredClock{*clock}
+	online.republish(context.Background())
+	// The root item, the key statement, the record lookup and the record.
+	if stalled.calls != 4 || !online.putFailed || online.recordPut {
+		t.Fatalf("calls = %d, putFailed = %v, recordPut = %v", stalled.calls, online.putFailed, online.recordPut)
+	}
+	if got := strings.Count(stderr.String(), errDHTTimeout.Error()); got != 3 {
+		t.Fatalf("%d put timeouts reported, want 3: %s", got, stderr.String())
+	}
+
+	online.client, online.clock = client, clock
+	online.republish(context.Background())
+	if online.putFailed {
+		t.Fatalf("puts after the stall failed: %s", stderr.String())
+	}
+}
+
+func TestTOOT134StalledDHTDoesNotStopAppend(t *testing.T) {
+	id, _, work, published := publishForOnlineTest(t)
+	base := t.TempDir()
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	retirePath := filepath.Join(base, "retire.entry")
+	toot39WriteEntryFile(t, retirePath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	client := &stalledClient{FakeClient: swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})}
+	_, err := Append(context.Background(), AppendOptions{
+		WorkDir:     work,
+		EntryPaths:  []string{retirePath},
+		Client:      client,
+		SeedIndex:   toot39SeedIndex(nil),
+		FeedKeyPath: id.keyPath,
+		Clock:       &expiredClock{onlineTestClock{now: testNow}},
+		Now:         testNow,
+	})
+	if !errors.Is(err, errDHTTimeout) {
+		t.Fatalf("Append error = %v, want errDHTTimeout", err)
+	}
+	// A timed-out lookup is not proof that the new index's sequence is free.
+	if state := readOnlineTestState(t, work); state.NextRecordIndex != "" {
+		t.Fatalf("a sequence was reserved after a timed-out lookup: %+v", state)
 	}
 }

@@ -358,8 +358,8 @@ func TestTOOT38DHTOutageKeepsSeedingAndRetries(t *testing.T) {
 	assertLastSequence(t, work, 1, published.IndexInfoText)
 }
 
-// intervalClock hands each new ticker's interval to the test, which then
-// decides when it fires.
+// intervalClock hands each new re-put ticker's interval to the test, which
+// then decides when it fires.
 type intervalClock struct {
 	intervals chan time.Duration
 	ch        chan time.Time
@@ -368,6 +368,9 @@ type intervalClock struct {
 func (c *intervalClock) Now() time.Time { return testNow }
 
 func (c *intervalClock) NewTicker(d time.Duration) Ticker {
+	if d == dhtTimeout {
+		return &onlineTestTicker{} // never fires
+	}
 	c.intervals <- d
 	return &onlineTestTicker{ch: c.ch}
 }
@@ -3005,7 +3008,10 @@ type manualTickerClock struct {
 }
 
 func (c *manualTickerClock) Now() time.Time { return c.now }
-func (c *manualTickerClock) NewTicker(time.Duration) Ticker {
+func (c *manualTickerClock) NewTicker(d time.Duration) Ticker {
+	if d == dhtTimeout {
+		return &manualTicker{} // never fires
+	}
 	return &manualTicker{ch: c.ch}
 }
 
