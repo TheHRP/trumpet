@@ -231,7 +231,7 @@ func (v *volunteer) start() {
 		v.events = append(v.events, event)
 		v.checkBudget()
 	})
-	v.holder.ownAddresses = func() []netip.Addr { return nil }
+	v.holder.ownAddresses = func() ([]netip.Addr, error) { return nil, nil }
 }
 
 func (v *volunteer) stop() {

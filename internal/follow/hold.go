@@ -125,7 +125,7 @@ type holder struct {
 	// asked for.
 	auditing     bool
 	lastBlock    map[auditedPeer]audit.Block
-	ownAddresses func() []netip.Addr
+	ownAddresses func() ([]netip.Addr, error)
 }
 
 type holdKind int

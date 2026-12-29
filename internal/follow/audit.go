@@ -31,17 +31,15 @@ type auditedPeer struct {
 }
 
 // localAddresses returns the addresses of this computer's interfaces.
-func localAddresses() []netip.Addr {
-	// Without the list, nothing is known to be this client's own. A request
-	// that reaches the client itself is still recognised.
-	addresses, _ := net.InterfaceAddrs()
+func localAddresses() ([]netip.Addr, error) {
+	addresses, err := net.InterfaceAddrs()
 	var own []netip.Addr
 	for _, address := range addresses {
 		if prefix, err := netip.ParsePrefix(address.String()); err == nil {
 			own = append(own, prefix.Addr())
 		}
 	}
-	return own
+	return own, err
 }
 
 // held returns the complete datasets of this feed that are not deleted or
@@ -67,7 +65,13 @@ func (h *holder) startAudits(ctx context.Context) {
 	if h.auditing || h.state == nil || ctx.Err() != nil {
 		return
 	}
-	for _, address := range h.ownAddresses() {
+	own, err := h.ownAddresses()
+	if err != nil {
+		// A peer in this client's own network group could count as another.
+		h.problemOnce("", fmt.Errorf("no audits while this computer's addresses are unknown: %w", err))
+		return
+	}
+	for _, address := range own {
 		h.ledger.AddOwn(address)
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
@@ -199,8 +203,12 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	_, folderErr := h.store.PlainDatasetDir(id)
 	switch {
 	case result.err == nil || dropped || stopped || !h.seeding[id]:
-	case errors.Is(result.err, swarm.ErrPieceMismatch) && folderErr == nil && h.store.CheckPresent() == nil:
+	case h.store.CheckPresent() != nil:
+		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
+	case errors.Is(result.err, swarm.ErrPieceMismatch) && folderErr == nil:
 		h.damaged(result.dataset)
+	case hopeless(result.err):
+		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
 	default:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
 	}
@@ -213,9 +221,14 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 
 // damaged takes a dataset whose copy failed a piece check out of service.
 func (h *holder) damaged(dataset index.Dataset) {
+	h.withdraw(dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
+}
+
+// withdraw records a dataset as not complete, refuses it and stops seeding it.
+func (h *holder) withdraw(dataset index.Dataset, reason error) {
 	id := dataset.DatasetID
 	h.record(id, false)
-	h.refuse(dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
+	h.refuse(dataset, reason)
 	if h.seeding[id] {
 		if err := h.stopSeeding(id); err != nil {
 			h.problem(id, err)
@@ -244,12 +257,16 @@ func (h *holder) openLocal(datasetID [20]byte) (*localCopy, error) {
 	if err != nil {
 		return nil, err
 	}
-	metadata, err := h.store.LoadDatasetTorrent(id)
+	// From the open torrent, because the file in torrents/ is a cache.
+	torrent, found, err := h.client.Metadata(datasetID)
 	if err != nil {
 		return nil, err
 	}
+	if !found {
+		return nil, swarm.ErrTorrentNotFound
+	}
 	local := &localCopy{dir: dir}
-	if local.info, err = swarm.ReadMetadata(metadata); err != nil {
+	if local.info, err = swarm.ReadMetadata(torrent.Metadata); err != nil {
 		return nil, err
 	}
 	if local.info.InfoHash != datasetID {
