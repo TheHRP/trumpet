@@ -74,6 +74,12 @@ type followTestClient struct {
 	*swarm.FakeClient
 	harness   *followHarness
 	interrupt context.CancelFunc
+	listening bool
+}
+
+func (c *followTestClient) HandleMessages(infoHash [20]byte, name string, handler *swarm.MessageHandler) error {
+	c.listening = c.listening || infoHash == c.harness.index && handler != nil
+	return c.FakeClient.HandleMessages(infoHash, name, handler)
 }
 
 func (c *followTestClient) record(infoHash [20]byte) {
@@ -92,6 +98,9 @@ func (c *followTestClient) GetMutable(ctx context.Context, publicKey [32]byte, s
 
 func (c *followTestClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
 	c.record(infoHash)
+	if !c.listening {
+		c.harness.t.Error("the index was opened before the record message was registered, so peers met now cannot pass records")
+	}
 	return c.FakeClient.FetchMetadata(ctx, infoHash)
 }
 

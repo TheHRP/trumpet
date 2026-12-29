@@ -118,6 +118,8 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return fail("%v", err)
 	}
 
+	// Peers met in the first check must be able to pass records later.
+	follower.PassRecords()
 	held, err := startFeed(ctx, follower, stderr)
 	if ctx.Err() != nil {
 		fmt.Fprintf(stderr, "%s: interrupted\n", command)

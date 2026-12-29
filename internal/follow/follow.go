@@ -282,7 +282,7 @@ type Follower struct {
 	// lastPut holds the time of each DHT item's last successful put, by the
 	// item's signature, which covers its salt, sequence and value.
 	lastPut map[[64]byte]time.Time
-	// messages is set while Run passes records between peers.
+	// messages is set from PassRecords or the start of Run until Run ends.
 	messages *recordMessages
 	retiring map[[20]byte]retiringIndex
 
