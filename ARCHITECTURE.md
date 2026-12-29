@@ -67,6 +67,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT |
 | `trumpet publish --append <entry file>... [--work-dir <path>] [--feed-key <file>] [--no-seed]` | Archive | Verifies offline-signed retire, delete and void entries against the current head, operator key and targets, appends them as a new segment and writes the new index version. `--no-seed` stops before the DHT record; the online form waits for TOOT-38's seeding client and is refused in this build |
 | `trumpet publish --export-head <file> [--work-dir <path>]` | Archive | Exports the head, operator key and targets for offline signing; reads no private key and opens no network connection |
+| `trumpet retrieve <feed address> <path regex> <dest folder>` | Anyone | Finds matching files anywhere in the feed through its catalogs, takes the latest version of each and joins split files across datasets |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
@@ -506,7 +507,7 @@ The complete address is 120 characters and matches:
 
 `trumpet keys root` builds a root statement and its address offline. It takes five `--trustee <public key>` flags, `--operator <public key>`, `--class <class>`, `--policy <file>` and `--out <file>`, plus the required `--feed-key <public key>` that supplies the address's feed key hint; the root statement itself deliberately does not name that key. The command hashes the policy file's exact bytes, writes the root file without overwriting an existing one, and prints the address, class and policy hash. The same keys, class and policy bytes always produce a byte-identical root file and the same address.
 
-A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring. Only the dataset-ID form is implemented; a valid feed address prints `not implemented yet`.
+A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
 
 Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
 
@@ -2350,12 +2351,16 @@ The archive's work ends at step 2; everything after runs without it.
 
 ## Retrieving one file
 
-`trumpet retrieve <dataset ID> <path regex> <dest folder>` fetches matching
-files from one dataset without following the feed or storing anything else.
-The feed-address form is not implemented yet; until it lands, a valid feed
-address prints `not implemented yet`. It opens no data directory and takes no
-lock; `--port` chooses the BitTorrent and DHT port, so it can run beside a
-following client.
+`trumpet retrieve` fetches matching files without following the feed or
+storing anything else. It has two forms, told apart by the text of the first
+argument. Neither uses the volunteer's data directory or its lock; `--port`
+chooses the BitTorrent and DHT port, so it can run beside a following client.
+The requester is an ordinary peer, so its IP address is visible to the holders
+it downloads from.
+
+### From one dataset
+
+`trumpet retrieve <dataset ID> <path regex> <dest folder>` searches one dataset.
 
 1. **Find.** It downloads only the dataset's torrent metadata and accepts it
    only when its info hash equals the dataset ID. It then downloads only the
@@ -2383,9 +2388,51 @@ following client.
    temporary folder inside the destination and is removed on success,
    failure and interrupt.
 
-For example, `trumpet retrieve <dataset ID> 'xyz\.pdf$' ./out` pulls one PDF
-out of a dataset. The requester is an ordinary peer, so its IP address is
-visible to the holders it downloads from.
+### From a feed
+
+`trumpet retrieve <feed address> <path regex> <dest folder>` searches the whole
+feed. For example, `trumpet retrieve <feed address> 'xyz\.pdf$' ./out` pulls one
+PDF out of the feed.
+
+1. **Verify the feed.** It fetches and verifies the current index from the feed
+   address with the one-shot check, into the temporary folder inside the
+   destination. The scratch data directory that check needs is there too and is
+   removed with it. It prints the class and content policy to stderr. A class
+   other than `open` stops the retrieve unless `--accept-class` carries exactly
+   that class. Both gates pass before any dataset or catalog is contacted.
+2. **Find.** It fetches the feed's catalogs with status `listed` and matches the
+   expression against `<collection>/<original path>`. `--collection` limits the
+   search to one collection. Datasets that are `listed` or `retired` are
+   searched, since holders keep seeding a retired dataset; `deleted` and
+   `voided` ones are not. Within one collection the later add entry wins,
+   also when a path was split in one version and not in another. The same
+   path in two collections is two files.
+3. **Fill gaps.** `publish` puts catalogs in the same index version as their
+   data, but an add entry can be signed without one, and a catalog can be
+   retired, deleted, voided, damaged or without a holder. Every searched dataset
+   that no usable catalog covers has its own manifest fetched instead. If that
+   fails too, the search is incomplete and the retrieve says which dataset could
+   not be searched.
+4. **Check.** A catalog only says where to look. For every match, each dataset's
+   torrent metadata must hash to its dataset ID in the verified index, and the
+   dataset's own manifest, and `wholes` for a part, must have the line the
+   catalog gave. `--list` prints the original path, size, collection and dataset
+   ID and stops after the metadata; a split file lists one dataset ID per part,
+   separated by commas, and a size that cannot be learnt is `unknown`. Output
+   shows a control character in a path as `?`.
+5. **Fetch and assemble.** It downloads from each dataset only the stored files
+   the matches need, and joins the parts of a split file in part order. It
+   checks the SHA-256 of every part and of every written file, and writes to
+   `<dest folder>/<collection>/<original path>`. If a part cannot be found or
+   fetched, nothing is written for that file and the part and dataset are named;
+   the other matches are still written. A dataset that sends no new data for the
+   stall timeout in [Starting values](#starting-values) counts as unavailable.
+   `--overwrite` and temporary data work as they do for one dataset.
+
+Exit codes for both forms: 0 every match was retrieved and verified, 1 another
+failure, 2 wrong usage, 3 no match, 4 some match or dataset could not be
+retrieved or searched, 5 the feed could not be verified, 130 interrupted. Codes
+4 and 5 come only from the feed form.
 
 ## Survey
 
@@ -3118,6 +3165,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | DHT item re-put interval | 1 hour |
 | Feed-check DHT lookup and put timeout | 60 seconds |
 | Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
+| Retrieve stall timeout, per dataset in the feed form | 5 minutes for the metadata, then 5 minutes without new data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Index-record message maximum payload | 1,280 bytes |
 | Index-record invalid messages before peer ignore | 3 in 10 minutes |

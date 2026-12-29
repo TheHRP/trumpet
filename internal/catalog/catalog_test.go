@@ -681,3 +681,30 @@ func TestSearchResultOrderIsDeterministic(t *testing.T) {
 		t.Fatalf("paths not sorted: %v", paths)
 	}
 }
+
+// A path can be split in one version and ordinary in the next. The later add
+// position wins in both directions, whatever the dataset IDs are.
+func TestSearchLaterWinsBetweenSplitAndOrdinary(t *testing.T) {
+	low, high := strings.Repeat("1", 40), strings.Repeat("f", 40)
+	hash := strings.Repeat("a", 64)
+	split := Dataset{Name: "demo-000001", Collection: "demo",
+		Manifest: []dataset.Entry{{Hash: hash, Path: "x.part0001of0001"}},
+		Wholes:   []dataset.Entry{{Hash: hash, Path: "x"}}}
+	ordinary := Dataset{Name: "demo-000002", Collection: "demo", Manifest: []dataset.Entry{{Hash: hash, Path: "x"}}}
+	for _, ids := range [][2]string{{low, high}, {high, low}} {
+		for _, splitPosition := range []int{1, 3} {
+			split.DatasetID, ordinary.DatasetID = ids[0], ids[1]
+			order := []index.Dataset{
+				{DatasetID: split.DatasetID, Name: split.Name, Collection: "demo", AddPosition: splitPosition},
+				{DatasetID: ordinary.DatasetID, Name: ordinary.Name, Collection: "demo", AddPosition: 2},
+			}
+			got, err := Search([]Catalog{{Segment: 1, Datasets: []Dataset{split, ordinary}}}, order, regexp.MustCompile("x$"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].Split != (splitPosition == 3) {
+				t.Errorf("split at %d, ordinary at 2, IDs %.1s/%.1s: got %+v", splitPosition, ids[0], ids[1], got)
+			}
+		}
+	}
+}
