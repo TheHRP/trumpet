@@ -430,3 +430,107 @@ func TestTOOT38UnreadableItemFolderIsReported(t *testing.T) {
 		t.Fatalf("statementItems = %d items, %v; want the readable item and the error", len(items), err)
 	}
 }
+
+func TestTOOT132RunReportsAnotherContextsCancellation(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	online, err := OpenOnline(OnlineOptions{
+		WorkDir:     work,
+		FeedKeyPath: id.keyPath,
+		Clock:       &onlineTestClock{now: testNow},
+		ClientFactory: func() (swarm.Client, error) {
+			return nil, context.Canceled
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := online.Run(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want the client's cancellation reported as a failure", err)
+	}
+}
+
+func TestTOOT132RecordWithUnknownFieldIsRePutUnchanged(t *testing.T) {
+	for _, held := range []string{"DHT", "work directory"} {
+		t.Run(held, func(t *testing.T) {
+			id, _, work, published := publishForOnlineTest(t)
+			// A later version's record: a valid value with one more field.
+			value := feed.EncodeRecordValue(published.IndexInfoHash)
+			value = append(value[:len(value)-1], "1:xi1ee"...)
+			item := feed.Item{Salt: feed.RecordSalt(id.root.RootHash()), Sequence: 3, Value: value}
+			copy(item.Key[:], id.feed.PublicKey())
+			copy(item.Signature[:], id.feed.Sign(swarm.SigningBytes(item.Salt, item.Sequence, value)))
+
+			client := swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})
+			defer client.Close()
+			if held == "DHT" {
+				if err := feed.PutRecord(context.Background(), client, item); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := feed.SaveItem(filepath.Join(work, recordItemFileName), item); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			online := startOnlineForTest(t, work, id.keyPath, client, &onlineTestClock{now: testNow}, &stdout, &stderr)
+			defer online.Close()
+			if !online.recordPut {
+				t.Fatalf("the held record was not re-put:\n%s", stderr.String())
+			}
+			got, sequence, _, err := client.GetMutable(context.Background(), item.Key, item.Salt)
+			if err != nil || sequence != item.Sequence || !bytes.Equal(got, value) {
+				t.Fatalf("DHT record = %q at %d (%v), want %q at %d", got, sequence, err, value, item.Sequence)
+			}
+		})
+	}
+}
+
+func TestTOOT132PutWaitIsNeverZero(t *testing.T) {
+	if got := putWait(1, true); got != 1 {
+		t.Fatalf("putWait(1ns, failed) = %d, want 1ns: a ticker panics on zero", got)
+	}
+}
+
+func TestTOOT132ManagedTempDirIsFlushed(t *testing.T) {
+	originalSync := syncDirectory
+	defer func() { syncDirectory = originalSync }()
+
+	root := t.TempDir()
+	var flushed []string
+	syncDirectory = func(path string) error {
+		flushed = append(flushed, path)
+		installed := validManagedTempDir(managedTempPath(root))
+		if path == root {
+			if !installed {
+				t.Error("the work directory was flushed before the rename")
+			}
+		} else if installed || !validManagedTempDir(path) {
+			t.Errorf("%s was not flushed between the marker write and the rename", path)
+		}
+		return nil
+	}
+	if _, err := ensureManagedTempDir(root); err != nil {
+		t.Fatal(err)
+	}
+	if len(flushed) != 2 || !strings.HasPrefix(filepath.Base(flushed[0]), managedTempInitPrefix) || flushed[1] != root {
+		t.Fatalf("flushed %q, want the staging directory and then the work directory", flushed)
+	}
+
+	// A failed flush stops the caller. It is not errDirectorySync, which
+	// would tell the caller that its own file is already in place.
+	for _, failAt := range []int{1, 2} {
+		root := t.TempDir()
+		calls := 0
+		syncDirectory = func(string) error {
+			calls++
+			if calls == failAt {
+				return errDirectorySync
+			}
+			return nil
+		}
+		if _, err := ensureManagedTempDir(root); err == nil || errors.Is(err, errDirectorySync) {
+			t.Fatalf("flush %d failed: error = %v", failAt, err)
+		}
+		if _, err := ensureManagedTempDir(root); err != nil {
+			t.Fatalf("retry after failed flush %d: %v", failAt, err)
+		}
+	}
+}

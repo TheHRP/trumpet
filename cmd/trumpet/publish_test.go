@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -123,5 +125,21 @@ func TestServeOnlineInterruptDoesNotHideOpenError(t *testing.T) {
 	}
 	if err := serve(); err == nil {
 		t.Fatal("an interrupt hid the damaged index")
+	}
+}
+
+func TestCleanStopNeedsThisCommandsInterrupt(t *testing.T) {
+	live := context.Background()
+	done, cancel := context.WithCancel(live)
+	cancel()
+	wrapped := fmt.Errorf("seed: %w", context.Canceled)
+	if !cleanStop(done, wrapped) {
+		t.Error("an interrupt was not a clean stop")
+	}
+	if cleanStop(live, wrapped) {
+		t.Error("a cancellation without an interrupt was a clean stop")
+	}
+	if cleanStop(done, errors.New("disk error")) {
+		t.Error("an interrupt hid a real error")
 	}
 }

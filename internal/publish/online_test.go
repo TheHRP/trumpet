@@ -22,10 +22,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-type onlineTestClock struct {
-	now     time.Time
-	tickers []*onlineTestTicker
-}
+type onlineTestClock struct{ now time.Time }
 
 type onlineTestTicker struct {
 	ch chan time.Time
@@ -34,22 +31,11 @@ type onlineTestTicker struct {
 func (c *onlineTestClock) Now() time.Time { return c.now }
 
 func (c *onlineTestClock) NewTicker(time.Duration) Ticker {
-	ticker := &onlineTestTicker{ch: make(chan time.Time, 1)}
-	c.tickers = append(c.tickers, ticker)
-	return ticker
+	return &onlineTestTicker{ch: make(chan time.Time, 1)}
 }
 
 func (t *onlineTestTicker) C() <-chan time.Time { return t.ch }
 func (t *onlineTestTicker) Stop()               {}
-
-func (c *onlineTestClock) tick() {
-	for _, ticker := range c.tickers {
-		select {
-		case ticker.ch <- c.now:
-		default:
-		}
-	}
-}
 
 type lockedBuffer struct {
 	mu   sync.Mutex
@@ -102,11 +88,6 @@ func (c *onlineOrderClient) PutMutable(ctx context.Context, publicKey [32]byte, 
 		*c.events = append(*c.events, "put-item")
 	}
 	return c.FakeClient.PutMutable(ctx, publicKey, salt, seq, value, signature)
-}
-
-func onlineTestKey(t *testing.T, seedByte byte) keys.Key {
-	t.Helper()
-	return testKey(t, seedByte)
 }
 
 // putStatementItem writes the operator's ready-made new-feed-key item at
@@ -360,6 +341,9 @@ func TestTOOT38DHTOutageKeepsSeedingAndRetries(t *testing.T) {
 	// The index is still seeded while the DHT is down.
 	if _, err := client.FetchMetadata(context.Background(), published.IndexInfoHash); err != nil {
 		t.Fatalf("index is not seeded during the outage: %v", err)
+	}
+	if online.seededDatasets != len(published.Datasets) {
+		t.Fatalf("seeded %d datasets during the outage, want %d", online.seededDatasets, len(published.Datasets))
 	}
 
 	online.Close()
@@ -1032,6 +1016,13 @@ func TestTOOT38MaxSequenceRePutKeepsStateUsable(t *testing.T) {
 		t.Fatalf("Start at max sequence: %v", err)
 	}
 	online.Close()
+	if !online.recordPut {
+		t.Fatal("the max-sequence record was not re-put")
+	}
+	put, found, err := feed.GetRecord(context.Background(), client, id.root.RootHash(), id.feed.PublicKey(), nil)
+	if err != nil || !found || put.Sequence() != maxRecordSequence {
+		t.Fatalf("DHT record: sequence=%d found=%v err=%v, want the maximum", put.Sequence(), found, err)
+	}
 	state := readOnlineTestState(t, work)
 	if state.LastRecordSequence != maxRecordSequence || state.NextRecordSequence != maxRecordSequence {
 		t.Fatalf("state after max re-put = %+v", state)
@@ -1078,6 +1069,11 @@ func TestTOOT38AppendKeepsSeedingAfterRecordFailure(t *testing.T) {
 	}
 	if result.SeedErrors {
 		t.Fatal("a record failure was reported as a dataset seeding failure")
+	}
+	if !slices.ContainsFunc(result.SeedResumes, func(d DeletedDataset) bool {
+		return d.DatasetID == published.Datasets[0].ID && d.SeedingResumed
+	}) {
+		t.Fatalf("the retired dataset is not seeded after the record failure: %+v", result.SeedResumes)
 	}
 	if !called {
 		t.Fatal("AfterOnline did not run after the record failure")
@@ -2188,6 +2184,9 @@ func TestTOOT38ReissuedHintIsPreserved(t *testing.T) {
 
 	// The online path must repair the same stale hint, even without a
 	// root.item to supply it.
+	if err := os.Remove(filepath.Join(work, rootItemFileName)); err != nil {
+		t.Fatal(err)
+	}
 	if err := writePublishState(workDir, publishState{
 		Address:            staleAddress.String(),
 		FeedKey:            thirdKey.PublicKeyText(),
@@ -3494,10 +3493,10 @@ func TestTOOT38AppendIndexSeedFailureDoesNotPutRecord(t *testing.T) {
 	entryPath := filepath.Join(base, "retire.entry")
 	toot39WriteEntryFile(t, entryPath, entry)
 	fakeSwarm := swarm.NewFakeSwarm()
-	client := fakeSwarm.NewClient(swarm.FakeClientConfig{DataDir: work})
+	client := &countingSeedClient{FakeClient: fakeSwarm.NewClient(swarm.FakeClientConfig{DataDir: work})}
 	seedFailure := errors.New("index not seeded")
 	seedCalled := false
-	_, err := Append(context.Background(), AppendOptions{
+	result, err := Append(context.Background(), AppendOptions{
 		WorkDir:    work,
 		EntryPaths: []string{entryPath},
 		NoSeed:     false,
@@ -3511,6 +3510,13 @@ func TestTOOT38AppendIndexSeedFailureDoesNotPutRecord(t *testing.T) {
 	})
 	if !seedCalled || !errors.Is(err, seedFailure) {
 		t.Fatalf("Append error = %v (SeedIndex called: %v), want the index seed failure", err, seedCalled)
+	}
+	// The failure is reported without a pass over the datasets.
+	if client.seeds != 0 {
+		t.Fatalf("%d datasets were checked before the index failure was reported", client.seeds)
+	}
+	if !result.SeedErrors {
+		t.Fatal("the skipped dataset pass was not reported in SeedErrors")
 	}
 	// Read the raw target: any item there is a failure, usable or not.
 	var key [32]byte

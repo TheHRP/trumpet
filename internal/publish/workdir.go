@@ -365,6 +365,13 @@ func ensureManagedTempDir(root string) (string, error) {
 		_ = os.RemoveAll(staging)
 		return "", err
 	}
+	// Flush the marker's directory entry before the rename. Without it a
+	// power loss can keep the renamed directory and lose its marker. %v
+	// drops errDirectorySync: here a failed flush means nothing was written.
+	if err := syncDirectory(staging); err != nil {
+		_ = os.RemoveAll(staging)
+		return "", fmt.Errorf("publish: flush %s: %v", staging, err)
+	}
 	if err := validateManagedTempDir(path, nil); err == nil {
 		// Another online writer created the shared directory while
 		// this one was staging its own. Use it.
@@ -383,6 +390,11 @@ func ensureManagedTempDir(root string) (string, error) {
 		}
 		_ = os.RemoveAll(staging)
 		return "", err
+	}
+	// The marked directory is in place and the next call reuses it, but the
+	// caller's own file is not written yet, so %v here too.
+	if err := syncDirectory(root); err != nil {
+		return "", fmt.Errorf("publish: flush %s: %v", root, err)
 	}
 	return path, nil
 }

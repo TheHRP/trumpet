@@ -722,7 +722,11 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 	}
 	for i := range r.seedStops {
 		if err := r.ctx.Err(); err != nil {
-			return result, err
+			// The rest of the reconciliation did not run. An earlier
+			// error stays first: a cancellation must not hide it.
+			r.seedErrors = true
+			remember(err)
+			return result, firstErr
 		}
 		stop := &r.seedStops[i]
 		id, err := dataset.ParseDatasetID(stop.DatasetID)
@@ -747,7 +751,11 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 	if r.options.SeedIndex == nil {
 		result.pending = true
 	} else if err := r.options.SeedIndex(r.ctx, client, r.indexTorrent.Metadata, infoHash); err != nil {
+		// The caller cannot go on without a seeded index. Report that now
+		// instead of after a pass over every dataset, which can take hours.
+		r.seedErrors = true
 		remember(fmt.Errorf("publish: seed new index: %w", err))
+		return result, firstErr
 	} else {
 		indexSeeded = true
 		r.indexSeeded = true
@@ -823,7 +831,9 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 
 	for i := range r.seedResumes {
 		if err := r.ctx.Err(); err != nil {
-			return err
+			// remember keeps an earlier dataset error ahead of this one.
+			remember(err)
+			return firstErr
 		}
 		resume := &r.seedResumes[i]
 		wantID, err := dataset.ParseDatasetID(resume.DatasetID)

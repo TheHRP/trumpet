@@ -31,7 +31,7 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
                       [--feed-key <file>] [--no-seed] [--port <n>]
   verify and append offline-signed retire, delete and void entries
 
-       trumpet publish --seed-only [--work-dir <path>] [--feed-key <file>]
+       trumpet publish --seed-only --feed-key <file> [--work-dir <path>]
                       [--port <n>]
   seed the existing index and datasets, and re-put the feed's DHT items
 
@@ -261,7 +261,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			printAppendResult(stdout, result)
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
+			if !reportedErr && cleanStop(ctx, err) {
 				return 0
 			}
 			if !reportedErr {
@@ -361,11 +361,17 @@ func runOnlineCommand(ctx context.Context, stdout, stderr io.Writer, options pub
 	return 0
 }
 
+// cleanStop reports whether err is only the interrupt of this command's own
+// context. A cancellation from anywhere else is a failure.
+func cleanStop(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
+}
+
 // serveOnline runs the online half. Only a cancelled context is a clean stop:
 // a real failure is returned even when an interrupt arrived meanwhile.
 func serveOnline(ctx context.Context, options publish.OnlineOptions) error {
 	online, err := publish.OpenOnlineContext(ctx, options)
-	if errors.Is(err, context.Canceled) {
+	if cleanStop(ctx, err) {
 		return nil
 	}
 	if err != nil {
