@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -140,7 +139,6 @@ func runTestRetrieve(ctx context.Context, client Client, id dataset.DatasetID, d
 		List:      list,
 		Overwrite: overwrite,
 		WorkDir:   work,
-		Stderr:    io.Discard,
 	})
 }
 
@@ -551,12 +549,7 @@ func TestRetrieveReportsPartInAnotherDataset(t *testing.T) {
 		contents: map[string][]byte{partPath: part},
 	}
 	_, client, id, dest, work := newTestRetrieve(t, spec)
-	var stderr bytes.Buffer
-	result, err := Retrieve(context.Background(), client, id, dest, Options{
-		Pattern: regexp.MustCompile(`big\.bin$`),
-		WorkDir: work,
-		Stderr:  &stderr,
-	})
+	result, err := runTestRetrieve(context.Background(), client, id, dest, work, `big\.bin$`, false, false)
 	if err != nil {
 		t.Fatalf("Retrieve: %v", err)
 	}
@@ -571,9 +564,6 @@ func TestRetrieveReportsPartInAnotherDataset(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dest, original)); !os.IsNotExist(err) {
 		t.Fatalf("joined file exists although a part is missing: %v", err)
-	}
-	if !strings.Contains(stderr.String(), "feed form") {
-		t.Fatalf("stderr = %q, want the feed-form notice", stderr.String())
 	}
 }
 

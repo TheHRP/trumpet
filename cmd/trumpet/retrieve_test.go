@@ -173,6 +173,56 @@ func TestRetrieveHidesControlCharacters(t *testing.T) {
 	}
 }
 
+// A dataset chooses its paths too, and the dataset ID form prints them.
+func TestRetrieveDatasetHidesControlCharacters(t *testing.T) {
+	const bad = "a\x1b[2J\nwrote 9 file(s)\u202e.txt"
+	const shown = "a?[2J?wrote 9 file(s)?.txt"
+	content := []byte("data")
+	sum := sha256.Sum256(content)
+	hash := hex.EncodeToString(sum[:])
+	part, err := dataset.PartPath(bad, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest, wholes bytes.Buffer
+	if err := dataset.WriteManifest(&manifest, []dataset.Entry{{Hash: hash, Path: part}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dataset.WriteWholes(&wholes, []dataset.Entry{{Hash: hash, Path: bad}}); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	dir := filepath.Join(base, "dataset")
+	toot39WriteFile(t, filepath.Join(dir, hash[:2], hash), content, 0o644)
+	toot39WriteFile(t, filepath.Join(dir, "manifest"), manifest.Bytes(), 0o644)
+	toot39WriteFile(t, filepath.Join(dir, "wholes"), wholes.Bytes(), 0o644)
+
+	fake := swarm.NewFakeSwarm()
+	useFakeSwarm(t, fake)
+	seeder := fake.NewClient(swarm.FakeClientConfig{DataDir: base, Port: 4201, IP: "10.0.0.1"})
+	torrent, err := seeder.SeedNamed(context.Background(), dir, "collection-000001", swarm.DefaultPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := dataset.FormatDatasetID(torrent.InfoHash)
+	dest := t.TempDir()
+
+	code, stdout, stderr := toot39Run(t, "retrieve", "--list", id, ".*", dest)
+	if want := shown + ".part0001of0002\t4\n"; code != 0 || stdout != want {
+		t.Errorf("--list: exit code = %d, stdout = %q, want %q; stderr:\n%s", code, stdout, want, stderr)
+	}
+	code, stdout, stderr = toot39Run(t, "retrieve", id, ".*", dest)
+	if want := shown + ".part0001of0002\nwrote 1 file(s)\n"; code != 0 || stdout != want {
+		t.Errorf("exit code = %d, stdout = %q, want %q", code, stdout, want)
+	}
+	if !strings.Contains(stderr, "\n"+shown+": some parts are in other datasets") {
+		t.Errorf("stderr = %q", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dest, part)); err != nil {
+		t.Errorf("the file does not keep its original name: %v", err)
+	}
+}
+
 type blockingRetrieveClient struct {
 	*swarm.FakeClient
 	started chan struct{}

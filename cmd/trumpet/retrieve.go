@@ -170,12 +170,15 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 
 	if *list {
 		for _, match := range result.Matches {
-			fmt.Fprintf(stdout, "%s\t%d\n", match.Path, match.Size)
+			fmt.Fprintf(stdout, "%s\t%d\n", oneLine(match.Path), match.Size)
 		}
 		return 0
 	}
+	for _, original := range result.NeedsFeed {
+		fmt.Fprintf(stderr, "%s: some parts are in other datasets; the full file needs the feed form\n", oneLine(original))
+	}
 	for _, path := range result.Written {
-		fmt.Fprintln(stdout, path)
+		fmt.Fprintln(stdout, oneLine(path))
 	}
 	fmt.Fprintf(stdout, "wrote %d file(s)\n", len(result.Written))
 	return 0
@@ -211,8 +214,8 @@ func reportFeedRetrieve(result retrieve.FeedResult, err error, list bool, patter
 	return 0
 }
 
-// oneLine shows control characters as '?', so a path from a feed cannot drive
-// the terminal or forge a line of output.
+// oneLine shows control characters as '?', so a path from a feed or a
+// dataset cannot drive the terminal or forge a line of output.
 func oneLine(text string) string {
 	return strings.Map(func(r rune) rune {
 		if !unicode.IsPrint(r) {
