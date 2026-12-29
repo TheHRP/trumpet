@@ -10,6 +10,11 @@ import (
 // find data the disk has damaged silently.
 const SelfCheckCycle = 30 * 24 * time.Hour
 
+// selfCheckGap is how long a client may go without a look for a due self-check
+// before what is overdue is spread out again, as after a start. The computer was
+// asleep for that long.
+const selfCheckGap = 24 * time.Hour
+
 // selfChecked is one held dataset and when its pieces last passed a full check.
 type selfChecked struct {
 	id   string
@@ -24,7 +29,9 @@ type selfChecked struct {
 //
 // A deadline is one cycle after the last check. A dataset with no usable time,
 // or already overdue at started, when this process began, gets a place in the
-// cycle that starts then: the first is due at once, the rest a step apart.
+// cycle that starts then: the first is due at once, the rest a step apart. Those
+// never checked go first and then the oldest check, so that a client that only
+// ever runs for a short time still reaches every dataset.
 // started must not be after now.
 func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Duration) (id string, due time.Time) {
 	if len(held) == 0 {
@@ -36,12 +43,15 @@ func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Durati
 	}
 	step := cycle / time.Duration(len(held))
 	var places []place
-	var unknown []string
+	var unknown []selfChecked
 	done := 0 // checked since started, so their places are used
 	for _, dataset := range held {
 		// A time in the future proves nothing: the clock was set back.
-		if dataset.last.After(now) || dataset.last.Before(started.Add(-cycle)) {
-			unknown = append(unknown, dataset.id)
+		if dataset.last.After(now) {
+			dataset.last = time.Time{}
+		}
+		if dataset.last.Before(started.Add(-cycle)) {
+			unknown = append(unknown, dataset)
 			continue
 		}
 		if !dataset.last.Before(started) {
@@ -49,9 +59,11 @@ func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Durati
 		}
 		places = append(places, place{dataset.id, dataset.last.Add(cycle)})
 	}
-	slices.Sort(unknown)
-	for i, id := range unknown {
-		places = append(places, place{id, started.Add(time.Duration(done+i) * step)})
+	slices.SortFunc(unknown, func(a, b selfChecked) int {
+		return cmp.Or(a.last.Compare(b.last), cmp.Compare(a.id, b.id))
+	})
+	for i, dataset := range unknown {
+		places = append(places, place{dataset.id, started.Add(time.Duration(done+i) * step)})
 	}
 	slices.SortFunc(places, func(a, b place) int {
 		return cmp.Or(a.deadline.Compare(b.deadline), cmp.Compare(a.id, b.id))

@@ -92,6 +92,24 @@ func TestSelfCheckTakesANeverCheckedDatasetFirst(t *testing.T) {
 	}
 }
 
+// A client that runs for a moment once in a while still reaches every dataset.
+func TestSelfCheckReachesEveryDatasetInShortRuns(t *testing.T) {
+	var held []selfChecked
+	for n := range 5 {
+		held = append(held, selfChecked{id: fmt.Sprint(n)})
+	}
+	checked := make(map[string]bool)
+	for run := range 5 {
+		start := selfCheckStart.Add(time.Duration(run) * 31 * day)
+		for id := range runSelfChecks(held, start, start.Add(time.Hour)) {
+			checked[id] = true
+		}
+	}
+	if len(checked) != 5 {
+		t.Errorf("five short runs checked only %v", checked)
+	}
+}
+
 // Whatever arrives and leaves, no dataset waits longer than a cycle.
 func TestSelfCheckMeetsEveryDeadline(t *testing.T) {
 	random := rand.New(rand.NewPCG(52, 52))
@@ -208,10 +226,24 @@ func TestHoldChecksAfterTheClockIsSetBack(t *testing.T) {
 		}
 	}
 	setBack(60 * day) // to before the start
-	// Every dataset is overdue and checked now, long after the start.
+	v.cycle(40)
+	setBack(35 * day) // to after the start, but before every check
+}
+
+// A computer that wakes after a long sleep does not read everything at once.
+func TestHoldSpreadsTheChecksAfterASleep(t *testing.T) {
+	f := newHoldFixture(t, 5)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
 	f.clock.Advance(100 * day)
 	v.follow(f.datasets)
-	setBack(35 * day)
+	if got := len(v.reasons(EventDatasetChecked)); got != 1 {
+		t.Errorf("%d checks after the sleep, want 1", got)
+	}
+	v.cycle(29)
+	if checked := v.reasons(EventDatasetChecked); len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
+		t.Errorf("checked %q in the new cycle, want each of 5 datasets", checked)
+	}
 }
 
 func TestHoldRepairsDamageInPlace(t *testing.T) {
@@ -355,6 +387,36 @@ func TestHoldRepairsWithinALoweredBudget(t *testing.T) {
 	if !v.stateComplete(id) || v.stateComplete(stuck) {
 		t.Errorf("complete: %v and %v, want only the one with a holder repaired", v.stateComplete(id), v.stateComplete(stuck))
 	}
+}
+
+// New datasets do not hold back a repair, nor repairs the last download place.
+func TestHoldRepairsBesideNewDownloads(t *testing.T) {
+	f := newHoldFixture(t, 3)
+	v := f.volunteer(1, roomForAll)
+	v.holder.opts.MaxDownloads = 2
+	v.follow(f.datasets)
+	for _, id := range idsOf(f.datasets) {
+		v.corrupt(id, 1)
+		f.check(f.source.StopSeeding(datasetInfoHash(id)))
+	}
+	v.cycle(30)
+	if len(v.holder.damaged) != 3 {
+		t.Fatalf("damaged = %v, want all three", v.holder.damaged)
+	}
+	for range 3 {
+		f.add("data")
+	}
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets})
+	repairs := 0
+	for id := range v.holder.active {
+		if v.holder.damaged[id] {
+			repairs++
+		}
+	}
+	if repairs != 1 || len(v.holder.active) != 2 {
+		t.Errorf("%d repairs among %d active downloads, want 1 of 2", repairs, len(v.holder.active))
+	}
+	v.settle()
 }
 
 // While one dataset is checked, it and the others are served.
@@ -523,4 +585,47 @@ func TestHoldRepairsARetiredDataset(t *testing.T) {
 		t.Errorf("repaired %q, want one report", got)
 	}
 	v.wantHeld(id)
+}
+
+type failingVerify struct {
+	*loopClient
+	err error
+}
+
+func (c *failingVerify) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.loopClient.Verify(ctx, infoHash)
+}
+
+// An error during the index's self-check proves nothing, so the index is served
+// all the same, and the check is tried again.
+func TestIndexIsServedWhenItsCheckFails(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	follower, loop := f.restart(t)
+	mustCheck(t, follower)
+	client := &failingVerify{loop, errors.New("too many open files")}
+	follower.opts.Client = client
+	// SeedTorrent stops the upload when it fails, so the check must not use it.
+	loop.set(func(c *loopClient) { c.seedErr = errors.New("seeded again") })
+	checked := 0
+	follower.opts.OnEvent = func(event Event) {
+		if event.Kind == EventIndexChecked {
+			checked++
+		}
+	}
+	f.clock.Advance(SelfCheckCycle)
+	if _, err := follower.CheckOnce(context.Background()); !errors.Is(err, client.err) {
+		t.Errorf("error = %v, want %v", err, client.err)
+	}
+	if !follower.hasHeld || !follower.seeded || checked != 0 {
+		t.Errorf("held %v, seeded %v, %d checks reported", follower.hasHeld, follower.seeded, checked)
+	}
+	client.err = nil
+	mustCheck(t, follower)
+	if checked != 1 {
+		t.Errorf("%d checks reported, want 1", checked)
+	}
 }

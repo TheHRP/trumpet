@@ -110,8 +110,8 @@ type holder struct {
 	// selfChecking is set while a self-check is running.
 	selfChecking bool
 	// started places datasets without a usable last check in the cycle. It is
-	// when this process began, or when the clock was last found set back: earlier
-	// than clockSeen, the time of the last look for a due self-check.
+	// when this process began, or when the clock was last found set back or far
+	// ahead of clockSeen, the time of the last look for a due self-check.
 	started, clockSeen time.Time
 	// jobs stops the running download, opening or audit round of a dataset.
 	jobs map[string]context.CancelFunc
@@ -366,10 +366,16 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	// goes first: score order, but a dataset that got nowhere in an earlier
 	// check waits behind the rest. Otherwise a few datasets with no holder
 	// could keep every place for ever.
-	queue := append(h.repairs(usage, drops), result.ToFetchNow...)
-	slices.SortStableFunc(queue, func(a, b index.Dataset) int {
-		return cmp.Compare(h.tried[a.DatasetID], h.tried[b.DatasetID])
-	})
+	h.leastTriedFirst(result.ToFetchNow)
+	// Repairs go before downloads, or new datasets could hold them back for
+	// ever. They leave one place, so that they cannot do the same.
+	repairs, places := h.repairs(usage, drops), max(1, h.opts.MaxDownloads-1)
+	for id := range h.active {
+		if h.damaged[id] {
+			places--
+		}
+	}
+	queue := slices.Concat(repairs[:min(len(repairs), max(0, places))], result.ToFetchNow)
 	for _, dataset := range queue {
 		// Without a drop list, a dataset the volunteer dropped could come back.
 		// Without the quarantine list, one that is still here would be fetched.
@@ -398,6 +404,14 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	return summary, nil
 }
 
+// leastTriedFirst puts the datasets whose last failed attempt is longest ago
+// first, and keeps the order of the others.
+func (h *holder) leastTriedFirst(datasets []index.Dataset) {
+	slices.SortStableFunc(datasets, func(a, b index.Dataset) int {
+		return cmp.Compare(h.tried[a.DatasetID], h.tried[b.DatasetID])
+	})
+}
+
 // repairs returns the damaged datasets that may be repaired now, those that wait
 // longest first. A repair is a download into the dataset folder, which fill
 // already charges in full.
@@ -419,9 +433,7 @@ func (h *holder) repairs(usage store.DiskUsage, drops map[string]struct{}) []ind
 		}
 		waiting = append(waiting, dataset)
 	}
-	slices.SortStableFunc(waiting, func(a, b index.Dataset) int {
-		return cmp.Compare(h.tried[a.DatasetID], h.tried[b.DatasetID])
-	})
+	h.leastTriedFirst(waiting)
 	// Files that are missing or short grow again. That fits, unless the
 	// volunteer has lowered the budget below what is on disk.
 	room := h.opts.Budget - usage.Total
@@ -718,19 +730,27 @@ func (h *holder) selfCheck(ctx context.Context) {
 	if h.checking || h.selfChecking || ctx.Err() != nil {
 		return
 	}
+	// Round drops the monotonic reading, which would hide a clock set back.
+	now := h.clock.Now().Round(0)
+	if now.Before(h.clockSeen) || now.Sub(h.clockSeen) > selfCheckGap {
+		h.started = now // set back or asleep, so as after a start
+	}
+	h.clockSeen = now
 	var held []selfChecked
 	for _, dataset := range h.state.Datasets() {
+		if dataset.LastCheck.After(now) {
+			// From before the clock was set back. Forgotten, or it would look
+			// true again once the clock gets there.
+			dataset.LastCheck = time.Time{}
+			if err := h.state.SetDataset(dataset); err != nil {
+				h.problem(dataset.ID, fmt.Errorf("record the dataset: %w", err))
+			}
+		}
 		_, dropped := h.drops[dataset.ID]
 		if dataset.Complete && h.seeding[dataset.ID] && h.tried[dataset.ID] != h.round && !dropped && h.jobs[dataset.ID] == nil {
 			held = append(held, selfChecked{dataset.ID, dataset.LastCheck})
 		}
 	}
-	// Round drops the monotonic reading, which would hide a clock set back.
-	now := h.clock.Now().Round(0)
-	if now.Before(h.clockSeen) {
-		h.started = now // the clock was set back, so a new cycle starts here
-	}
-	h.clockSeen = now
 	id, due := nextSelfCheck(held, h.started, now, SelfCheckCycle)
 	if id == "" || due.After(now) {
 		return
