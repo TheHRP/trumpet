@@ -143,3 +143,15 @@ func (c *OfflineClient) RemoveFrom([20]byte, string) error { return ErrOffline }
 
 // Release refuses: there is no local seeding session.
 func (c *OfflineClient) Release([20]byte, string) error { return ErrOffline }
+
+// HandleMessages refuses: messages need connected peers.
+func (c *OfflineClient) HandleMessages([20]byte, string, *MessageHandler) error { return ErrOffline }
+
+// MessagePeers returns nothing: there are no connected peers.
+func (c *OfflineClient) MessagePeers([20]byte, string) []string { return nil }
+
+// SendMessage refuses: a message would open the network.
+func (c *OfflineClient) SendMessage([20]byte, string, string, []byte) error { return ErrOffline }
+
+// HintPeers does nothing: there is no fetch to help.
+func (c *OfflineClient) HintPeers([20]byte, []string) {}

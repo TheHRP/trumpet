@@ -940,6 +940,9 @@ func (f *Follower) seedTorrent(ctx context.Context, metadata []byte, dir string)
 	if err := f.opts.Store.CheckPresent(); err != nil {
 		return swarm.Torrent{}, err
 	}
+	if infoHash, err := swarm.MetadataInfoHash(metadata); err == nil {
+		f.listen(infoHash)
+	}
 	return client.SeedTorrent(ctx, metadata, dir)
 }
 
