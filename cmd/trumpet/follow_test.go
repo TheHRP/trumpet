@@ -53,8 +53,11 @@ type followHarness struct {
 	heldIndex bool
 	// blockFetch makes the index download hang until it is cancelled.
 	blockFetch bool
-	stdout     lockedBuffer
-	stderr     lockedBuffer
+	// during runs once the feed loop waits for its next check, while follow is
+	// still running and looks for local drops.
+	during func()
+	stdout lockedBuffer
+	stderr lockedBuffer
 }
 
 type lockedBuffer struct {
@@ -243,19 +246,35 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 		AfterFunc: func(d time.Duration) <-chan time.Time {
 			h.mu.Lock()
 			defer h.mu.Unlock()
+			if d == follow.DropCheckInterval || d == dropPollInterval {
+				if h.during != nil {
+					return time.After(time.Millisecond)
+				}
+				return nil
+			}
 			// A wait is announced before its timer is set, so the count of
 			// announcements tells it from a DHT timeout.
 			if h.waits < 5 && strings.Count(h.stderr.String(), "waiting for the feed") > h.waits {
 				h.waits++
 				if h.onWait != nil {
-					h.onWait(h.waits, d)
+					// Unlocked, because onWait may run a command that waits too.
+					func(n int) {
+						h.mu.Unlock()
+						defer h.mu.Lock()
+						h.onWait(n, d)
+					}(h.waits)
 				}
 				fired := make(chan time.Time, 1)
 				fired <- time.Time{}
 				return fired
 			}
 			if d == follow.DefaultCheckInterval {
-				cancel()
+				go func() {
+					if h.during != nil {
+						h.during()
+					}
+					cancel()
+				}()
 			}
 			return nil
 		},
@@ -397,7 +416,7 @@ func TestFollowOpenFeed(t *testing.T) {
 		`"trumpet drop <dataset>" removes any dataset`,
 		"following the feed with a budget of 200000000000 bytes",
 		"datasets held: 0; using ",
-		" of 200000000000 bytes; datasets waiting for space: 0\n",
+		" of 200000000000 bytes; datasets waiting for space: 0; with a holder estimate: 0, below 3 holders: 0\n",
 		"stopped",
 	)
 	if h.port != 4300 {
@@ -722,7 +741,7 @@ func TestFollowSummaryNamesTheWorstHeld(t *testing.T) {
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
 	hold.WorstHeld, hold.VerifiedHolders = "abc", 4
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
-	const line = "datasets held: 2; using 30 of 100 bytes; datasets waiting for space: 1"
+	const line = "datasets held: 2; using 30 of 100 bytes; datasets waiting for space: 1; with a holder estimate: 0, below 3 holders: 0"
 	if want := line + "\n" + line + "; verified holders of the worst-scoring dataset held, abc: 4\n"; stdout.String() != want || stderr.Len() != 0 {
 		t.Errorf("stdout = %q, want %q; stderr = %q", stdout.String(), want, stderr.String())
 	}

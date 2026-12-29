@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
@@ -22,12 +21,8 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-const (
-	// auditTick is how often the hold step looks for a due audit round.
-	auditTick = time.Minute
-	// maxLastBlocks bounds the memory of which block each peer was asked for.
-	maxLastBlocks = 10_000
-)
+// maxLastBlocks bounds the memory of which block each peer was asked for.
+const maxLastBlocks = 10_000
 
 // auditedPeer names one peer of one dataset.
 type auditedPeer struct {
@@ -49,11 +44,13 @@ func localAddresses() []netip.Addr {
 	return own
 }
 
-// held returns the complete datasets this feed lists, with their scores.
+// held returns the complete datasets of this feed that are not deleted or
+// voided, with their scores. A retired dataset counts: it leaves only by the
+// ordinary eviction.
 func (h *holder) held() []audit.Held {
 	var held []audit.Held
-	for _, dataset := range h.datasets {
-		if record, ok := h.state.Dataset(dataset.DatasetID); !ok || !record.Complete || dataset.Status != index.StatusListed {
+	for _, dataset := range h.log.datasets {
+		if record, ok := h.state.Dataset(dataset.DatasetID); !ok || !record.Complete || takenDown(dataset.Status) {
 			continue
 		}
 		id := datasetInfoHash(dataset.DatasetID)
@@ -75,7 +72,7 @@ func (h *holder) startAudits(ctx context.Context) {
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
 		id := infoHashText(dataset.DatasetID)
-		return !h.seeding[id] || h.refused[id]
+		return !h.seeding[id] || h.refused[id] || h.jobs[id] != nil
 	})
 	now := h.clock.Now()
 	round, due := audit.NextRound(held, h.ledger, now)
@@ -89,10 +86,13 @@ func (h *holder) startAudits(ctx context.Context) {
 		return
 	}
 	h.auditing = true
-	h.running++
+	// The round is the dataset's job, so a drop, delete or void ends it before
+	// the files are moved or erased.
+	id := infoHashText(round.DatasetID)
+	ctx = h.startJob(ctx, id)
 	go func() {
 		err := h.auditRound(ctx, round)
-		h.results <- holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: infoHashText(round.DatasetID)}, err: err}
+		h.results <- holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: err}
 	}()
 }
 
@@ -186,15 +186,27 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 		return
 	}
 	h.auditing = false
-	h.running--
 	id := result.dataset.DatasetID
-	switch {
-	case ctx.Err() != nil:
+	h.endJob(id)
+	stopped := h.takenDown[id]
+	delete(h.takenDown, id)
+	if ctx.Err() != nil {
 		return
-	case errors.Is(result.err, swarm.ErrPieceMismatch) && h.store.CheckPresent() == nil:
+	}
+	// A dataset that was dropped, taken down or lost its folder during the round
+	// is not damaged.
+	_, dropped := h.drops[id]
+	_, folderErr := h.store.PlainDatasetDir(id)
+	switch {
+	case result.err == nil || dropped || stopped || !h.seeding[id]:
+	case errors.Is(result.err, swarm.ErrPieceMismatch) && folderErr == nil && h.store.CheckPresent() == nil:
 		h.damaged(result.dataset)
-	case result.err != nil:
+	default:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
+	}
+	h.applyDrops(ctx)
+	if stopped {
+		h.replan(ctx)
 	}
 	h.startAudits(ctx)
 }
@@ -204,16 +216,10 @@ func (h *holder) damaged(dataset index.Dataset) {
 	id := dataset.DatasetID
 	h.record(id, false)
 	h.refuse(dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
-	if !h.seeding[id] {
-		return
-	}
-	delete(h.seeding, id)
-	dir, err := h.store.DatasetDir(id)
-	if err == nil {
-		err = h.client.StopSeedingFrom(datasetInfoHash(id), dir)
-	}
-	if err != nil {
-		h.problem(id, fmt.Errorf("stop seeding: %w", err))
+	if h.seeding[id] {
+		if err := h.stopSeeding(id); err != nil {
+			h.problem(id, err)
+		}
 	}
 }
 

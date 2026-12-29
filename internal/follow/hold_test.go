@@ -114,10 +114,41 @@ type holdClient struct {
 	// trustPartial makes the first Fetch succeed with the files as they are,
 	// like the real client with files at their final names.
 	trustPartial bool
+	// hangLookups makes FindPeers wait for its context.
+	hangLookups bool
+	// onAnnounce gets the ID of every announced dataset.
+	onAnnounce chan string
 
-	mu      sync.Mutex
-	fetched []string
-	hashed  []string
+	mu        sync.Mutex
+	fetched   []string
+	hashed    []string
+	lookups   int
+	announces map[string]int
+}
+
+func (c *holdClient) FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error) {
+	c.mu.Lock()
+	c.lookups++
+	c.mu.Unlock()
+	if c.hangLookups {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.FakeClient.FindPeers(ctx, infoHash)
+}
+
+func (c *holdClient) Announce(ctx context.Context, infoHash [20]byte) error {
+	id := dataset.FormatDatasetID(infoHash)
+	c.mu.Lock()
+	c.announces[id]++
+	c.mu.Unlock()
+	if c.onAnnounce != nil {
+		select {
+		case c.onAnnounce <- id:
+		default:
+		}
+	}
+	return c.FakeClient.Announce(ctx, infoHash)
 }
 
 func (c *holdClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
@@ -194,7 +225,7 @@ func (v *volunteer) start() {
 	_, err = data.LoadDurable(v.f.clock.Now())
 	v.f.check(err)
 	port := 43002 + int(v.opts.ClientID[0])
-	v.client = &holdClient{v: v, FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
+	v.client = &holdClient{v: v, announces: make(map[string]int), FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
 	v.events = nil
 	v.holder = newHolder(v.opts, data, v.client, v.f.clock, func(event Event) {
 		v.events = append(v.events, event)
@@ -227,7 +258,7 @@ func (v *volunteer) checkBudget() {
 // further check with nothing to do reports.
 func (v *volunteer) follow(datasets []index.Dataset) {
 	v.f.t.Helper()
-	v.holder.check(context.Background(), datasets)
+	v.holder.check(context.Background(), heldLog{datasets: datasets})
 	v.settle()
 }
 
@@ -554,7 +585,7 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 			store.DiskUsage{Total: 20, Partials: map[string]int64{ranked[0]: 20}}, nil, ranked[1:2], 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			v.holder.datasets, v.holder.active = test.datasets, test.active
+			v.holder.log.datasets, v.holder.active = test.datasets, test.active
 			result, waiting := v.holder.fill(test.usage, nil)
 			if got := idsOf(result.ToFetchNow); !slices.Equal(got, test.fetch) || waiting != test.waiting {
 				t.Errorf("fetch %v with %d waiting, want %v with %d", got, waiting, test.fetch, test.waiting)
@@ -565,13 +596,12 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 
 func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	f := newHoldFixture(t, 3)
-	unlisted, retired, damaged := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
+	unlisted, damaged := f.datasets[0].DatasetID, f.datasets[2].DatasetID
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
 	damagedFile := filepath.Join(v.dir, damaged, "manifest")
 	f.check(os.WriteFile(damagedFile, bytes.Repeat([]byte("x"), 700), 0o600))
 	f.check(os.Remove(filepath.Join(v.dir, "state")))
-	f.datasets[1].Status = index.StatusRetired
 
 	v.restart()
 	for range 2 {
@@ -579,14 +609,13 @@ func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	}
 	problems := v.reasons(EventHoldProblem)
 	wantReason(t, problems, unlisted, "not in this feed's index")
-	wantReason(t, problems, retired, "retired")
 	wantReason(t, problems, damaged, "damaged")
-	if len(problems) != 3 {
+	if len(problems) != 2 {
 		t.Errorf("each problem must be reported once: %q", problems)
 	}
 	usage, err := v.store.DiskUsage()
 	f.check(err)
-	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 0 {
+	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 1 {
 		t.Errorf("disk use = %+v, fetched = %v, summary = %+v", usage, v.client.fetched, v.summary())
 	}
 }
@@ -628,7 +657,7 @@ func TestHoldStallsOnTheClock(t *testing.T) {
 	torrent, err := f.source.FetchMetadata(context.Background(), datasetInfoHash(id))
 	f.check(err)
 	f.check(v.store.SaveDatasetTorrent(id, torrent.Metadata))
-	v.holder.check(context.Background(), f.datasets)
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets})
 	f.clock.waitPending(t, DatasetStallTimeout)
 	f.clock.Advance(DatasetStallTimeout)
 	v.settle()

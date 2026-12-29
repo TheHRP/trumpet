@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
-	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -187,6 +187,56 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 	}
 }
 
+// A drop or a delete ends the audit round of its dataset, so the round holds up
+// neither the erase nor the quarantine, and the files that went are not damage.
+func TestTakingADatasetAwayEndsItsAudits(t *testing.T) {
+	for _, how := range []string{"drop", "delete"} {
+		t.Run(how, func(t *testing.T) {
+			f := newOrderFixture(t, 1)
+			id := f.datasets[0].DatasetID
+			silent := f.peer("45.33.1.1", swarm.FakeBlockSilent)
+			v := f.volunteer(1, roomForAll)
+			v.apply(f)
+			v.holder.startAudits(context.Background())
+			for deadline := time.Now().Add(30 * time.Second); len(silent.BlockRequests()) == 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("no audit started")
+				}
+			}
+			// The round now waits for its retry, and the clock stands still.
+			if how == "drop" {
+				handoff := v.requestDrop(id)
+				v.holder.applyDrops(context.Background())
+				v.settle()
+				v.wantAnswer(handoff, store.DropAnswer{Found: true, Freed: holdSize})
+			} else {
+				f.delete(id)
+				v.apply(f)
+				v.wantQuarantined(id)
+			}
+			if v.holder.seeding[id] || v.holder.refused[id] || v.holder.auditing {
+				t.Errorf("seeding %v, refused %v, auditing %v", v.holder.seeding[id], v.holder.refused[id], v.holder.auditing)
+			}
+			if got := v.reasons(EventHoldProblem); len(got) != 0 {
+				t.Errorf("problems = %q", got)
+			}
+		})
+	}
+}
+
+// A retired dataset leaves only by the ordinary eviction, so it is audited.
+func TestRetiredDatasetIsAudited(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.retire(id)
+	v.apply(f)
+	v.audit()
+	v.wantVerified(id, 1)
+}
+
 // TestRunAudits proves that the loop itself starts the rounds.
 func TestRunAudits(t *testing.T) {
 	f := newHoldFixture(t, 1)
@@ -199,7 +249,7 @@ func TestRunAudits(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	logs, done := make(chan []index.Dataset), make(chan struct{})
+	logs, done := make(chan heldLog), make(chan struct{})
 	go func() {
 		defer close(done)
 		v.holder.run(ctx, logs)
@@ -208,8 +258,8 @@ func TestRunAudits(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	for deadline := time.Now().Add(30 * time.Second); ; f.clock.Advance(auditTick) {
-		logs <- f.datasets
+	for deadline := time.Now().Add(30 * time.Second); ; f.clock.Advance(swarmRound) {
+		logs <- heldLog{datasets: f.datasets}
 		if (<-summaries).VerifiedHolders == 1 {
 			return
 		}

@@ -3,9 +3,11 @@ package store
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -280,6 +282,51 @@ func (s *State) Quarantines() []QuarantineState {
 	return out
 }
 
+// maxHolderCounts is the seven slots of an estimate and the one in progress.
+const maxHolderCounts = 8
+
+// HolderSamples is the root state-cache record of one dataset's holder samples.
+// Counts holds one count for each 24-hour slot in a row, from the slot that
+// begins at Start. Without counts, the slot at Start had a lookup that gave
+// none.
+type HolderSamples struct {
+	DatasetID string
+	Start     time.Time
+	Counts    []int
+}
+
+// SetHolderSamples adds or replaces a dataset's holder samples.
+func (s *State) SetHolderSamples(samples HolderSamples) error {
+	counts := make([]string, len(samples.Counts))
+	for i, count := range samples.Counts {
+		counts[i] = strconv.Itoa(count)
+	}
+	return s.putKnown("holders", samples.DatasetID, []StateField{
+		{Name: "start", Value: formatUnix(samples.Start)},
+		{Name: "counts", Value: strings.Join(counts, ",")},
+	})
+}
+
+// HolderSamples returns a dataset's holder samples, or none.
+func (s *State) HolderSamples(datasetID string) HolderSamples {
+	if record, ok := s.Record("holders", datasetID); ok {
+		if samples, err := parseHolderSamples(record); err == nil {
+			return samples
+		}
+	}
+	return HolderSamples{DatasetID: datasetID}
+}
+
+// KeepHolderSamples removes the holder samples of every dataset that keep
+// refuses.
+func (s *State) KeepHolderSamples(keep func(datasetID string) bool) {
+	for id := range s.records {
+		if id.typeName == "holders" && !keep(id.key) {
+			delete(s.records, id)
+		}
+	}
+}
+
 // SetFollowChoices records the budget and the collection filters of the last
 // follow that passed the class gate. It replaces the earlier filters as a
 // whole and keeps unknown fields on every record that stays.
@@ -322,6 +369,9 @@ func validateKnownRecord(record StateRecord) error {
 		return err
 	case "audit-pass":
 		_, err := parseAuditPass(record)
+		return err
+	case "holders":
+		_, err := parseHolderSamples(record)
 		return err
 	default:
 		return nil
@@ -422,6 +472,35 @@ func parseQuarantineRecord(record StateRecord) (QuarantineState, error) {
 		return QuarantineState{}, fmt.Errorf("invalid entry hash %q", entryText)
 	}
 	return QuarantineState{DatasetID: record.Key, EntryHash: entryText}, nil
+}
+
+func parseHolderSamples(record StateRecord) (HolderSamples, error) {
+	if !ValidDatasetID(record.Key) {
+		return HolderSamples{}, fmt.Errorf("invalid dataset ID %q", record.Key)
+	}
+	startText, _ := fieldValue(record.Fields, "start")
+	start, err := parseDecimal(startText)
+	if err != nil {
+		return HolderSamples{}, fmt.Errorf("invalid holder sample start %q", startText)
+	}
+	samples := HolderSamples{DatasetID: record.Key, Start: timeFromUnix(start)}
+	countsText, ok := fieldValue(record.Fields, "counts")
+	if !ok {
+		return HolderSamples{}, errors.New("holders record lacks counts")
+	}
+	if countsText == "" {
+		return samples, nil
+	}
+	for text := range strings.SplitSeq(countsText, ",") {
+		count, err := parseDecimal(text)
+		// The limits keep a damaged record from stopping new samples for years,
+		// and the sum of its counts inside a 32-bit int.
+		if err != nil || len(samples.Counts) == maxHolderCounts || count > math.MaxInt32/maxHolderCounts {
+			return HolderSamples{}, fmt.Errorf("invalid holder counts %q", countsText)
+		}
+		samples.Counts = append(samples.Counts, int(count))
+	}
+	return samples, nil
 }
 
 func strconvParseUint(value string) (uint64, error) {
