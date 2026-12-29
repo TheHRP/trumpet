@@ -364,6 +364,15 @@ func validateKnownRecord(record StateRecord) error {
 	case "quarantine":
 		_, err := parseQuarantineRecord(record)
 		return err
+	case "audit":
+		_, _, err := parseAuditTally(record)
+		return err
+	case "audit-pass":
+		_, err := parseAuditPass(record)
+		return err
+	case "audit-own":
+		_, err := parseAuditOwn(record)
+		return err
 	case "holders":
 		_, err := parseHolderSamples(record)
 		return err

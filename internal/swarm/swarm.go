@@ -128,6 +128,7 @@ type Client interface {
 	// ARCHITECTURE.md when the context has no earlier deadline. It uses a
 	// dedicated BitTorrent peer-protocol connection to that peer only: it
 	// never asks another peer for the block and never writes the block to disk.
+	// It returns ErrOwnAddress when the peer turns out to be this client.
 	RequestBlock(ctx context.Context, infoHash [20]byte, peer string, index, begin, length int) ([]byte, error)
 
 	// ClaimsAll asks one peer, over a connection of its own, whether it is a

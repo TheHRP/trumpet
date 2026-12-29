@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -230,6 +231,7 @@ func (v *volunteer) start() {
 		v.events = append(v.events, event)
 		v.checkBudget()
 	})
+	v.holder.ownAddresses = func() ([]netip.Addr, error) { return nil, nil }
 }
 
 func (v *volunteer) stop() {

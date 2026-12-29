@@ -184,14 +184,14 @@ type timedDHT struct {
 func (f *Follower) dht() swarm.DHT { return timedDHT{DHT: f.opts.Client, follower: f} }
 
 func (d timedDHT) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
-	ctx, cancel := d.follower.withTimeout(ctx, DHTTimeout, ErrDHTTimeout)
+	ctx, cancel := withTimeout(ctx, d.follower.clock, DHTTimeout, ErrDHTTimeout)
 	defer cancel(nil)
 	value, sequence, signature, err := d.DHT.GetMutable(ctx, publicKey, salt)
 	return value, sequence, signature, dhtError(ctx, err)
 }
 
 func (d timedDHT) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, sequence int64, value []byte, signature [64]byte) error {
-	ctx, cancel := d.follower.withTimeout(ctx, DHTTimeout, ErrDHTTimeout)
+	ctx, cancel := withTimeout(ctx, d.follower.clock, DHTTimeout, ErrDHTTimeout)
 	defer cancel(nil)
 	return dhtError(ctx, d.DHT.PutMutable(ctx, publicKey, salt, sequence, value, signature))
 }

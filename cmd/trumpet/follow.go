@@ -423,9 +423,18 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 			fmt.Fprintf(stdout, "dataset erased: %s (%s): %s; %d bytes freed\n", event.DatasetID, printable(event.Name), reason, event.Bytes)
 		}
 	case follow.EventHoldSummary:
-		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d\n",
+		// Written at once: the feed loop reports events at the same time.
+		line := fmt.Sprintf("datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,
 			event.Hold.Estimated, holderestimate.Floor, event.Hold.BelowFloor)
+		if event.Hold.WorstHeld != "" {
+			count := "unknown"
+			if event.Hold.Audited {
+				count = strconv.Itoa(event.Hold.VerifiedHolders)
+			}
+			line += fmt.Sprintf("; verified holders of the worst-scoring dataset held, %s: %s", event.Hold.WorstHeld, count)
+		}
+		fmt.Fprintln(stdout, line)
 	case follow.EventHoldProblem:
 		if event.DatasetID != "" {
 			reason = "dataset " + event.DatasetID + ": " + reason
