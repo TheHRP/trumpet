@@ -9,9 +9,9 @@ Trumpet is one program that lets volunteers store an archive's data with no serv
 **Status: partly built, no release yet.** Checked on 2026-12-29:
 
 - An archive can create its keys, publish a directory as a signed feed, and seed it.
-- Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`.
+- Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
 - `trumpet follow` verifies a feed and keeps its index current. It does not download or seed datasets yet, so a volunteer cannot hold data yet.
-- `trumpet drop`, `trumpet survey` and `trumpet rebuild` are not built yet.
+- `trumpet drop` and `trumpet survey` are not built yet.
 
 To try it, install Go 1.26 or later, clone this repository and run `make build`. That writes the binary `trumpet` in the repository folder.
 
@@ -43,10 +43,10 @@ There is no release yet, so the `wget` line will work only once there is one.
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from one dataset under their original names |
 | `trumpet survey <address>` | Not built yet | Anyone | Crawls the swarms and reports copies per dataset |
-| `trumpet rebuild <address> <dir>` | Not built yet | Anyone | Restores every file to its original name |
+| `trumpet rebuild <feed address> <dir>` | Working | Anyone | Restores every file to its original name, from the swarm or from datasets already on disk |
 | `trumpet keys <command>` | Working | Archive, trustees | Creates keys and signs statements and operator entries offline |
 
-The table shows the required arguments. Run `trumpet follow`, `publish`, `retrieve` or `keys` with nothing after it to print every form and flag.
+The table shows the required arguments. Run `trumpet follow`, `publish`, `retrieve`, `rebuild` or `keys` with nothing after it to print every form and flag.
 
 ## Design goals
 
