@@ -34,7 +34,14 @@ const (
 
 	// DefaultRepublishInterval is the approved DHT item re-put interval.
 	DefaultRepublishInterval = time.Hour
+
+	// dhtTimeout bounds one DHT lookup or put, so a stalled DHT cannot stop
+	// the re-puts. It is the limit internal/follow uses.
+	dhtTimeout = 60 * time.Second
 )
+
+// errDHTTimeout means one DHT lookup or put did not finish in dhtTimeout.
+var errDHTTimeout = errors.New("publish: DHT operation timed out")
 
 // Ticker is one injected clock's repeating timer.
 type Ticker interface {
@@ -62,6 +69,49 @@ type systemTicker struct{ ticker *time.Ticker }
 
 func (t *systemTicker) C() <-chan time.Time { return t.ticker.C }
 func (t *systemTicker) Stop()               { t.ticker.Stop() }
+
+// timedDHT bounds each mutable-item lookup and put on the injected clock.
+type timedDHT struct {
+	swarm.DHT
+	clock Clock
+}
+
+func (d timedDHT) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	ctx, cancel := d.withTimeout(ctx)
+	defer cancel(nil)
+	value, sequence, signature, err := d.DHT.GetMutable(ctx, publicKey, salt)
+	return value, sequence, signature, dhtError(ctx, err)
+}
+
+func (d timedDHT) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, sequence int64, value []byte, signature [64]byte) error {
+	ctx, cancel := d.withTimeout(ctx)
+	defer cancel(nil)
+	return dhtError(ctx, d.DHT.PutMutable(ctx, publicKey, salt, sequence, value, signature))
+}
+
+func (d timedDHT) withTimeout(ctx context.Context) (context.Context, context.CancelCauseFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	ticker := d.clock.NewTicker(dhtTimeout)
+	go func() {
+		defer ticker.Stop()
+		select {
+		case <-ticker.C():
+			cancel(errDHTTimeout)
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// dhtError reports any failure after the time limit or the caller's own
+// cancellation as that cause. A lookup that was cut short must never look
+// like a real not-found answer.
+func dhtError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
+}
 
 type lockedWriter struct {
 	mu sync.Mutex
@@ -882,6 +932,7 @@ type recordPlan struct {
 // key-statement item, and reports whether a put failed. It holds no private
 // key and writes no record state.
 func (o *Online) putRootAndStatements(ctx context.Context) (failed bool) {
+	dht := timedDHT{DHT: o.client, clock: o.clock}
 	if !o.haveRoot {
 		// A transient read or save failure at startup must not disable
 		// root-item publication for the life of the process.
@@ -890,7 +941,7 @@ func (o *Online) putRootAndStatements(ctx context.Context) (failed bool) {
 		}
 	}
 	if o.haveRoot {
-		if err := feed.PutRootItem(ctx, o.client, o.rootItem); err != nil {
+		if err := feed.PutRootItem(ctx, dht, o.rootItem); err != nil {
 			fmt.Fprintf(o.stderr, "trumpet publish: put root item: %v; will retry\n", err)
 			failed = true
 		}
@@ -901,7 +952,7 @@ func (o *Online) putRootAndStatements(ctx context.Context) (failed bool) {
 		failed = true
 	}
 	for _, item := range items {
-		if err := feed.PutStatementItem(ctx, o.client, item); err != nil {
+		if err := feed.PutStatementItem(ctx, dht, item); err != nil {
 			fmt.Fprintf(o.stderr, "trumpet publish: put key-statement item: %v; will retry\n", err)
 			failed = true
 		}
@@ -1152,7 +1203,8 @@ func (o *Online) republish(ctx context.Context) {
 // putRecord plans, reserves, puts and saves the record, and leaves the
 // outcome in recordPut. The sequence is written only after a successful put.
 func (o *Online) putRecord(ctx context.Context) {
-	plan, err := planRecord(ctx, o.client, o.work, o.state, o.root, o.feedKey, o.indexInfo)
+	dht := timedDHT{DHT: o.client, clock: o.clock}
+	plan, err := planRecord(ctx, dht, o.work, o.state, o.root, o.feedKey, o.indexInfo)
 	if err != nil {
 		if !o.haveRecord {
 			candidate := o.state.NextRecordSequence
@@ -1188,7 +1240,7 @@ func (o *Online) putRecord(ctx context.Context) {
 			return
 		}
 	}
-	if err := feed.PutRecord(ctx, o.client, plan.record.Item); err != nil {
+	if err := feed.PutRecord(ctx, dht, plan.record.Item); err != nil {
 		fmt.Fprintf(o.stderr, "trumpet publish: put DHT record: %v; will retry\n", err)
 		o.recordPut = false
 		return

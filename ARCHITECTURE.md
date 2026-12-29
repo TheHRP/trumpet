@@ -737,6 +737,8 @@ A follower also treats the index as the authority for statement history. A DHT i
 
 BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry. A put the DHT refuses because it holds a higher sequence is not a failure. When no storage node accepts the item, one such refusal is enough to count the put as refused, whatever the other nodes answered. A refused put is not a successful one either, so it is tried again at the next check.
 
+`internal/publish` also bounds each of its DHT lookups and puts at 60 seconds. A timeout counts as a failed lookup or put, so the usual 30-minute retry applies. Unlike a follower's round, the archive's round goes on to its next item after a timeout, so one stalled item cannot keep the record from being put.
+
 - **Record.** The archive and every follower re-put the current verified record under the current feed key. The re-put uses only `k`, `salt`, `seq`, `v` and `sig`; it needs no feed private key.
 - **Key statements.** The online machine that received a ready-to-put file re-puts it about hourly for as long as that signer's statement is current or its succession or protective timer is still live. Followers that hold the complete transport item do the same. A follower re-put uses the same keyless fields. A statement file in the index alone is not enough to reconstruct the transport signature.
 - **Superseded or unauthorized items.** Do not re-put a record under an old feed key, a statement replaced by a newer statement under the same signer and kind, or a statement that is not part of the verified key history or a pending succession or protective action. Let those expire.
@@ -3216,7 +3218,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | First wait before `follow` retries a feed it cannot find | 1 minute, doubling up to the feed check interval |
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
-| Feed-check DHT lookup and put timeout | 60 seconds |
+| Feed-check and publish DHT lookup and put timeout | 60 seconds |
 | Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
 | Retrieve and rebuild stall timeout, per dataset, when the argument is a feed | 5 minutes for the metadata, then 5 minutes without new data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
