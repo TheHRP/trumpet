@@ -749,3 +749,35 @@ func TestRealRefusesHostilePathsBeforeWriting(t *testing.T) {
 		})
 	}
 }
+
+func TestRealStorageDoesNotRecreateTheDataDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real := newTestReal(t, dataDir, nil)
+	info := &metainfo.Info{
+		Name:        "payload",
+		PieceLength: realTestPieceLength,
+		Pieces:      make([]byte, metainfo.HashSize),
+		Files:       []metainfo.FileInfo{{Path: []string{"file"}, Length: 4}},
+	}
+	target := filepath.Join(dataDir, "incoming")
+	opened, err := real.newStorage(target).OpenTorrent(context.Background(), info, metainfo.Hash{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if err := os.RemoveAll(dataDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opened.Piece(info.Piece(0)).WriteAt([]byte("data"), 0); err == nil {
+		t.Fatal("a block was written without a data directory")
+	}
+	if _, err := real.newStorage(target).OpenTorrent(context.Background(), info, metainfo.Hash{1}); err == nil {
+		t.Fatal("storage was opened without a data directory")
+	}
+	if _, err := os.Lstat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("the data directory was recreated: %v", err)
+	}
+}

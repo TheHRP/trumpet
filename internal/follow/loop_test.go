@@ -842,3 +842,71 @@ func TestCleanupRemovesLeftoversOnly(t *testing.T) {
 		t.Fatalf("index area = %v, want %v", names, want)
 	}
 }
+
+// vanishClient deletes the data directory during or just after a download.
+type vanishClient struct {
+	*loopClient
+	duringFetch func()
+	afterFetch  func()
+}
+
+func (c *vanishClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
+	if c.duringFetch == nil {
+		return c.loopClient.Fetch(ctx, infoHash, dir, files, progress)
+	}
+	c.duringFetch()
+	progress(swarm.FetchProgress{BytesTotal: 1})
+	if ctx.Err() == nil {
+		// The BitTorrent library would now recreate the folder.
+		return os.MkdirAll(dir, 0o700)
+	}
+	return ctx.Err()
+}
+
+func (c *vanishClient) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	if c.afterFetch == nil {
+		return c.loopClient.Verify(ctx, infoHash)
+	}
+	c.afterFetch()
+	return nil, errors.New("files are gone")
+}
+
+func TestRunStopsWhenTheDataDirectoryDisappears(t *testing.T) {
+	for _, when := range []string{"between checks", "during a download", "after a download"} {
+		t.Run(when, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			f := newFixture(t)
+			first, _, _ := f.adoptOne(t)
+			follower, loop := f.restart(t)
+			client := &vanishClient{loopClient: loop}
+			follower.opts.Client = client
+
+			done := make(chan error, 1)
+			go func() { done <- follower.Run(ctx) }()
+			f.clock.waitPending(t, DefaultCheckInterval)
+
+			f.publishTwo(t, first)
+			vanish := func() {
+				if err := os.RemoveAll(f.store.Root()); err != nil {
+					t.Error(err)
+				}
+			}
+			switch when {
+			case "between checks":
+				vanish()
+			case "during a download":
+				client.duringFetch = vanish
+			case "after a download":
+				client.afterFetch = vanish
+			}
+			f.clock.Advance(DefaultCheckInterval)
+			if err := <-done; !errors.Is(err, store.ErrDirectoryGone) {
+				t.Fatalf("Run returned %v, want ErrDirectoryGone", err)
+			}
+			if _, err := os.Lstat(f.store.Root()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the data directory was recreated: %v", err)
+			}
+		})
+	}
+}
