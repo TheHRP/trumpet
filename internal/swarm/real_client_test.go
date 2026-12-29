@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/dht/v2"
+	"github.com/anacrolix/dht/v2/krpc"
 	peer_store "github.com/anacrolix/dht/v2/peer-store"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -779,5 +781,68 @@ func TestRealStorageDoesNotRecreateTheDataDirectory(t *testing.T) {
 	}
 	if _, err := os.Lstat(dataDir); !os.IsNotExist(err) {
 		t.Fatalf("the data directory was recreated: %v", err)
+	}
+}
+
+// newLoopbackDHT returns a DHT-only client on 127.0.0.1 that knows only nodes.
+func newLoopbackDHT(t *testing.T, nodes ...dht.Addr) *Real {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := dht.NewDefaultServerConfig()
+	cfg.Conn = conn
+	cfg.StartingNodes = func() ([]dht.Addr, error) { return nodes, nil }
+	server, err := dht.NewServer(cfg)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	return &Real{server: server}
+}
+
+func TestRealPutRefusedForSequence(t *testing.T) {
+	// Every server in the process shares one send limit, and a reply over it
+	// is dropped, which would time the put out.
+	limit := dht.DefaultSendLimiter.Limit()
+	dht.DefaultSendLimiter.SetLimit(math.MaxFloat64)
+	t.Cleanup(func() { dht.DefaultSendLimiter.SetLimit(limit) })
+
+	storage := newLoopbackDHT(t)
+	address := dht.NewAddr(storage.server.Addr())
+	writer, stale := newLoopbackDHT(t, address), newLoopbackDHT(t, address)
+	key, publicKey := newTestKey(t)
+	salt := []byte("toot-129")
+	if err := putTestMutable(t, writer, key, publicKey, salt, 2, testValue("new")); err != nil {
+		t.Fatalf("put sequence 2: %v", err)
+	}
+	// The writer's own store refuses; for stale, the remote storage node does.
+	for name, client := range map[string]*Real{"own store": writer, "remote node": stale} {
+		if err := putTestMutable(t, client, key, publicKey, salt, 1, testValue("old")); !errors.Is(err, ErrSequenceNotNewer) {
+			t.Errorf("%s: put sequence 1 = %v, want ErrSequenceNotNewer", name, err)
+		}
+	}
+	checkTestMutable(t, stale, publicKey, salt, 2, testValue("new"))
+}
+
+func TestSequenceRefusedMixedErrors(t *testing.T) {
+	refused := &krpc.Error{Code: krpc.ErrorCodeSequenceNumberLessThanCurrent}
+	other := &krpc.Error{Code: krpc.ErrorCodeProtocolError}
+	for _, test := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"accepted", nil, false},
+		{"every node refused", errors.Join(refused, refused), true},
+		{"refusal after other errors", errors.Join(other, dht.TransactionTimeout, refused), true},
+		{"no refusal", errors.Join(other, dht.TransactionTimeout), false},
+		{"no eligible node", errors.New("no token-eligible nodes found"), false},
+	} {
+		if got := sequenceRefused(test.err); got != test.want {
+			t.Errorf("%s: sequenceRefused = %v, want %v", test.name, got, test.want)
+		}
 	}
 }
