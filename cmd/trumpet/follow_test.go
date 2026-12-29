@@ -33,6 +33,8 @@ type followHarness struct {
 	index   [20]byte
 	dataDir string
 	publish func()
+	// The steps of publish, in the order the archive makes them.
+	putRoot, putStatement, putRecord func()
 
 	recordSalt []byte
 
@@ -180,10 +182,12 @@ func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *fol
 	must(err)
 	h.index = torrent.InfoHash
 
-	h.publish = func() {
+	h.putRoot = func() {
 		rootItem, err := feed.SignRootItem(address, root, feedKey)
 		must(err)
 		must(feed.PutRootItem(ctx, h.swarm.DHT, rootItem))
+	}
+	h.putStatement = func() {
 		salt, err := feed.StatementSalt(address.RootHash, keys.KindNewFeedKey)
 		must(err)
 		value := feed.EncodeStatementValue(statement.Encode())
@@ -191,9 +195,16 @@ func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *fol
 		copy(item.Key[:], operator.PublicKey())
 		copy(item.Signature[:], operator.Sign(swarm.SigningBytes(salt, 1, value)))
 		must(feed.PutStatementItem(ctx, h.swarm.DHT, item))
+	}
+	h.putRecord = func() {
 		record, err := feed.SignRecord(address.RootHash, torrent.InfoHash, 1, feedKey)
 		must(err)
 		must(feed.PutRecord(ctx, h.swarm.DHT, record.Item))
+	}
+	h.publish = func() {
+		h.putRoot()
+		h.putStatement()
+		h.putRecord()
 	}
 	h.publish()
 	return h
@@ -574,6 +585,52 @@ func TestFollowWaitsForAFeedNotYetInTheDHT(t *testing.T) {
 	wantText(t, "stderr", stderr, "next try in 1m0s: feed not found in the DHT yet\n")
 	if strings.Contains(stderr, "no feed key named") {
 		t.Errorf("the waiting message names a second cause:\n%s", stderr)
+	}
+}
+
+// An archive puts the root item, then the key statements, then the record. A
+// volunteer can start between any two of them.
+func TestFollowWaitsForAFeedThatIsStillBeingPublished(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	h.swarm.DHT.LoseAll()
+	h.putRoot()
+	h.onWait = func(n int, _ time.Duration) {
+		switch n {
+		case 1:
+			h.putStatement()
+		case 2:
+			h.putRecord()
+		}
+	}
+	code, stdout, stderr := h.run("--space", "200G")
+	if code != 0 || h.waits != 2 {
+		t.Fatalf("exit code = %d, waits = %d; want 0 and 2; stderr:\n%s", code, h.waits, stderr)
+	}
+	wantText(t, "stdout", stdout, "following the feed")
+}
+
+func TestFollowRestartWithoutTheMetadataCache(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	if code, _, stderr := h.run("--space", "200G"); code != 0 {
+		t.Fatalf("first run: exit code = %d; stderr:\n%s", code, stderr)
+	}
+	feedDir := filepath.Join(h.dataDir, "feeds", h.address)
+	for _, pattern := range []string{"index.torrent", "index/*.torrent"} {
+		cached, err := filepath.Glob(filepath.Join(feedDir, pattern))
+		if err != nil || len(cached) != 1 {
+			t.Fatalf("%s = %v, %v; want one file", pattern, cached, err)
+		}
+		if err := os.Remove(cached[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.fetched = nil
+	if code, _, stderr := h.run("--space", "200G"); code != 0 {
+		t.Fatalf("second run: exit code = %d; stderr:\n%s", code, stderr)
+	}
+	// followTestClient checks that the record message was registered first.
+	if len(h.fetched) == 0 {
+		t.Error("the metadata was not fetched again")
 	}
 }
 

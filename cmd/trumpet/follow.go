@@ -243,10 +243,11 @@ func parseSpace(text string) (int64, error) {
 	return budget, nil
 }
 
-// startFeed checks the feed until a verified index is held. Only a feed or DHT
-// that cannot be found yet is waited for; any other failure is returned. A
-// class this release does not implement is named even when no index verifies,
-// because such a class can have an index layout this release refuses.
+// startFeed checks the feed until a verified index is held. Only a DHT that
+// cannot be reached or lacks part of the feed is waited for; any other failure
+// is returned. A class this release does not implement is named even when no
+// index verifies, because such a class can have an index layout this release
+// refuses.
 func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer) (index.DirectoryVerification, error) {
 	for wait := followFirstRetry; ; wait = min(2*wait, follow.DefaultCheckInterval) {
 		result, err := follower.CheckOnce(ctx)
@@ -278,9 +279,10 @@ func startFeed(ctx context.Context, follower *follow.Follower, stderr io.Writer)
 	}
 }
 
-// waitCause returns the reason a failed check is worth waiting for: the feed
-// or the DHT could not be found. It returns nil when err holds any other
-// failure, so a local problem is never hidden behind a wait.
+// waitCause returns the reason a failed check is worth waiting for: the DHT
+// could not be reached, or does not hold the feed's root item, key statements
+// or record yet. An archive puts them in that order. It returns nil when err
+// holds any other failure, so a local problem is never hidden behind a wait.
 func waitCause(err error) error {
 	parts := []error{err}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -305,9 +307,14 @@ func waitCause(err error) error {
 			cause = feed.ErrFeedNotFound
 		case errors.Is(part, feed.ErrDHTUnavailable):
 			cause = feed.ErrDHTUnavailable
+		case errors.Is(part, follow.ErrNoRecord):
+			cause = follow.ErrNoRecord
 		case errors.Is(part, feed.ErrNoFeedKeyNamed):
 			// A check adds this whenever it has no key history, so it says
-			// nothing beside a failed lookup. Alone, it is not waited for.
+			// nothing beside a failed lookup.
+			if cause == nil {
+				cause = feed.ErrNoFeedKeyNamed
+			}
 		default:
 			return nil
 		}
