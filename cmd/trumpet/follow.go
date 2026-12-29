@@ -130,6 +130,9 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 
 	// Peers met in the first check must be able to pass records later.
 	follower.PassRecords()
+	// It can take long to find the feed, and a local drop must not wait.
+	stopDrops := follower.WatchDrops(ctx)
+	defer stopDrops()
 	held, err := startFeed(ctx, follower, data, stderr)
 	if ctx.Err() != nil {
 		fmt.Fprintf(stderr, "%s: interrupted\n", command)
@@ -153,6 +156,7 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return fail("record the budget and collection choices: %v", err)
 	}
 	fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
+	stopDrops()
 	looping = true
 	if err := follower.Run(ctx); ctx.Err() == nil {
 		return fail("%v", err)
@@ -166,18 +170,13 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 	refuse := func(format string, args ...any) (followConfig, int, bool) {
 		return followConfig{}, keysOneLineError(stderr, command, 2, format, args...), false
 	}
-	defaultDir := ""
-	if home, err := os.UserHomeDir(); err == nil {
-		defaultDir = filepath.Join(home, "trumpet-data")
-	}
-
 	var only, skip repeatedFlag
 	flags := newKeysFlagSet(command, followUsage, stderr)
 	space := flags.String("space", "", "budget for this feed")
 	flags.Var(&only, "only", "collection to follow; may be repeated")
 	flags.Var(&skip, "skip", "collection to decline; may be repeated")
 	acceptClass := flags.String("accept-class", "", "feed class to accept besides open")
-	dataDir := flags.String("data-dir", defaultDir, "data directory")
+	dataDir := flags.String("data-dir", defaultDataDir(), "data directory")
 	port := flags.Int("port", swarm.DefaultPort, "BitTorrent and DHT port")
 	positional, code, ok := parseKeysFlags(flags, args, stderr)
 	if !ok {
@@ -223,6 +222,15 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 		dataDir:     *dataDir,
 		port:        *port,
 	}, 0, true
+}
+
+// defaultDataDir returns "" when there is no home folder.
+func defaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "trumpet-data")
 }
 
 // parseSpace reads a budget: a whole number and a decimal unit.
@@ -401,6 +409,8 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "dataset completed: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
 	case follow.EventDatasetStalled:
 		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
+	case follow.EventDatasetErased:
+		fmt.Fprintf(stdout, "dataset dropped: %s; %d bytes freed\n", event.DatasetID, event.Bytes)
 	case follow.EventHoldSummary:
 		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d\n",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,
