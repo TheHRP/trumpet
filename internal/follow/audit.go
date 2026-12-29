@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
@@ -44,11 +45,12 @@ func localAddresses() ([]netip.Addr, error) {
 
 // held returns the complete datasets of this feed that are not deleted or
 // voided, with their scores. A retired dataset counts: it leaves only by the
-// ordinary eviction.
+// ordinary eviction. A dataset of empty files does not: it has no block to audit,
+// and eviction frees nothing with it.
 func (h *holder) held() []audit.Held {
 	var held []audit.Held
 	for _, dataset := range h.log.datasets {
-		if record, ok := h.state.Dataset(dataset.DatasetID); !ok || !record.Complete || takenDown(dataset.Status) {
+		if record, ok := h.state.Dataset(dataset.DatasetID); !ok || !record.Complete || record.Bytes <= 0 || takenDown(dataset.Status) {
 			continue
 		}
 		id := datasetInfoHash(dataset.DatasetID)
@@ -348,7 +350,7 @@ func copyFilePart(w io.Writer, dir, name string, from, length int64) error {
 		}
 		_, err = io.CopyN(w, io.NewSectionReader(file, from, length), length)
 	}
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, io.EOF) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, io.EOF) {
 		return fmt.Errorf("%w: read %s: %w", swarm.ErrPieceMismatch, name, err)
 	}
 	return err

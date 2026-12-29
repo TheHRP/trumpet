@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -248,6 +249,31 @@ func TestLinkMadeDuringAnAuditRound(t *testing.T) {
 		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
 	}
 	wantReason(t, v.reasons(EventHoldProblem), id, "left alone and not seeded")
+}
+
+func TestFileInPlaceOfAFolderIsDamage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ab"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFilePart(io.Discard, dir, "ab/file", 0, 1); !errors.Is(err, swarm.ErrPieceMismatch) {
+		t.Errorf("got %v, want ErrPieceMismatch", err)
+	}
+}
+
+func TestDatasetWithoutBytesIsNotAudited(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	record, _ := v.holder.state.Dataset(f.datasets[0].DatasetID)
+	if got := len(v.holder.held()); got != 1 {
+		t.Fatalf("%d datasets to audit, want 1", got)
+	}
+	record.Bytes = 0
+	f.check(v.holder.state.SetDataset(record))
+	if got := v.holder.held(); len(got) != 0 {
+		t.Errorf("an empty dataset is audited: %+v", got)
+	}
 }
 
 func TestAuditsNeedTheOwnAddresses(t *testing.T) {
