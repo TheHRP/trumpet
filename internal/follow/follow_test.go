@@ -785,6 +785,76 @@ func TestIndexDownloadTimeoutIsNotRemembered(t *testing.T) {
 	}
 }
 
+// progressClient reports each step's completed bytes one minute apart on the
+// fake clock, then downloads for real.
+type progressClient struct {
+	swarm.FollowerClient
+	clock *fakeClock
+	steps []int64
+	// wait is the real time a timeout gets to reach the fetch, because it
+	// travels through goroutines.
+	wait time.Duration
+}
+
+func (c *progressClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
+	for _, completed := range c.steps {
+		c.clock.Advance(time.Minute)
+		progress(swarm.FetchProgress{BytesCompleted: completed, BytesTotal: DefaultMaxIndexBytes})
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(c.wait):
+	}
+	return c.FollowerClient.Fetch(ctx, infoHash, dir, files, progress)
+}
+
+func TestIndexTimeoutFollowsProgress(t *testing.T) {
+	const step = indexProgressStep
+	for _, test := range []struct {
+		name  string
+		steps []int64
+		want  error
+	}{
+		{"slow but steady", []int64{0, 0, 0, step, step, step, step, 2 * step, 2 * step, 2 * step, 2 * step, 3 * step}, nil},
+		{"no progress", []int64{0, 0, 0, 0, 0}, ErrIndexTimeout},
+		{"trickle", []int64{1, 2, 3, 4, step - 1}, ErrIndexTimeout},
+		{"same bytes again", []int64{step, 0, step, 0, step, 0}, ErrIndexTimeout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			entry := f.entry(f.root.StatementID(), 1)
+			f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+			wait := 10 * time.Second
+			if test.want == nil {
+				wait = 100 * time.Millisecond
+			}
+			f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: test.steps, wait: wait}
+			result, err := f.follow.CheckOnce(context.Background())
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if result.Adopted != (test.want == nil) {
+				t.Fatalf("adopted = %v", result.Adopted)
+			}
+		})
+	}
+}
+
+func TestOneShotFirstSeenIsWhenTheDownloadEnded(t *testing.T) {
+	f := newFixture(t)
+	entry := f.entry(f.root.StatementID(), 1)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+	f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: []int64{0, 0, 0}}
+	if _, err := f.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "out")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := f.store.FirstSeen(store.FirstSeenEntry, entry.Hash())
+	if want := f.clock.Now(); err != nil || !got.Equal(want) {
+		t.Fatalf("entry first seen at %v, %v, want %v", got, err, want)
+	}
+}
+
 func TestMetadataRefetchDoesNotDownloadPayload(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -1097,10 +1167,9 @@ func TestUnverifiedPointerBlocksDifferentHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := f.currentDir(t)
-	stray := filepath.Join(current, ".DS_Store")
-	if err := os.WriteFile(stray, []byte("junk"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Damage the held version and leave no peer that could repair it.
+	undo := damageFile(t, filepath.Join(current, "segments", "000001"))
+	f.stopSource(t, firstHash, 1)
 
 	second := f.entry(first.Hash(), 2)
 	secondDir := t.TempDir()
@@ -1125,9 +1194,7 @@ func TestUnverifiedPointerBlocksDifferentHistory(t *testing.T) {
 		t.Fatal("failed startup load was marked loaded")
 	}
 
-	if err := os.Remove(stray); err != nil {
-		t.Fatal(err)
-	}
+	undo()
 	result, err = fresh.CheckOnce(ctx)
 	if err != nil {
 		t.Fatalf("repair check: %v", err)
@@ -2452,11 +2519,11 @@ func TestHeldIndexWithoutRecordCacheIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestDeletedPointerClearsRepairState(t *testing.T) {
+func TestDeletedPointerIsRecoveredFromTheVersionOnDisk(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
 	entry := f.entry(f.root.StatementID(), 1)
-	f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+	infoHash := f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
 	if _, err := f.follow.CheckOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -2474,8 +2541,8 @@ func TestDeletedPointerClearsRepairState(t *testing.T) {
 	if err := fresh.load(ctx, f.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if fresh.pointerHash != "" || fresh.pointerUnverified {
-		t.Fatalf("pointer state after deletion: hash=%q unverified=%v", fresh.pointerHash, fresh.pointerUnverified)
+	if fresh.pointerHash != infoHashText(infoHash) || fresh.pointerUnverified {
+		t.Fatalf("pointer state after recovery: hash=%q unverified=%v", fresh.pointerHash, fresh.pointerUnverified)
 	}
 }
 
@@ -2749,5 +2816,162 @@ func TestFreshFollowerStopsAtFork(t *testing.T) {
 	}
 	if _, found, _ := f.store.ReadCurrentIndex(f.address.String()); found {
 		t.Fatal("fresh follower adopted an index while key history was forked")
+	}
+}
+
+// putRotation puts a new-feed-key statement for sequence 2 in the DHT, and
+// nowhere else, and returns the key it names and the statement.
+func (f *fixture) putRotation(after string) (keys.Key, keys.Statement) {
+	f.t.Helper()
+	next, err := keys.NewFromSeed(bytes.Repeat([]byte{0x91}, 32))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	statement, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.statement.StatementID(), next.PublicKey(), after)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	statement = statement.AddSignature(f.operator)
+	salt, err := feed.StatementSalt(f.address.RootHash, keys.KindNewFeedKey)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	value := feed.EncodeStatementValue(statement.Encode())
+	item := feed.Item{Salt: salt, Sequence: 2, Value: value}
+	copy(item.Signature[:], f.operator.Sign(swarm.SigningBytes(salt, 2, value)))
+	copy(item.Key[:], f.operator.PublicKey())
+	if err := feed.PutStatementItem(context.Background(), f.dht, item); err != nil {
+		f.t.Fatal(err)
+	}
+	return next, statement
+}
+
+// checkOnlyFirstAuthorized requires e1 to count and e2 to be ignored, in the
+// log and in every field of the verification that repeats its statuses.
+func checkOnlyFirstAuthorized(t *testing.T, name string, log index.Log, verification *index.DirectoryVerification, feedKey keys.Key) {
+	t.Helper()
+	if !log.OK() || len(log.EntryInfo) != 2 {
+		t.Fatalf("%s: log ok=%v err=%v with %d statuses", name, log.OK(), log.Err, len(log.EntryInfo))
+	}
+	if !log.EntryInfo[0].OK() || log.EntryInfo[1].OK() {
+		t.Fatalf("%s: e1 ok=%v, e2 ok=%v; want only e1", name, log.EntryInfo[0].OK(), log.EntryInfo[1].OK())
+	}
+	if len(verification.VerifiedLog.AuthorizedEntries()) != 1 || len(verification.IgnoredEntries) != 1 ||
+		len(verification.Ignored) != 1 || len(verification.AllIgnored) != 1 {
+		t.Fatalf("%s: verification still reports the old statuses", name)
+	}
+	if !bytes.Equal(verification.KeySet.FeedKey, feedKey.PublicKey()) {
+		t.Fatalf("%s: verification feed key = %s, want K2", name, verification.KeySet.FeedKeyStatus())
+	}
+}
+
+func TestRotationAnchorInsideHeldLogReauthorizesIt(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	e2 := f.entry(e1.Hash(), 2)
+	infoHash := f.publish(t.TempDir(), f.log(t, []index.Entry{e1, e2}), 1)
+	before, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.Log.AuthorizedEntries()) != 2 {
+		t.Fatal("both entries should count under K1")
+	}
+
+	keyK2, statementK2 := f.putRotation(e1.Hash())
+	result, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "CheckOnce", result.Log, result.Verification, keyK2)
+	current, ok := f.follow.CurrentIndex()
+	if !ok {
+		t.Fatal("held index was dropped")
+	}
+	checkOnlyFirstAuthorized(t, "CurrentIndex", current.Log, &current, keyK2)
+	if len(before.Log.AuthorizedEntries()) != 2 || len(before.Verification.Log.AuthorizedEntries()) != 2 {
+		t.Fatal("the rotation changed an earlier result")
+	}
+
+	// The new key's record still names the held index, which does not carry
+	// the statement. A one-shot copy must use the rotated keys too.
+	record, err := feed.SignRecord(f.address.RootHash, infoHash, 2, keyK2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.PutRecord(ctx, f.dht, record.Item); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := f.follow.OneShot(ctx, filepath.Join(t.TempDir(), "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "OneShot", copied.Log, copied.Verification, keyK2)
+
+	// A restart loads the index with its own K1 history, then learns K2.
+	restarted, err := New(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = restarted.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOnlyFirstAuthorized(t, "restart", result.Log, result.Verification, keyK2)
+
+	// An index that carries the statement replaces the re-authorized view.
+	e3, err := index.NewAdd(e2.Hash(), strings.Repeat("3", 40), "data-000003", 1003, "data", 1, keyK2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := f.publishIndex(t.TempDir(), []keys.Statement{f.statement, statementK2}, f.log(t, []index.Entry{e1, e2}, []index.Entry{e3}), 3, keyK2)
+	result, err = restarted.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Adopted || result.IndexInfoHash != next || len(result.Log.EntryInfo) != 3 ||
+		result.Log.EntryInfo[1].OK() || !result.Log.EntryInfo[2].OK() {
+		t.Fatalf("index after the rotation: adopted=%v statuses=%+v", result.Adopted, result.Log.EntryInfo)
+	}
+}
+
+func TestRotationAnchorAheadOfHeldLogKeepsHeldEntries(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	e2 := f.entry(e1.Hash(), 2)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{e1}), 1)
+	if _, err := f.follow.CheckOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	keyK2, _ := f.putRotation(e2.Hash())
+	result, err := f.follow.CheckOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Log.OK() || len(result.Log.AuthorizedEntries()) != 1 {
+		t.Fatalf("held entry lost its effect: ok=%v err=%v", result.Log.OK(), result.Log.Err)
+	}
+	if !bytes.Equal(result.KeySet.FeedKey, keyK2.PublicKey()) {
+		t.Fatalf("feed key = %s, want K2", result.KeySet.FeedKeyStatus())
+	}
+}
+
+func TestCurrentIndexReportsKeySetWithoutRecheckingEntries(t *testing.T) {
+	f := newFixture(t)
+	e1 := f.entry(f.root.StatementID(), 1)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{e1}), 1)
+	if _, err := f.follow.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A change that moves no feed-key term, such as a fork after the last one.
+	f.follow.keySet.Forked = true
+	current, ok := f.follow.CurrentIndex()
+	if !ok || !current.KeySet.Forked || !current.Keys.Forked {
+		t.Fatalf("current index hides the current key set: ok=%v", ok)
+	}
+	if &current.Log.EntryInfo[0] != &f.follow.held.Log.EntryInfo[0] {
+		t.Fatal("entries were checked again although no deciding key changed")
 	}
 }

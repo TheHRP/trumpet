@@ -23,7 +23,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Root item** | The feed key hint's BEP 44 mutable item whose value is the exact root statement file. The address hash authenticates the root; the item's BEP 44 signature only locates it. |
 | **Ready-to-put item** | A complete signed BEP 44 mutable item in the version-1 item file: key, salt, transport sequence, bencoded value and signature. It can be put and re-put without a private key. The root item, DHT record and key-statement items all use this file form. |
 | **Feed address** | The text a volunteer obtains. It carries the root Statement ID and a feed key hint. The hash is the feed's identity and the only trust root; the hint finds the root item. |
-| **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses any class other than `open` without `--accept-class`. |
+| **Class** | A label a feed declares in its root statement, such as `open`. `follow` and `retrieve` refuse any class other than `open` without `--accept-class`. |
 | **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
 | **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
 | **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession or a delayed trustee replacement. |
@@ -116,6 +116,22 @@ Defined by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-
 | **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
 | **Collection label** | The random name that stands for a collection in a private feed's index. |
 
+## Asking others to erase
+
+Proposed by [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Erase** | To remove this client's own copy from its data directory. It says nothing about anyone else's copy, or about backups and restored files. |
+| **Ask everyone to forget** | What a person reads on screen when a signed delete is published. It is a request. Clients that obey the feed erase their copies. Nothing makes the others do so. |
+| **Erase confirmation** | A signed message in which a client says that it erased its copy after a given delete or void. It is a statement, not proof. Always say both words: "confirmation" alone is a key statement. |
+| **Confirmation key** | The key that signs one client's erase confirmations for one feed. It gives no authority and does not identify a person. |
+| **Collector** | A process whose person asked it to receive erase confirmations, normally the archive's `publish`. |
+| **Reverse audit** | A collector's check whether the address that sent an erase confirmation still offers the dataset. It can find a conflict. It never shows that a copy is gone. |
+| **Conflict** | A reverse audit that found the dataset still offered or served. It is evidence about an address, not a verdict on a person. |
+| **Quiet copy** | A copy that nobody offers. It cannot be detected. |
+| **Shun** | To tell one's own client to exchange no datasets with one address for 30 days. The index still flows. Only a person does it, only for their own client, and it is never shared. It takes back no data and no keys. |
+
 ## The Brass family
 
 Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and, for Trombone's own terms, [decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md). None of this is built.
@@ -169,6 +185,9 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | feed | channel, archive (for the stream) | The archive is the party. The feed is what it publishes. |
 | index | catalog (for the log) | The catalog holds manifests. The index holds entries. |
 | delete | remove, purge | A signed entry with a 30-day quarantine. |
+| ask everyone to forget (on screen) | delete everywhere, remove from the network | A delete is a request. Nobody can promise that every copy is gone. |
+| erase confirmation | proof of erasure, receipt | Someone who kept a copy can send one too. |
+| shun | ban, block, mute | A ban sounds like a rule for everyone. A mute ends a Trombone membership. |
 | retire | delete | A signed entry that stops wanting new copies but keeps existing copies seeding. Use delete for a takedown. |
 | emergency erase | hard delete, purge | Co-signed, immediate. |
 | local drop | delete (by a volunteer) | The volunteer's own act, not a signed entry. |

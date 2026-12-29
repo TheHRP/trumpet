@@ -33,11 +33,13 @@ import {
   classifyPiRun,
   countUntracked,
   copyTrackedWorktree,
+  describePiProgress,
   parseArgs,
   prepareAgentDir,
   resolveBase,
   resolvePiRuntime,
   ReviewSetupError,
+  runPiProcess,
   writeLocalDiff,
 } from "../local-review.mjs";
 
@@ -669,6 +671,39 @@ process.exit(1);
   }
 });
 
+test("runPiProcess stops a silent Pi early but not a slow one that keeps sending events", async () => {
+  const run = (script, limits) => runPiProcess({
+    command: process.execPath,
+    args: ["-e", script],
+    env: process.env,
+    maxStdoutBytes: 1024 * 1024,
+    ...limits,
+  });
+  const events = [
+    { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "SECRET" }] } },
+    { type: "turn_start" },
+  ].map((event) => JSON.stringify(event)).join("\n");
+  const [silent, busy, deadline] = await Promise.all([
+    run(`console.log(${JSON.stringify(events)}); setTimeout(() => {}, 60_000)`,
+      { timeoutMs: 30_000, idleTimeoutMs: 1500 }),
+    run('let n = 0; const t = setInterval(() => { console.log("{}"); if (++n === 25) clearInterval(t); }, 100)',
+      { timeoutMs: 30_000, idleTimeoutMs: 1500 }),
+    run('setInterval(() => console.log("{}"), 100)',
+      { timeoutMs: 1500, idleTimeoutMs: 30_000 }),
+  ]);
+  assert.equal(silent.stalled, true);
+  assert.equal(classifyPiRun(silent).kind, "timeout");
+  assert.equal(
+    describePiProgress(silent.stdout),
+    "Pi had received 1 model answer(s); its last event was turn_start (waiting for the model).",
+  );
+  assert.equal(busy.code, 0);
+  assert.equal(busy.timedOut, false);
+  assert.equal(deadline.timedOut, true);
+  assert.equal(deadline.stalled, false);
+  assert.equal(describePiProgress(""), "Pi sent no events.");
+});
+
 test("classifyPiRun keeps timeout, auth, and model failures distinct", () => {
   assert.equal(
     classifyPiRun({ timedOut: true, stderr: "AccessDeniedException" }).kind,
@@ -888,6 +923,7 @@ else process.exit(1);
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /Looks good\. Ship\./);
     assert.match(run.stdout, /Not checked:.*later chunks were not reviewed/);
+    assert.match(run.stderr, /Pi exited with status 1 \(chunk 2\/\d\)/);
     assert.match(run.stderr, /Partial review: chunk/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

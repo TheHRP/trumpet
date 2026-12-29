@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -396,5 +397,29 @@ func TestRestoreIndexVersionRecoversCrashBackup(t *testing.T) {
 	}
 	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
 		t.Fatalf("backup still exists after restore: %v", err)
+	}
+}
+
+func TestIndexVersionHashesNamesEveryLeftover(t *testing.T) {
+	s := openTestStore(t)
+	const feed = "trumpet1-test"
+	if got, err := s.IndexVersionHashes(feed); err != nil || len(got) != 0 {
+		t.Fatalf("empty index area: %v, %v", got, err)
+	}
+	area := filepath.Join(s.Root(), "feeds", feed, "index")
+	hash := func(digit string) string { return strings.Repeat(digit, 40) }
+	for _, dir := range []string{hash("a"), ".scratch-" + hash("a"), ".scratch-" + hash("b"), ".previous-" + hash("c"), "notes"} {
+		if err := os.MkdirAll(filepath.Join(area, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{hash("a") + ".torrent", hash("d") + ".torrent", "current", "notes.torrent"} {
+		if err := os.WriteFile(filepath.Join(area, file), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.IndexVersionHashes(feed)
+	if want := []string{hash("a"), hash("b"), hash("c"), hash("d")}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("IndexVersionHashes = %v, %v; want %v", got, err, want)
 	}
 }

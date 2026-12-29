@@ -69,6 +69,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish --repair-root-item [--work-dir <path>] --feed-key <file>` | Archive | Restores `root.item` with the address hint key after a rotation, opens no network connection, and changes neither the index nor `publish-state`. The old key is accepted for this one command; the running seeder must be stopped first |
 | `trumpet publish --append <entry file>... [--work-dir <path>] [--feed-key <file>] [--no-seed] [--port <n>]` | Archive | Verifies offline-signed retire, delete and void entries against the current head, operator key and targets, appends them as a new segment and writes the new index version. `--no-seed` stops before the DHT record. The online form seeds the exact new index before the record and keeps seeding until stopped |
 | `trumpet publish --export-head <file> [--work-dir <path>]` | Archive | Exports the head, operator key and targets for offline signing; reads no private key and opens no network connection |
+| `trumpet retrieve <feed address> <path regex> <dest folder>` | Anyone | Finds matching files anywhere in the feed through its catalogs, takes the latest version of each and joins split files across datasets |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
 | `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
@@ -96,7 +97,7 @@ The maintainer accepted the recommended defaults for the three cross-cutting cho
 
 The default data directory is `trumpet-data` in the volunteer's home directory (`$HOME`, or the platform equivalent), so it is `~/trumpet-data` on Unix. `--data-dir <path>` overrides it for every command that opens the data directory. There is no environment variable, working-directory fallback, search path or second location. A data directory in the current working directory is the alternative; it is rejected because running the same command from another folder would create a different client. A per-user OS data directory such as `~/.local/share/trumpet` or `~/Library/Application Support/Trumpet` is rejected too: it hides the folder and differs between systems. The client prints the resolved path at startup. If the home directory cannot be determined, the client asks for `--data-dir` rather than guessing.
 
-One folder is the whole footprint. The client writes nowhere else: nothing in the home directory outside it, no OS cache or temporary directory, no config file and no helper state. To stop donating space, the volunteer stops `follow` and deletes the data directory. That removes every dataset, index, key, timer, log and preference, and there is no second copy to clean up. If the folder disappears while `follow` is running, the client stops rather than recreating it or writing a replacement.
+One folder is the whole footprint. The client writes nowhere else: nothing in the home directory outside it, no OS cache or temporary directory, no config file and no helper state. To stop donating space, the volunteer stops `follow` and deletes the data directory. That removes every dataset, index, key, timer, log and preference, and there is no second copy to clean up. If the folder disappears while `follow` is running, the client stops rather than recreating it or writing a replacement. Before every operation `internal/store` checks that the path still leads to the folder it opened and that the marker is there. It creates subfolders through its open handle on that folder, not by path. `internal/swarm` makes the same folder check before it writes a downloaded block, because the BitTorrent library creates missing folders. A folder that has gone is final, not a failed check to retry, even if it comes back: `Run` returns the error when the current check ends, and a folder that disappears between two checks is noticed at the next one. The volunteer starts `follow` again.
 
 The client creates the directory when the path does not exist or is an empty directory. It then writes the marker file, `trumpet-data-dir`, before any other file. The marker is a regular file, not a symbolic link, containing exactly these two lines and a final newline:
 
@@ -508,7 +509,7 @@ The complete address is 120 characters and matches:
 
 `trumpet keys root` builds a root statement and its address offline. It takes five `--trustee <public key>` flags, `--operator <public key>`, `--class <class>`, `--policy <file>` and `--out <file>`, plus the required `--feed-key <public key>` that supplies the address's feed key hint; the root statement itself deliberately does not name that key. The command hashes the policy file's exact bytes, writes the root file without overwriting an existing one, and prints the address, class and policy hash. The same keys, class and policy bytes always produce a byte-identical root file and the same address.
 
-A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring. Only the dataset-ID form is implemented; a valid feed address prints `not implemented yet`.
+A dataset ID is the 40 lower-case hexadecimal characters of its BitTorrent v1 info hash. The prefix, length, hyphens and alphabet make the forms disjoint. `retrieve` first tries the complete feed-address grammar, then the 40-character dataset-ID grammar, and rejects anything else; it never guesses from a substring.
 
 Two address strings with the same root hash but different hints name the same feed. A client stores and keys the followed feed by the hash, not by the whole string. The hint can be replaced without changing the feed's identity.
 
@@ -663,13 +664,41 @@ The steady-state cost is 12 logical BEP 44 `get` operations per feed per check: 
 
 #### One-shot bootstrap and adoption
 
-`internal/follow` implements one bootstrap/adoption pass. It parses the address, loads the rebuildable root-item, DHT-record, key-statement and first-seen caches, and verifies the current pointer's directory before using it as the held log. A typed address is stored under its canonical lower-case text; the root Statement ID remains the feed's storage identity. When a verified root is already held, key refresh does not depend on the root-item cache. Otherwise the client performs the root-item bootstrap from TOOT-46. Missing metadata is refetched without re-downloading the payload. A pointer whose directory does not verify blocks adoption of a different history until that same version is repaired or verified; the failed load is retried on the next check.
+`internal/follow` implements one bootstrap/adoption pass, `CheckOnce`, and the loop that repeats it, described under [The feed check loop](#the-feed-check-loop). A pass parses the address, loads the rebuildable root-item, DHT-record, key-statement and first-seen caches, and verifies the current pointer's directory before using it as the held log. A typed address is stored under its canonical lower-case text; the root Statement ID remains the feed's storage identity. When a verified root is already held, key refresh does not depend on the root-item cache. Otherwise the client performs the root-item bootstrap from TOOT-46. Missing metadata is refetched without re-downloading the payload. A pointer whose directory does not verify blocks adoption of a different history until that same version is repaired or verified; the failed load is retried on the next check, as [Startup and recovery](#startup-and-recovery) describes.
 
 A record fetched under the resolved feed key names a candidate index. The follower downloads that candidate into a new version directory, reusing the held version's immutable files, and verifies the root, policy, key history, log and append-only extension before adopting it. A candidate must name a feed key, and its complete authorized key-statement history must extend the history already verified, including replacement statements and every fork alternative; a divergent or fork-settling history is not adopted. An index for another feed, a rewritten history, a truncated log, a malformed layout or an index over the configured size limit is rejected and the held version stays current. A deterministic rejection, including a deterministic torrent-layout error, is remembered in the follower so the same candidate is not downloaded again; network, timeout and local filesystem failures are not remembered. A record with the held sequence and a different value is reported as a conflict.
 
+An index download ends when 5 minutes pass without 4 MiB of new data that passed its piece hashes, not after a fixed total time, so a slow link can finish a large index. The minimum is about 14 kB/s, and the largest index accepted takes at most 11 hours. An index smaller than 4 MiB must arrive within the 5 minutes. The held index stays current and seeding meanwhile, and due DHT items are re-put as the download advances, at most once per 30-minute check interval. The rest of the check waits, so a key statement published meanwhile is seen at the next check. What the index carries is first seen when its download ends, not when the check began. A download that times out is discarded and starts again at the next check.
+
+A key statement can arrive from the DHT before an index that carries it. The follower then applies the new feed-key terms to the held log before it returns that log as current, so an add by the old key after a new anchor inside the held log is ignored. If an anchor is not in the held log, or is before the previous anchor, only the terms before that statement are applied: entries already held keep their effect, and the exact rule applies once the client holds a log with the anchor.
+
 After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
 
-`OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it. The periodic feed check, event loop and hourly re-put are separate work.
+`OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it.
+
+#### The feed check loop
+
+`Run` makes one check at once and then one check 30 minutes after each check ends, on the injected clock. One check, in order: loads the held index if it is not loaded, refreshes the key set, fetches the record, adopts a newer index, re-puts the DHT items that are due, and removes old index versions. A failed check changes nothing that was verified. The held index stays current and seeding, and the next check tries again; there is no faster retry. Only a data directory that has disappeared ends the loop ([Location and marker](#location-and-marker-questions-1-and-2)).
+
+Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
+
+What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed.
+
+The time of each item's last successful put is kept in memory only. A restart therefore puts each held item once more; it does not wait for an hour it cannot prove. If the clock is set back, the item is due again.
+
+#### Startup and recovery
+
+`index/current` is never trusted by itself. A version is used as the held log, and its first-seen times are restored, only after its log verifies, its metadata hashes to the info hash, its files are exactly the ones the metadata names, and every piece matches. Loading a version ends in one of three ways:
+
+- **Verified.** It is held and seeded.
+- **Proven damaged.** The directory is missing, its file set is wrong, or a piece fails its hash. That exact version is rebuilt in scratch from the files that still match and from peers, whether or not the DHT record still names it. The damaged copy stays in place until the replacement has verified. If no peer has that version, the follower keeps the damaged copy, holds nothing, reports the failure and tries again at the next check. It does not adopt a newer version in the meantime, because it could not show that the newer log extends the one it lost.
+- **Unresolved.** The metadata is unavailable, the client could not seed, or a file could not be read. Nothing is proven, so nothing is used, downloaded or removed, and the next check tries again. The same holds when the bytes are exactly the ones the info hash names but the log does not verify.
+
+While running, only a failed piece or file check clears the held index; a transient seeding error does not. The held files are hashed when they are loaded and when seeding has to be started again, not at every check, so damage that happens in between is found at the next restart.
+
+If `index/current` is missing or malformed, the follower looks at every version directory, and at a scratch or previous copy whose version directory a crash left missing. It picks the version whose log and key history extend all others that verify, and writes the pointer again. If two verified versions do not extend one another, or a copy is unresolved, it adopts nothing and keeps them all; a person must remove the wrong one. Copies proven damaged, and partial downloads that have no metadata and are not a valid index, do not count. If none is left, the follower starts as a new client does. A pointer that exists but cannot be read is an I/O error, not a lost pointer, and is retried.
+
+Old versions are removed only while a verified version is held and the pointer names it. Every other version directory, scratch or previous copy and metadata sidecar in the feed's `index/` is then removed, including those an earlier crash or a failed removal left; names that are not index versions are left alone. One follower owns a feed's `index/` folder.
 
 #### What a client accepts
 
@@ -688,7 +717,7 @@ A follower also treats the index as the authority for statement history. A DHT i
 
 #### Republishing
 
-BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry.
+BEP 44 lets a storage node expire an item after two hours, and TOOT-15 observed an item still retrievable at two hours but not later. One put is therefore not publication. Every current item is re-put about once an hour, measured from its last successful put, with the 30-minute feed check supplying retries. A failed re-put is retried at the next check, leaving time before the two-hour expiry. A put the DHT refuses because it holds a higher sequence is not a failure.
 
 - **Record.** The archive and every follower re-put the current verified record under the current feed key. The re-put uses only `k`, `salt`, `seq`, `v` and `sig`; it needs no feed private key.
 - **Key statements.** The online machine that received a ready-to-put file re-puts it about hourly for as long as that signer's statement is current or its succession or protective timer is still live. Followers that hold the complete transport item do the same. A follower re-put uses the same keyless fields. A statement file in the index alone is not enough to reconstruct the transport signature.
@@ -2340,12 +2369,16 @@ The archive's work ends at step 2; everything after runs without it.
 
 ## Retrieving one file
 
-`trumpet retrieve <dataset ID> <path regex> <dest folder>` fetches matching
-files from one dataset without following the feed or storing anything else.
-The feed-address form is not implemented yet; until it lands, a valid feed
-address prints `not implemented yet`. It opens no data directory and takes no
-lock; `--port` chooses the BitTorrent and DHT port, so it can run beside a
-following client.
+`trumpet retrieve` fetches matching files without following the feed or
+storing anything else. It has two forms, told apart by the text of the first
+argument. Neither uses the volunteer's data directory or its lock; `--port`
+chooses the BitTorrent and DHT port, so it can run beside a following client.
+The requester is an ordinary peer, so its IP address is visible to the holders
+it downloads from.
+
+### From one dataset
+
+`trumpet retrieve <dataset ID> <path regex> <dest folder>` searches one dataset.
 
 1. **Find.** It downloads only the dataset's torrent metadata and accepts it
    only when its info hash equals the dataset ID. It then downloads only the
@@ -2373,9 +2406,51 @@ following client.
    temporary folder inside the destination and is removed on success,
    failure and interrupt.
 
-For example, `trumpet retrieve <dataset ID> 'xyz\.pdf$' ./out` pulls one PDF
-out of a dataset. The requester is an ordinary peer, so its IP address is
-visible to the holders it downloads from.
+### From a feed
+
+`trumpet retrieve <feed address> <path regex> <dest folder>` searches the whole
+feed. For example, `trumpet retrieve <feed address> 'xyz\.pdf$' ./out` pulls one
+PDF out of the feed.
+
+1. **Verify the feed.** It fetches and verifies the current index from the feed
+   address with the one-shot check, into the temporary folder inside the
+   destination. The scratch data directory that check needs is there too and is
+   removed with it. It prints the class and content policy to stderr. A class
+   other than `open` stops the retrieve unless `--accept-class` carries exactly
+   that class. Both gates pass before any dataset or catalog is contacted.
+2. **Find.** It fetches the feed's catalogs with status `listed` and matches the
+   expression against `<collection>/<original path>`. `--collection` limits the
+   search to one collection. Datasets that are `listed` or `retired` are
+   searched, since holders keep seeding a retired dataset; `deleted` and
+   `voided` ones are not. Within one collection the later add entry wins,
+   also when a path was split in one version and not in another. The same
+   path in two collections is two files.
+3. **Fill gaps.** `publish` puts catalogs in the same index version as their
+   data, but an add entry can be signed without one, and a catalog can be
+   retired, deleted, voided, damaged or without a holder. Every searched dataset
+   that no usable catalog covers has its own manifest fetched instead. If that
+   fails too, the search is incomplete and the retrieve says which dataset could
+   not be searched.
+4. **Check.** A catalog only says where to look. For every match, each dataset's
+   torrent metadata must hash to its dataset ID in the verified index, and the
+   dataset's own manifest, and `wholes` for a part, must have the line the
+   catalog gave. `--list` prints the original path, size, collection and dataset
+   ID and stops after the metadata; a split file lists one dataset ID per part,
+   separated by commas, and a size that cannot be learnt is `unknown`. Output
+   shows a control character in a path as `?`.
+5. **Fetch and assemble.** It downloads from each dataset only the stored files
+   the matches need, and joins the parts of a split file in part order. It
+   checks the SHA-256 of every part and of every written file, and writes to
+   `<dest folder>/<collection>/<original path>`. If a part cannot be found or
+   fetched, nothing is written for that file and the part and dataset are named;
+   the other matches are still written. A dataset that sends no new data for the
+   stall timeout in [Starting values](#starting-values) counts as unavailable.
+   `--overwrite` and temporary data work as they do for one dataset.
+
+Exit codes for both forms: 0 every match was retrieved and verified, 1 another
+failure, 2 wrong usage, 3 no match, 4 some match or dataset could not be
+retrieved or searched, 5 the feed could not be verified, 130 interrupted. Codes
+4 and 5 come only from the feed form.
 
 ## Survey
 
@@ -3036,6 +3111,17 @@ A later add does not list the dataset again. Only two things do: a void of the d
 2. Export the head and stop publishing. The operator signs a second delete of the same dataset, and each trustee runs `keys entry cosign`, one after another or on copies.
 3. `publish --append` joins the signatures and appends. If the head moved, it refuses, and everyone signs again.
 
+### Asking others to erase (proposed, not built)
+
+Trumpet can erase its own copy. It can only ask about everyone else's. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) (TOOT-102) proposes how to say that on screen, and three things around it. Nothing implements them yet.
+
+- **Erase confirmation.** A volunteer may let their client tell the archive that it erased its copy. This is off by default. It is a signed statement, not proof.
+  Its key would be the one private key kept inside the data directory.
+- **Reverse audit.** The collector checks whether the address that sent a confirmation still offers the dataset. This can cast doubt on a confirmation and can never prove one. A copy that nobody offers cannot be found.
+- **Shun.** A person tells their own client to exchange no datasets with one address for 30 days. The index swarm and the DHT are left alone. Nothing shuns automatically and no list is shared.
+
+None of them changes when a deleted dataset is erased. A shunned address does not count as a holder for that client, so an eviction gets harder there and never easier. The two also cannot copy datasets from each other, which can hold up a rescue in a small feed. One rule above would change: a seeding client answers the first block request of every incoming peer, except a shunned address.
+
 ## Threats and known weaknesses
 
 No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it. Trustees are the exception that no threshold can remove: careful human vetting of who holds those keys is the real defence, and the thresholds only limit the damage when it fails. The numbers below are for five trustees.
@@ -3046,7 +3132,7 @@ No single machine, domain, person or key can destroy the data. The worst a stole
 | The operator vanishes | Clients carry on; three trustees can appoint a successor after 30 days, or four at once. After a three-trustee succession, each new follower waits its own 30 days before the successor's entries count, unless four confirm it |
 | Feed key stolen | Junk is appended and takes disk space at no more than 5% a week, until the operator key voids it or trustees freeze the key. A freeze stops all updates until the operator names a new feed key |
 | Operator key stolen | Datasets the thief deletes stop seeding but stay on disk for 30 days. A freeze undoes those deletes at once. The thief can still veto three trustees, so four trustees or a fork replace the key |
-| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees removes it at the next feed read, and any volunteer can drop it at once. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
+| Content that breaks the feed's policy slips into a dataset | An emergency erase by the operator and three trustees makes every client that obeys the feed erase its copy at its next feed read, unless another feed it follows still lists the dataset, is waiting out its own delete or cannot be read. Any volunteer can drop it at once. Other copies are out of reach. In a new operator key's first 30 days it is only quarantined, which still stops seeding |
 | One or two trustees collude, or their keys are stolen | Nothing; no threshold is reached |
 | Three trustees collude | A false succession or a false trustee replacement is vetoed within 30 days, and replacing a trustee first gains no time. If the operator is gone or not watching, they succeed after 30 days. A false freeze cannot be vetoed: it blocks takedowns, can undo earlier ones or unlist datasets back to the cutoff they choose, and lasts until a fork or a new key. It erases nothing |
 | Four trustees collude | They take the operator key at once and can replace the remaining trustee. Ordinary deletes still wait 30 days, and their new operator key cannot make an emergency erase for 30 days, which leaves time to fork |
@@ -3067,7 +3153,7 @@ Known weaknesses:
 - The keys of replaced trustees keep some power. A freeze is judged by the trustees at the place it hangs from, so a majority of any earlier trustee set can still sign a false freeze. Replaced trustees should destroy their keys.
 - A freeze with too early a cutoff undoes legitimate deletes, emergency erases included, and clients may fetch that data again until a new operator key signs them again. It cannot bring back what an emergency erase already destroyed: that path waits for no check, so only a copy someone still holds can return.
 - No one has an exact count of copies. Surveys estimate, and two surveys can disagree. A full-claim peer can lie about its piece set, and a peer can pass a piece check by relaying or caching one piece. A survey's evidence columns are never proof of independent copies.
-- Takedowns are best effort and unconfirmed.
+- Takedowns are best effort and unconfirmed. Nothing can show that every copy is gone.
 - Volunteers behind home routers are hard to audit and may not reach each other.
 - Placement ignores geography and network diversity.
 - Reading the DHT record needs a tool that speaks BEP 44. Stock clients take over only from the index torrent onward.
@@ -3095,6 +3181,9 @@ Every number below is a first guess to be tuned against a real swarm.
 | Feed check interval | 30 minutes |
 | Bootstrap root-item lookup tries | 3 per bootstrap; an item that fails verification is not retried |
 | DHT item re-put interval | 1 hour |
+| Feed-check DHT lookup and put timeout | 60 seconds |
+| Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
+| Retrieve stall timeout, per dataset in the feed form | 5 minutes for the metadata, then 5 minutes without new data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Index-record message maximum payload | 1,280 bytes |
 | Index-record invalid messages before peer ignore | 3 in 10 minutes |
@@ -3155,11 +3244,13 @@ These are decided in principle but have no exact format. Do not invent one silen
 - The family key file, key list and invite. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) fixes their fields and rules. Their versioned byte layouts are proposed here before the identity commands are written. `trumpet` never reads or writes them.
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
+- The erase confirmation and its index-swarm message `tr_erase_confirmation`. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) proposes the exact bytes. Still missing are the changes to the data directory's layout and loss tables, the layout of the shun file, how a collector stores confirmations, and the command names and flags.
 - The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
 
 ## Open questions
 
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
+- TOOT-102: the wording for deletes, erase confirmations, reverse audits and shunning are proposed in [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md). Its six questions need the maintainer's written answer on the pull request before merge.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.

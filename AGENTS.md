@@ -62,12 +62,12 @@ internal/catalog/   catalog datasets for one segment: build, confined read, and 
 internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries and the hash chain
 internal/place/     score, fill and the rescue join test
-internal/retrieve/  one dataset's files by path: metadata, manifest, path-safe restore, part join and verification
+internal/retrieve/  files by path from one dataset or a feed: catalog lookup, manifest, path-safe restore, part join and verification
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups and one-block requests behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load
-internal/follow/    one-shot feed bootstrap, candidate verification, first-seen recording and atomic index adoption
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair and re-puts
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI and advisory Ergo/Ponytail review
 .github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests

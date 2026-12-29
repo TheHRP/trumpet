@@ -19,7 +19,13 @@ export const MAX_REVIEW_CHUNKS = 4;
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 export const LOCAL_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 export const REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
-export const LOCAL_REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
+// An 81 KB diff kept a healthy review busy for more than 10 minutes.
+export const LOCAL_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
+// Pi 1.10.0 puts no timeout on a Bedrock request, so a dead stream would hang
+// until the limit above. Ergo thinks without emitting events: a healthy review
+// has been silent for 87 seconds, and one answer of LOCAL_MODEL_MAX_OUTPUT_TOKENS
+// would take about three minutes at the speed seen.
+export const LOCAL_REVIEW_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 export const READ_ONLY_TOOLS = "read,grep,find,ls";
 export const PONYTAIL_PROMPT_FILE = join(REVIEW_ROOT, "ponytail-review-5.4.0.md");
 export const REVIEW_CONTRACT_FILE = join(REVIEW_ROOT, "review-contract.md");

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -37,11 +38,19 @@ var (
 	ErrInvalidPath = errors.New("invalid data-directory path")
 	// ErrClosed means an operation was attempted after Close.
 	ErrClosed = errors.New("data directory is closed")
+	// ErrDirectoryGone means the folder or its marker is no longer there: it
+	// was deleted, moved or replaced, or its disk was unplugged. It is final;
+	// the client stops rather than writing a replacement.
+	ErrDirectoryGone = errors.New("data directory has disappeared")
 )
 
 // Store is an open, locked data directory.
 type Store struct {
 	root string
+	// dir and dirInfo are the folder that was opened, whatever is at root now.
+	dir     *os.Root
+	dirInfo os.FileInfo
+	gone    atomic.Bool
 
 	mu             sync.RWMutex
 	lock           *fileLock
@@ -75,7 +84,15 @@ func Open(path string) (*Store, error) {
 	if err := s.ensureDirectory(); err != nil {
 		return nil, err
 	}
+	if s.dir, err = os.OpenRoot(root); err != nil {
+		return nil, fmt.Errorf("open data directory: %w", err)
+	}
+	if s.dirInfo, err = s.dir.Stat("."); err != nil {
+		s.dir.Close()
+		return nil, fmt.Errorf("inspect data directory: %w", err)
+	}
 	if err := s.takeLock(); err != nil {
+		s.dir.Close()
 		return nil, err
 	}
 	return s, nil
@@ -96,6 +113,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.dir.Close()
 	if s.lock == nil {
 		return nil
 	}
@@ -342,9 +360,48 @@ func sameLocation(a, b string) bool {
 	return aErr == nil && bErr == nil && os.SameFile(aInfo, bInfo)
 }
 
+// CheckPresent fails with ErrDirectoryGone when the data directory has
+// disappeared since Open. Every Store method checks this itself.
+func (s *Store) CheckPresent() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.checkOpenLocked()
+}
+
+// checkOpenLocked is the gate every operation passes. The folder at root must
+// still be the one Open locked, and must still hold a marker. The marker is not
+// read again, so running out of file descriptors cannot make the folder look
+// gone. Once gone it stays gone, whatever appears at that path later.
 func (s *Store) checkOpenLocked() error {
 	if s.closed {
 		return ErrClosed
 	}
-	return nil
+	if !s.gone.Load() {
+		if info, err := os.Lstat(s.root); err == nil && os.SameFile(info, s.dirInfo) {
+			if marker, err := s.dir.Lstat(MarkerName); err == nil && marker.Mode().IsRegular() {
+				return nil
+			}
+		}
+		s.gone.Store(true)
+	}
+	return fmt.Errorf("%w: %s", ErrDirectoryGone, s.root)
+}
+
+// MakeDir creates a folder, and any missing parent, at a path the store gave.
+// It works from the open data directory, so it never recreates that directory.
+func (s *Store) MakeDir(path string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	return s.makeDirLocked(path)
+}
+
+func (s *Store) makeDirLocked(path string) error {
+	relative, err := filepath.Rel(s.root, path)
+	if err != nil {
+		return err
+	}
+	return s.dir.MkdirAll(relative, 0o700)
 }
