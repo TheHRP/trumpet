@@ -12,17 +12,19 @@ func TestCheckV1MetadataWantsAHashForEveryPiece(t *testing.T) {
 		name   string
 		pieces int
 		length int64
+		size   int64
 		ok     bool
 	}{
-		{"every piece", 40, 10, true},
-		{"no piece list", 0, 10, false},
-		{"a piece without a hash", 20, 10, false},
-		{"a cut hash", 39, 10, false},
-		{"no piece length", 40, 0, false},
+		{"every piece", 40, 10, 15, true},
+		{"no piece list", 0, 10, 15, false},
+		{"a piece without a hash", 20, 10, 15, false},
+		{"a cut hash", 39, 10, 15, false},
+		{"more pieces than 32 bits count", 100, 1, 1<<32 + 5, false},
+		{"no piece length", 40, 0, 15, false},
 	} {
 		info, err := bencode.Marshal(metainfo.Info{
 			Name: "data-000001", PieceLength: test.length, Pieces: make([]byte, test.pieces),
-			Files: []metainfo.FileInfo{{Path: []string{"a"}, Length: 15}},
+			Files: []metainfo.FileInfo{{Path: []string{"a"}, Length: test.size}},
 		})
 		if err != nil {
 			t.Fatal(err)

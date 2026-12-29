@@ -709,14 +709,14 @@ The time of each item's last successful put is kept in memory only. A restart th
 The hold step is how a follower comes to hold data. It runs beside the loop, so a slow check does not hold up a download, and a long download does not hold up a check. It runs once at the start if an index is held, after every check, and when a peer's record brings a newer index. It uses the verified log only.
 
 1. The first run [rescans](#rescan-question-9) the data directory.
-2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset whose piece check fails: this build does not repair it yet.
+2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet.
 3. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Fill runs again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
 4. A summary is reported: datasets held, bytes used of the budget, and wanted datasets waiting for space.
 
 One download, in order:
 
-1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are unique and safe, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
-2. **Files.** They download into `partial/<dataset ID>/`. Pieces an earlier attempt left there are kept.
+1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are unique and safe, it obeys the file cap, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
+2. **Files.** They download into `partial/<dataset ID>/`, which must hold no link. Pieces an earlier attempt left there are kept.
 3. **Check.** Every piece is checked. Bad pieces are downloaded again, once.
 4. **Move.** The files are flushed, then the folder is renamed to `<dataset ID>/`, seeded from there and recorded in `state` as complete.
 

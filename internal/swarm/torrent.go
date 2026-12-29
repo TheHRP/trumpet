@@ -418,11 +418,12 @@ func newTorrentLayout(info *metainfo.Info) (*torrentLayout, error) {
 		})
 		layout.total += fi.Length
 	}
-	wantPieces := 0
-	if layout.pieceLength > 0 {
-		wantPieces = int((layout.total + layout.pieceLength - 1) / layout.pieceLength)
+	// Not an int, which a 32-bit target would cut short.
+	wantPieces := layout.total / layout.pieceLength
+	if layout.total%layout.pieceLength != 0 {
+		wantPieces++
 	}
-	if len(layout.pieces) != wantPieces {
+	if int64(len(layout.pieces)) != wantPieces {
 		return nil, fmt.Errorf("swarm: torrent has %d piece hashes, want %d", len(layout.pieces), wantPieces)
 	}
 	return layout, nil

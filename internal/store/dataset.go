@@ -69,6 +69,53 @@ func (s *Store) LoadDatasetTorrent(datasetID string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// PreparePartial creates partial/<dataset ID>/ if it is missing and returns its
+// path. Before a download writes there, it refuses a link anywhere in the
+// folder, which would send the writes somewhere else.
+func (s *Store) PreparePartial(datasetID string) (string, error) {
+	if !ValidDatasetID(datasetID) {
+		return "", invalidDatasetIDError(datasetID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return "", err
+	}
+	dir, err := s.confinedDirectory(filepath.Join("partial", datasetID), false)
+	if err != nil {
+		return "", err
+	}
+	if err := s.makeDirLocked(dir); err != nil {
+		return "", err
+	}
+	return dir, checkPlainTree(dir)
+}
+
+// PlainDatasetDir returns the path of a dataset folder that may be seeded. It
+// refuses a folder that is a link or holds one, because seeding would serve
+// what the link points at.
+func (s *Store) PlainDatasetDir(datasetID string) (string, error) {
+	if !ValidDatasetID(datasetID) {
+		return "", invalidDatasetIDError(datasetID)
+	}
+	dir, err := s.confinedDirectory(datasetID, true)
+	if err != nil {
+		return "", err
+	}
+	return dir, checkPlainTree(dir)
+}
+
+// checkPlainTree returns ErrOutside unless root holds only folders and regular
+// files.
+func checkPlainTree(root string) error {
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && !entry.Type().IsRegular() {
+			err = fmt.Errorf("%w: %s is a link or a special file", ErrOutside, path)
+		}
+		return err
+	})
+}
+
 // ActivatePartial moves a finished download from partial/<dataset ID>/ to
 // <dataset ID>/ in one rename. The caller has verified every piece and closed
 // the torrent. The files are flushed first, because state will vouch for them

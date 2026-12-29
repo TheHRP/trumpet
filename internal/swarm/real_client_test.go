@@ -838,12 +838,22 @@ func TestRealResumeMoveAndSeed(t *testing.T) {
 		t.Fatalf("fetching from the resumed holder: %v", err)
 	}
 
-	if err := os.Remove(filepath.Join(final, "a.bin")); err != nil {
-		t.Fatal(err)
-	}
 	fourth := newTestReal(t, dataDir, nil)
-	if _, err := fourth.ResumeSeeding(ctx, seeded.Metadata, final); !errors.Is(err, ErrPieceMismatch) {
-		t.Errorf("ResumeSeeding with a missing file = %v, want ErrPieceMismatch", err)
+	file, aside := filepath.Join(final, "a.bin"), filepath.Join(dataDir, "aside")
+	for name, spoil := range map[string]func() error{
+		"missing": func() error { return nil },
+		"short":   func() error { return os.WriteFile(file, []byte("short"), 0o600) },
+	} {
+		if err := errors.Join(os.Rename(file, aside), spoil()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fourth.ResumeSeeding(ctx, seeded.Metadata, final); !errors.Is(err, ErrPieceMismatch) {
+			t.Errorf("ResumeSeeding with a %s file = %v, want ErrPieceMismatch", name, err)
+		}
+		// The library gives a short file its .part name again.
+		if err := errors.Join(os.RemoveAll(file+".part"), os.Rename(aside, file)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

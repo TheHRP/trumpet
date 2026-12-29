@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
 	"github.com/TheHRP/trumpet/internal/store"
@@ -352,11 +353,8 @@ func (h *holder) fetchMetadata(ctx context.Context, id string) ([]byte, error) {
 // fetch downloads a dataset into its partial folder, checks every piece and
 // moves it to its dataset folder. Pieces an earlier attempt left are reused.
 func (h *holder) fetch(ctx context.Context, id string) error {
-	dir, err := h.store.PartialDir(id)
+	dir, err := h.store.PreparePartial(id)
 	if err != nil {
-		return err
-	}
-	if err := h.store.MakeDir(dir); err != nil {
 		return err
 	}
 	infoHash := datasetInfoHash(id)
@@ -486,10 +484,13 @@ func (h *holder) open(ctx context.Context, dataset index.Dataset, vouched bool) 
 	result := holdResult{kind: opened, dataset: dataset}
 	metadata, err := h.store.LoadDatasetTorrent(id)
 	if err == nil {
-		_, err = store.CheckDatasetTorrent(id, metadata)
+		err = checkTorrent(dataset, metadata)
 	}
 	if err != nil {
 		if metadata, result.err = h.fetchMetadata(ctx, id); result.err != nil {
+			return result
+		}
+		if result.err = checkTorrent(dataset, metadata); result.err != nil {
 			return result
 		}
 		if result.err = h.store.SaveDatasetTorrent(id, metadata); result.err != nil {
@@ -507,7 +508,7 @@ func (h *holder) open(ctx context.Context, dataset index.Dataset, vouched bool) 
 }
 
 func (h *holder) seed(ctx context.Context, id string, metadata []byte, add func(context.Context, []byte, string) (swarm.Torrent, error)) error {
-	dir, err := h.store.DatasetDir(id)
+	dir, err := h.store.PlainDatasetDir(id)
 	if err != nil {
 		return err
 	}
@@ -540,6 +541,8 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		case failed && errors.Is(result.err, swarm.ErrPieceMismatch):
 			h.record(id, false)
 			h.refuse(result.dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
+		case failed && hopeless(result.err):
+			h.refuse(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
 		case failed:
 			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
 		}
@@ -554,6 +557,8 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		if failed {
 			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
 		}
+	case failed && hopeless(result.err):
+		h.refuse(result.dataset, result.err)
 	case failed:
 		h.emit(datasetEvent(EventDatasetStalled, result.dataset, result.err))
 	case result.kind == gotMetadata && result.err == nil:
@@ -578,16 +583,37 @@ func (h *holder) saveMetadata(dataset index.Dataset, metadata []byte) {
 	}
 }
 
-// checkTorrent refuses metadata that must not be downloaded for dataset.
-func checkTorrent(dataset index.Dataset, metadata []byte) error {
-	size, err := store.CheckDatasetTorrent(dataset.DatasetID, metadata)
+// errBadTorrent means a dataset's torrent is not one the client may hold.
+var errBadTorrent = errors.New("bad torrent")
+
+// hopeless reports whether trying again cannot help: the torrent is bad, or a
+// link is in the way that only the volunteer may remove.
+func hopeless(err error) bool {
+	return errors.Is(err, errBadTorrent) || errors.Is(err, store.ErrOutside)
+}
+
+// checkTorrent refuses metadata that must not be downloaded for a dataset.
+func checkTorrent(listed index.Dataset, metadata []byte) error {
+	size, err := store.CheckDatasetTorrent(listed.DatasetID, metadata)
+	if err == nil {
+		err = swarm.CheckV1Metadata(metadata)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errBadTorrent, err)
 	}
-	if size > dataset.Size {
-		return fmt.Errorf("its torrent holds %d bytes, more than the %d in its add entry", size, dataset.Size)
+	if size > listed.Size {
+		return fmt.Errorf("%w: it holds %d bytes, more than the %d in its add entry", errBadTorrent, size, listed.Size)
 	}
-	return swarm.CheckV1Metadata(metadata)
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBadTorrent, err)
+	}
+	// Empty files cost no bytes, so the budget does not limit them. The file cap
+	// does not count manifest and wholes.
+	if files := len(info.Files); files > dataset.DefaultFileCap+2 {
+		return fmt.Errorf("%w: it holds %d files, over the cap of %d", errBadTorrent, files, dataset.DefaultFileCap)
+	}
+	return nil
 }
 
 // record puts a dataset's piece-check result in the state cache. While many
