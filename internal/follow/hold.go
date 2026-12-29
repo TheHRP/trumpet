@@ -438,7 +438,10 @@ func (h *holder) repairs(usage store.DiskUsage, drops map[string]struct{}) []ind
 	// volunteer has lowered the budget below what is on disk.
 	room := h.opts.Budget - usage.Total
 	for id, size := range h.active {
-		room -= max(0, size-usage.Datasets[id]-usage.Partials[id])
+		if !h.damaged[id] { // a repair does not use a partial download
+			size -= usage.Partials[id]
+		}
+		room -= max(0, size-usage.Datasets[id])
 	}
 	for _, dataset := range waiting {
 		id := dataset.DatasetID
@@ -517,7 +520,7 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 	idle := make(map[string]int64)
 	for id, bytes := range usage.Partials {
 		other -= bytes
-		if _, running := h.active[id]; !running {
+		if _, running := h.active[id]; !running || h.damaged[id] {
 			idle[id] = bytes
 		}
 	}
@@ -548,7 +551,7 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 		}
 		clear(idle)
 		for id, bytes := range usage.Partials {
-			if _, running := h.active[id]; !running && !charged[id] {
+			if _, running := h.active[id]; (!running || h.damaged[id]) && !charged[id] {
 				idle[id] = bytes
 			}
 		}
@@ -1087,13 +1090,12 @@ func (h *holder) record(id string, complete bool) {
 	bytes, err := h.store.DatasetDiskUse(id)
 	if err == nil {
 		record.Bytes = bytes
-	} else if !complete {
-		err = nil // its size matters less than that the old record must go
+	} else if complete {
+		h.problem(id, fmt.Errorf("measure the dataset: %w", err))
 	}
-	if err == nil {
-		err = h.state.SetDataset(record)
-	}
-	if err != nil {
+	// Its size matters less than the result: an old record would vouch for a
+	// damaged copy, or have a good one checked again at once.
+	if err := h.state.SetDataset(record); err != nil {
 		h.problem(id, fmt.Errorf("record the dataset: %w", err))
 	}
 	if !complete || !h.checking || h.unsaved || h.clock.Now().Sub(h.saved) >= time.Minute {

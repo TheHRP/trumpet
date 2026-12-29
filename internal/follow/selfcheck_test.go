@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -417,6 +418,57 @@ func TestHoldRepairsBesideNewDownloads(t *testing.T) {
 		t.Errorf("%d repairs among %d active downloads, want 1 of 2", repairs, len(v.holder.active))
 	}
 	v.settle()
+}
+
+// A repair does not use a partial download of the same dataset, so both count.
+func TestHoldChargesAPartialBesideARepair(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v.holder.opts.Budget = 100 // with the reserve of 10, fill may use 90 bytes
+	v.holder.log.datasets = []index.Dataset{
+		{DatasetID: id, Size: 60, Collection: "data", Weight: 1, Status: index.StatusListed},
+		{DatasetID: other, Size: 30, Collection: "data", Weight: 1, Status: index.StatusListed},
+	}
+	v.holder.record(id, false)
+	v.holder.damaged[id] = true
+	v.holder.active = map[string]int64{id: 60}
+	usage := store.DiskUsage{Total: 40, Datasets: map[string]int64{id: 40}, Partials: map[string]int64{}}
+	if result, _ := v.holder.fill(usage, nil); !slices.Equal(idsOf(result.ToFetchNow), []string{other}) {
+		t.Errorf("without a partial, fetch %v, want %s", idsOf(result.ToFetchNow), other)
+	}
+	usage.Total, usage.Partials[id] = 60, 20
+	if result, _ := v.holder.fill(usage, nil); len(result.ToFetchNow) != 0 {
+		t.Errorf("fetch %v, which does not fit beside the partial", idsOf(result.ToFetchNow))
+	}
+}
+
+// A check whose result cannot be recorded is not repeated without a pause.
+func TestHoldDoesNotRepeatACheckItCannotRecord(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs folder permissions that hold")
+	}
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	folder := filepath.Join(v.dir, f.datasets[0].DatasetID, "ab")
+	defer os.Chmod(folder, 0o700)
+	checks := 0
+	v.client.verifying = func() {
+		checks++
+		mode := os.FileMode(0o300) // its files still open, but it cannot be listed
+		if checks == 3 {
+			mode = 0o700 // ends the loop this test is about
+		}
+		f.check(os.Chmod(folder, mode))
+	}
+	v.holder.emit = func(Event) {} // the usual one measures the folder
+	f.clock.Advance(SelfCheckCycle)
+	v.follow(f.datasets)
+	if checks != 1 {
+		t.Errorf("%d checks in one feed check, want 1", checks)
+	}
 }
 
 // While one dataset is checked, it and the others are served.
