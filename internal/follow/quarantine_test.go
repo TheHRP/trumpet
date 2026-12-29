@@ -40,7 +40,7 @@ func TestDecideOrder(t *testing.T) {
 		{"no completed check", index.StatusDeleted, true, ago(90 * day), never, waitToErase, ago(60 * day)},
 		{"the check started too early", index.StatusDeleted, true, ago(30 * day), ago(time.Second), waitToErase, now},
 		{"the clock was set back after the check", index.StatusDeleted, true, ago(20 * day), now.Add(20 * day), waitToErase, now.Add(10 * day)},
-		{"first seen in the future", index.StatusDeleted, true, now.Add(10 * day), now, waitToErase, now.Add(30 * day)},
+		{"first seen in the future", index.StatusDeleted, true, now.Add(10 * day), now, waitToErase, now.Add(40 * day)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			action, until := decideOrder(test.status, test.quarantined, test.seen, test.checked, now, DefaultQuarantine)
@@ -113,10 +113,19 @@ func (f *orderFixture) log() index.Log {
 	return log
 }
 
+func (f *orderFixture) held(checked time.Time) heldLog {
+	f.t.Helper()
+	held, ok := newHeldLog(f.log(), checked)
+	if !ok {
+		f.t.Fatal("the log is not authorized")
+	}
+	return held
+}
+
 // apply runs the hold step after a completed feed check.
 func (v *volunteer) apply(f *orderFixture) {
 	f.t.Helper()
-	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
 	v.settle()
 }
 
@@ -183,7 +192,7 @@ func TestDeleteStopsSeedingAndErasesAfterThirtyDays(t *testing.T) {
 
 	// On day 30 a check that did not complete could have missed a void.
 	f.clock.Advance(day)
-	v.holder.check(context.Background(), newHeldLog(f.log(), time.Time{}))
+	v.holder.check(context.Background(), f.held(time.Time{}))
 	v.settle()
 	v.wantQuarantined(gone)
 	if v.count(EventDatasetErased) != 0 {
@@ -283,6 +292,16 @@ func TestNothingShortensTheQuarantine(t *testing.T) {
 			}
 			v.apply(f)
 			v.wantQuarantined(id)
+			// The date in the last report is the date of the erase.
+			var until time.Time
+			for _, event := range v.events {
+				if event.Kind == EventDatasetQuarantined {
+					until = event.Until
+				}
+			}
+			if want := f.clock.Now().Add(test.wait); !until.Equal(want) {
+				t.Errorf("the last report names %v, want %v", until, want)
+			}
 			f.clock.Advance(test.wait - time.Second)
 			v.apply(f)
 			v.wantQuarantined(id)
@@ -340,7 +359,7 @@ func TestDeleteStopsADownload(t *testing.T) {
 	v.client.cut = 5
 	v.apply(f) // leaves half of it in partial/
 	v.client.cut, v.client.hang = 0, true
-	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
 	if v.holder.active[id] == 0 {
 		t.Fatal("the download is not running")
 	}
@@ -377,7 +396,7 @@ func TestDeleteStopsAPieceCheck(t *testing.T) {
 	v := f.volunteer(1, roomForAll)
 	v.apply(f)
 	v.restart()
-	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
 	if !v.holder.checking {
 		t.Fatal("the dataset is not being opened")
 	}
@@ -455,6 +474,69 @@ func TestOnlyTheOperatorKeyDeletes(t *testing.T) {
 	f.clock.Advance(29 * day)
 	v.apply(f)
 	v.wantQuarantined(id)
+}
+
+// When the keys cannot authorize a log, a fold would take every entry as valid.
+func TestAnUnauthorizedLogGivesNoOrders(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	f.delete(f.datasets[0].DatasetID, f.keys.feedKey)
+	log := f.log()
+	if err := index.VerifyAuthorization(&log, keys.KeySet{Err: errors.New("no keys")}); err == nil {
+		t.Fatal("the log was authorized without keys")
+	}
+	if held, ok := newHeldLog(log, f.clock.Now()); ok {
+		t.Errorf("got %+v from a log that is not authorized", held)
+	}
+}
+
+// A delete finds a dataset that the state cache has lost, seeded or not.
+func TestDeleteWithoutAStateRecord(t *testing.T) {
+	for _, seeded := range []bool{true, false} {
+		f := newOrderFixture(t, 1)
+		id := f.datasets[0].DatasetID
+		v := f.volunteer(1, roomForAll)
+		v.apply(f)
+		v.holder.state.RemoveRecord("dataset", id)
+		if !seeded {
+			delete(v.holder.seeding, id)
+		}
+		f.delete(id)
+		v.apply(f)
+		v.wantQuarantined(id)
+		f.clock.Advance(30 * day)
+		v.apply(f)
+		if v.onDisk(id) {
+			t.Errorf("seeded=%v: still on disk after 30 days", seeded)
+		}
+	}
+}
+
+// A dataset folder replaced by a link is not touched, but the upload stops.
+func TestDeleteStopsSeedingBehindALink(t *testing.T) {
+	for _, inside := range []bool{true, false} {
+		f := newOrderFixture(t, 1)
+		id := f.datasets[0].DatasetID
+		v := f.volunteer(1, roomForAll)
+		v.apply(f)
+		target := filepath.Join(v.dir, "elsewhere")
+		if !inside {
+			target = filepath.Join(t.TempDir(), "elsewhere")
+		}
+		f.check(os.Rename(filepath.Join(v.dir, id), target))
+		f.check(os.Symlink(target, filepath.Join(v.dir, id)))
+		f.check(f.source.StopSeeding(datasetInfoHash(id)))
+		f.delete(id)
+		v.apply(f)
+		reader := f.volunteer(9, roomForAll)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		if err := reader.client.FakeClient.Fetch(ctx, datasetInfoHash(id), filepath.Join(reader.dir, "fetched"), nil, nil); err == nil {
+			t.Errorf("inside=%v: the deleted dataset is still uploaded", inside)
+		}
+		cancel()
+		if _, err := os.Stat(filepath.Join(target, "manifest")); err != nil {
+			t.Errorf("inside=%v: %v", inside, err)
+		}
+	}
 }
 
 // Without a delete entry to time it, a quarantined dataset is left alone.

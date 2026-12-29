@@ -172,8 +172,12 @@ func (f *Follower) startHold(ctx context.Context) (notify func(checked time.Time
 		if !ok {
 			return
 		}
+		log, ok := newHeldLog(held.Log, checked)
+		if !ok {
+			return
+		}
 		select {
-		case logs <- newHeldLog(held.Log, checked):
+		case logs <- log:
 		case <-ctx.Done():
 		}
 	}

@@ -26,7 +26,13 @@ type heldLog struct {
 	checked time.Time
 }
 
-func newHeldLog(log index.Log, checked time.Time) heldLog {
+// newHeldLog reports false for a log whose entries the current keys could not
+// authorize. A fold would take every entry of such a log as valid, also a delete
+// that the operator never signed.
+func newHeldLog(log index.Log, checked time.Time) (heldLog, bool) {
+	if !log.OK() || len(log.EntryInfo) != len(log.Entries) {
+		return heldLog{}, false
+	}
 	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), checked: checked}
 	for _, dataset := range held.datasets {
 		if takenDown(dataset.Status) {
@@ -34,7 +40,7 @@ func newHeldLog(log index.Log, checked time.Time) heldLog {
 			held.orders[dataset.DatasetID] = log.Entries[position-1].Hash()
 		}
 	}
-	return held
+	return held, true
 }
 
 // takenDown reports whether a status stops seeding. A retired dataset keeps
@@ -57,8 +63,8 @@ const (
 // completed feed check, or zero. An erase needs the full quarantine to have
 // passed both now and when that check started, so that the check could still
 // have found a later entry that lists the dataset again. until is the earliest
-// time of the erase. A seen time in the future counts as now, so a clock that
-// was set back never shortens the wait.
+// time of the erase. A seen time in the future counts as no time passed, so a
+// clock that was set back never shortens the wait.
 func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, now time.Time, quarantine time.Duration) (action orderAction, until time.Time) {
 	if !takenDown(status) {
 		if quarantined {
@@ -66,7 +72,7 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 		}
 		return keepSeeding, time.Time{}
 	}
-	until = store.ClampFirstSeen(seen, now).Add(quarantine)
+	until = seen.Add(quarantine)
 	if !checked.IsZero() && store.ElapsedSince(seen, checked) >= quarantine && store.ElapsedSince(seen, now) >= quarantine {
 		return eraseNow, until
 	}
@@ -82,8 +88,15 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) error {
 	quarantined := make(map[string]bool)
 	onDisk := make(map[string]bool)
-	for _, dataset := range h.state.Datasets() {
-		onDisk[dataset.ID] = true
+	for id := range h.seeding {
+		onDisk[id] = true
+	}
+	active, err := h.store.ActiveDatasets()
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("list the dataset folders: %w", err))
+	}
+	for _, id := range active {
+		onDisk[id] = true
 	}
 	ids, listErr := h.store.QuarantinedDatasets()
 	if listErr != nil {
@@ -92,8 +105,7 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 	for _, id := range ids {
 		quarantined[id], onDisk[id] = true, true
 	}
-	ids, err := h.store.PartialDatasets()
-	if err != nil {
+	if ids, err = h.store.PartialDatasets(); err != nil {
 		h.problemOnce("", fmt.Errorf("list the partial downloads: %w", err))
 	}
 	for _, id := range ids {
@@ -153,23 +165,26 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 // and erases it when its time has come.
 func (h *holder) takeDown(dataset index.Dataset) error {
 	id := dataset.DatasetID
+	// First without a path, so that a folder replaced by a link cannot keep the
+	// upload going.
+	if err := h.client.StopSeeding(datasetInfoHash(id)); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
+		return fmt.Errorf("stop seeding: %w", err)
+	}
 	dir, err := h.store.DatasetDir(id)
 	if err != nil {
 		return err
 	}
 	if err := h.client.Release(datasetInfoHash(id), dir); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
-		return fmt.Errorf("stop seeding: %w", err)
+		return fmt.Errorf("close the torrent: %w", err)
 	}
 	delete(h.seeding, id)
 	// A failed move does not hold back the erase: that takes every copy.
 	var moveErr error
-	if _, active := h.state.Dataset(id); active {
-		if err := h.store.QuarantineDataset(id); err != nil {
-			moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
-		} else {
-			// Not saved for each one: a rescan forgets a folder that has moved.
-			h.state.RemoveRecord("dataset", id)
-		}
+	if err := h.store.QuarantineDataset(id); err != nil {
+		moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
+	} else {
+		// Not saved for each one: a rescan forgets a folder that has moved.
+		h.state.RemoveRecord("dataset", id)
 	}
 	action, until, err := h.decide(dataset)
 	if err != nil {
@@ -178,7 +193,8 @@ func (h *holder) takeDown(dataset index.Dataset) error {
 	if action == eraseNow {
 		return h.erase(dataset)
 	}
-	if key := id + " " + h.log.orders[id]; !h.reported[key] {
+	// Reported again when the date moves, as after a lost first-seen record.
+	if key := fmt.Sprint(id, h.log.orders[id], until.Unix()); !h.reported[key] {
 		h.reported[key] = true
 		event := datasetEvent(EventDatasetQuarantined, dataset, nil)
 		event.Until = until

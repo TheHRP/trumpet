@@ -61,8 +61,11 @@ func (s *Store) moveDataset(datasetID, from, to string) error {
 	return nil
 }
 
-// QuarantinedDatasets lists the datasets in quarantine/, and PartialDatasets
-// those in partial/.
+// ActiveDatasets lists the datasets with an active folder, from the folders
+// themselves: the state cache can miss one.
+func (s *Store) ActiveDatasets() ([]string, error) { return s.datasetFolders(".") }
+
+// QuarantinedDatasets lists the datasets in quarantine/.
 func (s *Store) QuarantinedDatasets() ([]string, error) { return s.datasetFolders("quarantine") }
 
 // PartialDatasets lists the datasets with an in-progress download folder.
