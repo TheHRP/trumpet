@@ -218,6 +218,26 @@ func TestDropKeepsTheAnswerForACommandStillWaiting(t *testing.T) {
 	}
 }
 
+// The request can come just after the erase. A command that comes later erased
+// nothing and must not say that it did.
+func TestDropAnswersOnlyTheCommandThatErased(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	for i, want := range []store.DropAnswer{{Found: true, Freed: holdSize}, {}} {
+		id := f.datasets[i].DatasetID
+		f.check(v.store.RecordDrop(id, f.clock.Now()))
+		v.holder.applyDrops(context.Background())
+		if i == 1 {
+			f.clock.Advance(dropAnswerTime)
+			v.holder.applyDrops(context.Background())
+		}
+		handoff := v.requestDrop(id)
+		v.holder.applyDrops(context.Background())
+		v.wantAnswer(handoff, want)
+	}
+}
+
 // A dataset folder that disappears is fetched again, also while the dataset
 // waits to be opened, and never has two jobs at once.
 func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {

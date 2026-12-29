@@ -87,8 +87,9 @@ type holder struct {
 	// drops is the local drop list as last read. Rescue (TOOT-11) must leave
 	// these datasets out, as fill does.
 	drops map[string]struct{}
-	// erased holds what a drop erased until a waiting command is told.
-	erased map[string]store.DropAnswer
+	// erased holds what a drop erased until a waiting command is told, or for
+	// dropAnswerTime.
+	erased map[string]eraseResult
 	// eraseTries counts the failed erases of each dropped dataset.
 	eraseTries map[string]int
 	results    chan holdResult
@@ -131,7 +132,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		active:     make(map[string]int64),
 		seeding:    make(map[string]bool),
 		jobs:       make(map[string]context.CancelFunc),
-		erased:     make(map[string]store.DropAnswer),
+		erased:     make(map[string]eraseResult),
 		eraseTries: make(map[string]int),
 		results:    make(chan holdResult),
 	}

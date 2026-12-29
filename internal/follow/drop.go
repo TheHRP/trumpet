@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -17,7 +18,17 @@ const (
 	// report the failure. An upload that just ended can hold a file open for a
 	// moment on Windows.
 	dropEraseTries = 3
+	// dropAnswerTime is how long the result of an erase waits for its command. A
+	// drop is in the list a moment before its request is written, so the erase
+	// can come first. A later command did not cause that erase.
+	dropAnswerTime = 2 * DropCheckInterval
 )
+
+// eraseResult is the answer about one dropped dataset, and when it last changed.
+type eraseResult struct {
+	store.DropAnswer
+	at time.Time
+}
 
 // WatchDrops applies local drops until stop is called. It is for the time
 // before Run, which does it too: a client that still waits for its feed must
@@ -59,7 +70,7 @@ func (h *holder) applyDrops(ctx context.Context) {
 	// What stopped an erase may be gone together with the files.
 	for id, answer := range h.erased {
 		if answer.Problem != "" && !slices.Contains(onDisk, id) {
-			answer.Problem = ""
+			answer.Problem, answer.at = "", h.clock.Now()
 			h.erased[id] = answer
 			delete(h.eraseTries, id)
 		}
@@ -73,7 +84,7 @@ func (h *holder) eraseDropped(id string) {
 	answer := h.erased[id]
 	answer.Found = answer.Found || found
 	answer.Freed += freed
-	answer.Problem = ""
+	answer.Problem, answer.at = "", h.clock.Now()
 	if err = errors.Join(err, eraseErr); err != nil {
 		answer.Problem = err.Error()
 		if h.eraseTries[id]++; h.eraseTries[id] >= dropEraseTries {
@@ -122,7 +133,7 @@ func (h *holder) answerDrops() {
 		if answer.Problem != "" && h.eraseTries[id] < dropEraseTries {
 			continue
 		}
-		if err := h.store.AnswerDrop(request, answer); err != nil {
+		if err := h.store.AnswerDrop(request, answer.DropAnswer); err != nil {
 			h.problemOnce(id, fmt.Errorf("answer the waiting drop: %w", err))
 			waiting[id] = true
 			continue
@@ -131,8 +142,9 @@ func (h *holder) answerDrops() {
 	}
 	// Two commands can wait for the same dataset, so forget the erase only when
 	// both know of it.
-	for id := range answered {
-		if h.erased[id].Problem == "" && !waiting[id] {
+	for id, answer := range h.erased {
+		old := h.clock.Now().Sub(answer.at) >= dropAnswerTime
+		if answer.Problem == "" && !waiting[id] && (answered[id] || old) {
 			delete(h.erased, id)
 		}
 	}

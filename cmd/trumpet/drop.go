@@ -128,6 +128,10 @@ func dropDataset(ctx context.Context, dataDir, id string, stderr io.Writer) (ans
 		case <-ctx.Done():
 			return answer, true, ctx.Err()
 		case <-timeout:
+			// The answer may have come during the last wait.
+			if answer, ok, err := handoff.Answer(); ok || err != nil {
+				return answer, true, err
+			}
 			return answer, true, fmt.Errorf("%w in %s", errDropNotConfirmed, dropWait)
 		case <-followClock.After(dropPollInterval):
 		}

@@ -235,6 +235,22 @@ func TestDropWhenTheClientDoesNotAnswer(t *testing.T) {
 		t.Errorf("drop erased files under a running client: %v", err)
 	}
 
+	// An answer that comes during the last wait still counts.
+	onPoll = func() {
+		requests, err := client.DropRequests()
+		if err != nil || len(requests) != 1 {
+			t.Fatalf("DropRequests = %+v, %v", requests, err)
+		}
+		if err := client.AnswerDrop(requests[0], store.DropAnswer{Found: true, Freed: 7}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, stdout, stderr = runDropTest(dropID, "--data-dir", dir)
+	if code != 0 {
+		t.Errorf("exit code = %d; stderr:\n%s", code, stderr)
+	}
+	wantText(t, "stdout", stdout, "7 bytes freed")
+
 	waited = true
 	onPoll = func() { client.Close() }
 	code, stdout, stderr = runDropTest(dropID, "--data-dir", dir)
