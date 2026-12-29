@@ -9,7 +9,7 @@ package audit
 type VerifiedHolderCount struct{ n int }
 
 // newVerifiedHolderCount is the ledger's only mint. It is deliberately
-// unexported; the ledger (TOOT-56) calls it with its own tally.
+// unexported; countVerifiedHolders calls it with the groups in the ledger.
 func newVerifiedHolderCount(n int) VerifiedHolderCount {
 	if n < 0 {
 		n = 0

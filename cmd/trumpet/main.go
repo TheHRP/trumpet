@@ -24,6 +24,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "drop":
+		return runDrop(args[1:], stdout, stderr)
 	case "follow":
 		return runFollow(args[1:], stdout, stderr)
 	case "keys":

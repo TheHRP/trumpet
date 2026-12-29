@@ -293,8 +293,7 @@ func fillNormalized(in normalizedFill) FillResult {
 	candidates := make([]scoredCandidate, 0)
 	for _, row := range in.datasets {
 		id := datasetKey(row)
-		if id == "" || row.Status != index.StatusListed || drops[id] ||
-			!passesCollections(row.Collection, in.only, in.skip) || seen[id] {
+		if id == "" || !IsCandidate(row, in.only, in.skip) || drops[id] || seen[id] {
 			continue
 		}
 		raw, ok := parseDatasetID(id)
@@ -523,6 +522,13 @@ func collectionWarnings(only, skip []string, collections map[string]bool) ([]str
 	check("--only", only)
 	check("--skip", skip)
 	return warnings, details, unknown
+}
+
+// IsCandidate reports whether a client with these --only and --skip filters may
+// hold a dataset: it is listed and its collection passes. The local drop list
+// is the caller's to apply.
+func IsCandidate(dataset index.Dataset, only, skip []string) bool {
+	return dataset.Status == index.StatusListed && passesCollections(dataset.Collection, only, skip)
 }
 
 func passesCollections(collection string, only, skip []string) bool {

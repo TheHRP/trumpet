@@ -69,6 +69,16 @@ type fileLock struct {
 // marked folder is opened without rewriting the marker. A non-empty folder
 // without a valid marker is refused before anything is written.
 func Open(path string) (*Store, error) {
+	return open(path, true, true)
+}
+
+// OpenExisting is Open for a command that must not start a new data directory:
+// it refuses a folder that is missing or empty.
+func OpenExisting(path string) (*Store, error) {
+	return open(path, false, true)
+}
+
+func open(path string, create, lock bool) (*Store, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: the path is empty", ErrUnsafeLocation)
 	}
@@ -81,7 +91,12 @@ func Open(path string) (*Store, error) {
 	}
 
 	s := &Store{root: root}
-	if err := s.ensureDirectory(); err != nil {
+	if create {
+		err = s.ensureDirectory()
+	} else if !s.hasValidMarker() {
+		err = fmt.Errorf("%w: %s has no valid %s marker", ErrForeignDirectory, root, MarkerName)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if s.dir, err = os.OpenRoot(root); err != nil {
@@ -91,10 +106,14 @@ func Open(path string) (*Store, error) {
 		s.dir.Close()
 		return nil, fmt.Errorf("inspect data directory: %w", err)
 	}
+	if !lock {
+		return s, nil
+	}
 	if err := s.takeLock(); err != nil {
 		s.dir.Close()
 		return nil, err
 	}
+	s.removeStaleControl()
 	return s, nil
 }
 

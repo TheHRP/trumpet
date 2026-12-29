@@ -13,10 +13,9 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
-
-const day = 24 * time.Hour
 
 var selfCheckStart = time.Unix(1_800_000_000, 0)
 
@@ -397,4 +396,83 @@ func TestIndexIsCheckedOncePerCycle(t *testing.T) {
 	}
 	f.requireOnlyVersion(t, infoHash)
 	f.verifyCurrent(t)
+}
+
+// A drop or a delete ends the self-check or the repair of its dataset, and
+// nothing brings the copy back.
+func TestTakingADatasetAwayEndsItsSelfCheck(t *testing.T) {
+	for _, during := range []string{"check", "repair"} {
+		for _, how := range []string{"drop", "delete"} {
+			t.Run(how+" during a "+during, func(t *testing.T) {
+				f := newOrderFixture(t, 1)
+				id := f.datasets[0].DatasetID
+				v := f.volunteer(1, roomForAll)
+				v.apply(f)
+				f.clock.Advance(SelfCheckCycle)
+				started, proceed := make(chan struct{}), make(chan struct{})
+				hold := func() {
+					v.client.verifying = func() {
+						v.client.verifying = nil
+						close(started)
+						<-proceed
+					}
+				}
+				if during == "check" {
+					hold()
+				}
+				v.holder.check(context.Background(), f.held(f.clock.Now()))
+				if during == "repair" {
+					// The check has ended by the time damage is handled here.
+					<-v.holder.results
+					v.holder.selfChecking = false
+					hold()
+					v.holder.endJob(id)
+					v.holder.damage(f.datasets[0])
+					v.holder.replan(context.Background())
+				}
+				<-started
+				var handoff *store.DropHandoff
+				if how == "drop" {
+					handoff = v.requestDrop(id)
+					v.holder.applyDrops(context.Background())
+				} else {
+					f.delete(id)
+					v.holder.check(context.Background(), f.held(f.clock.Now()))
+				}
+				close(proceed)
+				v.settle()
+				v.apply(f)
+				if how == "drop" {
+					v.wantAnswer(handoff, store.DropAnswer{Found: true, Freed: holdSize})
+					if v.onDisk(id) {
+						t.Error("the dropped dataset is still on disk")
+					}
+				} else {
+					v.wantQuarantined(id)
+				}
+				if v.holder.seeding[id] || v.holder.damaged[id] || v.holder.selfChecking || len(v.holder.jobs) != 0 {
+					t.Errorf("seeding %v, damaged %v, checking %v, jobs %v", v.holder.seeding, v.holder.damaged, v.holder.selfChecking, v.holder.jobs)
+				}
+				if got := v.reasons(EventHoldProblem); len(got) != 0 {
+					t.Errorf("problems = %q", got)
+				}
+			})
+		}
+	}
+}
+
+// A retired dataset is still held, so it is checked and repaired too.
+func TestHoldRepairsARetiredDataset(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.retire(id)
+	v.corrupt(id, 1)
+	f.clock.Advance(SelfCheckCycle)
+	v.apply(f)
+	if got := v.reasons(EventDatasetRepaired); len(got) != 1 {
+		t.Errorf("repaired %q, want one report", got)
+	}
+	v.wantHeld(id)
 }

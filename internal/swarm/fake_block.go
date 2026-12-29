@@ -3,6 +3,7 @@ package swarm
 import (
 	"context"
 	"errors"
+	"slices"
 )
 
 // FakeBlockBehavior decides how a fake peer answers a block request. It is
@@ -76,6 +77,9 @@ func (c *FakeClient) RequestBlock(ctx context.Context, infoHash [20]byte, peer s
 	if target == nil {
 		return nil, ErrNoPeer
 	}
+	if target == c {
+		return nil, ErrOwnAddress
+	}
 	target.mu.Lock()
 	target.blockRequests = append(target.blockRequests, BlockRequest{
 		InfoHash: infoHash,
@@ -114,6 +118,25 @@ func (c *FakeClient) RequestBlock(ctx context.Context, infoHash [20]byte, peer s
 		return nil, errors.New("swarm: unknown fake block behavior")
 	}
 	return block, nil
+}
+
+// ClaimsAll reports whether the named fake peer has every piece. The fake reads
+// the piece count from the peer's own torrent.
+func (c *FakeClient) ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, _ int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := c.checkOpen(); err != nil {
+		return false, err
+	}
+	target := c.swarm.clientAt(peer)
+	if target == nil {
+		return false, ErrNoPeer
+	}
+	target.mu.RLock()
+	defer target.mu.RUnlock()
+	torrent := target.torrents[infoHash]
+	return target != c && torrent != nil && !slices.Contains(torrent.pieces, false), nil
 }
 
 func (s *FakeSwarm) clientAt(address string) *FakeClient {

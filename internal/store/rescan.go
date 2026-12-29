@@ -115,6 +115,7 @@ func (s *Store) Rescan(now time.Time) (*State, error) {
 			state.RemoveRecord("dataset", id)
 		}
 	}
+	state.removeAuditsExcept(seen)
 
 	after, err := marshalState(state)
 	if err != nil {

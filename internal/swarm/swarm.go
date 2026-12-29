@@ -33,6 +33,9 @@ var (
 	// ErrPieceMismatch means the files on disk do not match the torrent
 	// metadata a seed was asked to use. No upload is enabled for it.
 	ErrPieceMismatch = errors.New("swarm: seeded files do not match the torrent")
+	// ErrNoDHTAnswer means no DHT node answered a peer lookup, so it says
+	// nothing about the peers.
+	ErrNoDHTAnswer = errors.New("swarm: no DHT node answered")
 	// ErrNoMessagePeer means no connected peer of the torrent has that
 	// address and supports the extension message.
 	ErrNoMessagePeer = errors.New("swarm: no connected peer supports the message")
@@ -125,10 +128,18 @@ type Client interface {
 	// ARCHITECTURE.md when the context has no earlier deadline. It uses a
 	// dedicated BitTorrent peer-protocol connection to that peer only: it
 	// never asks another peer for the block and never writes the block to disk.
+	// It returns ErrOwnAddress when the peer turns out to be this client.
 	RequestBlock(ctx context.Context, infoHash [20]byte, peer string, index, begin, length int) ([]byte, error)
 
+	// ClaimsAll asks one peer, over a connection of its own, whether it is a
+	// full-claim peer of infoHash. pieces is the torrent's piece count; the
+	// torrent need not be open here. It is false for this client itself. A
+	// claim is not proof: only an audit is.
+	ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, pieces int) (bool, error)
+
 	// FindPeers looks up peers for infoHash in the DHT and returns their
-	// IP:port addresses.
+	// IP:port addresses. No address means that the DHT knows of no peer. When
+	// no DHT node answered, the error is ErrNoDHTAnswer.
 	FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error)
 
 	// Announce announces infoHash to the DHT.

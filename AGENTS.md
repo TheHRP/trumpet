@@ -2,7 +2,7 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild` and `keys` work, `follow` stores and seeds datasets but does not evict yet, and `drop` and `survey` are not built. There is no release yet.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild`, `keys` and `drop` work, `follow` stores and seeds datasets and applies retire, delete and void, but does not evict yet, and `survey` is not built. There is no release yet.
 
 ## Stack
 
@@ -62,7 +62,7 @@ The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before cal
 These exist today:
 
 ```
-cmd/trumpet/        the one binary: follow, publish, retrieve, rebuild and keys; drop and survey are not built
+cmd/trumpet/        the one binary: follow, drop, publish, retrieve, rebuild and keys; survey is not built
 internal/archive/fs/  confined destructive operations for the archive work directory
 internal/publish/   the archive work directory, the offline publish pipeline, and online seeding and DHT puts
 internal/dataset/   manifests, wholes files, split parts, packing, and path-safe recovery
@@ -71,11 +71,12 @@ internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries, the hash chain, and the index directory: build, verify and append-only check
 internal/place/     score, fill, staging, eviction and the rescue join test
 internal/retrieve/  files by path from one dataset or a feed, and rebuild of a whole feed: catalog lookup, manifest, path-safe restore, part join and verification
-internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
+internal/store/     data directory, state caches, durable records, marker, lock, control files, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
-internal/audit/     one block audit against one holder, with no state between calls
+internal/holderestimate/  holder samples, the seven-day estimate and the sampling plan; never imported by eviction code
+internal/audit/     one block audit against one holder; the verified-holder ledger, its count and the audit schedule, as plain data and pure functions
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
-internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads, seeds and announces datasets, samples their holders, audits other holders, and applies local drops, retire, delete and void
 docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
 docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only

@@ -85,6 +85,8 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Fill** | The wanted set: the best-scoring candidates that fit after the reserve and other budget charges. Fill is a pure plan; it never downloads, stops seeding or erases. |
 | **Full-claim peer** | A peer whose current piece set claims every piece of a dataset. The claim is not proof of storage. |
 | **Piece-checked peer** | A full-claim peer that has served one whole piece matching verified torrent metadata to a surveyor. It is not a verified holder. |
+| **Holder sample** | The number of holders this client counts for a dataset with one DHT peer lookup: the full-claim peers, once per IP, and itself if it is a holder. It stands for one 24-hour slot. |
+| **Holder estimate** | The mean of a dataset's holder samples over seven slots in a row. If any slot has no sample, there are not enough observations and no estimate. It may start or delay a rescue and never leads to an eviction. |
 | **Rescue** | A dataset whose holder estimate for this client has been below 3 for seven days, and the extra holders joining it on a ramp of 1% of scores per day. The rescue state is local to the client and ending it does not erase a copy already taken. |
 | **Audit** | A holder requesting one random block from another holder on a dedicated BitTorrent connection and comparing it with its own copy. The block is 16 KiB, or the exact shorter length of a final tail block. |
 | **Self-check** | A client reading every piece of its own copy again, about every 30 days, to find silent disk damage. It says nothing about other holders; testing those is an audit. |

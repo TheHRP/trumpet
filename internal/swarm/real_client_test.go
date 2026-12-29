@@ -425,6 +425,14 @@ func TestRealRepairsAHeldFolderInPlace(t *testing.T) {
 	if err := fetchReal(t, ctx, client, seeded.InfoHash, dir, nil, seeder); err != nil {
 		t.Fatal(err)
 	}
+	// As the follower does. A torrent that has just downloaded still wants every
+	// piece, so it could replace the bad one before it is closed.
+	if err := client.Release(seeded.InfoHash, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResumeSeeding(ctx, seeded.Metadata, dir); err != nil {
+		t.Fatal(err)
+	}
 
 	file := filepath.Join(dir, "a.bin")
 	bad := bytes.Clone(data)
