@@ -28,6 +28,7 @@ type member struct {
 	client *memberClient
 	store  *store.Store
 	events func() []EventKind
+	done   chan error // what Run returned, then closed
 }
 
 // memberClient can lose the DHT and the link to one peer.
@@ -103,14 +104,17 @@ func (f *fixture) startMember(t *testing.T, ip string) *member {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- follower.Run(ctx) }()
+	go func() {
+		done <- follower.Run(ctx)
+		close(done)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		<-done
 		dataStore.Close()
 	})
 	clock.waitPending(t, DefaultCheckInterval)
-	return &member{Follower: follower, clock: clock, client: client, store: dataStore, events: func() []EventKind {
+	return &member{Follower: follower, clock: clock, client: client, store: dataStore, done: done, events: func() []EventKind {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(events)
@@ -277,6 +281,32 @@ func TestPeerRecordIsKeptUntilItsIndexArrives(t *testing.T) {
 	c.client.change(func(client *memberClient) { client.metadataErr = nil })
 	c.clock.Advance(DefaultCheckInterval)
 	eventually(t, "C adopts at the next check", func() bool { return c.holds(secondHash) })
+}
+
+// TestPeerRecordStopsRunWhenTheDataDirectoryIsGone removes C's folder between
+// checks. The next record must end Run at once and not recreate the folder.
+func TestPeerRecordStopsRunWhenTheDataDirectoryIsGone(t *testing.T) {
+	f := newFixture(t)
+	first := f.entry(f.root.StatementID(), 1)
+	f.publish(f.versionDir(1), f.log(t, []index.Entry{first}), 1)
+	a, c := f.startMember(t, "10.0.0.1"), f.startMember(t, "10.0.0.3")
+	c.clock.Advance(RecordMessageInterval)
+	if err := os.RemoveAll(c.store.Root()); err != nil {
+		t.Fatal(err)
+	}
+	f.publishTwo(t, first)
+	a.clock.Advance(DefaultCheckInterval)
+	select {
+	case err := <-c.done:
+		if !errors.Is(err, store.ErrDirectoryGone) {
+			t.Fatalf("Run returned %v, want ErrDirectoryGone", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run went on without its data directory")
+	}
+	if _, err := os.Lstat(c.store.Root()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the data directory was recreated: %v", err)
+	}
 }
 
 // TestNewPeerReceivesTheCurrentRecord connects a bare client to a follower.
