@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,4 +206,76 @@ func markerModTime(t *testing.T, path string) time.Time {
 		t.Fatal(err)
 	}
 	return info.ModTime()
+}
+
+// Nothing is written to whatever is left at the path: no folder, the empty
+// mount point of an unplugged disk, or another data directory.
+func TestDisappearedDirectoryIsNotRecreated(t *testing.T) {
+	for name, leave := range map[string]func(root string) error{
+		"deleted":           func(string) error { return nil },
+		"empty mount point": func(root string) error { return os.Mkdir(root, 0o700) },
+		"another data directory": func(root string) error {
+			if err := os.Mkdir(root, 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(root, MarkerName), []byte(MarkerContents), 0o600)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			now := time.Unix(1700000000, 0)
+			if _, err := s.LoadDurable(now); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the original, so its identity cannot be reused.
+			moved := s.Root() + "-moved"
+			if err := os.Rename(s.Root(), moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := leave(s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := os.ReadDir(s.Root())
+
+			hash := strings.Repeat("a", 40)
+			for operation, run := range map[string]func() error{
+				"CheckPresent":  s.CheckPresent,
+				"MakeDir":       func() error { return s.MakeDir(filepath.Join(s.Root(), "feeds")) },
+				"SaveState":     func() error { return s.SaveState(NewState()) },
+				"SaveFeedState": func() error { return s.SaveFeedState("feed", NewState()) },
+				"SaveRootItem":  func() error { return s.SaveRootItem("feed", []byte("item")) },
+				"WriteCurrent":  func() error { return s.WriteCurrentIndex("feed", hash) },
+				"LoadDurable":   func() error { _, err := s.LoadDurable(now); return err },
+				"IndexVersion":  func() error { _, err := s.IndexVersionDir("feed", hash); return err },
+				"DeleteDataset": func() error { return s.DeleteDataset(hash) },
+			} {
+				if err := run(); !errors.Is(err, ErrDirectoryGone) {
+					t.Errorf("%s = %v, want ErrDirectoryGone", operation, err)
+				}
+			}
+			if after, _ := os.ReadDir(s.Root()); len(after) != len(before) {
+				t.Fatalf("files were written: %v", after)
+			}
+			if name == "deleted" {
+				if _, err := os.Lstat(s.Root()); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the folder was recreated: %v", err)
+				}
+			}
+
+			// The original coming back does not revive this store.
+			if err := os.RemoveAll(s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(moved, s.Root()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CheckPresent(); !errors.Is(err, ErrDirectoryGone) {
+				t.Fatalf("CheckPresent after the folder came back = %v", err)
+			}
+		})
+	}
 }

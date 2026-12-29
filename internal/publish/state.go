@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
+	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/keys"
 )
 
@@ -19,6 +22,16 @@ type publishState struct {
 	FeedKey            string
 	IndexInfoHash      string
 	NextRecordSequence int64
+	// LastRecordSequence is the sequence of the DHT record most recently
+	// put successfully. It is written only after a successful put, so a
+	// failed put never advances it. Zero means no put has succeeded.
+	LastRecordSequence int64
+	// LastRecordIndex is the index info hash of that record. It is written
+	// with LastRecordSequence and is empty until the first successful put.
+	LastRecordIndex string
+	// NextRecordIndex is the index for which NextRecordSequence is reserved
+	// by the online half before a put. It is empty until that reservation.
+	NextRecordIndex string
 }
 
 // publishStateParseError marks a publish-state file whose contents do not
@@ -100,6 +113,32 @@ func parsePublishState(data []byte) (publishState, error) {
 				return publishState{}, fmt.Errorf("invalid next record sequence %q", value)
 			}
 			state.NextRecordSequence = sequence
+		case "last-record-sequence":
+			sequence, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || sequence < 0 {
+				return publishState{}, fmt.Errorf("invalid last record sequence %q", value)
+			}
+			state.LastRecordSequence = sequence
+		case "last-record-index":
+			if value != "" && (len(value) != 40 || strings.ToLower(value) != value) {
+				return publishState{}, fmt.Errorf("invalid last record index %q", value)
+			}
+			if value != "" {
+				if _, err := hexDecode(value); err != nil {
+					return publishState{}, fmt.Errorf("invalid last record index: %w", err)
+				}
+			}
+			state.LastRecordIndex = value
+		case "next-record-index":
+			if value != "" && (len(value) != 40 || strings.ToLower(value) != value) {
+				return publishState{}, fmt.Errorf("invalid next record index %q", value)
+			}
+			if value != "" {
+				if _, err := hexDecode(value); err != nil {
+					return publishState{}, fmt.Errorf("invalid next record index: %w", err)
+				}
+			}
+			state.NextRecordIndex = value
 		default:
 			// Version 1 readers ignore fields they do not know.
 		}
@@ -126,6 +165,15 @@ func parsePublishState(data []byte) (publishState, error) {
 	}
 	if state.NextRecordSequence < 1 {
 		return publishState{}, errors.New("no next record sequence")
+	}
+	if state.LastRecordSequence > state.NextRecordSequence {
+		return publishState{}, errors.New("last record sequence is above the next record sequence")
+	}
+	if state.LastRecordSequence == 0 && state.LastRecordIndex != "" {
+		return publishState{}, errors.New("last record index is present without a last record sequence")
+	}
+	if state.NextRecordIndex != "" && state.NextRecordSequence < 1 {
+		return publishState{}, errors.New("next record index is present without a next record sequence")
 	}
 	return state, nil
 }
@@ -171,6 +219,15 @@ func (s publishState) encode() []byte {
 	buffer.WriteByte('\n')
 	buffer.WriteString("next-record-sequence=")
 	buffer.WriteString(strconv.FormatInt(s.NextRecordSequence, 10))
+	buffer.WriteByte('\n')
+	buffer.WriteString("last-record-sequence=")
+	buffer.WriteString(strconv.FormatInt(s.LastRecordSequence, 10))
+	buffer.WriteByte('\n')
+	buffer.WriteString("last-record-index=")
+	buffer.WriteString(s.LastRecordIndex)
+	buffer.WriteByte('\n')
+	buffer.WriteString("next-record-index=")
+	buffer.WriteString(s.NextRecordIndex)
 	buffer.WriteByte('\n')
 	return buffer.Bytes()
 }
@@ -220,6 +277,70 @@ func atomicWriteFile(work *WorkDir, name string, data []byte, mode os.FileMode) 
 		return err
 	}
 	committed = true
+	return syncDirectory(filepath.Dir(target))
+}
+
+// errDirectorySync marks a directory flush that failed after a file was
+// already renamed into place. Callers must not roll back the renamed file:
+// the write is complete for this process, only its durability is uncertain.
+var errDirectorySync = errors.New("publish: directory sync after rename")
+
+// syncDirectory is a test seam for a post-rename directory flush failure.
+var syncDirectory = syncPublishDirectory
+
+// syncPublishDirectory flushes the directory entry created by a rename.
+// Windows does not support flushing a directory handle; the file itself
+// was flushed before the rename and the rename is still atomic.
+func syncPublishDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("%w: open directory: %v", errDirectorySync, err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", errDirectorySync, err)
+	}
+	return nil
+}
+
+// committedWriteError turns a post-rename directory-sync failure into a
+// warning. The caller's file is already in place; returning an error would
+// make an index rollback leave publish-state pointing at the new index.
+func committedWriteError(stderr io.Writer, err error) error {
+	if err == nil || !errors.Is(err, errDirectorySync) {
+		return err
+	}
+	if stderr != nil {
+		fmt.Fprintf(stderr, "trumpet publish: warning: %v; the write is in place but its directory entry may not be durable\n", err)
+	}
+	return nil
+}
+
+// saveWorkItem writes a complete signed item atomically inside the work
+// directory. The rename replaces a symbolic link rather than following it,
+// and leaves either the old complete file or the new one after a crash.
+func saveWorkItem(work *WorkDir, name string, item feed.Item, stderr ...io.Writer) error {
+	data, err := feed.MarshalItem(item)
+	if err != nil {
+		return err
+	}
+	var log io.Writer
+	if len(stderr) > 0 {
+		log = stderr[0]
+	}
+	if err := atomicWriteFile(work, name, data, 0o600); err != nil {
+		if warn := committedWriteError(log, err); warn != nil {
+			return warn
+		}
+	}
+	// The long-lived online path writes items concurrently with dataset
+	// metadata. Leave the managed temp directory in place; the offline
+	// callers remove it after their run, and startup recovery removes a
+	// leftover one. Removing it here would race another writer between
+	// ManagedTempDir and CreateTemp.
 	return nil
 }
 

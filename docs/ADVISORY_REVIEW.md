@@ -114,7 +114,8 @@ named in the review's `Not checked` line and on stderr, with the affected
 files. Each chunk gets its own model call, and findings are merged by path and
 line, renumbered, and capped at 12 before the single review is printed or
 posted. Local timeouts apply per chunk; the CI review budget covers all chunks
-together.
+together. A local review also stops when Pi sends no event for five minutes, and
+either local timeout reports how far Pi got.
 
 A successful review exits 0 whether or not it has findings: it is advisory.
 Failures are classified and reported separately: timeout/deadline,

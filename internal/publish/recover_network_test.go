@@ -57,7 +57,66 @@ func TestStockClientDownloadsFromLoopbackSeeder(t *testing.T) {
 		t.Fatal("seeded dataset has a zero info hash")
 	}
 
-	tracker := &loopbackTracker{peer: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	download := filepath.Join(base, "downloaded")
+	torrentPath := filepath.Join(base, "dataset.torrent")
+	if err := os.WriteFile(torrentPath, metadata, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stockClientDownload(t, client, torrentPath, port, download)
+	compareRecoveryTrees(t,
+		filepath.Join(work, "datasets", added.ID),
+		filepath.Join(download, added.Name))
+}
+
+// TestTOOT38StockClientDownloadsFromOnlineSeeder gives a stock client only the
+// dataset ID and lets it fetch from the running online half.
+func TestTOOT38StockClientDownloadsFromOnlineSeeder(t *testing.T) {
+	client, err := exec.LookPath("aria2c")
+	if err != nil {
+		t.Skip("aria2c is not installed; no stock BitTorrent client to drive")
+	}
+	base := t.TempDir()
+	source := filepath.Join(base, "demo")
+	work := filepath.Join(base, "work")
+	makeWorkedSource(t, source)
+	id := makeIdentity(t, base)
+	result, err := Run(context.Background(), id.options(source, work))
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	port := freeLoopbackPortForRecovery(t)
+	seeder, err := swarm.NewClient(swarm.Config{DataDir: work, Port: port, Loopback: true})
+	if err != nil {
+		t.Fatalf("starting seeder: %v", err)
+	}
+	t.Cleanup(seeder.Close)
+	online, err := OpenOnline(OnlineOptions{
+		WorkDir:     work,
+		FeedKeyPath: id.keyPath,
+		Client:      seeder,
+		Stdout:      testWriter{t},
+		Stderr:      testWriter{t},
+	})
+	if err != nil {
+		t.Fatalf("OpenOnline: %v", err)
+	}
+	defer online.Close()
+	if err := online.Start(context.Background()); err != nil {
+		t.Fatalf("start online publish: %v", err)
+	}
+	added := result.Datasets[0]
+	download := filepath.Join(base, "downloaded")
+	stockClientDownload(t, client, "magnet:?xt=urn:btih:"+added.ID, port, download)
+	compareRecoveryTrees(t,
+		filepath.Join(work, "datasets", added.ID),
+		filepath.Join(download, added.Name))
+}
+
+// stockClientDownload drives aria2c against one loopback peer. download names
+// a .torrent file or a magnet link.
+func stockClientDownload(t *testing.T, client, download string, peerPort int, destination string) {
+	t.Helper()
+	tracker := &loopbackTracker{peer: net.JoinHostPort("127.0.0.1", strconv.Itoa(peerPort))}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -66,15 +125,10 @@ func TestStockClientDownloadsFromLoopbackSeeder(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
 
-	download := filepath.Join(base, "downloaded")
-	torrentPath := filepath.Join(base, "dataset.torrent")
-	if err := os.WriteFile(torrentPath, metadata, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	args := []string{
-		"--dir=" + download,
+		"--dir=" + destination,
 		"--listen-port=" + strconv.Itoa(freeLoopbackPortForRecovery(t)),
 		"--dht-listen-port=" + strconv.Itoa(freeLoopbackPortForRecovery(t)),
 		"--enable-dht=false",
@@ -84,16 +138,13 @@ func TestStockClientDownloadsFromLoopbackSeeder(t *testing.T) {
 		"--bt-stop-timeout=30",
 		"--summary-interval=0",
 		"--console-log-level=warn",
-		torrentPath,
+		download,
 	}
 	cmd := exec.CommandContext(ctx, client, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("aria2c: %v\n%s", err, output)
 	}
-	compareRecoveryTrees(t,
-		filepath.Join(work, "datasets", added.ID),
-		filepath.Join(download, added.Name))
 }
 
 type loopbackTracker struct {

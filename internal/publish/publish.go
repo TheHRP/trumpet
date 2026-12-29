@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -494,6 +495,9 @@ func (r *publishRun) loadIdentity() error {
 		if err != nil {
 			return fmt.Errorf("publish: build feed address: %w", err)
 		}
+		if err := checkFirstRootItem(work, address); err != nil {
+			return err
+		}
 		r.address = address
 		return nil
 	}
@@ -513,6 +517,25 @@ func (r *publishRun) loadIdentity() error {
 	}
 	r.address = address
 	r.supplied = supplied
+	return nil
+}
+
+// checkFirstRootItem refuses a first publish over another address's
+// root.item. That file may be the only signed copy left when the work
+// directory lost its other files, and only the old hint key can sign it
+// again. An interrupted first publish leaves an item that still verifies.
+func checkFirstRootItem(work *WorkDir, address keys.FeedAddress) error {
+	path := work.Path(rootItemFileName)
+	if !fileExists(path) {
+		return nil
+	}
+	item, err := feed.LoadItem(path)
+	if err == nil {
+		_, err = feed.VerifyRootItem(item, address)
+	}
+	if err != nil {
+		return fmt.Errorf("publish: %s is not the root item of the feed address this first publish would create: %w; restore the old work directory, or move the file away if that feed is no longer needed", path, err)
+	}
 	return nil
 }
 
@@ -999,7 +1022,7 @@ func (r *publishRun) finish() (Result, error) {
 	result.NothingNew = false
 	result.IndexInfoHash = indexTorrent.InfoHash
 	result.IndexInfoText = r.indexInfoText
-	result.NextRecordSeq = r.nextRecord
+	result.NextRecordSeq = reportNextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash(), r.indexInfoText, r.nextRecord)
 	result.NewStatements = len(r.newStmts)
 	result.SegmentsAdded = len(r.newDataSegs) + len(r.newCatSegs)
 	result.CatalogAdded = len(r.catalogPlans)
@@ -1029,16 +1052,68 @@ func (r *publishRun) finish() (Result, error) {
 func (r *publishRun) noNewResult(result Result) (Result, error) {
 	result.NothingNew = true
 	result.HeadEntryHash = r.oldHead
+	if err := r.ensureRootItem(); err != nil {
+		return result, err
+	}
+	// Rebuild index.torrent first: the max-sequence check needs the
+	// verified current index identity, not a missing or stale cache.
+	if err := r.repairMetadata(); err != nil {
+		return result, err
+	}
 	if err := r.computeNextRecordSequence(); err != nil {
 		return result, err
 	}
-	if err := r.repairMetadata(); err != nil {
+	// Write only the sequence; the index torrent was already rebuilt
+	// above, so a no-op publish does not hash the index twice.
+	if err := r.writeNextRecordSequence(); err != nil {
 		return result, err
 	}
 	result.IndexInfoHash = r.indexTorrent.InfoHash
 	result.IndexInfoText = r.indexInfoText
-	result.NextRecordSeq = r.nextRecord
+	result.NextRecordSeq = reportNextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash(), r.indexInfoText, r.nextRecord)
 	return result, nil
+}
+
+// repairWorkIndex rebuilds index.torrent and publish-state from the
+// verified index directory after an interrupted commit. It is the same
+// repair path a no-op publish uses, exposed for the online half so
+// seed-only never serves a stale index.torrent beside a newer index.
+func repairWorkIndex(ctx context.Context, work *WorkDir, root keys.RootStatement, address keys.FeedAddress, feedKey keys.Key, stderr io.Writer) error {
+	run := &publishRun{
+		ctx:     ctx,
+		work:    work,
+		root:    root,
+		address: address,
+		feedKey: feedKey,
+		stderr:  stderr,
+	}
+	// The online half does not need a new-sequence floor here. A zero
+	// tells repairMetadata to preserve the sequence and reservation
+	// already in publish-state, including a max-sequence record that is
+	// still current and only needs a keyless re-put.
+	return run.repairMetadata()
+}
+
+// writeNextRecordSequence updates the sequence in an already repaired
+// publish-state without rebuilding the index torrent again.
+func (r *publishRun) writeNextRecordSequence() error {
+	state, ok, err := readPublishState(r.work)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.repairMetadata()
+	}
+	if state.NextRecordSequence == r.nextRecord {
+		return nil
+	}
+	state.NextRecordSequence = r.nextRecord
+	if err := writePublishState(r.work, state); err != nil {
+		if warn := committedWriteError(r.stderr, err); warn != nil {
+			return fmt.Errorf("publish: write publish state: %w", warn)
+		}
+	}
+	return nil
 }
 
 // repairMetadata makes the index torrent, feed-address copy and publish-state
@@ -1068,10 +1143,12 @@ func (r *publishRun) repairMetadata() error {
 	r.indexTorrent = torrent
 	r.indexInfoText = dataset.FormatDatasetID(torrent.InfoHash)
 
-	currentTorrent, _ := os.ReadFile(r.work.IndexTorrentPath())
+	currentTorrent, _ := readFileIfRegular(r.work.IndexTorrentPath())
 	if !bytes.Equal(currentTorrent, torrent.Metadata) {
 		if err := atomicWriteFile(r.work, IndexTorrentFile, torrent.Metadata, 0o644); err != nil {
-			return fmt.Errorf("publish: repair index torrent: %w", err)
+			if warn := committedWriteError(r.stderr, err); warn != nil {
+				return fmt.Errorf("publish: repair index torrent: %w", warn)
+			}
 		}
 	}
 
@@ -1083,7 +1160,7 @@ func (r *publishRun) repairMetadata() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
-	if err := repairFeedAddress(r.work, addressText); err != nil {
+	if err := committedWriteError(r.stderr, repairFeedAddress(r.work, addressText)); err != nil {
 		return fmt.Errorf("publish: repair feed address: %w", err)
 	}
 	desired := publishState{
@@ -1092,15 +1169,68 @@ func (r *publishRun) repairMetadata() error {
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
 	}
-	state, ok, err := readPublishState(r.work)
+	state, ok, err := readPublishStateForRoot(r.work, r.root.RootHash())
 	if err != nil {
-		// The state file is a cache of facts the verified index and record
-		// can supply. Rebuild it rather than refusing a run.
+		var parseErr *publishStateParseError
+		if !errors.As(err, &parseErr) {
+			// A missing or malformed cache is rebuilt below, but an
+			// unreadable or escaping one must not be replaced: it may
+			// still hold the only reservation this run has.
+			return fmt.Errorf("publish: read publish state: %w", err)
+		}
 		ok = false
+	}
+	if desired.NextRecordSequence < 1 {
+		// The online repair path passes zero to preserve the existing
+		// sequence and reservation, including a max-sequence record.
+		// A replacement feed key has a different target, so the old
+		// key's sequence does not carry over.
+		desired.NextRecordSequence = 1
+		if ok && state.FeedKey == desired.FeedKey && state.NextRecordSequence >= 1 {
+			desired.NextRecordSequence = state.NextRecordSequence
+		}
+	}
+	if ok {
+		// The offline half never advances the last successfully put
+		// sequence; only the online half may do that. A replacement feed
+		// key starts a new record target, so the old key's last put does
+		// not apply.
+		if state.FeedKey == desired.FeedKey {
+			desired.LastRecordSequence = state.LastRecordSequence
+			desired.LastRecordIndex = state.LastRecordIndex
+			desired.NextRecordIndex = state.NextRecordIndex
+		}
+	}
+	reservedSequence := desired.NextRecordSequence
+	// The signed record is the durable evidence of the last sequence.
+	// Recover it even when the state cache is missing or stale, so a
+	// max-sequence record cannot be reused for another index.
+	record, recordOK, err := loadRecordForFeed(r.work, r.root, r.feedKey)
+	if err != nil {
+		return fmt.Errorf("publish: read saved dht record: %w", err)
+	}
+	// At an equal sequence the record only fills in an unknown index. When
+	// the two name different indexes, keep the state's: planRecord then sees
+	// the disagreement and moves to the next sequence.
+	if recordOK && (record.Sequence() > desired.LastRecordSequence ||
+		(record.Sequence() == desired.LastRecordSequence && desired.LastRecordIndex == "")) {
+		desired.LastRecordSequence = record.Sequence()
+		desired.LastRecordIndex = dataset.FormatDatasetID(record.IndexInfoHash)
+	}
+	if desired.NextRecordSequence < desired.LastRecordSequence {
+		desired.NextRecordSequence = desired.LastRecordSequence
+	}
+	// A reservation at or below a recovered record is spent: re-putting
+	// it would move the feed backwards. Keep only a reservation still
+	// above the durable record.
+	if desired.NextRecordIndex != "" && reservedSequence <= desired.LastRecordSequence {
+		desired.NextRecordIndex = ""
 	}
 	if !ok || state != desired {
 		if err := writePublishState(r.work, desired); err != nil {
-			return fmt.Errorf("publish: repair publish state: %w", err)
+			if warn := committedWriteError(r.stderr, err); warn != nil {
+				return fmt.Errorf("publish: repair publish state: %w", warn)
+			}
 		}
 	}
 	return nil
@@ -1186,7 +1316,7 @@ func (r *publishRun) currentIndexOrder() ([]string, bool, error) {
 // listed file is present at the recorded size. It may be a prefix of the
 // current directory after an interrupted publish.
 func (r *publishRun) torrentFileOrder() ([]string, bool) {
-	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	data, err := readFileIfRegular(r.work.IndexTorrentPath())
 	if err != nil {
 		return nil, false
 	}
@@ -1426,7 +1556,7 @@ func sameStringSlices(a, b []string) bool {
 
 func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 	var zero [20]byte
-	data, err := os.ReadFile(r.work.IndexTorrentPath())
+	data, err := readFileIfRegular(r.work.IndexTorrentPath())
 	if err != nil {
 		return zero, ""
 	}
@@ -1438,7 +1568,11 @@ func (r *publishRun) currentIndexInfo() ([20]byte, string) {
 }
 
 func (r *publishRun) computeNextRecordSequence() error {
-	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash())
+	currentText := r.indexInfoText
+	if currentText == "" {
+		_, currentText = r.currentIndexInfo()
+	}
+	next, err := nextRecordSequence(r.work, r.feedKey.PublicKeyText(), r.root.RootHash(), currentText)
 	if err != nil {
 		return err
 	}
@@ -1446,10 +1580,88 @@ func (r *publishRun) computeNextRecordSequence() error {
 	return nil
 }
 
+// lastRecordForFeed returns the sequence and index the online half last put
+// successfully for feedKeyText. A replacement feed key starts its own record
+// sequence, so a state file for another feed key contributes neither field.
+// A malformed state file is a cache miss, exactly as it is for
+// nextRecordSequence.
+func lastRecordForFeed(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, string, error) {
+	state, ok, err := readPublishStateForRoot(work, rootHash)
+	if err != nil {
+		var parseErr *publishStateParseError
+		if !errors.As(err, &parseErr) {
+			return 0, "", err
+		}
+		ok = false
+	}
+	if !ok || state.FeedKey != feedKeyText {
+		return 0, "", nil
+	}
+	return state.LastRecordSequence, state.LastRecordIndex, nil
+}
+
+// reportNextRecordSequence is the sequence the online half will use
+// for currentIndexText. A reservation for another index is not free:
+// that index may already have used its sequence, so the next index uses
+// one above it. The state file keeps the reservation itself unchanged.
+func reportNextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte, currentIndexText string, next int64) int64 {
+	if next < 1 || next == math.MaxInt64 {
+		return next
+	}
+	reservedIndex, err := nextRecordIndex(work, feedKeyText, rootHash)
+	if err != nil {
+		return next
+	}
+	if reservedIndex != "" && reservedIndex != currentIndexText {
+		return next + 1
+	}
+	return next
+}
+
+// nextRecordIndex returns the reservation the online half made for the
+// sequence it was about to put. The offline half preserves it so a new
+// index cannot reuse a sequence that may already have been put.
+func nextRecordIndex(work *WorkDir, feedKeyText string, rootHash [32]byte) (string, error) {
+	state, ok, err := readPublishStateForRoot(work, rootHash)
+	if err != nil {
+		var parseErr *publishStateParseError
+		if !errors.As(err, &parseErr) {
+			return "", err
+		}
+		ok = false
+	}
+	if !ok || state.FeedKey != feedKeyText {
+		return "", nil
+	}
+	if state.NextRecordIndex == "" {
+		return "", nil
+	}
+	// The signed record is durable evidence that the sequence was put.
+	// A reservation at or below it is spent and must not be reused or
+	// carried forward as if it were still outstanding.
+	if state.NextRecordSequence <= state.LastRecordSequence {
+		return "", nil
+	}
+	feedKey, err := keys.ParsePublicKey(feedKeyText)
+	if err != nil {
+		return state.NextRecordIndex, nil
+	}
+	record, err := feed.LoadRecord(work.Path(recordItemFileName))
+	if err != nil {
+		return state.NextRecordIndex, nil
+	}
+	if bytes.Equal(record.Item.Key[:], feedKey) &&
+		bytes.Equal(record.Item.Salt, feed.RecordSalt(rootHash)) &&
+		record.Sequence() >= state.NextRecordSequence {
+		return "", nil
+	}
+	return state.NextRecordIndex, nil
+}
+
 // nextRecordSequence returns the sequence the online half must put next under
 // feedKeyText. It is derived from the publish-state cache and the signed
 // record, so a lost or malformed state file never lowers it.
-func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (int64, error) {
+func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte, currentIndexText string) (int64, error) {
 	next := int64(1)
 	state, ok, err := readPublishStateForRoot(work, rootHash)
 	if err != nil {
@@ -1460,8 +1672,45 @@ func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (i
 		}
 		ok = false
 	}
+	if ok && state.FeedKey == feedKeyText && state.LastRecordSequence == math.MaxInt64 &&
+		(currentIndexText == "" || state.LastRecordIndex != currentIndexText) {
+		return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", state.LastRecordSequence)
+	}
+	if ok && state.FeedKey == feedKeyText && state.NextRecordSequence == math.MaxInt64 &&
+		state.NextRecordIndex != "" &&
+		(currentIndexText == "" || state.NextRecordIndex != currentIndexText) {
+		return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", state.NextRecordSequence)
+	}
+	reserved := int64(0)
 	if ok && state.FeedKey == feedKeyText && state.NextRecordSequence >= 1 {
-		next = state.NextRecordSequence
+		// An online reservation is exact for its index. Keep it as it is:
+		// the online half re-puts the same index at that sequence, and a
+		// different index uses one above it. Letting the record file
+		// raise the floor here would skip a sequence on a restart after
+		// a put whose last-successful write did not finish.
+		if state.NextRecordIndex != "" {
+			reserved = state.NextRecordSequence
+		} else {
+			next = state.NextRecordSequence
+		}
+	}
+	if ok && state.FeedKey == feedKeyText {
+		// The last successful put is durable evidence even when the
+		// signed record cache is lost. A new index starts above it, and
+		// a reservation at or below it is already spent.
+		if state.LastRecordSequence == math.MaxInt64 {
+			reserved = 0
+			if next < math.MaxInt64 {
+				next = math.MaxInt64
+			}
+		} else if state.LastRecordSequence >= 1 {
+			if reserved > 0 && reserved <= state.LastRecordSequence {
+				reserved = 0
+			}
+			if next <= state.LastRecordSequence {
+				next = state.LastRecordSequence + 1
+			}
+		}
 	}
 	feedKey, keyErr := keys.ParsePublicKey(feedKeyText)
 	if keyErr != nil {
@@ -1480,12 +1729,29 @@ func nextRecordSequence(work *WorkDir, feedKeyText string, rootHash [32]byte) (i
 		if bytes.Equal(record.Item.Key[:], feedKey) &&
 			bytes.Equal(record.Item.Salt, feed.RecordSalt(rootHash)) {
 			if record.Sequence() == math.MaxInt64 {
-				return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+				if currentIndexText == "" || dataset.FormatDatasetID(record.IndexInfoHash) != currentIndexText {
+					return 0, fmt.Errorf("publish: DHT record sequence %d is the maximum; no valid next sequence exists", record.Sequence())
+				}
+				// A record at the maximum spends any lower reservation.
+				reserved = 0
+				if next < math.MaxInt64 {
+					next = math.MaxInt64
+				}
+			} else if reserved > 0 {
+				if record.Sequence() < reserved {
+					return reserved, nil
+				}
+				// The signed record is at or above the reservation.
+				// The reservation is spent; advance from the record.
+				reserved = 0
 			}
-			if record.Sequence() >= next {
+			if reserved == 0 && record.Sequence() != math.MaxInt64 && record.Sequence() >= next {
 				next = record.Sequence() + 1
 			}
 		}
+	}
+	if reserved > 0 {
+		return reserved, nil
 	}
 	return next, nil
 }
@@ -1498,6 +1764,97 @@ func (r *publishRun) commitHook(point string) error {
 		return fmt.Errorf("publish: interrupted at %s: %w", point, err)
 	}
 	return nil
+}
+
+// errRootItemHintUnavailable marks a root item that cannot be created
+// because the address hint key is not held. Only a run that changes the feed
+// key stops on it; every other run warns and continues.
+var errRootItemHintUnavailable = errors.New("root item hint key unavailable")
+
+// ensureRootItem writes root.item while the hint key is held. A run that
+// changes the feed key is refused without it, because the old key is about
+// to be put away. After the change a lost item is only a warning: the old
+// key may be gone for good, and that must not block the archive.
+func (r *publishRun) ensureRootItem() error {
+	err := writeHintRootItem(r.work, r.stderr, r.root, r.address, r.feedKey)
+	rotates := r.existing != nil && !bytes.Equal(r.existing.KeySet.FeedKey, r.feedKey.PublicKey())
+	if rotates {
+		return err
+	}
+	return warnRootItemHintUnavailable(r.stderr, err)
+}
+
+func warnRootItemHintUnavailable(stderr io.Writer, err error) error {
+	if !errors.Is(err, errRootItemHintUnavailable) {
+		return err
+	}
+	if stderr != nil {
+		fmt.Fprintf(stderr, "trumpet publish: warning: %v; new clients cannot find the feed from its address until then\n", err)
+	}
+	return nil
+}
+
+// writeHintRootItem creates the root item while the offline publisher
+// still holds the address hint key. The first offline publish writes it, so
+// a later feed-key rotation cannot leave a work directory without the item
+// new clients need to bootstrap the original address.
+func writeHintRootItem(work *WorkDir, stderr io.Writer, root keys.RootStatement, address keys.FeedAddress, feedKey keys.Key) error {
+	path := work.Path(rootItemFileName)
+	if item, err := feed.LoadItem(path); err == nil {
+		if _, err := feed.VerifyRootItem(item, address); err == nil {
+			// A rotation relies on this file surviving power loss.
+			// Flush the file and its directory entry before continuing.
+			if err := syncFileAndDirectory(path); err != nil {
+				return fmt.Errorf("publish: sync root item: %w", err)
+			}
+			return nil
+		}
+	}
+	if !bytes.Equal(feedKey.PublicKey(), address.FeedKeyHint) {
+		// Only the old hint key can sign this item. Refuse to continue a
+		// rotation that would leave new clients without a way to
+		// bootstrap the original address.
+		return fmt.Errorf("%w: %s is missing or invalid and the address hint key is not held; run `trumpet publish --repair-root-item --feed-key <old key>`", errRootItemHintUnavailable, rootItemFileName)
+	}
+	item, err := feed.SignRootItem(address, root, feedKey)
+	if err != nil {
+		return fmt.Errorf("publish: sign root item: %w", err)
+	}
+	data, err := feed.MarshalItem(item)
+	if err != nil {
+		return fmt.Errorf("publish: encode root item: %w", err)
+	}
+	// The root item is not rebuildable once the hint key is gone, so a
+	// directory-flush failure is an error, not a warning.
+	if err := atomicWriteFile(work, rootItemFileName, data, 0o600); err != nil {
+		return fmt.Errorf("publish: save root item: %w", err)
+	}
+	return nil
+}
+
+// syncOpenFlag is how to open an existing file in order to flush it. Windows
+// flushes only through a handle with write access; elsewhere read access is
+// enough and also works for a file the operator made read-only.
+func syncOpenFlag(goos string) int {
+	if goos == "windows" {
+		return os.O_RDWR
+	}
+	return os.O_RDONLY
+}
+
+func syncFileAndDirectory(path string) error {
+	file, err := os.OpenFile(path, syncOpenFlag(runtime.GOOS), 0)
+	if err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
 }
 
 func (r *publishRun) commit() error {
@@ -1613,6 +1970,18 @@ func (r *publishRun) commit() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
+	feedKeyText := r.feedKey.PublicKeyText()
+	lastSequence, lastIndex, err := lastRecordForFeed(r.work, feedKeyText, r.root.RootHash())
+	if err != nil {
+		return fmt.Errorf("publish: read publish state: %w", err)
+	}
+	nextRecordIndex, err := nextRecordIndex(r.work, feedKeyText, r.root.RootHash())
+	if err != nil {
+		return fmt.Errorf("publish: read publish state: %w", err)
+	}
+	if err := r.ensureRootItem(); err != nil {
+		return err
+	}
 	addressExisted := fileExists(r.work.FeedAddressPath())
 	removeNewAddress := func() {
 		if !addressExisted {
@@ -1624,18 +1993,23 @@ func (r *publishRun) commit() error {
 			removeNewAddress()
 			return fmt.Errorf("publish: install feed address: %w", err)
 		}
-	} else if err := repairFeedAddress(r.work, addressText); err != nil {
+	} else if err := committedWriteError(r.stderr, repairFeedAddress(r.work, addressText)); err != nil {
 		removeNewAddress()
 		return fmt.Errorf("publish: write feed address: %w", err)
 	}
 	if err := writePublishState(r.work, publishState{
 		Address:            addressText,
-		FeedKey:            r.feedKey.PublicKeyText(),
+		FeedKey:            feedKeyText,
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
+		LastRecordSequence: lastSequence,
+		LastRecordIndex:    lastIndex,
+		NextRecordIndex:    nextRecordIndex,
 	}); err != nil {
-		removeNewAddress()
-		return fmt.Errorf("publish: write publish state: %w", err)
+		if warn := committedWriteError(r.stderr, err); warn != nil {
+			removeNewAddress()
+			return fmt.Errorf("publish: write publish state: %w", warn)
+		}
 	}
 	success = true
 	indexCommitted = true

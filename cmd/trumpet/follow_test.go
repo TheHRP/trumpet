@@ -256,6 +256,30 @@ func wantText(t *testing.T, name, got string, wants ...string) {
 	}
 }
 
+func testFeedAddress(t *testing.T) string {
+	t.Helper()
+	trustees := make([]ed25519.PublicKey, keys.RootTrusteeCount)
+	for i := range trustees {
+		trustees[i] = ed25519.PublicKey(bytes.Repeat([]byte{byte(i + 1)}, ed25519.PublicKeySize))
+	}
+	operator := ed25519.PublicKey(bytes.Repeat([]byte{9}, ed25519.PublicKeySize))
+	feedKey := ed25519.PublicKey(bytes.Repeat([]byte{10}, ed25519.PublicKeySize))
+	policy := sha256.Sum256([]byte("policy"))
+	root, err := keys.NewRootStatement(trustees, operator, "open", policy[:])
+	if err != nil {
+		t.Fatalf("NewRootStatement: %v", err)
+	}
+	address, err := keys.NewFeedAddress(root.Bytes(), feedKey)
+	if err != nil {
+		t.Fatalf("NewFeedAddress: %v", err)
+	}
+	text, err := address.Text()
+	if err != nil {
+		t.Fatalf("address text: %v", err)
+	}
+	return text
+}
+
 func TestFollowRefusesBadArguments(t *testing.T) {
 	address := testFeedAddress(t)
 	const minimum = "10000000000 bytes"
