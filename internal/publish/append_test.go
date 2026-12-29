@@ -277,6 +277,12 @@ func TestTOOT39AppendEmergencyDelete(t *testing.T) {
 }
 
 func TestTOOT133RootItemSyncFailureDoesNotBlockDelete(t *testing.T) {
+	t.Run("item in place", func(t *testing.T) { testTOOT133Delete(t, false) })
+	t.Run("item recreated", func(t *testing.T) { testTOOT133Delete(t, true) })
+}
+
+func testTOOT133Delete(t *testing.T, recreate bool) {
+	t.Helper()
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
@@ -290,6 +296,14 @@ func TestTOOT133RootItemSyncFailureDoesNotBlockDelete(t *testing.T) {
 	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
 	entryPath := filepath.Join(base, "delete.entry")
 	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindDelete, head.Head, datasetID, id.operator))
+
+	options := AppendOptions{WorkDir: work, EntryPaths: []string{entryPath}, NoSeed: true, Now: testNow}
+	if recreate {
+		if err := os.Remove(filepath.Join(work, rootItemFileName)); err != nil {
+			t.Fatal(err)
+		}
+		options.FeedKeyPath = id.keyPath
+	}
 
 	// The first flush of the work directory belongs to the managed temporary
 	// directory, before anything is committed. Fail every later one.
@@ -305,17 +319,19 @@ func TestTOOT133RootItemSyncFailureDoesNotBlockDelete(t *testing.T) {
 		return originalSync(path)
 	}
 	var stderr bytes.Buffer
-	if _, err := Append(context.Background(), AppendOptions{
-		WorkDir:    work,
-		EntryPaths: []string{entryPath},
-		NoSeed:     true,
-		Now:        testNow,
-		Stderr:     &stderr,
-	}); err != nil {
+	options.Stderr = &stderr
+	if _, err := Append(context.Background(), options); err != nil {
 		t.Fatalf("Append delete: %v", err)
 	}
 	if !strings.Contains(stderr.String(), "warning: publish: sync root item") {
 		t.Fatalf("no root item warning on stderr: %q", stderr.String())
+	}
+	item, err := feed.LoadItem(filepath.Join(work, rootItemFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := feed.VerifyRootItem(item, mustAddress(t, id)); err != nil {
+		t.Fatal(err)
 	}
 	if got := toot39DatasetStatus(t, work, published.Address, datasetID); got != index.StatusDeleted {
 		t.Fatalf("status = %s, want deleted", got)

@@ -1829,8 +1829,12 @@ func writeHintRootItem(work *WorkDir, stderr io.Writer, root keys.RootStatement,
 		return fmt.Errorf("publish: encode root item: %w", err)
 	}
 	// The root item is not rebuildable once the hint key is gone, so a
-	// directory-flush failure is an error, not a warning.
+	// directory-flush failure is an error, not a warning. An append may
+	// still continue past it, because the complete file is in place.
 	if err := atomicWriteFile(work, rootItemFileName, data, 0o600); err != nil {
+		if errors.Is(err, errDirectorySync) {
+			return fmt.Errorf("publish: %w: %w", errRootItemNotFlushed, err)
+		}
 		return fmt.Errorf("publish: save root item: %w", err)
 	}
 	return nil
