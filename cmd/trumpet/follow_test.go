@@ -88,6 +88,9 @@ func (c *followTestClient) HandleMessages(infoHash [20]byte, name string, handle
 }
 
 func (c *followTestClient) record(infoHash [20]byte) {
+	if infoHash != c.harness.index && !strings.Contains(c.harness.stdout.String(), "following the feed") {
+		c.harness.t.Errorf("fetched %x, which is not the index, before the class gate passed", infoHash)
+	}
 	c.harness.mu.Lock()
 	defer c.harness.mu.Unlock()
 	c.harness.fetched = append(c.harness.fetched, infoHash)
@@ -393,15 +396,12 @@ func TestFollowOpenFeed(t *testing.T) {
 		"You carry the responsibility for what this feed lists",
 		`"trumpet drop <dataset>" removes any dataset`,
 		"following the feed with a budget of 200000000000 bytes",
+		"datasets held: 0; using ",
+		" of 200000000000 bytes; datasets waiting for space: 0\n",
 		"stopped",
 	)
 	if h.port != 4300 {
 		t.Errorf("port = %d, want 4300", h.port)
-	}
-	for _, infoHash := range h.fetched {
-		if infoHash != h.index {
-			t.Errorf("fetched %x, which is not the index", infoHash)
-		}
 	}
 	entries, err := os.ReadDir(filepath.Dir(h.dataDir))
 	if err != nil || len(entries) != 1 {

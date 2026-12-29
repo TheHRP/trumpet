@@ -27,7 +27,8 @@ import (
 const followUsage = `usage: trumpet follow <feed address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]
 
 Follow a feed: verify it, show its class and content policy, then keep its
-index current until interrupted. This build downloads no datasets yet.
+index current and store and seed a share of its datasets until interrupted.
+This build never evicts: when the budget is full it takes no new dataset.
 
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
 such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
@@ -102,11 +103,19 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 	defer client.Close()
 
 	looping := false
+	// Run starts the hold step, so nothing but the index is fetched before the
+	// class gate.
 	follower, err := follow.New(follow.Options{
 		Address: cfg.address,
 		Client:  client,
 		Store:   data,
 		Clock:   followClock,
+		Hold: &follow.HoldOptions{
+			ClientID: place.ClientID(durable.ClientID.ID),
+			Budget:   cfg.budget,
+			Only:     cfg.only,
+			Skip:     cfg.skip,
+		},
 		OnEvent: func(event follow.Event) {
 			// Before the loop starts, startFeed reports a failed check.
 			if looping || event.Kind != follow.EventCheckFailed {
@@ -143,7 +152,6 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return fail("record the budget and collection choices: %v", err)
 	}
 	fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
-	fmt.Fprintln(stdout, "this build keeps the feed's index only; it downloads no datasets yet")
 	looping = true
 	if err := follower.Run(ctx); ctx.Err() == nil {
 		return fail("%v", err)
@@ -386,6 +394,20 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "index repaired: %x: %s\n", event.InfoHash, reason)
 	case follow.EventCandidateRejected:
 		fmt.Fprintf(stderr, "trumpet follow: index rejected: %x: %s\n", event.InfoHash, reason)
+	case follow.EventDatasetStarted:
+		fmt.Fprintf(stdout, "dataset started: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventDatasetCompleted:
+		fmt.Fprintf(stdout, "dataset completed: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventDatasetStalled:
+		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
+	case follow.EventHoldSummary:
+		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d\n",
+			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting)
+	case follow.EventHoldProblem:
+		if event.DatasetID != "" {
+			reason = "dataset " + event.DatasetID + ": " + reason
+		}
+		fmt.Fprintf(stderr, "trumpet follow: warning: %s\n", reason)
 	default:
 		fmt.Fprintf(stderr, "trumpet follow: %s; trying again at the next check: %s\n", event.Kind, reason)
 	}

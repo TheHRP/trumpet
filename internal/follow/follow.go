@@ -1,4 +1,5 @@
-// Package follow bootstraps one feed and keeps one verified index current.
+// Package follow bootstraps one feed, keeps one verified index current and
+// holds a share of the feed's datasets.
 //
 // A Follower parses the feed address, loads the per-feed caches, resolves the
 // key history, fetches the feed key's DHT record, downloads the index it names
@@ -149,16 +150,35 @@ const (
 	// EventUpkeepFailed means a re-put or the removal of an old version
 	// failed. The next check tries again.
 	EventUpkeepFailed EventKind = "upkeep-failed"
+	// EventDatasetStarted means a dataset's files began to download, or went
+	// on from an earlier attempt.
+	EventDatasetStarted EventKind = "dataset-started"
+	// EventDatasetCompleted means a downloaded dataset passed its piece check
+	// and is in its dataset folder.
+	EventDatasetCompleted EventKind = "dataset-completed"
+	// EventDatasetStalled means a download ended early. The dataset stays
+	// wanted and is tried again after the next check.
+	EventDatasetStalled EventKind = "dataset-stalled"
+	// EventHoldProblem reports a dataset that is refused or not seeded, or a
+	// problem with the whole hold step when DatasetID is empty.
+	EventHoldProblem EventKind = "hold-problem"
+	// EventHoldSummary carries Hold after each check.
+	EventHoldSummary EventKind = "hold-summary"
 )
 
 // Event is one callback report. It is data; the caller decides what to print.
+// DatasetID, Name and Bytes are set on the dataset events, from the add entry.
 type Event struct {
-	Kind     EventKind
-	Time     time.Time
-	InfoHash [20]byte
-	Sequence int64
-	Reason   string
-	Err      error
+	Kind      EventKind
+	Time      time.Time
+	InfoHash  [20]byte
+	Sequence  int64
+	DatasetID string
+	Name      string
+	Bytes     int64
+	Hold      HoldSummary
+	Reason    string
+	Err       error
 }
 
 // Result is the outcome of one check or one-shot fetch.
@@ -231,7 +251,10 @@ type Options struct {
 	// DefaultMaxIndexBytes; a negative value disables the limit.
 	MaxIndexBytes int64
 	// OnEvent receives every Event when non-nil. This package never prints.
+	// With Hold set, Run may call it from two goroutines at once.
 	OnEvent func(Event)
+	// Hold makes Run download and seed datasets. Nil keeps the index only.
+	Hold *HoldOptions
 	// FirstSeen overrides Store as the first-seen recorder. Nil uses Store.
 	// It may implement the batch interface, the single-record interface, or
 	// both; the batch form is preferred.

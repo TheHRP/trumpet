@@ -164,6 +164,12 @@ type FollowerClient interface {
 	// behind for a newly added torrent.
 	SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error)
 
+	// ResumeSeeding is SeedTorrent for files the caller already knows passed
+	// a full piece check, so a restart does not read every byte again. It
+	// checks only that every file is there with its full size; a missing or
+	// short one returns ErrPieceMismatch and leaves no source behind.
+	ResumeSeeding(ctx context.Context, metadata []byte, dir string) (Torrent, error)
+
 	// StopSeedingFrom stops uploading a torrent only when it is open in dir.
 	StopSeedingFrom(infoHash [20]byte, dir string) error
 

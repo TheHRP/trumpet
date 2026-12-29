@@ -67,7 +67,7 @@ internal/store/     data directory, state caches, durable records, marker, lock,
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
-internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets
 docs/decisions/     one short note per cross-cutting choice
 .github/workflows/  CI and advisory Ergo/Ponytail review
 .github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests

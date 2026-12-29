@@ -781,3 +781,66 @@ func TestRealStorageDoesNotRecreateTheDataDirectory(t *testing.T) {
 		t.Fatalf("the data directory was recreated: %v", err)
 	}
 }
+
+// TestRealResumeMoveAndSeed is what follow does with a dataset: a cut download
+// goes on from its .part files, and the finished folder is moved and seeded
+// from its new place without being read again.
+func TestRealResumeMoveAndSeed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sourceRoot, dataDir := t.TempDir(), t.TempDir()
+	seeder := newTestReal(t, sourceRoot, nil)
+	source := filepath.Join(sourceRoot, "payload")
+	writeFakeFile(t, source, "a.bin", fakeTestBytes(3*realTestPieceLength+100, 1))
+	writeFakeFile(t, source, "d/b.bin", fakeTestBytes(2*realTestPieceLength, 2))
+	seeded, err := seeder.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	partial, final := filepath.Join(dataDir, "partial"), filepath.Join(dataDir, "final")
+	first := newTestReal(t, dataDir, nil)
+	if err := fetchReal(t, ctx, first, seeded.InfoHash, partial, []string{"a.bin"}, seeder); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Release(seeded.InfoHash, partial); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+
+	second := newTestReal(t, dataDir, nil)
+	if err := fetchReal(t, ctx, second, seeded.InfoHash, partial, nil, seeder); err != nil {
+		t.Fatal(err)
+	}
+	tr, _ := second.torrent.Torrent(metainfo.Hash(seeded.InfoHash))
+	stats := tr.Stats()
+	if got, limit := stats.BytesReadUsefulData.Int64(), int64(3*realTestPieceLength); got == 0 || got > limit {
+		t.Errorf("the resumed download read %d bytes, want at most %d", got, limit)
+	}
+	if bad, err := second.Verify(ctx, seeded.InfoHash); err != nil || len(bad) != 0 {
+		t.Fatalf("Verify = %v, %v", bad, err)
+	}
+	if err := second.Release(seeded.InfoHash, partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(partial, final); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.ResumeSeeding(ctx, seeded.Metadata, final); err != nil {
+		t.Fatalf("ResumeSeeding: %v", err)
+	}
+	seeder.Close()
+
+	third := newTestReal(t, t.TempDir(), nil)
+	if err := fetchReal(t, ctx, third, seeded.InfoHash, filepath.Join(third.dataDir, "copy"), nil, second); err != nil {
+		t.Fatalf("fetching from the resumed holder: %v", err)
+	}
+
+	if err := os.Remove(filepath.Join(final, "a.bin")); err != nil {
+		t.Fatal(err)
+	}
+	fourth := newTestReal(t, dataDir, nil)
+	if _, err := fourth.ResumeSeeding(ctx, seeded.Metadata, final); !errors.Is(err, ErrPieceMismatch) {
+		t.Errorf("ResumeSeeding with a missing file = %v, want ErrPieceMismatch", err)
+	}
+}

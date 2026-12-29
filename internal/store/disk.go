@@ -1,20 +1,24 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // DiskUsage is logical disk use in bytes. Total covers every file in the data
 // directory, including metadata, state and unknown files. Datasets has one
-// entry per active, validly named dataset folder. Symbolic links are never
-// followed; a link contributes only its own logical size.
+// entry per active, validly named dataset folder, and Partials one per
+// in-progress download folder. Symbolic links are never followed; a link
+// contributes only its own logical size.
 type DiskUsage struct {
 	Total    int64
 	Datasets map[string]int64
+	Partials map[string]int64
 }
 
 // DiskUsage measures logical file sizes, matching the budget accounting rule.
@@ -27,28 +31,22 @@ func (s *Store) DiskUsage() (DiskUsage, error) {
 	if err := s.checkOpenLocked(); err != nil {
 		return DiskUsage{}, err
 	}
-	usage := DiskUsage{Datasets: make(map[string]int64)}
-	total, err := treeBytes(s.root)
+	usage := DiskUsage{Datasets: make(map[string]int64), Partials: make(map[string]int64)}
+	total, err := walkBytes(s.root, func(relative string, isDir bool, size int64) {
+		folder, rest, below := strings.Cut(filepath.ToSlash(relative), "/")
+		folders := usage.Datasets
+		if folder == "partial" && below {
+			folders = usage.Partials
+			folder, _, below = strings.Cut(rest, "/")
+		}
+		if (isDir || below) && ValidDatasetID(folder) {
+			folders[folder] += size
+		}
+	})
 	if err != nil {
 		return DiskUsage{}, err
 	}
 	usage.Total = total
-
-	entries, err := os.ReadDir(s.root)
-	if err != nil {
-		return DiskUsage{}, err
-	}
-	for _, entry := range entries {
-		id := entry.Name()
-		if !entry.IsDir() || !ValidDatasetID(id) {
-			continue
-		}
-		bytes, err := treeBytes(filepath.Join(s.root, id))
-		if err != nil {
-			return DiskUsage{}, err
-		}
-		usage.Datasets[id] = bytes
-	}
 	return usage, nil
 }
 
@@ -85,15 +83,33 @@ func (s *Store) DatasetDiskUse(datasetID string) (int64, error) {
 }
 
 func treeBytes(root string) (int64, error) {
+	return walkBytes(root, func(string, bool, int64) {})
+}
+
+// walkBytes sums the logical file sizes below root and shows visit every
+// folder, with size 0, and every counted file. A file that disappears during
+// the walk is not counted: a running download renames its files as they finish.
+func walkBytes(root string, visit func(relative string, isDir bool, size int64)) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(root, func(_ string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if path != root && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
 		}
 		if entry.IsDir() {
+			visit(relative, true, 0)
 			return nil
 		}
 		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -105,6 +121,7 @@ func treeBytes(root string) (int64, error) {
 			return fmt.Errorf("disk use overflows int64 at %s", entry.Name())
 		}
 		total += size
+		visit(relative, false, size)
 		return nil
 	})
 	if err != nil {
