@@ -220,7 +220,7 @@ func folderLog(address, from string) (index.Log, error) {
 	}
 	dirs := []string{filepath.Join(from, "index"), filepath.Join(from, "trumpet-index-"+parsed.RootStatementID())}
 	versions := filepath.Join(from, "feeds", parsed.String(), "index")
-	if pointer, err := os.ReadFile(filepath.Join(versions, "current")); err == nil {
+	if pointer, err := readPointer(filepath.Join(versions, "current")); err == nil {
 		// The pointer only says where to look; the index is verified below.
 		if lines := strings.Split(string(pointer), "\n"); len(lines) > 1 && dataset.ValidDatasetID(lines[1]) {
 			dirs = slices.Insert(dirs, 0, filepath.Join(versions, lines[1]))
@@ -244,6 +244,15 @@ func folderLog(address, from string) (index.Log, error) {
 		}
 	}
 	return index.Log{}, fmt.Errorf("%w: %w", ErrUnverifiedFeed, failure)
+}
+
+func readPointer(path string) ([]byte, error) {
+	file, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, 1024))
 }
 
 // resolve reads every dataset's own manifest and returns the winning version
@@ -279,12 +288,7 @@ func (r *rebuildRun) resolve(ctx context.Context, state index.LogState, rows []i
 			return nil, err
 		}
 		covered := coveredDatasets(catalogs)
-		for i := range catalogs {
-			catalogs[i].Datasets = slices.DeleteFunc(catalogs[i].Datasets, func(d catalog.Dataset) bool {
-				return !unread[d.DatasetID] || !covered[d.DatasetID]
-			})
-		}
-		listings = append(listings, catalogs...)
+		listings = append(listings, onlyDatasets(catalogs, unread)...)
 		for _, row := range rows {
 			if unread[row.DatasetID] && !covered[row.DatasetID] {
 				r.problem("dataset %s (%s) could not be read, so its files are missing and a later version of another file may be too: %v", row.Name, row.DatasetID, r.sources[row.DatasetID].err)
@@ -292,6 +296,17 @@ func (r *rebuildRun) resolve(ctx context.Context, state index.LogState, rows []i
 		}
 	}
 	return catalog.Search(listings, rows, regexp.MustCompile(""))
+}
+
+// onlyDatasets drops the catalog copies of every dataset not in ids. A copy
+// that is incomplete, because the dataset's wholes file is in a catalog that
+// cannot be read, is kept: its part names still show that a newer version
+// exists, so an older one is not restored.
+func onlyDatasets(catalogs []catalog.Catalog, ids map[string]bool) []catalog.Catalog {
+	for i := range catalogs {
+		catalogs[i].Datasets = slices.DeleteFunc(catalogs[i].Datasets, func(d catalog.Dataset) bool { return !ids[d.DatasetID] })
+	}
+	return catalogs
 }
 
 // open finds one dataset in the source folder or the swarm and reads its
@@ -348,14 +363,18 @@ func readFolder(ctx context.Context, dir, name string, id dataset.DatasetID) (ma
 		return nil, nil, nil, err
 	}
 	files := []string{"manifest"}
-	if _, err := os.Lstat(filepath.Join(dir, "wholes")); err == nil {
+	hasPart := false
+	for _, line := range manifest {
+		files = append(files, storedPath(line.Hash))
+		hasPart = hasPart || dataset.HasPartSuffix(line.Path)
+	}
+	// Only a dataset that holds a part has a wholes file. In any other one a
+	// file of that name is an extra file.
+	if hasPart {
 		if wholes, err = readWholesFile(filepath.Join(dir, "wholes")); err != nil {
 			return nil, nil, nil, err
 		}
 		files = append(files, "wholes")
-	}
-	for _, line := range manifest {
-		files = append(files, storedPath(line.Hash))
 	}
 	slices.Sort(files)
 	torrent, err := swarm.BuildOrderedTorrent(ctx, dir, name, swarm.DefaultPieceLength, slices.Compact(files))
@@ -689,6 +708,10 @@ func (r *rebuildRun) join(ctx context.Context, split *rebuildSplit) error {
 		return fmt.Errorf("%w: the parts join to %s, want %s; they are kept under their part names", ErrHashMismatch, actual, split.hash)
 	}
 
+	// A killed run may have appended bytes that are not on disk yet.
+	if err := first.Sync(); err != nil {
+		return err
+	}
 	// A run that was killed between appending a part and removing it leaves
 	// that part behind. Remove it only if it is that part.
 	for i, name := range names[1:split.joined] {
@@ -708,6 +731,9 @@ func (r *rebuildRun) join(ctx context.Context, split *rebuildSplit) error {
 	}
 	// Bytes after the last part are what a killed run had appended.
 	if err := first.Truncate(split.offset); err != nil {
+		return err
+	}
+	if err := first.Sync(); err != nil {
 		return err
 	}
 	if err := first.Close(); err != nil {

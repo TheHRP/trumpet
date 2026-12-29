@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -181,6 +182,7 @@ func TestRebuildFromFolders(t *testing.T) {
 		f.check(os.CopyFS(filepath.Join(stock, d.Name), os.DirFS(filepath.Join(f.work, "datasets", d.ID))))
 	}
 	f.check(os.WriteFile(filepath.Join(stock, old[0].Name, ".DS_Store"), []byte("noise"), 0o644))
+	f.check(os.WriteFile(filepath.Join(stock, old[0].Name, "wholes"), nil, 0o644))
 
 	for name, from := range map[string]string{"data directory": f.volunteer(), "work directory": f.work, "stock folder": stock} {
 		before := tree(t, from)
@@ -243,6 +245,23 @@ func (f *feedFixture) state() index.LogState {
 	verified, err := index.VerifyDirectory(f.address, filepath.Join(f.work, publish.IndexDirectory), feedTestNow)
 	f.check(err)
 	return verified.Log.State()
+}
+
+// Packing can put a part's manifest and its wholes file in different catalogs.
+// With only the first, the newer version must still hide the older one.
+func TestRebuildIncompleteCatalogHidesTheOldVersion(t *testing.T) {
+	hash := strings.Repeat("ab", 32)
+	rows := []index.Dataset{
+		{DatasetID: strings.Repeat("1", 40), Name: "demo-000001", Collection: "demo", AddPosition: 1, AddSegment: 1},
+		{DatasetID: strings.Repeat("2", 40), Name: "demo-000002", Collection: "demo", AddPosition: 2, AddSegment: 2},
+	}
+	old := ownListing(rows[0], []dataset.Entry{{Hash: hash, Path: "big.bin"}}, nil)
+	newer := ownListing(rows[1], []dataset.Entry{{Hash: hash, Path: "big.bin.part0001of0002"}}, nil)
+	kept := onlyDatasets([]catalog.Catalog{newer}, map[string]bool{rows[1].DatasetID: true})
+	found, err := catalog.Search(append(kept, old), rows, regexp.MustCompile(""))
+	if err != nil || len(found) != 1 || !found[0].Split {
+		t.Fatalf("found %+v, %v; want only the newer split version", found, err)
+	}
 }
 
 // A damaged or incomplete copy in the folder must not reach the output.

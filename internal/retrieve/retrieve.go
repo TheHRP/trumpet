@@ -308,7 +308,7 @@ func planOutputs(dest string, plans []plannedFile) ([]finalFile, error) {
 // readManifestFile parses manifest with the path safety rules. A refusal
 // stops the retrieve before any output file is created.
 func readManifestFile(path string) ([]dataset.Entry, error) {
-	file, err := os.Open(path)
+	file, err := openRegular(path)
 	if err != nil {
 		return nil, fmt.Errorf("retrieve: open manifest: %w", err)
 	}
@@ -323,8 +323,21 @@ func readManifestFile(path string) ([]dataset.Entry, error) {
 	return entries, nil
 }
 
+// openRegular opens a file that must not be a link, device or FIFO. Reading
+// one of those could block or never end.
+func openRegular(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return os.Open(path)
+}
+
 func readWholesFile(path string) ([]dataset.Entry, error) {
-	file, err := os.Open(path)
+	file, err := openRegular(path)
 	if err != nil {
 		return nil, fmt.Errorf("retrieve: open wholes file: %w", err)
 	}
