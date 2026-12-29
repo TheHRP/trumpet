@@ -243,12 +243,17 @@ func parseSpace(text string) (int64, error) {
 	return budget, nil
 }
 
-// startFeed checks the feed until a verified index is held. Only a DHT that
-// cannot be reached or lacks part of the feed is waited for; any other failure
-// is returned. A class this release does not implement is named even when no
-// index verifies, because such a class can have an index layout this release
-// refuses.
+// startFeed returns the held index, or checks the feed until there is one. Only
+// a DHT that cannot be reached or lacks part of the feed is waited for; any
+// other failure is returned. A class this release does not implement is named
+// even when no index verifies, because such a class can have an index layout
+// this release refuses.
 func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store, stderr io.Writer) (index.DirectoryVerification, error) {
+	// The address fixes the class and the policy, so an index held from an
+	// earlier run is enough to show them. The feed loop looks for a newer one.
+	if held, ok := follower.LoadHeld(ctx); ok {
+		return held, nil
+	}
 	for wait := followFirstRetry; ; wait = min(2*wait, follow.DefaultCheckInterval) {
 		result, err := follower.CheckOnce(ctx)
 		if ctx.Err() != nil {
@@ -285,7 +290,7 @@ func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store
 
 // waitCause returns the reason a failed check is worth waiting for: the DHT
 // could not be reached, or does not hold the feed's root item, key statements
-// or record yet. An archive puts them in that order. It returns nil when err
+// or a usable record yet. An archive puts them in that order. It returns nil when err
 // holds any other failure, so a local problem is never hidden behind a wait.
 func waitCause(err error) error {
 	parts := []error{err}

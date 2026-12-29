@@ -49,6 +49,8 @@ type followHarness struct {
 	onWait func(n int, d time.Duration)
 	// recordFaults is how many lookups of the DHT record fail.
 	recordFaults int
+	// heldIndex makes any DHT lookup before the feed loop an error.
+	heldIndex bool
 	// blockFetch makes the index download hang until it is cancelled.
 	blockFetch bool
 	stdout     lockedBuffer
@@ -92,6 +94,9 @@ func (c *followTestClient) record(infoHash [20]byte) {
 }
 
 func (c *followTestClient) GetMutable(ctx context.Context, publicKey [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	if c.harness.heldIndex && !strings.Contains(c.harness.stdout.String(), "following the feed") {
+		c.harness.t.Error("a held index waited for a DHT lookup before the feed loop")
+	}
 	if c.harness.recordFaults > 0 && bytes.Equal(salt, c.harness.recordSalt) {
 		c.harness.recordFaults--
 		return nil, 0, [64]byte{}, errors.New("no answer")
@@ -534,12 +539,13 @@ func TestFollowRestart(t *testing.T) {
 	// The second run has no DHT. The held index is enough to show the policy
 	// and go on, and the new choices replace the old ones.
 	h.swarm.DHT.SetFault(errors.New("network down"))
+	h.heldIndex = true
 	code, stdout, stderr := h.run("--space", "300G", "--skip", "data")
 	if code != 0 {
 		t.Fatalf("second run: exit code = %d; stderr:\n%s", code, stderr)
 	}
 	wantText(t, "stdout", stdout, testPolicy, "budget of 300000000000 bytes")
-	wantText(t, "stderr", stderr, "using the index already held")
+	wantText(t, "stderr", stderr, "trying again at the next check")
 	if clientID() != first {
 		t.Error("the client ID changed on restart")
 	}

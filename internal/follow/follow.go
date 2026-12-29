@@ -372,6 +372,19 @@ func (f *Follower) CurrentIndex() (index.DirectoryVerification, bool) {
 	return *held, true
 }
 
+// LoadHeld verifies and seeds the index an earlier run left, without looking
+// the feed up in the DHT, and returns it as CurrentIndex does. It reports false
+// when there is none or it does not load; the next check then repairs it or
+// gives the reason.
+func (f *Follower) LoadHeld(ctx context.Context) (index.DirectoryVerification, bool) {
+	f.mu.Lock()
+	if !f.loaded {
+		_ = f.load(ctx, f.now())
+	}
+	f.mu.Unlock()
+	return f.CurrentIndex()
+}
+
 func (f *Follower) now() time.Time {
 	if f.clock == nil {
 		return time.Now()
