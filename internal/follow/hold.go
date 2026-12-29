@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -108,8 +110,9 @@ type holder struct {
 	// selfChecking is set while a self-check is running.
 	selfChecking bool
 	// started places datasets without a usable last check in the cycle. It is
-	// when this process began, or when the clock was last set back before that.
-	started time.Time
+	// when this process began, or when the clock was last found set back: earlier
+	// than clockSeen, the time of the last look for a due self-check.
+	started, clockSeen time.Time
 	// jobs stops the running download, opening or audit round of a dataset.
 	jobs map[string]context.CancelFunc
 	// takenDown holds the datasets whose running job a delete or void has ended.
@@ -192,7 +195,8 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		tried:      make(map[string]int),
 		refused:    make(map[string]bool),
 		damaged:    make(map[string]bool),
-		started:    clock.Now(),
+		started:    clock.Now().Round(0),
+		clockSeen:  clock.Now().Round(0),
 		reported:   make(map[string]bool),
 		active:     make(map[string]int64),
 		seeding:    make(map[string]bool),
@@ -394,32 +398,39 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	return summary, nil
 }
 
-// repairs returns the damaged datasets that may be repaired now. A repair is a
-// download into the dataset folder, which fill already charges in full.
+// repairs returns the damaged datasets that may be repaired now, those that wait
+// longest first. A repair is a download into the dataset folder, which fill
+// already charges in full.
 func (h *holder) repairs(usage store.DiskUsage, drops map[string]struct{}) []index.Dataset {
 	if len(h.damaged) == 0 {
 		return nil
 	}
+	var waiting, queue []index.Dataset
+	for _, dataset := range h.log.datasets {
+		id := dataset.DatasetID
+		_, dropped := drops[id]
+		if !h.damaged[id] || h.refused[id] || dropped || h.jobs[id] != nil || h.tried[id] == h.round || takenDown(dataset.Status) {
+			continue
+		}
+		if _, exists := usage.Datasets[id]; !exists {
+			// The whole folder has gone, so it is an ordinary download again.
+			h.forget(id)
+			continue
+		}
+		waiting = append(waiting, dataset)
+	}
+	slices.SortStableFunc(waiting, func(a, b index.Dataset) int {
+		return cmp.Compare(h.tried[a.DatasetID], h.tried[b.DatasetID])
+	})
 	// Files that are missing or short grow again. That fits, unless the
 	// volunteer has lowered the budget below what is on disk.
 	room := h.opts.Budget - usage.Total
 	for id, size := range h.active {
 		room -= max(0, size-usage.Datasets[id]-usage.Partials[id])
 	}
-	var queue []index.Dataset
-	for _, dataset := range h.log.datasets {
+	for _, dataset := range waiting {
 		id := dataset.DatasetID
-		_, dropped := drops[id]
-		if !h.damaged[id] || h.refused[id] || dropped || h.jobs[id] != nil || takenDown(dataset.Status) {
-			continue
-		}
-		onDisk, exists := usage.Datasets[id]
-		if !exists {
-			// The whole folder has gone, so it is an ordinary download again.
-			h.forget(id)
-			continue
-		}
-		missing := max(0, dataset.Size-onDisk)
+		missing := h.repairedSize(dataset, usage.Datasets[id]) - usage.Datasets[id]
 		if missing > 0 && missing > room {
 			h.problemOnce(id, errors.New("this copy is damaged, and the budget has no room to repair it"))
 			continue
@@ -430,9 +441,44 @@ func (h *holder) repairs(usage store.DiskUsage, drops map[string]struct{}) []ind
 	return queue
 }
 
+// repairedSize returns the size of a dataset folder once every file its torrent
+// names is whole. Unknown files in it stay and count too. bytes is its size now.
+func (h *holder) repairedSize(dataset index.Dataset, bytes int64) int64 {
+	atLeast := max(bytes, dataset.Size)
+	metadata, err := h.store.LoadDatasetTorrent(dataset.DatasetID)
+	if err != nil || checkTorrent(dataset, metadata) != nil {
+		return atLeast
+	}
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		return atLeast
+	}
+	dir, err := h.store.PlainDatasetDir(dataset.DatasetID)
+	if err != nil {
+		return atLeast // a repair refuses such a folder
+	}
+	root, err := openFolder(dir)
+	if err != nil {
+		return atLeast
+	}
+	defer root.Close()
+	for i, name := range info.Files {
+		name = filepath.FromSlash(name)
+		file, err := root.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			file, err = root.Stat(name + ".part")
+		}
+		bytes += info.FileSizes[i]
+		if err == nil && file.Mode().IsRegular() {
+			bytes -= min(file.Size(), info.FileSizes[i])
+		}
+	}
+	return bytes
+}
+
 // fill calls place.Fill with every byte in the data directory charged once: a
-// dataset folder at its size on disk, or at its full size when it is not
-// complete, because a repair may fill it, and a running download at its full size. An
+// dataset folder at its size on disk, or at its size after a repair when it is
+// not complete, and a running download at its full size. An
 // idle partial download costs nothing extra when it is to be fetched now,
 // because fill then sets its full size aside; any other is charged at its size
 // on disk. waiting counts the wanted datasets that do not fit.
@@ -441,16 +487,13 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 		return h.refused[dataset.DatasetID]
 	})
 	other := usage.Total
-	full := make(map[string]int64, len(candidates))
-	for _, dataset := range candidates {
-		full[dataset.DatasetID] = dataset.Size
-	}
+	listed := h.byID()
 	var held []place.HeldDataset
 	charge := func(id string, bytes int64) { held = append(held, place.HeldDataset{ID: id, Size: bytes}) }
 	for id, bytes := range usage.Datasets {
 		other -= bytes
-		if folder, known := h.state.Dataset(id); known && !folder.Complete {
-			bytes = max(bytes, full[id])
+		if folder, known := h.state.Dataset(id); known && !folder.Complete && !h.refused[id] {
+			bytes = max(h.repairedSize(listed[id], bytes), h.active[id])
 		}
 		charge(id, bytes)
 	}
@@ -517,6 +560,14 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 		err = checkTorrent(dataset, metadata)
 	}
 	h.active[id] = dataset.Size
+	repair := h.damaged[id]
+	if repair {
+		bytes, err := h.store.DatasetDiskUse(id)
+		if err != nil {
+			bytes = 0 // the repair cannot use the folder either
+		}
+		h.active[id] = h.repairedSize(dataset, bytes)
+	}
 	ctx = h.startJob(ctx, id)
 	if err != nil {
 		// Missing or bad: it is a cache.
@@ -526,7 +577,6 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 		}()
 		return
 	}
-	repair := h.damaged[id]
 	if !repair {
 		h.emit(datasetEvent(EventDatasetStarted, dataset, nil))
 	}
@@ -675,10 +725,12 @@ func (h *holder) selfCheck(ctx context.Context) {
 			held = append(held, selfChecked{dataset.ID, dataset.LastCheck})
 		}
 	}
-	now := h.clock.Now()
-	if now.Before(h.started) {
+	// Round drops the monotonic reading, which would hide a clock set back.
+	now := h.clock.Now().Round(0)
+	if now.Before(h.clockSeen) {
 		h.started = now // the clock was set back, so a new cycle starts here
 	}
+	h.clockSeen = now
 	id, due := nextSelfCheck(held, h.started, now, SelfCheckCycle)
 	if id == "" || due.After(now) {
 		return

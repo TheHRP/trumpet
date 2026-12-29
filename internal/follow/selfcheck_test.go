@@ -81,6 +81,12 @@ func TestSelfCheckTakesANeverCheckedDatasetFirst(t *testing.T) {
 	if id, due := nextSelfCheck(held, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "new" || due.After(selfCheckStart) {
 		t.Errorf("next = %q at %v, want the new dataset now", id, due)
 	}
+	// One that is due at the very start is not put off.
+	held = []selfChecked{{"a", selfCheckStart.Add(-SelfCheckCycle)}, {"b", selfCheckStart.Add(-SelfCheckCycle)}}
+	held[0].last = selfCheckStart
+	if id, due := nextSelfCheck(held, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "b" || due.After(selfCheckStart) {
+		t.Errorf("next = %q at %v, want b now", id, due)
+	}
 	if id, _ := nextSelfCheck(nil, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "" {
 		t.Errorf("next of nothing = %q", id)
 	}
@@ -188,15 +194,24 @@ func TestHoldChecksAfterTheClockIsSetBack(t *testing.T) {
 	f := newHoldFixture(t, 5)
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
-	f.clock.Advance(-60 * day)
+	setBack := func(by time.Duration) {
+		t.Helper()
+		v.events = nil
+		f.clock.Advance(-by)
+		v.follow(f.datasets)
+		if got := len(v.reasons(EventDatasetChecked)); got != 1 {
+			t.Errorf("%d checks when the clock was set back, want 1", got)
+		}
+		v.cycle(29)
+		if checked := v.reasons(EventDatasetChecked); len(checked) != 5 || len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
+			t.Errorf("checked %q in the new cycle, want each of 5 datasets once", checked)
+		}
+	}
+	setBack(60 * day) // to before the start
+	// Every dataset is overdue and checked now, long after the start.
+	f.clock.Advance(100 * day)
 	v.follow(f.datasets)
-	if got := len(v.reasons(EventDatasetChecked)); got != 1 {
-		t.Errorf("%d checks when the clock was set back, want 1", got)
-	}
-	v.cycle(29)
-	if checked := v.reasons(EventDatasetChecked); len(checked) != 5 || len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
-		t.Errorf("checked %q in the new cycle, want each of 5 datasets once", checked)
-	}
+	setBack(35 * day)
 }
 
 func TestHoldRepairsDamageInPlace(t *testing.T) {
@@ -306,6 +321,39 @@ func TestHoldKeepsTheSpaceOfADamagedDataset(t *testing.T) {
 	v.cycle(1)
 	if !v.stateComplete(best) {
 		t.Error("the short file was not repaired")
+	}
+}
+
+// A damaged dataset that nobody can repair does not keep the room of the budget
+// from one that can be repaired. Files that are not the dataset's do not count
+// as part of it.
+func TestHoldRepairsWithinALoweredBudget(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	stuck, id := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	f.check(f.source.StopSeeding(datasetInfoHash(stuck)))
+	const short = holdSize - 700
+	for _, id := range []string{stuck, id} {
+		f.check(os.Remove(filepath.Join(v.dir, id, "ab", "file")))
+		f.check(os.WriteFile(filepath.Join(v.dir, id, "note"), make([]byte, short), 0o600))
+	}
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	lower := func(room int64) {
+		v.opts.Budget = usage.Total + room
+		v.holder.opts.Budget = v.opts.Budget
+	}
+	lower(short / 2)
+	v.cycle(30)
+	if v.stateComplete(id) {
+		t.Error("a repair took more than the budget")
+	}
+	wantReason(t, v.reasons(EventHoldProblem), id, "no room to repair")
+	lower(short + 2000) // the state file grows a little
+	v.cycle(1)
+	if !v.stateComplete(id) || v.stateComplete(stuck) {
+		t.Errorf("complete: %v and %v, want only the one with a holder repaired", v.stateComplete(id), v.stateComplete(stuck))
 	}
 }
 

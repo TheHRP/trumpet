@@ -321,7 +321,8 @@ type Follower struct {
 	seeded            bool
 	seededHash        [20]byte
 	// heldChecked is when every piece of the held index last passed. It is not
-	// saved, because every start checks the index in full.
+	// saved, because every start checks the index in full. It has no monotonic
+	// reading, so time in which the computer slept counts.
 	heldChecked time.Time
 	// heldCurrent caches currentHeld's entry statuses for the keys named by
 	// heldCurrentVersion.
