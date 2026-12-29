@@ -149,6 +149,11 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 		if !quarantined[id] || dropped || dropsBlocked || h.tried[id] == h.round {
 			continue
 		}
+		if active[id] {
+			// Not from this client. The active copy is seeded as usual.
+			h.problemOnce(id, errors.New("listed again, but a copy is still in quarantine, because the dataset folder exists too; that copy is left alone"))
+			continue
+		}
 		if err := h.restore(id); err != nil {
 			// Not fetched in this round either: the copy is still here.
 			h.tried[id] = h.round

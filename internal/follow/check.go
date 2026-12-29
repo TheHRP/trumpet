@@ -27,6 +27,7 @@ import (
 // the held index stays current and seeding continues. The returned error
 // reports why the check did not complete.
 func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
+	f.checks.Add(1)
 	f.mu.Lock()
 	result, err := f.checkOnceLocked(ctx)
 	if ctx.Err() == nil {

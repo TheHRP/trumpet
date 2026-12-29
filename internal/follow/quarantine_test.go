@@ -408,6 +408,39 @@ func TestDeleteStopsAPieceCheck(t *testing.T) {
 	v.wantQuarantined(id)
 }
 
+// A dataset deleted just after it was opened stops at once. The plan at the end
+// of the batch moves it: not one plan for each dataset.
+func TestDeleteDuringABatchOfPieceChecks(t *testing.T) {
+	f := newOrderFixture(t, 3)
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.restart()
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
+	result := <-v.holder.results
+	if !result.seeding {
+		t.Fatalf("the first dataset was not opened: %v", result.err)
+	}
+	for _, dataset := range f.datasets {
+		f.delete(dataset.DatasetID)
+	}
+	v.holder.check(context.Background(), f.held(f.clock.Now()))
+	for ; result.kind == opened; result = <-v.holder.results {
+		v.holder.finish(context.Background(), result)
+		id := result.dataset.DatasetID
+		if _, known, _ := v.client.Metadata(datasetInfoHash(id)); known {
+			t.Errorf("deleted dataset %s is still open", id)
+		}
+		if _, err := os.Stat(filepath.Join(v.dir, id)); err != nil {
+			t.Errorf("a plan ran before the end of the batch: %v", err)
+		}
+	}
+	v.holder.finish(context.Background(), result)
+	v.settle()
+	for _, dataset := range f.datasets {
+		v.wantQuarantined(dataset.DatasetID)
+	}
+}
+
 func TestRetireAndVoidFollowTheTable(t *testing.T) {
 	f := newOrderFixture(t, 3)
 	retired, voided, junk := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
@@ -694,15 +727,40 @@ func TestOutdated(t *testing.T) {
 	if _, err := f.follow.CheckOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	checks := f.follow.checks.Load()
 	held, _ := f.follow.CurrentIndex()
-	if f.follow.outdated(held, &recordMessages{}) {
+	if f.follow.outdated(held, checks, &recordMessages{}) {
 		t.Error("the held index is outdated by itself")
 	}
-	if !f.follow.outdated(held, &recordMessages{candidate: &feed.Record{}}) {
+	if !f.follow.outdated(held, checks, &recordMessages{candidate: &feed.Record{}}) {
 		t.Error("a newer record from a peer does not count")
 	}
+	// A record that arrives while a feed check holds the index back counts. The
+	// pause only gives a wrong order of the two reads time to show.
+	messages := &recordMessages{}
+	outdated := make(chan bool)
+	f.follow.mu.Lock()
+	go func() { outdated <- f.follow.outdated(held, checks, messages) }()
+	time.Sleep(20 * time.Millisecond)
+	messages.mu.Lock()
+	messages.candidate = &feed.Record{}
+	messages.mu.Unlock()
+	f.follow.mu.Unlock()
+	if !<-outdated {
+		t.Error("a record that arrived during the read does not count")
+	}
+	// So does a later check that failed: it may have found a newer index in the
+	// DHT that it could not fetch.
+	f.dht.SetFault(errors.New("the DHT is out of reach"))
+	if _, err := f.follow.CheckOnce(context.Background()); err == nil {
+		t.Fatal("the check did not fail")
+	}
+	if !f.follow.outdated(held, checks, &recordMessages{}) {
+		t.Error("a later check does not count")
+	}
+	checks = f.follow.checks.Load()
 	held.Log.Head = "older"
-	if !f.follow.outdated(held, &recordMessages{}) {
+	if !f.follow.outdated(held, checks, &recordMessages{}) {
 		t.Error("a newer held index does not count")
 	}
 }
@@ -771,7 +829,7 @@ func TestAFolderInTheWayOfAMove(t *testing.T) {
 	v.apply(f)
 	deleted := f.delete(id)
 	v.apply(f)
-	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
+	f.check(os.WriteFile(filepath.Join(v.dir, id), nil, 0o600))
 	f.void(deleted)
 	v.apply(f)
 	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
@@ -783,6 +841,8 @@ func TestAFolderInTheWayOfAMove(t *testing.T) {
 		t.Errorf("the state file still vouches for the dataset: %+v", record)
 	}
 
+	f.check(os.Remove(filepath.Join(v.dir, id)))
+	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
 	f.delete(id)
 	v.restart()
 	v.apply(f)
@@ -795,6 +855,25 @@ func TestAFolderInTheWayOfAMove(t *testing.T) {
 	if v.onDisk(id) {
 		t.Error("a copy is still on disk after 30 days")
 	}
+}
+
+// A quarantine copy beside a good active copy, as a volunteer's own restore can
+// leave, does not keep the active one from being seeded.
+func TestACopyInQuarantineBesideTheActiveOne(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.stop()
+	copyTree(t, filepath.Join(v.dir, id), filepath.Join(v.dir, "quarantine", id))
+	v.start()
+	v.apply(f)
+	dir, err := v.store.DatasetDir(id)
+	f.check(err)
+	if err := v.client.StopSeedingFrom(datasetInfoHash(id), dir); err != nil {
+		t.Errorf("the active copy is not seeded: %v", err)
+	}
+	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
 }
 
 // A folder that goes missing while the client is off its guard is fetched

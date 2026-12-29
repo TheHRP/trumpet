@@ -168,6 +168,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		h.run(ctx, logs)
 	}()
 	notify = func(checked time.Time) {
+		checks := f.checks.Load()
 		held, ok := f.CurrentIndex()
 		if !ok {
 			return
@@ -176,7 +177,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		if !ok {
 			return
 		}
-		log.outdated = func() bool { return f.outdated(held, messages) }
+		log.outdated = func() bool { return f.outdated(held, checks, messages) }
 		select {
 		case logs <- log:
 		case <-ctx.Done():
@@ -188,15 +189,19 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 	}
 }
 
-// outdated reports whether the follower has moved on from held, or knows of a
-// newer record from a peer whose index it could not get yet. Either may list a
-// deleted dataset again.
-func (f *Follower) outdated(held index.DirectoryVerification, messages *recordMessages) bool {
-	if record, _ := messages.newest(); record != nil {
+// outdated reports whether the follower has moved on from held, has started
+// another feed check since the first checks ones, or knows of a newer record from
+// a peer whose index it could not get yet. Each may mean that a deleted dataset is
+// listed again. The later check hands over its own result.
+func (f *Follower) outdated(held index.DirectoryVerification, checks int64, messages *recordMessages) bool {
+	current, ok := f.CurrentIndex()
+	if !ok || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet) {
 		return true
 	}
-	current, ok := f.CurrentIndex()
-	return !ok || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet)
+	// Last, because CurrentIndex can wait for a whole feed check, and a record
+	// can arrive meanwhile.
+	record, _ := messages.newest()
+	return record != nil || f.checks.Load() != checks
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
@@ -611,7 +616,12 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
 		}
 		if stopped {
-			h.replan(ctx)
+			// It may have been opened just before it was stopped. The plan at
+			// the end of the batch moves it: one for each dataset would scan the
+			// whole disk each time.
+			if err := h.stopSeeding(id); err != nil {
+				h.problemOnce(id, err)
+			}
 		}
 		return
 	}
