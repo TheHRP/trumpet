@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/TheHRP/trumpet/internal/keys"
 )
@@ -27,6 +28,8 @@ commands:
       create an unsigned new-operator-key statement
   sign --key <private key file> --in <statement> --out <statement> [--root <root file>] [--in-place]
       add one signature to a key statement
+  item --key <private key file> --in <signed statement> --out <item file>
+      write the ready-to-put DHT item (.dht-item) for one signer of a key statement
   entry retire|delete --dataset <dataset ID> --head <file> --key <operator key file> --out <file> [--previous <entry file>]...
       sign an operator retire or delete entry offline
   entry void --entry <entry hash> --head <file> --key <operator key file> --out <file> [--previous <entry file>]...
@@ -61,6 +64,8 @@ func runKeys(args []string, stdout, stderr io.Writer) int {
 		return runKeysStatement(args[1:], stdout, stderr)
 	case "sign":
 		return runKeysSign(args[1:], stdout, stderr)
+	case "item":
+		return runKeysItem(args[1:], time.Now(), stdout, stderr)
 	case "entry":
 		return runKeysEntry(args[1:], stdout, stderr)
 	case "show":
