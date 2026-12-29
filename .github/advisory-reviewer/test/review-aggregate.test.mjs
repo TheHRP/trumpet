@@ -275,6 +275,15 @@ test("aggregateReviewTexts keeps a full local run of long reviews within the loc
   }
 });
 
+test("aggregateReviewTexts shortens notes only when many are kept", () => {
+  const note = `the limit was reached: ${"a.js, ".repeat(70)}end.js were not reviewed.`;
+  const reviews = Array.from({ length: LOCAL_MAX_REVIEW_CHUNKS }, () =>
+    noFindings("Changes one file. Load is one caller."));
+  const result = aggregateReviewTexts(reviews, { ...LOCAL_MERGED_REVIEW_LIMITS, notes: [note] });
+  assert.equal(result.ok, true, result.detail);
+  assert.ok(result.text.includes(`Not checked: ${note}`));
+});
+
 test("aggregateReviewTexts reports hard limits in Not checked", () => {
   const result = aggregateReviewTexts(
     [

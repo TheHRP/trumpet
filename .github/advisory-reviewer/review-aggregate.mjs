@@ -188,13 +188,13 @@ function share(total, count, max) {
 }
 
 function uniqueNotes(notes, maxNotes) {
-  return [...new Set(
+  const kept = [...new Set(
     notes
       .filter(Boolean)
       .map((note) => note.trim())
-      .filter(Boolean)
-      .map((note) => clip(note, share(12_000, maxNotes, 500))),
+      .filter(Boolean),
   )].slice(0, maxNotes);
+  return kept.map((note) => clip(note, share(12_000, kept.length, 500)));
 }
 
 function mergedPreamble(parsed, hardLimited) {

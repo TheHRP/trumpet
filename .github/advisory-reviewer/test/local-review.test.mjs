@@ -1001,6 +1001,16 @@ test("local review fails when every chunk fails", () => {
   assert.match(run.stderr, /not a code finding/);
 });
 
+test("a failed login does not start the waiting chunks", () => {
+  const { run, log } = runChunkedReview(LOCAL_REVIEW_CONCURRENCY + 2, `
+console.error("ExpiredTokenException: the login has expired");
+process.exit(1);
+`);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /could not authenticate/);
+  assert.equal(log.length, LOCAL_REVIEW_CONCURRENCY);
+});
+
 test("credential material in one chunk stops the others and prints no review", () => {
   const started = Date.now();
   const { run } = runChunkedReview(3, `

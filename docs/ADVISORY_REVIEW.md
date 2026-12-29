@@ -128,9 +128,11 @@ severe are left out and `Not checked` says how many.
 
 A local chunk that fails costs only itself: the others are kept, and `Not
 checked` names the failed chunk, its files and the kind of failure. The reason
-is on stderr. There is no review only when every chunk fails, or when a chunk's
+is on stderr. After a failed login or a Pi that cannot start, no waiting chunk
+is started. There is no review only when every chunk fails, or when a chunk's
 output contains credential material, which stops the run. Findings are
-printed by severity and then in diff order, whichever chunk finishes first.
+printed by severity and then in diff order; when a chunk finishes makes no
+difference.
 
 Each chunk's reviewer can read the whole tree but is asked to review only its
 own part of the diff, so smaller chunks make it easier to miss a problem that

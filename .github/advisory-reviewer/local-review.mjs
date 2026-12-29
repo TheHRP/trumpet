@@ -910,6 +910,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
             return;
           }
           failures[chunk.index] = { chunk, error };
+          if (error.kind === "auth" || error.kind === "runtime") {
+            // Every chunk shares the login and the runtime, so start no more.
+            // The running ones may still finish.
+            for (const waiting of queue.splice(0)) {
+              failures[waiting.index] = { chunk: waiting, error };
+            }
+          }
           if (chunk.count > 1) {
             console.error([error.message, error.hint].filter(Boolean).join("\n"));
           }
