@@ -746,7 +746,7 @@ func TestTOOT23KeysUsageListsOfflineSubcommands(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit code = %d, want 2", code)
 	}
-	for _, want := range []string{"statement feed-key", "statement trustee", "statement operator", "sign", "show", "root", "new"} {
+	for _, want := range []string{"statement feed-key", "statement trustee", "statement operator", "sign", "item", "show", "root", "new"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("keys usage lacks %q:\n%s", want, stderr)
 		}

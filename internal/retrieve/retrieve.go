@@ -60,8 +60,8 @@ type Options struct {
 	// WorkDir is a temporary directory inside the destination. Fetch writes
 	// transient files there; the caller removes it when retrieve returns.
 	WorkDir string
-	// Stderr receives reports about split files whose parts are in other
-	// datasets. Nil discards them.
+	// Stderr receives a feed's class, content policy and catalog problems.
+	// Nil discards them. Retrieve, the dataset ID form, writes nothing to it.
 	Stderr io.Writer
 }
 
@@ -72,7 +72,9 @@ type Match struct {
 }
 
 // Result describes a retrieve. Matches is filled for --list and for a
-// normal retrieve; Written lists the paths actually written.
+// normal retrieve; Written lists the paths actually written. NeedsFeed lists
+// the split files whose other parts are in other datasets. The paths are as
+// the manifest has them, so escape them before showing them.
 type Result struct {
 	Matches   []Match
 	Written   []string
@@ -170,11 +172,6 @@ func Retrieve(ctx context.Context, client Client, id dataset.DatasetID, dest str
 			return result, err
 		}
 		result.Written = append(result.Written, final.path)
-	}
-	if opts.Stderr != nil {
-		for _, original := range needsFeed {
-			fmt.Fprintf(opts.Stderr, "%s: some parts are in other datasets; the full file needs the feed form\n", original)
-		}
 	}
 	return result, nil
 }
