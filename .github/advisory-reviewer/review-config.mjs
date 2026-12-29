@@ -16,8 +16,18 @@ export const MODEL_MAX_OUTPUT_TOKENS = 8192;
 export const LOCAL_MODEL_MAX_OUTPUT_TOKENS = 64 * 1024;
 export const MAX_DIFF_BYTES = 256 * 1024;
 export const MAX_REVIEW_CHUNKS = 4;
+// Local reviews use smaller chunks and run them at the same time. CI does not
+// read these. Reviewing PR 73 (304 KB) as eight 48 KiB chunks at once took 16
+// minutes. Two neighbouring chunks always hold more than one chunk's worth, so
+// 48 chunks cover any diff that fits CI's 1 MiB.
+export const LOCAL_MAX_DIFF_BYTES = 48 * 1024;
+export const LOCAL_MAX_REVIEW_CHUNKS = 48;
+export const LOCAL_REVIEW_CONCURRENCY = 8;
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 export const LOCAL_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
+// The merged local review. It stays under GitHub's 65,536-character comment
+// limit; at CI's 12 findings and 20,000 characters many chunks would lose some.
+export const LOCAL_MERGED_REVIEW_LIMITS = { maxChars: 60_000, maxFindings: 200 };
 export const REVIEW_TIMEOUT_MS = 10 * 60 * 1000;
 // An 81 KB diff kept a healthy review busy for more than 10 minutes.
 export const LOCAL_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { aggregateReviewTexts, parseReview } from "../review-aggregate.mjs";
 import { sanitizeReviewText } from "../review-output.mjs";
+import { LOCAL_MAX_REVIEW_CHUNKS, LOCAL_MERGED_REVIEW_LIMITS } from "../review-config.mjs";
 
 function findingReview({
   summary,
@@ -240,6 +241,38 @@ test("aggregateReviewTexts bounds joined clean-review text", () => {
   assert.ok(result.text.length <= 20_000, `merged length ${result.text.length}`);
   assert.match(result.text, /Combined across 2 chunks/);
   assert.equal(sanitizeReviewText(result.text).ok, true);
+});
+
+test("aggregateReviewTexts keeps a full local run of long reviews within the local limits", () => {
+  const long = "detail ".repeat(400);
+  const failures = [`chunk 3 of 48 failed (timeout) and was not reviewed: ${"src/file.js, ".repeat(100)}end.js.`];
+  for (const body of [
+    [`Looks good. Ship. Checked ${long}`],
+    [
+      "### Must fix",
+      ...Array.from({ length: 5 }, (_, index) =>
+        `${index + 1}. **Finding ${index}** (\`src/file.js:L${index + 1}\`)\n   - **Problem:** ${long}`),
+      "Verdict: fix 1 first.",
+    ],
+  ]) {
+    const reviews = Array.from({ length: LOCAL_MAX_REVIEW_CHUNKS }, (_, chunk) => ({
+      chunk,
+      text: [
+        `What this change does: Part ${chunk} ${long}`,
+        ...body.map((line) => line.replaceAll("src/file.js", `src/file${chunk}.js`)),
+        `Not checked: part ${chunk} ${long}`,
+      ].join("\n"),
+    }));
+    const result = aggregateReviewTexts(reviews, {
+      ...LOCAL_MERGED_REVIEW_LIMITS, failures, hardLimited: true,
+    });
+    assert.equal(result.ok, true, result.detail);
+    assert.ok(result.text.includes(`Not checked: ${failures[0]}`));
+    assert.match(result.text, new RegExp(`part ${LOCAL_MAX_REVIEW_CHUNKS - 1} `));
+    if (body.length > 1) assert.match(result.text, /additional finding\(s\) were omitted/);
+    const sanitized = sanitizeReviewText(result.text, [], LOCAL_MERGED_REVIEW_LIMITS);
+    assert.equal(sanitized.ok, true, sanitized.detail);
+  }
 });
 
 test("aggregateReviewTexts reports hard limits in Not checked", () => {

@@ -20,6 +20,11 @@ import { fileURLToPath } from "node:url";
 import {
   buildPiArgs,
   buildReviewPrompt,
+  LOCAL_MAX_DIFF_BYTES,
+  LOCAL_MAX_REVIEW_CHUNKS,
+  LOCAL_REVIEW_CONCURRENCY,
+  MAX_DIFF_BYTES,
+  MAX_REVIEW_CHUNKS,
   MODEL,
   MODEL_CONTEXT_WINDOW,
   MODEL_MAX_OUTPUT_TOKENS,
@@ -66,6 +71,69 @@ function makeRepo() {
   git("add", ".");
   git("commit", "-q", "-m", "base");
   return { dir, git };
+}
+
+/** Add tracked files that are each too big to share a chunk with another. */
+function addChunkFiles(dir, git, count) {
+  for (let index = 1; index <= count; index += 1) {
+    const name = `file${String(index).padStart(2, "0")}.txt`;
+    writeFileSync(join(dir, name), "x\n".repeat(13_000));
+    git("add", name);
+  }
+}
+
+/**
+ * Review `count` one-file chunks with a fake Pi that runs `behaviour` and then
+ * reports two findings. The log holds "start N" and "end N" in real order.
+ */
+function runChunkedReview(count, behaviour) {
+  const { dir, git } = makeRepo();
+  const agentDir = tempDir("trumpet-local-review-agent-");
+  const out = tempDir("trumpet-local-review-parallel-");
+  const logFile = join(out, "log.txt");
+  const fakePi = join(out, "fake-pi.mjs");
+  writeFileSync(fakePi, `
+import { appendFileSync, readFileSync } from "node:fs";
+const log = ${JSON.stringify(logFile)};
+const chunk = Number(process.argv.at(-1).match(/This is diff chunk (\\d+) of/)[1]);
+const lines = () => readFileSync(log, "utf8").split("\\n");
+const until = async (ready) => {
+  for (let tries = 0; tries < 600 && !ready(); tries += 1) await new Promise((done) => setTimeout(done, 50));
+};
+const finding = (number, title, line) => [
+  number + ". **" + title + " " + chunk + "** (\`file" + chunk + ".txt:L" + line + "-L" + line + "\`)",
+  "   - **Problem:** " + title + " breaks.",
+].join("\\n");
+const review = [
+  "What this change does: Changes one file. Load is one caller.",
+  "### Should fix",
+  finding(1, "Finding", 1),
+  finding(2, "Extra", 9),
+  "Verdict: fix 1 first.",
+].join("\\n");
+const say = (text) => console.log([
+  { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } },
+  { type: "agent_end", willRetry: false },
+].map((event) => JSON.stringify(event)).join("\\n"));
+appendFileSync(log, "start " + chunk + "\\n");
+${behaviour}
+say(review);
+appendFileSync(log, "end " + chunk + "\\n");
+`);
+  try {
+    addChunkFiles(dir, git, count);
+    const run = spawnSync(process.execPath, [localReview, "--base", "HEAD"], {
+      cwd: dir,
+      env: { ...process.env, PI_CLI: fakePi, PI_CODING_AGENT_DIR: agentDir },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    return { run, log: readFileSync(logFile, "utf8").trim().split("\n") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
 }
 
 test("shared Pi args pin the model, review assets and read/search-only tools", () => {
@@ -552,11 +620,11 @@ test("agent auth copy is a regular file and leaves a symlinked source alone", { 
   }
 });
 
-test("signal cleanup removes review and credential temp directories", {
+test("an interrupt stops every running chunk and removes review and credential temp directories", {
   skip: process.platform === "win32",
   timeout: 20_000,
 }, async () => {
-  const { dir } = makeRepo();
+  const { dir, git } = makeRepo();
   const agentSource = tempDir("trumpet-local-review-agent-source-");
   const out = tempDir("trumpet-local-review-signal-");
   const stateFile = join(out, "state.json");
@@ -568,15 +636,18 @@ const agentDir = process.argv[process.argv.indexOf("--agent-dir") + 1];
 const prompt = process.argv[process.argv.length - 1];
 const line = prompt.split("\\n").find((entry) => entry.startsWith("The unified local diff is "));
 const diffFile = line.slice("The unified local diff is ".length).replace(/\\.$/, "");
+const chunk = prompt.match(/This is diff chunk (\\d+) of/)[1];
 writeFileSync(process.env.FAKE_PI_STATE, JSON.stringify({
   agentDir,
   reviewTemp: dirname(diffFile),
 }));
-writeFileSync(process.env.FAKE_PI_HEARTBEAT, "");
-setInterval(() => appendFileSync(process.env.FAKE_PI_HEARTBEAT, "x"), 100);
+const heartbeat = process.env.FAKE_PI_HEARTBEAT + chunk;
+writeFileSync(heartbeat, "");
+setInterval(() => appendFileSync(heartbeat, "x"), 100);
 setTimeout(() => {}, 60_000);
 `);
-  writeFileSync(join(dir, "tracked.txt"), "two\n");
+  addChunkFiles(dir, git, 3);
+  const heartbeats = [1, 2, 3].map((chunk) => join(out, `heartbeat${chunk}`));
 
   const child = spawn(process.execPath, [localReview, "--base", "HEAD"], {
     cwd: dir,
@@ -596,7 +667,7 @@ setTimeout(() => {}, 60_000);
 
   try {
     const started = Date.now();
-    while (!existsSync(stateFile) || !existsSync(join(out, "heartbeat"))) {
+    while (!existsSync(stateFile) || !heartbeats.every((file) => existsSync(file))) {
       if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`local review exited before the fake Pi started: ${stderr}`);
       }
@@ -618,10 +689,10 @@ setTimeout(() => {}, 60_000);
     assert.equal(existsSync(state.agentDir), false);
     assert.equal(existsSync(state.reviewTemp), false);
 
-    const heartbeatFile = join(out, "heartbeat");
-    const firstBeat = readFileSync(heartbeatFile, "utf8").length;
+    const beats = () => heartbeats.map((file) => readFileSync(file, "utf8").length);
+    const before = beats();
     await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(readFileSync(heartbeatFile, "utf8").length, firstBeat);
+    assert.deepEqual(beats(), before);
   } finally {
     child.kill("SIGKILL");
     rmSync(dir, { recursive: true, force: true });
@@ -849,7 +920,7 @@ test("local review aggregates oversized diffs into one result", () => {
   writeFileSync(fakePi, `console.log(${JSON.stringify(events.map((event) => JSON.stringify(event)).join("\n"))});\n`);
 
   try {
-    // One file larger than the 256 KiB per-chunk budget.
+    // One file larger than the local per-chunk budget.
     writeFileSync(join(dir, "tracked.txt"), "x\n".repeat(200_000));
     const run = spawnSync(process.execPath, [localReview, "--base", "HEAD"], {
       cwd: dir,
@@ -864,8 +935,8 @@ test("local review aggregates oversized diffs into one result", () => {
     assert.equal(run.status, 0, run.stderr);
     assert.equal((run.stdout.match(/^What this change does:/gm) || []).length, 1);
     assert.equal((run.stdout.match(/^Looks good\. Ship\./gm) || []).length, 1);
-    assert.match(run.stderr, /review chunks: [2-9] model call/);
-    assert.match(run.stderr, /across [2-9] of [2-9] chunk\(s\)/);
+    assert.match(run.stderr, /review chunks: 13 model call/);
+    assert.match(run.stderr, /across 13 of 13 chunk\(s\)/);
     assert.doesNotMatch(run.stderr, /could not authenticate/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -874,60 +945,91 @@ test("local review aggregates oversized diffs into one result", () => {
   }
 });
 
-test("local review keeps completed chunk reviews when a later chunk fails", () => {
-  const { dir } = makeRepo();
-  const agentDir = tempDir("trumpet-local-review-agent-");
-  const out = tempDir("trumpet-local-review-partial-");
-  const counter = join(out, "count.txt");
-  const finalText = [
-    "What this change does: Updates a tracked file. Load is one local checkout.",
-    "Looks good. Ship. Checked the complete diff, tracked.txt, and the base version.",
-  ].join("\n");
-  const events = [
-    {
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: finalText }],
-        stopReason: "stop",
-        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
-      },
-    },
-    { type: "agent_end", willRetry: false },
-  ];
-  const fakePi = join(out, "fake-pi.mjs");
-  writeFileSync(fakePi, `
-import { readFileSync, writeFileSync } from "node:fs";
-const file = process.env.FAKE_COUNT;
-let count = 0;
-try { count = Number(readFileSync(file, "utf8")); } catch {}
-count += 1;
-writeFileSync(file, String(count));
-if (count === 1) console.log(${JSON.stringify(events.map((event) => JSON.stringify(event)).join("\n"))});
-else process.exit(1);
+test("local review runs chunks at once up to the limit and prints them in chunk order", () => {
+  const count = LOCAL_REVIEW_CONCURRENCY + 2;
+  const { run, log } = runChunkedReview(count, `
+// The first batch finishes in reverse order, and only once it is all running.
+if (chunk === ${LOCAL_REVIEW_CONCURRENCY}) await until(() => lines().filter((line) => line.startsWith("start")).length >= chunk);
+else if (chunk < ${LOCAL_REVIEW_CONCURRENCY}) await until(() => lines().includes("end " + (chunk + 1)));
 `);
+  assert.equal(run.status, 0, run.stderr);
 
-  try {
-    writeFileSync(join(dir, "tracked.txt"), "x\n".repeat(200_000));
-    const run = spawnSync(process.execPath, [localReview, "--base", "HEAD"], {
-      cwd: dir,
-      env: {
-        ...process.env,
-        PI_CLI: fakePi,
-        PI_CODING_AGENT_DIR: agentDir,
-        FAKE_COUNT: counter,
-      },
-      encoding: "utf8",
-      timeout: 60_000,
-    });
+  let running = 0;
+  let most = 0;
+  for (const line of log) {
+    running += line.startsWith("start") ? 1 : -1;
+    most = Math.max(most, running);
+  }
+  assert.equal(most, LOCAL_REVIEW_CONCURRENCY);
+  assert.ok(log.indexOf("end 2") < log.indexOf("end 1"));
+
+  // Two findings per chunk is more than CI's cap of 12; none may be dropped.
+  const expected = Array.from({ length: count }, (_, index) => `Finding ${index + 1}`);
+  assert.deepEqual(run.stdout.match(/Finding \d+/g), expected);
+  assert.deepEqual(run.stdout.match(/Extra \d+/g), expected.map((name) => name.replace("Finding", "Extra")));
+  assert.doesNotMatch(run.stdout, /Not checked:/);
+});
+
+test("a failed first, middle or last chunk keeps the others and is named", () => {
+  const failures = {
+    crash: 'process.exit(1);',
+    // Valid on its own, but it cannot be merged: the reference has no backticks.
+    malformed: 'say(review.replaceAll("`", "")); process.exit(0);',
+  };
+  for (const [failed, kind, reason] of [
+    [1, "crash", "model_error"],
+    [2, "malformed", "malformed"],
+    [3, "crash", "model_error"],
+  ]) {
+    const { run } = runChunkedReview(3, `if (chunk === ${failed}) { ${failures[kind]} }`);
     assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /Looks good\. Ship\./);
-    assert.match(run.stdout, /Not checked:.*later chunks were not reviewed/);
-    assert.match(run.stderr, /Pi exited with status 1 \(chunk 2\/\d\)/);
-    assert.match(run.stderr, /Partial review: chunk/);
+    for (const chunk of [1, 2, 3]) {
+      assert.equal(run.stdout.includes(`Finding ${chunk}`), chunk !== failed, `${failed}: ${run.stdout}`);
+    }
+    assert.match(run.stdout, new RegExp(
+      `^Not checked: chunk ${failed} of 3 failed \\(${reason}\\) and was not reviewed: file0${failed}\\.txt\\.`, "m",
+    ));
+    assert.match(run.stderr, new RegExp(`across 2 of 3 chunk\\(s\\).*Partial review: chunk\\(s\\) ${failed} failed`));
+  }
+});
+
+test("local review fails when every chunk fails", () => {
+  const { run } = runChunkedReview(3, "process.exit(1);");
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.match(run.stderr, /not a code finding/);
+});
+
+test("credential material in one chunk stops the others and prints no review", () => {
+  const started = Date.now();
+  const { run } = runChunkedReview(3, `
+if (chunk === 2) { say(review + "\\nAKIA" + "A".repeat(16)); process.exit(0); }
+await until(() => false);
+`);
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.match(run.stderr, /credential_guard/);
+  assert.ok(Date.now() - started < 20_000, "the other chunks were not stopped");
+});
+
+test("local chunk limits cover any diff that CI's limits cover", () => {
+  const out = tempDir("trumpet-local-review-coverage-");
+  try {
+    // The worst packing: each file is just too big to share a chunk.
+    const size = LOCAL_MAX_DIFF_BYTES / 2 + 1;
+    const files = Math.floor((MAX_DIFF_BYTES * MAX_REVIEW_CHUNKS) / size);
+    const sections = Array.from({ length: files }, (_, index) => {
+      const header = `diff --git a/f${index} b/f${index}\n--- a/f${index}\n+++ b/f${index}\n@@ -1 +1 @@\n`;
+      return `${header}${"x".repeat(size - header.length - 1)}\n`;
+    });
+    writeFileSync(join(out, "raw"), sections.join(""));
+    const prepared = prepareDiffChunks(join(out, "raw"), join(out, "diff"), {
+      maxBytes: LOCAL_MAX_DIFF_BYTES,
+      maxChunks: LOCAL_MAX_REVIEW_CHUNKS,
+    });
+    assert.equal(prepared.chunks.length, files);
+    assert.equal(prepared.hardLimited, false);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
   }
 });
