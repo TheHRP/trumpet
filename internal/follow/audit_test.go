@@ -110,19 +110,26 @@ func TestSilentPeerIsAskedAgainOnce(t *testing.T) {
 	silent := f.peer("45.33.1.1", swarm.FakeBlockSilent)
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
-	v.holder.startAudits(context.Background())
 	started := f.clock.Now()
-	for v.holder.running > 0 {
-		select {
-		case result := <-v.holder.results:
-			v.holder.finish(context.Background(), result)
-		case <-time.After(time.Millisecond):
-			// After one request the round waits on the clock.
-			if len(silent.BlockRequests()) == 1 {
-				f.clock.Advance(audit.RetryDelay)
+	v.holder.startAudits(context.Background())
+	// The timer of the lookup is as long as the retry's, and still there.
+	waiting := func() (timers int) {
+		f.clock.mu.Lock()
+		defer f.clock.mu.Unlock()
+		for _, timer := range f.clock.timers {
+			if !timer.fired && timer.after == audit.RetryDelay && !timer.at.Before(started.Add(audit.RetryDelay)) {
+				timers++
 			}
 		}
+		return timers
 	}
+	for deadline := time.Now().Add(30 * time.Second); len(silent.BlockRequests()) == 0 || waiting() < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no retry is waiting after %d requests", len(silent.BlockRequests()))
+		}
+	}
+	f.clock.Advance(audit.RetryDelay)
+	v.settle()
 	requests := silent.BlockRequests()
 	if len(requests) != 2 || requests[0] == requests[1] {
 		t.Errorf("requests = %+v, want two different blocks", requests)
@@ -464,6 +471,9 @@ func TestRunAudits(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	f.peer("45.33.1.1", swarm.FakeBlockHonest)
 	v := f.volunteer(1, roomForAll)
+	// Held already, so that no download can stall on the racing clock.
+	v.follow(f.datasets)
+	v.restart()
 	summaries := make(chan HoldSummary, 1)
 	v.holder.emit = func(event Event) {
 		if event.Kind == EventHoldSummary {
@@ -480,12 +490,19 @@ func TestRunAudits(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	for deadline := time.Now().Add(30 * time.Second); ; f.clock.Advance(swarmRound) {
-		logs <- heldLog{datasets: f.datasets}
-		if (<-summaries).VerifiedHolders == 1 {
-			return
+	deadline := time.After(30 * time.Second)
+	for ; ; f.clock.Advance(swarmRound) {
+		select {
+		case logs <- heldLog{datasets: f.datasets}:
+		case <-deadline:
+			t.Fatal("the loop takes no index")
 		}
-		if time.Now().After(deadline) {
+		select {
+		case summary := <-summaries:
+			if summary.VerifiedHolders == 1 && summary.Audited {
+				return
+			}
+		case <-deadline:
 			t.Fatal("the loop ran no audit")
 		}
 	}

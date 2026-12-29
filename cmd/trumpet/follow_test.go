@@ -739,10 +739,12 @@ func TestFollowSummaryNamesTheWorstHeld(t *testing.T) {
 	var stdout, stderr strings.Builder
 	hold := follow.HoldSummary{Held: 2, Used: 30, Budget: 100, Waiting: 1}
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
-	hold.WorstHeld, hold.VerifiedHolders = "abc", 4
+	hold.WorstHeld = "abc"
+	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
+	hold.VerifiedHolders, hold.Audited = 4, true
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
 	const line = "datasets held: 2; using 30 of 100 bytes; datasets waiting for space: 1; with a holder estimate: 0, below 3 holders: 0"
-	if want := line + "\n" + line + "; verified holders of the worst-scoring dataset held, abc: 4\n"; stdout.String() != want || stderr.Len() != 0 {
+	if want := line + "\n" + line + "; verified holders of the worst-scoring dataset held, abc: unknown\n" + line + "; verified holders of the worst-scoring dataset held, abc: 4\n"; stdout.String() != want || stderr.Len() != 0 {
 		t.Errorf("stdout = %q, want %q; stderr = %q", stdout.String(), want, stderr.String())
 	}
 }

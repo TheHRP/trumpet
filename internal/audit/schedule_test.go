@@ -230,6 +230,8 @@ func TestFailedRefreshLooksForOthersAtOnce(t *testing.T) {
 		}
 	}
 	now := ledgerStart.Add(6 * day)
+	// No top-up is due, so only the failed refresh can ask for the lookup.
+	m.ledger.Start(Round{DatasetID: modelID(0)}, now.Add(-time.Hour))
 	if rounds := m.tick(now); len(rounds) != 1 || len(rounds[0].Refresh) != 6 || m.lookups != 2 {
 		t.Fatalf("rounds = %+v after %d lookups", rounds, m.lookups)
 	}

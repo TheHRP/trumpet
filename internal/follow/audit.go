@@ -359,7 +359,13 @@ func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
 // not a file.
 // Any other error may pass, and does not show that the copy is damaged.
 func copyFilePart(w io.Writer, dir, name string, from, length int64) error {
-	file, err := os.OpenInRoot(dir, filepath.FromSlash(name))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// O_NONBLOCK keeps a FIFO put in the file's place from blocking the open.
+	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err == nil {
 		defer file.Close()
 		if info, err := file.Stat(); err == nil && !info.Mode().IsRegular() {

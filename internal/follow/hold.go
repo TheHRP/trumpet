@@ -61,6 +61,9 @@ type HoldSummary struct {
 	// when nothing is held, or this computer's own addresses are unknown.
 	WorstHeld       string
 	VerifiedHolders int
+	// Audited is false when no audit round for WorstHeld is on record. The
+	// count is then zero because nothing is known.
+	Audited bool
 }
 
 // holder is the hold step: it applies the operator's entries, runs fill,
@@ -303,8 +306,8 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 	}
 	if held := h.held(); len(held) > 0 && h.leaveOutOwn() {
 		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
-		count, _ := h.ledger.VerifiedHolders(worst, h.clock.Now())
-		summary.WorstHeld, summary.VerifiedHolders = infoHashText(worst), count.Int()
+		count, covered := h.ledger.VerifiedHolders(worst, h.clock.Now())
+		summary.WorstHeld, summary.VerifiedHolders, summary.Audited = infoHashText(worst), count.Int(), covered
 	}
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
 }

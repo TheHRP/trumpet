@@ -428,7 +428,11 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,
 			event.Hold.Estimated, holderestimate.Floor, event.Hold.BelowFloor)
 		if event.Hold.WorstHeld != "" {
-			line += fmt.Sprintf("; verified holders of the worst-scoring dataset held, %s: %d", event.Hold.WorstHeld, event.Hold.VerifiedHolders)
+			count := "unknown"
+			if event.Hold.Audited {
+				count = strconv.Itoa(event.Hold.VerifiedHolders)
+			}
+			line += fmt.Sprintf("; verified holders of the worst-scoring dataset held, %s: %s", event.Hold.WorstHeld, count)
 		}
 		fmt.Fprintln(stdout, line)
 	case follow.EventHoldProblem:

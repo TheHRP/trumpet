@@ -736,7 +736,7 @@ The hold step is how a follower comes to hold data. It runs beside the loop, so 
 2. The operator's entries are applied to what is on disk, as [Retire, delete and void on a client](#retire-delete-and-void-on-a-client) describes. This happens before anything is seeded or downloaded.
 3. Every dataset in a dataset folder that the log shows as `listed` or `retired`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet. A dataset folder that disappears while the client runs is no longer seeded, and fill may fetch the dataset again. One that comes back has every piece checked first.
 4. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Steps 2 to 4 run again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
-5. A summary is reported: datasets held, bytes used of the budget, wanted datasets waiting for space, candidates with a holder estimate, how many of those are below the rescue floor, and the number of verified holders of the worst-scoring held dataset.
+5. A summary is reported: datasets held, bytes used of the budget, wanted datasets waiting for space, candidates with a holder estimate, how many of those are below the rescue floor, and the number of verified holders of the worst-scoring held dataset, or `unknown` when no audit round for it is on record.
 6. After every run, and once a minute, [announces and holder samples](#announces-and-holder-samples) that are due are started. A due [audit round](#audits) is looked for once a minute.
 
 One download, in order:
@@ -1978,7 +1978,7 @@ The verified-holder ledger is per dataset and network group. It stores the last 
 
 The schedule is:
 
-1. **Priority set.** Keep the eight worst-scoring held datasets that are eligible for eviction, worst first. If there are fewer than eight, the worst-scoring wanted ones take the places that are left, because newer datasets push those out next. Add every dataset selected as a victim for a pending replacement, even if that temporarily makes the set larger than eight. Quarantined datasets and the index are not in it.
+1. **Priority set.** Keep the eight worst-scoring held datasets that are eligible for eviction, worst first. If there are fewer than eight, the worst-scoring held datasets that fill wants take the places that are left, because newer datasets push those out next. Add every dataset selected as a victim for a pending replacement, even if that temporarily makes the set larger than eight. Quarantined datasets and the index are not in it.
 2. **Target six, require five.** For each priority dataset, try to keep six verified groups: the required five plus one spare. The sixth does not weaken the eviction gate; it gives one expiry or failure of headroom.
 3. **Top up.** While a priority dataset has fewer than six fresh groups, run an audit round immediately and then every 6 hours. A round starts with one fresh DHT lookup; if the lookup has not completed within 60 seconds, the round has no peers. Otherwise it tries at most 12 distinct not-yet-fresh network groups from that lookup and stops early at six. Peers are still required to show a full piece set before the block request.
 4. **Refresh.** Refresh each passing group when its pass is 6 days old. If the refresh gives no answer twice, start a top-up round at once; the old pass remains valid only until day 7.
@@ -1999,7 +1999,7 @@ For grouping:
 
 - IPv4 uses the first 24 bits (`/24`). IPv6 uses the first 32 bits (`/32`). An IPv4-mapped IPv6 address is normalized to IPv4 first.
 - A group has at most one entry in the verified-holder count, regardless of how many of its peers pass. A later pass in the same group only refreshes that entry.
-- This client never audits itself and never adds its own holder count to the five. Every address assigned to a local interface, and the client's observed public address when known, has its whole group excluded from the five. A second peer in the same group is therefore not “other” for this purpose. A client learns its public address when a lookup returns it and the audit's handshake answers with the client's own peer ID: that audit has no result, the group's passes go, and the group is left out until the client restarts.
+- This client never audits itself and never adds its own holder count to the five. Every address assigned to a local interface, and the client's observed public address when known, has its whole group excluded from the five. A second peer in the same group is therefore not “other” for this purpose. A client learns its public address when a lookup returns it and the audit's handshake answers with the client's own peer ID: that audit has no result, the group's passes go, and the group is left out until the client restarts. A peer ID is not a secret, so another peer can answer with this client's. That can take away only a group in which the peer has an address, and there it can already remove the pass by sending wrong data. It can only delay an eviction, while counting a group that may be the client's own could allow one. No answer over the network proves more, because a peer could relay the question to this client.
 - Loopback, private, link-local, carrier-grade NAT, multicast, unspecified, documentation, benchmarking and reserved addresses are not written to the verified-holder ledger. A private address is not evidence of a distinct public holder. The special-purpose test is part of the pure placement function, with fixed test addresses.
 - A peer reached on a public address is grouped by the address actually used for the audit, not by a hostname, peer ID, DHT token or address it reports about itself.
 
@@ -2214,7 +2214,7 @@ Every number used above is collected here. “Existing” means it was already i
 | Verified holders needed to evict | 5 other network groups | Per victim, all passing audits started after the victim stopped serving and still younger than seven days |
 | IPv4 verified-holder group | /24 | At most one verified holder per group; existing |
 | IPv6 verified-holder group | /32 | At most one verified holder per group; existing |
-| Priority audit set | 8 worst-scoring held datasets | Plus pending victims; new |
+| Priority audit set | 8 worst-scoring held datasets, those eligible for eviction first | Plus pending victims; new |
 | Priority verified-holder target | 6 groups | Five required plus one spare; new |
 | Priority audit top-up interval | 6 hours | While below target; new |
 | Priority audit attempts per round | 12 network groups | Bounds top-up work; new |
@@ -3342,7 +3342,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Reserve | 10% of the budget, rounded up to a whole byte (decided by TOOT-43); staging uses actual free headroom (TOOT-82) |
 | Minimum budget | 10 GB (10,000,000,000 bytes) (decided by TOOT-43) |
 | Audit block | 16 KiB; a final block shorter than 16 KiB uses its exact length |
-| Priority audit set | 8 worst-scoring held datasets, plus pending eviction victims |
+| Priority audit set | 8 worst-scoring held datasets, those eligible for eviction first, plus pending eviction victims |
 | Priority verified-holder target | 6 groups (5 required plus 1 spare) |
 | Priority audit top-up interval | 6 hours |
 | Priority audit attempts per round | 12 network groups |
