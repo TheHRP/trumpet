@@ -266,7 +266,7 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 			idle[id] = bytes
 		}
 	}
-	var charged []string
+	charged := make(map[string]bool)
 	for {
 		result = place.Fill(place.FillInput{
 			ClientID:     h.opts.ClientID,
@@ -289,18 +289,18 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 		// that one is looked at again.
 		for id, bytes := range idle {
 			charge(id, bytes)
-			charged = append(charged, id)
+			charged[id] = true
 		}
 		clear(idle)
 		for id, bytes := range usage.Partials {
-			if _, running := h.active[id]; !running && !slices.Contains(charged, id) {
+			if _, running := h.active[id]; !running && !charged[id] {
 				idle[id] = bytes
 			}
 		}
 	}
 	waiting = len(result.WaitingForEviction)
-	for _, id := range charged {
-		if slices.Contains(result.WantedIDs, id) {
+	for _, id := range result.WantedIDs {
+		if charged[id] {
 			waiting++
 		}
 	}
@@ -466,6 +466,9 @@ func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 	h.running++
 	go func() {
 		for i, dataset := range slices.Concat(vouched, unchecked) {
+			if ctx.Err() != nil {
+				break
+			}
 			h.results <- h.open(ctx, dataset, i < len(vouched))
 		}
 		h.results <- holdResult{kind: checkingDone}

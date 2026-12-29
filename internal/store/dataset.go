@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // CheckDatasetTorrent accepts metadata only when its info hash is datasetID and
@@ -70,10 +71,19 @@ func (s *Store) LoadDatasetTorrent(datasetID string) ([]byte, error) {
 
 // ActivatePartial moves a finished download from partial/<dataset ID>/ to
 // <dataset ID>/ in one rename. The caller has verified every piece and closed
-// the torrent. It never replaces an existing dataset folder.
+// the torrent. The files are flushed first, because state will vouch for them
+// by name and size alone. It never replaces an existing dataset folder.
 func (s *Store) ActivatePartial(datasetID string) error {
 	if !ValidDatasetID(datasetID) {
 		return invalidDatasetIDError(datasetID)
+	}
+	// A dataset can hold thousands of files, so this does not hold the lock.
+	partial, err := s.PartialDir(datasetID)
+	if err != nil {
+		return err
+	}
+	if err := syncTree(partial); err != nil {
+		return fmt.Errorf("store: flush dataset %s: %w", datasetID, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,4 +107,19 @@ func (s *Store) ActivatePartial(datasetID string) error {
 	_ = syncDirectory(s.root)
 	_ = syncDirectory(filepath.Dir(from))
 	return nil
+}
+
+// syncTree flushes every folder and regular file below root. Windows flushes a
+// file only through a handle that can write, which a finished, read-only file
+// does not give; there the swarm client's own flush has to do.
+func syncTree(root string) error {
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || entry.Type().IsRegular() && runtime.GOOS != "windows" {
+			return syncDirectory(path) // it opens and flushes a file just as well
+		}
+		return nil
+	})
 }

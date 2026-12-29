@@ -95,3 +95,37 @@ func TestActivatePartial(t *testing.T) {
 		t.Errorf("the refused partial download is gone: %v", err)
 	}
 }
+
+// A running download renames files while the disk is measured.
+func TestDiskUsageWhileFilesAreRenamed(t *testing.T) {
+	s := openTestStore(t)
+	partial, err := s.PartialDir(strings.Repeat("ab", 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(partial, "a")
+	if err := errors.Join(os.MkdirAll(partial, 0o700), os.WriteFile(name, []byte("data"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = os.Rename(name, name+".part")
+				_ = os.Rename(name+".part", name)
+			}
+		}
+	}()
+	for range 200 {
+		if _, err := s.DiskUsage(); err != nil {
+			t.Errorf("DiskUsage: %v", err)
+			break
+		}
+	}
+	close(stop)
+	<-done
+}

@@ -31,6 +31,17 @@ func (s *Store) DiskUsage() (DiskUsage, error) {
 	if err := s.checkOpenLocked(); err != nil {
 		return DiskUsage{}, err
 	}
+	// A file renamed during the walk can be missed under both names, which
+	// would make the total too small. Outside partial/ that is rare, so the
+	// walk starts again.
+	usage, err := s.walkUsage()
+	for try := 1; try < 5 && errors.Is(err, fs.ErrNotExist); try++ {
+		usage, err = s.walkUsage()
+	}
+	return usage, err
+}
+
+func (s *Store) walkUsage() (DiskUsage, error) {
 	usage := DiskUsage{Datasets: make(map[string]int64), Partials: make(map[string]int64)}
 	total, err := walkBytes(s.root, func(relative string, isDir bool, size int64) {
 		folder, rest, below := strings.Cut(filepath.ToSlash(relative), "/")
@@ -86,20 +97,27 @@ func treeBytes(root string) (int64, error) {
 	return walkBytes(root, func(string, bool, int64) {})
 }
 
+// inPartial reports whether path, relative to the data directory, is inside
+// partial/.
+func inPartial(relative string) bool {
+	return strings.HasPrefix(filepath.ToSlash(relative), "partial/")
+}
+
 // walkBytes sums the logical file sizes below root and shows visit every
 // folder, with size 0, and every counted file. A file that disappears during
-// the walk is not counted: a running download renames its files as they finish.
+// the walk is an error, except inside partial/ below root: a running download
+// renames its files all the time, and its caller charges it at its full size.
 func walkBytes(root string, visit func(relative string, isDir bool, size int64)) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		relative, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
 		if err != nil {
-			if path != root && errors.Is(err, fs.ErrNotExist) {
+			if inPartial(relative) && errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
-			return err
-		}
-		relative, err := filepath.Rel(root, path)
-		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
@@ -107,10 +125,10 @@ func walkBytes(root string, visit func(relative string, isDir bool, size int64))
 			return nil
 		}
 		info, err := entry.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		if err != nil {
+			if inPartial(relative) && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
