@@ -10,9 +10,9 @@
 // string holding the complete statement file.
 //
 // A follower holds complete signed items and re-puts them without a private
-// key. Only SignRecord, SignRootItem and SignStatementItem need a private key: a
-// publisher calls the first two, and an offline signer the last. No function here starts a timer or a goroutine that
-// outlives its call.
+// key. Only SignRecord, SignRootItem and SignStatementItem need a private key:
+// a publisher calls the first two, and an offline signer the last. No function
+// here starts a timer or a goroutine that outlives its call.
 package feed
 
 import (

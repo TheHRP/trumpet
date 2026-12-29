@@ -89,7 +89,10 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 	}
 	sort.Slice(others, bySigner(others))
 
-	for count := len(others); count >= 0; count-- {
+	// Count up, so a file with many signature lines costs only the few
+	// encodings that fit.
+	var value []byte
+	for count := 0; count <= len(others); count++ {
 		lines := append(append([]keys.Signature(nil), own...), others[:count]...)
 		sort.Slice(lines, bySigner(lines))
 		statement.Signatures = lines
@@ -97,16 +100,19 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 		if file == nil {
 			return Item{}, errors.New("feed: statement cannot be encoded")
 		}
-		value := EncodeStatementValue(file)
-		if len(value) > swarm.MaxValueSize {
-			continue
+		larger := EncodeStatementValue(file)
+		if len(larger) > swarm.MaxValueSize {
+			break
 		}
-		item := Item{Salt: salt, Sequence: sequence, Value: value}
-		copy(item.Key[:], public)
-		copy(item.Signature[:], key.Sign(swarm.SigningBytes(salt, sequence, value)))
-		return item, nil
+		value = larger
 	}
-	return Item{}, swarm.ErrValueTooBig
+	if value == nil {
+		return Item{}, swarm.ErrValueTooBig
+	}
+	item := Item{Salt: salt, Sequence: sequence, Value: value}
+	copy(item.Key[:], public)
+	copy(item.Signature[:], key.Sign(swarm.SigningBytes(salt, sequence, value)))
+	return item, nil
 }
 
 // PutStatementItem puts a ready-made key-statement item. It needs no private
