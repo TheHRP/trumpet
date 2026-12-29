@@ -151,3 +151,15 @@ func TestReloadedPassNeedsAPort(t *testing.T) {
 		}
 	}
 }
+
+func TestNoTimeIsNoPass(t *testing.T) {
+	id := [20]byte{1}
+	l := NewLedger(nil, nil)
+	l.Record(Result{Peer: "45.33.1.1:1", DatasetID: id, Outcome: Pass})
+	if got := l.Passes(); len(got) != 0 {
+		t.Errorf("a result without a time left %+v", got)
+	}
+	if younger(time.Time{}, time.Time{}, Validity) {
+		t.Error("never is taken for just now")
+	}
+}

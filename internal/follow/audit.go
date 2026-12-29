@@ -201,16 +201,18 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	// is not damaged.
 	_, dropped := h.drops[id]
 	_, folderErr := h.store.PlainDatasetDir(id)
+	// A link may have been made during the round, also one that passed.
+	err := errors.Join(result.err, folderErr)
 	switch {
-	case result.err == nil || dropped || stopped || !h.seeding[id]:
+	case err == nil || dropped || stopped || !h.seeding[id]:
 	case h.store.CheckPresent() != nil:
-		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
-	case errors.Is(result.err, swarm.ErrPieceMismatch) && folderErr == nil:
+		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
+	case hopeless(err):
+		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
+	case errors.Is(err, swarm.ErrPieceMismatch) && folderErr == nil:
 		h.damaged(result.dataset)
-	case hopeless(result.err):
-		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
 	default:
-		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
+		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
 	}
 	h.applyDrops(ctx)
 	if stopped {
@@ -321,12 +323,16 @@ func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
 	return io.ErrUnexpectedEOF
 }
 
-// copyFilePart returns ErrPieceMismatch for a file that is missing or too short.
+// copyFilePart returns ErrPieceMismatch for a file that is missing, too short or
+// not a file.
 // Any other error may pass, and does not show that the copy is damaged.
 func copyFilePart(w io.Writer, dir, name string, from, length int64) error {
 	file, err := os.OpenInRoot(dir, filepath.FromSlash(name))
 	if err == nil {
 		defer file.Close()
+		if info, err := file.Stat(); err == nil && !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a file", swarm.ErrPieceMismatch, name)
+		}
 		_, err = io.CopyN(w, io.NewSectionReader(file, from, length), length)
 	}
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, io.EOF) {

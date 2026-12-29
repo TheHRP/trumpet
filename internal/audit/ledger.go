@@ -96,7 +96,9 @@ func (l *Ledger) AddOwn(address netip.Addr) {
 // copy that cannot be used, says nothing about an earlier pass.
 func (l *Ledger) Record(result Result) {
 	peer, group, ok := parsePeer(result.Peer)
-	if !ok || l.own[group] {
+	// The state cache cannot hold a time from before 1970, and no clock that is
+	// set gives one.
+	if !ok || l.own[group] || result.Time.Unix() <= 0 {
 		return
 	}
 	key := passKey{result.DatasetID, group}
@@ -154,10 +156,11 @@ func CountVerifiedHolders(passes []PassRecord, datasetID [20]byte, now time.Time
 	return newVerifiedHolderCount(len(groups))
 }
 
-// younger reports whether t is in the past, or now, and less than age ago.
+// younger reports whether t is in the past, or now, and less than age ago. The
+// zero time is never.
 func younger(t, now time.Time, age time.Duration) bool {
 	elapsed := now.Sub(t)
-	return elapsed >= 0 && elapsed < age
+	return !t.IsZero() && elapsed >= 0 && elapsed < age
 }
 
 // wholeSeconds is t as the state cache keeps it. It also drops the monotonic

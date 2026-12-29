@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
+	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -163,6 +164,7 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 		},
 		"short":   func(path string, _ int) error { return os.Truncate(path, 0) },
 		"missing": func(path string, _ int) error { return os.Remove(path) },
+		"folder":  func(path string, _ int) error { return errors.Join(os.Remove(path), os.Mkdir(path, 0o700)) },
 		"linked": func(path string, _ int) error {
 			return errors.Join(os.Rename(path, path+".moved"), os.Symlink(path+".moved", path))
 		},
@@ -230,6 +232,22 @@ func TestTakingADatasetAwayEndsItsAudits(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The round itself ended well, but a link appeared while it ran.
+func TestLinkMadeDuringAnAuditRound(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.startJob(context.Background(), id)
+	f.check(os.Symlink(f.root, filepath.Join(v.dir, id, "link")))
+	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}})
+	v.settle()
+	if record, _ := v.holder.state.Dataset(id); v.holder.seeding[id] || record.Complete {
+		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
+	}
+	wantReason(t, v.reasons(EventHoldProblem), id, "left alone and not seeded")
 }
 
 func TestAuditsNeedTheOwnAddresses(t *testing.T) {
