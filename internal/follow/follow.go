@@ -282,7 +282,7 @@ type Follower struct {
 	// lastPut holds the time of each DHT item's last successful put, by the
 	// item's signature, which covers its salt, sequence and value.
 	lastPut map[[64]byte]time.Time
-	// messages is set while Run passes records between peers.
+	// messages is set from PassRecords or the start of Run until Run ends.
 	messages *recordMessages
 	retiring map[[20]byte]retiringIndex
 
@@ -370,6 +370,19 @@ func (f *Follower) CurrentIndex() (index.DirectoryVerification, bool) {
 		return index.DirectoryVerification{}, false
 	}
 	return *held, true
+}
+
+// LoadHeld verifies and seeds the index an earlier run left, without looking
+// the feed up in the DHT, and returns it as CurrentIndex does. It reports false
+// when there is none or it does not load; the next check then repairs it or
+// gives the reason.
+func (f *Follower) LoadHeld(ctx context.Context) (index.DirectoryVerification, bool) {
+	f.mu.Lock()
+	if !f.loaded {
+		_ = f.load(ctx, f.now())
+	}
+	f.mu.Unlock()
+	return f.CurrentIndex()
 }
 
 func (f *Follower) now() time.Time {

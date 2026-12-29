@@ -79,8 +79,9 @@ func (c *memberClient) HintPeers(_ [20]byte, peers []string) {
 	c.change(func(c *memberClient) { c.hints = append(c.hints, peers...) })
 }
 
-// startMember runs a follower at ip:43002 and waits for its first check.
-func (f *fixture) startMember(t *testing.T, ip string) *member {
+// startMember runs a follower at ip:43002 and waits for its first check. before
+// is called ahead of Run.
+func (f *fixture) startMember(t *testing.T, ip string, before ...func(*Follower)) *member {
 	t.Helper()
 	dataStore, err := store.Open(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
@@ -101,6 +102,9 @@ func (f *fixture) startMember(t *testing.T, ip string) *member {
 	follower, err := New(opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, call := range before {
+		call(follower)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -262,6 +266,28 @@ func TestRecordReachesAClientWithoutTheDHT(t *testing.T) {
 
 // TestPeerRecordIsKeptUntilItsIndexArrives fails the first download. The
 // record must survive to the next check although the DHT is still down.
+// TestRecordReachesAClientThatCheckedBeforeRun covers `trumpet follow`, which
+// opens the index in a single check and calls Run only after the class gate.
+func TestRecordReachesAClientThatCheckedBeforeRun(t *testing.T) {
+	f := newFixture(t)
+	first := f.entry(f.root.StatementID(), 1)
+	f.publish(f.versionDir(1), f.log(t, []index.Entry{first}), 1)
+	a := f.startMember(t, "10.0.0.1")
+	b := f.startMember(t, "10.0.0.2", func(follower *Follower) {
+		follower.PassRecords()
+		if _, err := follower.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, m := range []*member{a, b} {
+		m.clock.Advance(2 * RecordMessageInterval)
+	}
+	b.client.change(func(client *memberClient) { client.dhtErr = errors.New("DHT blocked") })
+	secondHash := f.publishTwo(t, first)
+	a.clock.Advance(DefaultCheckInterval)
+	eventually(t, "B adopts version 2 from A", func() bool { return b.holds(secondHash) })
+}
+
 func TestPeerRecordIsKeptUntilItsIndexArrives(t *testing.T) {
 	f := newFixture(t)
 	first := f.entry(f.root.StatementID(), 1)

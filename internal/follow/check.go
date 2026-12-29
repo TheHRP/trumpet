@@ -480,6 +480,7 @@ func (f *Follower) verifyPieces(ctx context.Context, infoHash [20]byte) error {
 }
 
 func (f *Follower) fetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
+	f.listen(infoHash)
 	fetchCtx, cancel := f.withIndexTimeout(ctx)
 	torrent, err := f.opts.Client.FetchMetadata(fetchCtx, infoHash)
 	cause := context.Cause(fetchCtx)

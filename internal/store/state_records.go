@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -277,6 +278,29 @@ func (s *State) Quarantines() []QuarantineState {
 		}
 	}
 	return out
+}
+
+// SetFollowChoices records the budget and the collection filters of the last
+// follow that passed the class gate. It replaces the earlier filters as a
+// whole and keeps unknown fields on every record that stays.
+func (s *State) SetFollowChoices(budget int64, only, skip []string) error {
+	bytes := []StateField{{Name: "bytes", Value: strconv.FormatInt(budget, 10)}}
+	if err := s.putKnown("budget", "", bytes); err != nil {
+		return err
+	}
+	for typeName, names := range map[string][]string{"only": only, "skip": skip} {
+		for _, old := range s.Records() {
+			if old.Type == typeName && !slices.Contains(names, old.Key) {
+				s.RemoveRecord(old.Type, old.Key)
+			}
+		}
+		for _, name := range names {
+			if err := s.putKnown(typeName, name, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func validateKnownRecord(record StateRecord) error {

@@ -23,7 +23,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Root item** | The feed key hint's BEP 44 mutable item whose value is the exact root statement file. The address hash authenticates the root; the item's BEP 44 signature only locates it. |
 | **Ready-to-put item** | A complete signed BEP 44 mutable item in the version-1 item file: key, salt, transport sequence, bencoded value and signature. It can be put and re-put without a private key. The root item, DHT record and key-statement items all use this file form. |
 | **Feed address** | The text a volunteer obtains. It carries the root Statement ID and a feed key hint. The hash is the feed's identity and the only trust root; the hint finds the root item. |
-| **Class** | A label a feed declares in its root statement, such as `open`. `follow` and `retrieve` refuse any class other than `open` without `--accept-class`. |
+| **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses a class this release does not implement. `follow` and `retrieve` refuse any other class but `open` without `--accept-class`. |
 | **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
 | **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
 | **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession or a delayed trustee replacement. |

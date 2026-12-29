@@ -391,11 +391,27 @@ func strike(strikes *[]time.Time, now time.Time) bool {
 	return len(*strikes) >= MessageStrikes
 }
 
+// PassRecords registers the record message on every index torrent opened from
+// now on. Run does this itself. Call it before a CheckOnce that Run will
+// follow: a connection made before the registration never carries the message.
+// Nothing is sent or read until Run starts.
+func (f *Follower) PassRecords() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.passRecords()
+}
+
+func (f *Follower) passRecords() *recordMessages {
+	if f.messages == nil {
+		f.messages = newRecordMessages(f.opts.Client.(swarm.FollowerClient), f.clock, f.address.RootHash)
+	}
+	return f.messages
+}
+
 // startMessages begins passing records and returns the function that stops it.
 func (f *Follower) startMessages(ctx context.Context) (*recordMessages, func()) {
-	messages := newRecordMessages(f.opts.Client.(swarm.FollowerClient), f.clock, f.address.RootHash)
 	f.mu.Lock()
-	f.messages = messages
+	messages := f.passRecords()
 	if f.hasHeld {
 		// Opened by an earlier single check.
 		messages.listen(f.heldInfoHash)
@@ -415,7 +431,7 @@ func (f *Follower) startMessages(ctx context.Context) (*recordMessages, func()) 
 }
 
 // listen registers the record message on an index torrent before it opens.
-// One-shot and single checks pass no records.
+// One-shot checks, and single checks without PassRecords, pass no records.
 func (f *Follower) listen(infoHash [20]byte) {
 	if f.messages != nil {
 		f.messages.listen(infoHash)

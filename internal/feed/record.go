@@ -216,7 +216,7 @@ func GetRecordDetailed(ctx context.Context, dht swarm.DHT, root [32]byte, curren
 		return Record{}, false, nil
 	}
 	if err != nil {
-		return Record{}, false, err
+		return Record{}, false, fmt.Errorf("%w: %w", ErrDHTUnavailable, err)
 	}
 	item := Item{
 		Key:       key,
