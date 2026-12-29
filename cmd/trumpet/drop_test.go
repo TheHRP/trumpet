@@ -263,4 +263,16 @@ func TestDropInterrupted(t *testing.T) {
 		t.Errorf("exit code = %d, want 130", code)
 	}
 	wantText(t, "stderr", stderr, "is recorded", "interrupted")
+
+	// With no client running, nothing has begun yet.
+	client.Close()
+	before, drops := listing(t, dir), dropsFile(t, dir)
+	code, stdout, stderr := runDropTest(otherID, "--data-dir", dir)
+	if code != 130 || stdout != "" {
+		t.Errorf("exit code = %d, stdout = %q; want 130", code, stdout)
+	}
+	wantText(t, "stderr", stderr, "interrupted")
+	if got := listing(t, dir); !slices.Equal(got, before) || dropsFile(t, dir) != drops {
+		t.Errorf("an interrupted drop changed the disk: %q", got)
+	}
 }

@@ -189,4 +189,55 @@ func TestDropReportsAFailedErase(t *testing.T) {
 	if _, err := os.Stat(target); err != nil {
 		t.Errorf("the link's target was touched: %v", err)
 	}
+
+	// Once the volunteer removes the link, the same drop succeeds.
+	f.check(os.Remove(filepath.Join(v.dir, id)))
+	again := v.requestDrop(id)
+	v.holder.applyDrops(context.Background())
+	v.wantAnswer(again, store.DropAnswer{Found: true})
+}
+
+// When one of two waiting commands cannot be told, the other's answer must not
+// make the next one say that nothing was held.
+func TestDropKeepsTheAnswerForACommandStillWaiting(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	handoffs := []*store.DropHandoff{v.requestDrop(id), v.requestDrop(id)}
+	requests, err := v.store.DropRequests()
+	f.check(err)
+	// A folder where the answer has to go makes its write fail.
+	blocked := filepath.Join(v.dir, "control", requests[1].Token+".ack")
+	f.check(os.MkdirAll(filepath.Join(blocked, "x"), 0o700))
+	v.holder.applyDrops(context.Background())
+	f.check(os.RemoveAll(blocked))
+	v.holder.applyDrops(context.Background())
+	for _, handoff := range handoffs {
+		v.wantAnswer(handoff, store.DropAnswer{Found: true, Freed: holdSize})
+	}
+}
+
+// A dataset folder that disappears is fetched again, also while the dataset
+// waits to be opened, and never has two jobs at once.
+func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	f.check(v.client.Release(datasetInfoHash(id), filepath.Join(v.dir, id)))
+	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+	delete(v.holder.seeding, id)
+	v.follow(f.datasets)
+	v.wantHeld(idsOf(f.datasets)...)
+
+	f.check(os.Remove(filepath.Join(v.dir, "state")))
+	v.restart()
+	v.holder.check(context.Background(), f.datasets) // opens the first of the two
+	waiting := v.holder.queue[0].dataset.DatasetID
+	f.check(os.RemoveAll(filepath.Join(v.dir, waiting)))
+	_, err := v.holder.plan(context.Background())
+	f.check(err)
+	v.settle()
+	v.wantHeld(idsOf(f.datasets)...)
 }

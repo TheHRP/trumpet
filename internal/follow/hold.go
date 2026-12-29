@@ -230,11 +230,11 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		return HoldSummary{}, fmt.Errorf("read the local drop list: %w", err)
 	}
 	h.drops = drops
-	h.openHeld(ctx)
 	usage, err := h.store.DiskUsage()
 	if err != nil {
 		return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
 	}
+	h.openHeld(ctx, usage)
 	result, waiting := h.fill(usage, drops)
 	for _, warning := range result.Warnings {
 		h.problemOnce("", errors.New(warning))
@@ -253,7 +253,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		if dropStatus.Blocked || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
 			break
 		}
-		if h.tried[dataset.DatasetID] < h.round {
+		if h.tried[dataset.DatasetID] < h.round && h.jobs[dataset.DatasetID] == nil {
 			h.download(ctx, dataset)
 		}
 	}
@@ -368,7 +368,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 }
 
 // startJob counts one download or opening and returns its context, which a local
-// drop of the dataset cancels.
+// drop of the dataset cancels. A dataset has one job at a time.
 func (h *holder) startJob(ctx context.Context, id string) context.Context {
 	ctx, h.jobs[id] = context.WithCancel(ctx)
 	h.running++
@@ -470,8 +470,9 @@ func stallCause(ctx context.Context, err error) error {
 
 // openHeld starts seeding the datasets on disk that this feed lists, one at a
 // time, first those the state cache vouches for, because the others need every
-// piece read.
-func (h *holder) openHeld(ctx context.Context) {
+// piece read. A dataset whose folder has gone is forgotten, so that fill may
+// fetch it again.
+func (h *holder) openHeld(ctx context.Context, usage store.DiskUsage) {
 	if h.checking || ctx.Err() != nil {
 		return
 	}
@@ -485,6 +486,10 @@ func (h *holder) openHeld(ctx context.Context) {
 	}
 	var vouched, unchecked []queuedOpen
 	for _, folder := range onDisk {
+		if _, there := usage.Datasets[folder.ID]; !there {
+			h.state.RemoveRecord("dataset", folder.ID)
+			continue
+		}
 		dataset, known := log[folder.ID]
 		_, dropped := h.drops[folder.ID]
 		switch {
@@ -512,10 +517,11 @@ func (h *holder) openNext(ctx context.Context) {
 	for len(h.queue) > 0 && ctx.Err() == nil {
 		next := h.queue[0]
 		h.queue = h.queue[1:]
-		if _, dropped := h.drops[next.dataset.DatasetID]; dropped {
+		id := next.dataset.DatasetID
+		if _, dropped := h.drops[id]; dropped || h.jobs[id] != nil {
 			continue
 		}
-		ctx := h.startJob(ctx, next.dataset.DatasetID)
+		ctx := h.startJob(ctx, id)
 		go func() { h.results <- h.open(ctx, next.dataset, next.vouched) }()
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/swarm"
@@ -55,6 +56,14 @@ func (h *holder) applyDrops(ctx context.Context) {
 			h.eraseDropped(id)
 		}
 	}
+	// What stopped an erase may be gone together with the files.
+	for id, answer := range h.erased {
+		if answer.Problem != "" && !slices.Contains(onDisk, id) {
+			answer.Problem = ""
+			h.erased[id] = answer
+			delete(h.eraseTries, id)
+		}
+	}
 	h.answerDrops()
 }
 
@@ -103,7 +112,7 @@ func (h *holder) answerDrops() {
 		h.problemOnce("", fmt.Errorf("read the waiting drops: %w", err))
 		return
 	}
-	answered := make(map[string]bool)
+	answered, waiting := make(map[string]bool), make(map[string]bool)
 	for _, request := range requests {
 		id := request.DatasetID
 		if _, dropped := h.drops[id]; !dropped || h.jobs[id] != nil {
@@ -115,13 +124,15 @@ func (h *holder) answerDrops() {
 		}
 		if err := h.store.AnswerDrop(request, answer); err != nil {
 			h.problemOnce(id, fmt.Errorf("answer the waiting drop: %w", err))
+			waiting[id] = true
 			continue
 		}
 		answered[id] = true
 	}
-	// Two commands can wait for the same dataset, so forget it only now.
+	// Two commands can wait for the same dataset, so forget the erase only when
+	// both know of it.
 	for id := range answered {
-		if h.erased[id].Problem == "" {
+		if h.erased[id].Problem == "" && !waiting[id] {
 			delete(h.erased, id)
 		}
 	}

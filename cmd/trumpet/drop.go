@@ -67,6 +67,9 @@ func runDrop(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := retrieveSignalContext()
 	defer stop()
+	// After the first interrupt, a second one ends the process at once, also in
+	// the middle of an erase. The drop is recorded by then.
+	context.AfterFunc(ctx, stop)
 	answer, recorded, err := dropDataset(ctx, *dataDir, id, stderr)
 	if err == nil && answer.Problem != "" {
 		err = errors.New(answer.Problem)
@@ -101,6 +104,9 @@ func dropDataset(ctx context.Context, dataDir, id string, stderr io.Writer) (ans
 		data, err := store.OpenExisting(dataDir)
 		if err == nil {
 			defer data.Close()
+			if err := ctx.Err(); err != nil {
+				return answer, recorded, err
+			}
 			answer, done, err := dropLocked(data, id, stderr)
 			return answer, recorded || done, err
 		}

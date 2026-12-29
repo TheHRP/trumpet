@@ -250,7 +250,8 @@ func (s *Store) refuseIndexLocked(id string) error {
 }
 
 // DroppedOnDisk returns the datasets in drops that still have files here, in
-// order: the erase after their drop has not happened yet, or failed.
+// order: the erase after their drop has not happened yet, or failed. A dataset
+// that cannot be looked for counts as here, so that its erase reports why.
 func (s *Store) DroppedOnDisk(drops map[string]struct{}) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -261,7 +262,7 @@ func (s *Store) DroppedOnDisk(drops map[string]struct{}) ([]string, error) {
 	for id := range drops {
 		if slices.ContainsFunc(datasetCopies(id), func(folder string) bool {
 			_, err := os.Lstat(filepath.Join(s.root, folder))
-			return err == nil
+			return !errors.Is(err, fs.ErrNotExist)
 		}) {
 			ids = append(ids, id)
 		}

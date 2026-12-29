@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +146,25 @@ func TestLoadDropsWaitsForAnAppend(t *testing.T) {
 	drops, status, err := s.LoadDrops(dropNow)
 	if _, ok := drops[id]; !ok || err != nil || status.Blocked {
 		t.Errorf("LoadDrops = %v, %+v, %v", drops, status, err)
+	}
+}
+
+// A copy that cannot be looked for must not pass for one that is not there.
+func TestDroppedOnDiskReportsWhatItCannotCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports a path below a file as missing")
+	}
+	s := openTestStore(t)
+	id := strings.Repeat("1", 40)
+	drops := map[string]struct{}{id: {}}
+	if ids, err := s.DroppedOnDisk(drops); err != nil || len(ids) != 0 {
+		t.Fatalf("DroppedOnDisk = %v, %v; want none", ids, err)
+	}
+	writeTestFile(t, filepath.Join(s.Root(), "quarantine"), 1)
+	if ids, err := s.DroppedOnDisk(drops); err != nil || len(ids) != 1 {
+		t.Errorf("DroppedOnDisk = %v, %v; want the dataset", ids, err)
+	}
+	if _, _, err := s.EraseDataset(id); err == nil {
+		t.Error("EraseDataset hid that it could not look")
 	}
 }
