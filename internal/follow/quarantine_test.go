@@ -1,0 +1,583 @@
+package follow
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+const day = 24 * time.Hour
+
+func TestDecideOrder(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ago := func(d time.Duration) time.Time { return now.Add(-d) }
+	never := time.Time{}
+	for _, test := range []struct {
+		name          string
+		status        index.DatasetStatus
+		quarantined   bool
+		seen, checked time.Time
+		want          orderAction
+		until         time.Time
+	}{
+		{"listed", index.StatusListed, false, never, now, keepSeeding, never},
+		{"retired", index.StatusRetired, false, never, now, keepSeeding, never},
+		{"listed again", index.StatusListed, true, never, never, resumeSeeding, never},
+		{"retired again", index.StatusRetired, true, never, never, resumeSeeding, never},
+		{"deleted now", index.StatusDeleted, false, now, now, waitToErase, now.Add(30 * day)},
+		{"deleted, a second early", index.StatusDeleted, true, ago(30*day - time.Second), now, waitToErase, now.Add(time.Second)},
+		{"deleted, on the day", index.StatusDeleted, true, ago(30 * day), now, eraseNow, now},
+		{"voided, a second early", index.StatusVoided, true, ago(30*day - time.Second), now, waitToErase, now.Add(time.Second)},
+		{"voided, on the day", index.StatusVoided, true, ago(30 * day), now, eraseNow, now},
+		{"no completed check", index.StatusDeleted, true, ago(90 * day), never, waitToErase, ago(60 * day)},
+		{"the check started too early", index.StatusDeleted, true, ago(30 * day), ago(time.Second), waitToErase, now},
+		{"the clock was set back after the check", index.StatusDeleted, true, ago(20 * day), now.Add(20 * day), waitToErase, now.Add(10 * day)},
+		{"first seen in the future", index.StatusDeleted, true, now.Add(10 * day), now, waitToErase, now.Add(30 * day)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			action, until := decideOrder(test.status, test.quarantined, test.seen, test.checked, now, DefaultQuarantine)
+			if action != test.want || !until.Equal(test.until) {
+				t.Errorf("got %v until %v, want %v until %v", action, until, test.want, test.until)
+			}
+		})
+	}
+}
+
+// orderFixture is a holdFixture whose datasets are listed by a signed log.
+type orderFixture struct {
+	*holdFixture
+	keys    *fixture
+	entries []index.Entry
+}
+
+func newOrderFixture(t *testing.T, count int) *orderFixture {
+	t.Helper()
+	f := &orderFixture{holdFixture: newHoldFixture(t, count), keys: newFixture(t)}
+	for _, dataset := range f.datasets {
+		f.list(dataset)
+	}
+	return f
+}
+
+func (f *orderFixture) append(entry index.Entry, err error) string {
+	f.t.Helper()
+	f.check(err)
+	f.entries = append(f.entries, entry)
+	return entry.Hash()
+}
+
+func (f *orderFixture) head() string {
+	if len(f.entries) == 0 {
+		return f.keys.root.StatementID()
+	}
+	return f.entries[len(f.entries)-1].Hash()
+}
+
+func (f *orderFixture) list(d index.Dataset) string {
+	f.t.Helper()
+	return f.append(index.NewAdd(f.head(), d.DatasetID, d.Name, d.Size, d.Collection, d.Weight, f.keys.feedKey))
+}
+
+func (f *orderFixture) retire(id string) string {
+	f.t.Helper()
+	return f.append(index.NewRetire(f.head(), id, f.keys.operator))
+}
+
+func (f *orderFixture) delete(id string, signers ...keys.Key) string {
+	f.t.Helper()
+	if len(signers) == 0 {
+		signers = []keys.Key{f.keys.operator}
+	}
+	return f.append(index.NewDelete(f.head(), id, signers...))
+}
+
+func (f *orderFixture) void(target string) string {
+	f.t.Helper()
+	return f.append(index.NewVoid(f.head(), target, f.keys.operator))
+}
+
+// log is the whole log so far, with every signature checked.
+func (f *orderFixture) log() index.Log {
+	f.t.Helper()
+	log := f.keys.log(f.t, f.entries)
+	set := keys.ResolveKeySet(f.keys.root, []keys.ObservedStatement{{Statement: f.keys.statement, FirstSeen: f.clock.Now()}}, f.clock.Now())
+	f.check(index.VerifyAuthorization(&log, set))
+	return log
+}
+
+// apply runs the hold step after a completed feed check.
+func (v *volunteer) apply(f *orderFixture) {
+	f.t.Helper()
+	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	v.settle()
+}
+
+// wantQuarantined checks that a dataset is not seeded and its files are exactly
+// as published.
+func (v *volunteer) wantQuarantined(id string) {
+	v.f.t.Helper()
+	dir, err := v.store.QuarantineDir(id)
+	v.f.check(err)
+	for _, published := range v.f.datasets {
+		if published.DatasetID != id {
+			continue
+		}
+		for _, name := range []string{"manifest", filepath.Join("ab", "file")} {
+			want, err := os.ReadFile(filepath.Join(v.f.root, published.Name, name))
+			v.f.check(err)
+			if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || !slices.Equal(got, want) {
+				v.f.t.Errorf("%s changed in quarantine: %v", name, err)
+			}
+		}
+	}
+	if _, known, _ := v.client.Metadata(datasetInfoHash(id)); known {
+		v.f.t.Errorf("deleted dataset %s is still open in the swarm client", id)
+	}
+}
+
+func (v *volunteer) onDisk(id string) bool {
+	v.f.t.Helper()
+	for _, parent := range []string{"", "quarantine", "partial"} {
+		if _, err := os.Stat(filepath.Join(v.dir, parent, id)); err == nil {
+			return true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			v.f.t.Error(err)
+		}
+	}
+	return false
+}
+
+func (v *volunteer) count(kind EventKind) int { return len(v.reasons(kind)) }
+
+func TestDeleteStopsSeedingAndErasesAfterThirtyDays(t *testing.T) {
+	f := newOrderFixture(t, 2)
+	gone, kept := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.wantHeld(gone, kept)
+
+	f.delete(gone)
+	start := f.clock.Now()
+	v.apply(f)
+	v.wantHeld(kept)
+	v.wantQuarantined(gone)
+	wantReason(t, v.reasons(EventDatasetQuarantined), gone, "deleted by the operator key")
+	if last := v.events[len(v.events)-2]; !last.Until.Equal(start.Add(30 * day)) {
+		t.Errorf("the report gives %v, want 30 days after %v", last.Until, start)
+	}
+	if got := v.summary(); got.Held != 1 || got.Used < 2*holdSize {
+		t.Errorf("summary = %+v; a quarantined dataset is not held but still uses the budget", got)
+	}
+
+	f.clock.Advance(29 * day)
+	v.apply(f)
+	v.wantQuarantined(gone)
+
+	// On day 30 a check that did not complete could have missed a void.
+	f.clock.Advance(day)
+	v.holder.check(context.Background(), newHeldLog(f.log(), time.Time{}))
+	v.settle()
+	v.wantQuarantined(gone)
+	if v.count(EventDatasetErased) != 0 {
+		t.Error("an erase was reported early")
+	}
+
+	v.apply(f)
+	v.apply(f)
+	v.wantHeld(kept)
+	if v.onDisk(gone) || v.count(EventDatasetErased) != 1 || v.count(EventDatasetQuarantined) != 1 {
+		t.Errorf("on disk after 30 days: %v; events: %+v", v.onDisk(gone), v.events)
+	}
+	if len(v.client.fetched) != 2 {
+		t.Errorf("fetched %v, want each dataset once", v.client.fetched)
+	}
+}
+
+func TestEntriesThatUndoADeleteRestoreFromDisk(t *testing.T) {
+	for name, undo := range map[string]func(f *orderFixture, id, deleted string){
+		"void the delete": func(f *orderFixture, _, deleted string) { f.void(deleted) },
+		"add it again":    func(f *orderFixture, _, _ string) { f.list(f.datasets[0]) },
+	} {
+		for _, retired := range []bool{false, true} {
+			if retired && name != "void the delete" {
+				continue
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newOrderFixture(t, 1)
+				id := f.datasets[0].DatasetID
+				v := f.volunteer(1, roomForAll)
+				v.apply(f)
+				if retired {
+					// The void then restores retired, which is seeded too.
+					f.retire(id)
+				}
+				deleted := f.delete(id)
+				v.apply(f)
+				v.wantQuarantined(id)
+
+				f.clock.Advance(10 * day)
+				f.source.Close()
+				undo(f, id, deleted)
+				v.client.fetched, v.client.hashed = nil, nil
+				v.apply(f)
+				v.wantHeld(id)
+				if len(v.client.fetched) != 0 || !slices.Equal(v.client.hashed, []string{id}) {
+					t.Errorf("fetched %v and hashed %v, want a piece check and no download", v.client.fetched, v.client.hashed)
+				}
+				if v.count(EventDatasetRestored) != 1 {
+					t.Errorf("events: %+v", v.events)
+				}
+				f.clock.Advance(60 * day)
+				v.apply(f)
+				v.wantHeld(id)
+			})
+		}
+	}
+}
+
+// Each case tries to end the quarantine early on day 15. wait is how long the
+// client then still has to keep the files.
+func TestNothingShortensTheQuarantine(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		meddle func(v *volunteer)
+		wait   time.Duration
+	}{
+		{"restart", func(v *volunteer) { v.restart() }, 15 * day},
+		{"state file deleted", func(v *volunteer) {
+			v.stop()
+			v.f.check(os.Remove(filepath.Join(v.dir, "state")))
+			v.start()
+		}, 15 * day},
+		{"first-seen log lost", func(v *volunteer) {
+			v.stop()
+			v.f.check(os.Remove(filepath.Join(v.dir, "first-seen")))
+			v.start()
+		}, 30 * day},
+		{"first-seen log lost while running", func(v *volunteer) {
+			v.f.check(os.Remove(filepath.Join(v.dir, "first-seen")))
+		}, 30 * day},
+		{"clock set back 10 days", func(v *volunteer) { v.f.clock.Advance(-10 * day) }, 25 * day},
+		{"clock set back 40 days", func(v *volunteer) { v.f.clock.Advance(-40 * day) }, 55 * day},
+		{"deleted again", func(v *volunteer) {}, 30 * day},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newOrderFixture(t, 1)
+			id := f.datasets[0].DatasetID
+			v := f.volunteer(1, roomForAll)
+			v.apply(f)
+			f.delete(id)
+			v.apply(f)
+			f.clock.Advance(15 * day)
+			test.meddle(v)
+			if test.name == "deleted again" {
+				f.delete(id)
+			}
+			v.apply(f)
+			v.wantQuarantined(id)
+			f.clock.Advance(test.wait - time.Second)
+			v.apply(f)
+			v.wantQuarantined(id)
+			f.clock.Advance(time.Second)
+			v.apply(f)
+			if v.onDisk(id) || v.count(EventDatasetErased) != 1 {
+				t.Errorf("still on disk; events: %+v", v.events)
+			}
+		})
+	}
+}
+
+// The wait is each client's own: it runs while the client is off, and starts in
+// full on a client that meets an old delete today.
+func TestQuarantineRunsOnThisClientsClock(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	early, late := f.volunteer(1, roomForAll), f.volunteer(2, roomForAll)
+	early.apply(f)
+	late.apply(f)
+	f.delete(id)
+	early.apply(f)
+	early.stop()
+	f.clock.Advance(40 * day)
+	early.start()
+	early.apply(f)
+	if early.onDisk(id) {
+		t.Error("a client that was off for 40 days did not erase at its first completed check")
+	}
+	late.apply(f)
+	late.wantQuarantined(id)
+	f.clock.Advance(30*day - time.Second)
+	late.apply(f)
+	late.wantQuarantined(id)
+}
+
+func TestDeleteOfADatasetNeverHeld(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.delete(id)
+	v := f.volunteer(1, roomForAll)
+	for range 3 {
+		v.apply(f)
+		f.clock.Advance(20 * day)
+	}
+	if v.onDisk(id) || len(v.client.fetched) != 0 || len(v.events) != v.count(EventHoldSummary) {
+		t.Errorf("fetched %v; events: %+v", v.client.fetched, v.events)
+	}
+}
+
+func TestDeleteStopsADownload(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.client.cut = 5
+	v.apply(f) // leaves half of it in partial/
+	v.client.cut, v.client.hang = 0, true
+	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	if v.holder.active[id] == 0 {
+		t.Fatal("the download is not running")
+	}
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+
+	f.delete(id)
+	v.events = nil
+	v.apply(f) // returns only because the download ended
+	after, err := v.store.DiskUsage()
+	f.check(err)
+	if after.Partials[id] == 0 || after.Partials[id] != usage.Partials[id] {
+		t.Errorf("the partial download went from %d to %d bytes", usage.Partials[id], after.Partials[id])
+	}
+	if v.count(EventDatasetStalled) != 0 || v.count(EventDatasetQuarantined) != 1 {
+		t.Errorf("events: %+v", v.events)
+	}
+	f.clock.Advance(30*day - time.Second)
+	v.apply(f)
+	if !v.onDisk(id) {
+		t.Error("the partial download was erased early")
+	}
+	f.clock.Advance(time.Second)
+	v.apply(f)
+	if v.onDisk(id) {
+		t.Error("the partial download was not erased")
+	}
+}
+
+// A dataset that is being opened when its delete arrives must not end up seeded.
+func TestDeleteStopsAPieceCheck(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.restart()
+	v.holder.check(context.Background(), newHeldLog(f.log(), f.clock.Now()))
+	if !v.holder.checking {
+		t.Fatal("the dataset is not being opened")
+	}
+	f.delete(id)
+	v.apply(f)
+	v.wantHeld()
+	v.wantQuarantined(id)
+}
+
+func TestRetireAndVoidFollowTheTable(t *testing.T) {
+	f := newOrderFixture(t, 3)
+	retired, voided, junk := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+
+	// Retire: held copies go on, also after a restart, and nothing new comes.
+	order := f.retire(retired)
+	v.apply(f)
+	v.restart()
+	v.apply(f)
+	v.wantHeld(retired, voided, junk)
+	other := f.volunteer(2, roomForAll)
+	other.apply(f)
+	other.wantHeld(voided, junk)
+	f.void(order)
+	v.apply(f)
+	v.wantHeld(retired, voided, junk)
+
+	// A void of the add is an ordinary delete, timed from the void.
+	f.clock.Advance(100 * day)
+	f.void(f.entries[1].Hash())
+	v.apply(f)
+	v.wantHeld(retired, junk)
+	v.wantQuarantined(voided)
+	wantReason(t, v.reasons(EventDatasetQuarantined), voided, "voided by the operator key")
+
+	// A retired dataset whose add was voided shows as voided only once the
+	// retire is voided too, so the wait starts there.
+	order = f.retire(junk)
+	f.void(f.entries[2].Hash())
+	v.apply(f)
+	v.wantHeld(retired, junk)
+	f.clock.Advance(30 * day)
+	f.void(order)
+	v.apply(f)
+	v.wantHeld(retired)
+	v.wantQuarantined(junk)
+	if v.onDisk(voided) {
+		t.Error("the voided dataset is still on disk after 30 days")
+	}
+	f.clock.Advance(30 * day)
+	v.apply(f)
+	if v.onDisk(junk) {
+		t.Error("the dataset is still on disk 30 days after it became voided")
+	}
+	v.wantHeld(retired)
+}
+
+func TestOnlyTheOperatorKeyDeletes(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.delete(id, f.keys.feedKey)
+	f.delete(id, f.keys.trustees[:3]...)
+	for range 3 {
+		v.apply(f)
+		v.wantHeld(id)
+		f.clock.Advance(20 * day)
+	}
+	// Co-signed, it is still an ordinary delete in this build.
+	f.delete(id, f.keys.operator, f.keys.trustees[0], f.keys.trustees[1], f.keys.trustees[2])
+	v.apply(f)
+	v.wantQuarantined(id)
+	f.clock.Advance(29 * day)
+	v.apply(f)
+	v.wantQuarantined(id)
+}
+
+// Without a delete entry to time it, a quarantined dataset is left alone.
+func TestQuarantineOfAnUnknownDatasetIsLeftAlone(t *testing.T) {
+	f := newOrderFixture(t, 2)
+	id := f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.delete(id)
+	v.apply(f)
+	f.entries = f.entries[:1]
+	for range 2 {
+		f.clock.Advance(40 * day)
+		v.apply(f)
+		v.wantQuarantined(id)
+	}
+	wantReason(t, v.reasons(EventHoldProblem), id, "not erased")
+}
+
+func TestCompletedCheck(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	other := errors.New("lookup failed")
+	for _, test := range []struct {
+		name     string
+		rejected bool
+		err      error
+		want     time.Time
+	}{
+		{"no error", false, nil, now},
+		{"an index refused", true, ErrCandidateRejected, now},
+		{"an index refused before", true, nil, now},
+		{"a lookup failed", false, other, time.Time{}},
+		{"a damaged held index could not be replaced", false, errors.Join(ErrHeldIndexDamaged, ErrCandidateRejected), time.Time{}},
+		{"a lookup failed and the index was refused before", true, other, time.Time{}},
+	} {
+		if got := completedCheck(Result{Now: now, Rejected: test.rejected}, test.err); !got.Equal(test.want) {
+			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
+		}
+	}
+}
+
+// TestFollowAppliesADelete is the whole path: the loop reads a signed delete
+// from the feed, and only a completed check 30 days later erases the dataset.
+func TestFollowAppliesADelete(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	k := f.keys
+	id := f.datasets[0].DatasetID
+	k.follow.opts.Hold = &HoldOptions{Budget: 1_000_000}
+	source := k.swarm.NewClient(swarm.FakeClientConfig{DataDir: f.root, Port: 43009, IP: "127.0.0.9"})
+	_, err := source.Seed(context.Background(), filepath.Join(f.root, f.datasets[0].Name), holdPiece)
+	f.check(err)
+	events := make(chan Event, 1000)
+	k.follow.opts.OnEvent = func(event Event) { events <- event }
+	// next returns the kinds reported up to and including kind.
+	next := func(kind EventKind) []EventKind {
+		t.Helper()
+		var kinds []EventKind
+		for {
+			select {
+			case event := <-events:
+				if kinds = append(kinds, event.Kind); event.Kind == kind {
+					return kinds
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("no %s event after %v", kind, kinds)
+			}
+		}
+	}
+
+	k.publish(k.versionDir(1), k.log(t, f.entries), 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = k.follow.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	next(EventDatasetCompleted)
+
+	advance := func(d time.Duration) {
+		t.Helper()
+		k.clock.waitPending(t, DefaultCheckInterval)
+		k.clock.Advance(d)
+	}
+	f.delete(id)
+	copyTree(t, k.versionDir(1), k.versionDir(2))
+	k.publish(k.versionDir(2), k.log(t, f.entries[:1], f.entries[1:]), 2)
+	advance(DefaultCheckInterval)
+	next(EventDatasetQuarantined)
+	next(EventHoldSummary)
+
+	k.dht.SetFault(errors.New("the DHT is out of reach"))
+	advance(31 * day)
+	if kinds := next(EventHoldSummary); slices.Contains(kinds, EventDatasetErased) {
+		t.Fatalf("a check that did not complete ended the quarantine: %v", kinds)
+	}
+	quarantine, err := k.store.QuarantineDir(id)
+	f.check(err)
+	if _, err := os.Stat(quarantine); err != nil {
+		t.Fatal(err)
+	}
+	k.dht.SetFault(nil)
+	advance(DefaultCheckInterval)
+	next(EventDatasetErased)
+	if _, err := os.Stat(quarantine); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dataset is still in quarantine: %v", err)
+	}
+}
+
+// The volunteer's own drop wins over an entry that lists the dataset again.
+func TestADroppedDatasetStaysInQuarantine(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.delete(id)
+	v.apply(f)
+	f.check(v.store.RecordDrop(id, f.clock.Now()))
+	f.list(f.datasets[0])
+	v.apply(f)
+	v.wantHeld()
+	v.wantQuarantined(id)
+}

@@ -1,0 +1,228 @@
+package follow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/store"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// DefaultQuarantine is how long a deleted or voided dataset stays on disk,
+// unseeded, before it is erased.
+const DefaultQuarantine = 30 * 24 * time.Hour
+
+// heldLog is what the hold step needs from the verified index.
+type heldLog struct {
+	datasets []index.Dataset
+	// orders maps each deleted or voided dataset to the hash of the delete or
+	// void in force. Its first-seen time starts the quarantine.
+	orders map[string]string
+	// checked is when the last feed check started, if it completed. It is zero
+	// after any other check, and then nothing is erased.
+	checked time.Time
+}
+
+func newHeldLog(log index.Log, checked time.Time) heldLog {
+	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), checked: checked}
+	for _, dataset := range held.datasets {
+		if takenDown(dataset.Status) {
+			position := max(dataset.DeletePosition, dataset.VoidPosition)
+			held.orders[dataset.DatasetID] = log.Entries[position-1].Hash()
+		}
+	}
+	return held
+}
+
+// takenDown reports whether a status stops seeding. A retired dataset keeps
+// being seeded. A co-signed delete is an ordinary one until TOOT-73.
+func takenDown(status index.DatasetStatus) bool {
+	return status == index.StatusDeleted || status == index.StatusVoided
+}
+
+type orderAction int
+
+const (
+	keepSeeding orderAction = iota
+	resumeSeeding
+	waitToErase
+	eraseNow
+)
+
+// decideOrder says what to do with a dataset on disk. seen is the first-seen
+// time of the delete or void in force, and checked the start of the last
+// completed feed check, or zero. An erase needs the full quarantine to have
+// passed both now and when that check started, so that the check could still
+// have found a later entry that lists the dataset again. until is the earliest
+// time of the erase. A seen time in the future counts as now, so a clock that
+// was set back never shortens the wait.
+func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, now time.Time, quarantine time.Duration) (action orderAction, until time.Time) {
+	if !takenDown(status) {
+		if quarantined {
+			return resumeSeeding, time.Time{}
+		}
+		return keepSeeding, time.Time{}
+	}
+	until = store.ClampFirstSeen(seen, now).Add(quarantine)
+	if !checked.IsZero() && store.ElapsedSince(seen, checked) >= quarantine && store.ElapsedSince(seen, now) >= quarantine {
+		return eraseNow, until
+	}
+	return waitToErase, until
+}
+
+// applyOrders applies the operator's entries to every dataset on disk: a
+// deleted or voided one stops being seeded and moves to quarantine/, one listed
+// or retired again moves back, and one whose quarantine is over is erased. A
+// partial download is never seeded, so it stays where it is and is erased at
+// the same time as a complete copy would be.
+func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) {
+	quarantined := make(map[string]bool)
+	onDisk := make(map[string]bool)
+	for _, dataset := range h.state.Datasets() {
+		onDisk[dataset.ID] = true
+	}
+	ids, err := h.store.QuarantinedDatasets()
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("list the quarantined datasets: %w", err))
+	}
+	for _, id := range ids {
+		quarantined[id], onDisk[id] = true, true
+	}
+	if ids, err = h.store.PartialDatasets(); err != nil {
+		h.problemOnce("", fmt.Errorf("list the partial downloads: %w", err))
+	}
+	for _, id := range ids {
+		onDisk[id] = true
+	}
+
+	for _, dataset := range h.log.datasets {
+		id := dataset.DatasetID
+		cancel := h.jobs[id]
+		if ctx.Err() != nil {
+			return
+		}
+		if !onDisk[id] && cancel == nil {
+			continue
+		}
+		delete(onDisk, id)
+		if takenDown(dataset.Status) {
+			if cancel != nil {
+				// finish plans again when the job has ended.
+				h.cancelled[id] = true
+				cancel()
+				continue
+			}
+			if err := h.takeDown(dataset); err != nil {
+				h.problemOnce(id, fmt.Errorf("%s in this feed's index: %w", dataset.Status, err))
+			}
+			continue
+		}
+		_, dropped := drops[id]
+		if !quarantined[id] || dropped || dropsBlocked || h.tried[id] == h.round {
+			continue
+		}
+		if err := h.restore(id); err != nil {
+			// Not fetched in this round either: the copy is still here.
+			h.tried[id] = h.round
+			h.problemOnce(id, fmt.Errorf("listed again, but still in quarantine: %w", err))
+			continue
+		}
+		h.emit(datasetEvent(EventDatasetRestored, dataset, nil))
+	}
+	for id := range onDisk {
+		if quarantined[id] {
+			h.problemOnce(id, errors.New("in quarantine, but not in this feed's index; left alone, not seeded and not erased"))
+		}
+	}
+}
+
+// takeDown stops seeding a deleted or voided dataset, moves it to quarantine/
+// and erases it when its time has come.
+func (h *holder) takeDown(dataset index.Dataset) error {
+	id := dataset.DatasetID
+	dir, err := h.store.DatasetDir(id)
+	if err != nil {
+		return err
+	}
+	if err := h.client.Release(datasetInfoHash(id), dir); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
+		return fmt.Errorf("stop seeding: %w", err)
+	}
+	delete(h.seeding, id)
+	if _, active := h.state.Dataset(id); active {
+		if err := h.store.QuarantineDataset(id); err != nil {
+			return fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
+		}
+		// Not saved for each one: a rescan forgets a folder that has moved.
+		h.state.RemoveRecord("dataset", id)
+	}
+	action, until, err := h.decide(dataset)
+	if err != nil {
+		return err
+	}
+	if action == eraseNow {
+		return h.erase(dataset)
+	}
+	if key := id + " " + h.log.orders[id]; !h.reported[key] {
+		h.reported[key] = true
+		event := datasetEvent(EventDatasetQuarantined, dataset, nil)
+		event.Until = until
+		event.Reason = "deleted by the operator key"
+		if dataset.Status == index.StatusVoided {
+			event.Reason = "its add entry was voided by the operator key"
+		}
+		h.emit(event)
+	}
+	return nil
+}
+
+func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
+	seen, err := h.orderSeen(h.log.orders[dataset.DatasetID])
+	if err != nil {
+		return waitToErase, time.Time{}, fmt.Errorf("read when its takedown was first seen: %w", err)
+	}
+	action, until := decideOrder(dataset.Status, true, seen, h.log.checked, h.clock.Now(), h.opts.Quarantine)
+	return action, until, nil
+}
+
+// orderSeen returns when this client first saw an entry. A lost record starts
+// again from now, which can only delay an erase.
+func (h *holder) orderSeen(hash string) (time.Time, error) {
+	now := h.clock.Now()
+	records, _, err := h.store.LoadFirstSeenSnapshot(now)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if seen, ok := records[entryFirstSeenKey(hash)]; ok {
+		return seen, nil
+	}
+	seen, _, err := h.store.ObserveFirstSeen(store.FirstSeenEntry, hash, now)
+	return seen, err
+}
+
+// erase is the only code that erases a dataset after a delete or void. It reads
+// the first-seen time and the clock again, so nothing is erased on an old
+// decision. This is not an eviction: the operator asked for it, so it needs no
+// verified holders and uses none of the eviction allowance.
+func (h *holder) erase(dataset index.Dataset) error {
+	if action, _, err := h.decide(dataset); err != nil || action != eraseNow {
+		return err
+	}
+	if err := h.store.DeleteDataset(dataset.DatasetID); err != nil {
+		return fmt.Errorf("erase after quarantine: %w", err)
+	}
+	h.emit(datasetEvent(EventDatasetErased, dataset, nil))
+	return nil
+}
+
+// restore moves a quarantined dataset back. It is recorded as unchecked, so
+// every piece is checked before it is seeded.
+func (h *holder) restore(id string) error {
+	if err := h.store.RestoreDataset(id); err != nil {
+		return err
+	}
+	h.record(id, false)
+	return nil
+}

@@ -159,6 +159,15 @@ const (
 	// EventDatasetStalled means a download ended early. The dataset stays
 	// wanted and is tried again after the next check.
 	EventDatasetStalled EventKind = "dataset-stalled"
+	// EventDatasetQuarantined means a dataset on disk was deleted or voided.
+	// It is no longer seeded, and is erased at the first completed feed check
+	// at or after Until. Reason says which entry asked for it.
+	EventDatasetQuarantined EventKind = "dataset-quarantined"
+	// EventDatasetRestored means a dataset left quarantine because it is listed
+	// or retired again. It is seeded once every piece has been checked.
+	EventDatasetRestored EventKind = "dataset-restored"
+	// EventDatasetErased means a dataset was erased after its quarantine.
+	EventDatasetErased EventKind = "dataset-erased"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
 	EventHoldProblem EventKind = "hold-problem"
@@ -176,6 +185,7 @@ type Event struct {
 	DatasetID string
 	Name      string
 	Bytes     int64
+	Until     time.Time
 	Hold      HoldSummary
 	Reason    string
 	Err       error

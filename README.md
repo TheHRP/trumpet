@@ -10,7 +10,7 @@ Trumpet is one program that lets volunteers store an archive's data with no serv
 
 - An archive can create its keys, publish a directory as a signed feed, and seed it.
 - Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
-- A volunteer can store and seed a share of a feed with `trumpet follow`. It does not act on deletes, repair damaged datasets, audit, rescue or evict yet, so a full client takes no new datasets.
+- A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine. It does not repair damaged datasets, audit, rescue or evict yet, so a full client takes no new datasets.
 - `trumpet drop` and `trumpet survey` are not built yet.
 
 To try it, install Go 1.26 or later, clone this repository and run `make build`. That writes the binary `trumpet` in the repository folder.
@@ -37,7 +37,7 @@ There is no release yet, so the `wget` line will work only once there is one.
 
 | Command | Status | Who runs it | What it does |
 | --- | --- | --- | --- |
-| `trumpet follow <feed address> --space <size>` | Partly working: stores and seeds datasets, no deletes, repairs, rescue or eviction yet | Volunteer | Stores and seeds a share of the feed |
+| `trumpet follow <feed address> --space <size>` | Partly working: stores and seeds datasets and obeys signed deletes, no repairs, rescue or eviction yet | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Not built yet | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>`, `--root <file>` and `--key-statement <file>` |
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |

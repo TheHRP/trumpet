@@ -225,7 +225,7 @@ func (v *volunteer) checkBudget() {
 // further check with nothing to do reports.
 func (v *volunteer) follow(datasets []index.Dataset) {
 	v.f.t.Helper()
-	v.holder.check(context.Background(), datasets)
+	v.holder.check(context.Background(), heldLog{datasets: datasets})
 	v.settle()
 }
 
@@ -552,7 +552,7 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 			store.DiskUsage{Total: 20, Partials: map[string]int64{ranked[0]: 20}}, nil, ranked[1:2], 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			v.holder.datasets, v.holder.active = test.datasets, test.active
+			v.holder.log.datasets, v.holder.active = test.datasets, test.active
 			result, waiting := v.holder.fill(test.usage, nil)
 			if got := idsOf(result.ToFetchNow); !slices.Equal(got, test.fetch) || waiting != test.waiting {
 				t.Errorf("fetch %v with %d waiting, want %v with %d", got, waiting, test.fetch, test.waiting)
@@ -563,13 +563,12 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 
 func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	f := newHoldFixture(t, 3)
-	unlisted, retired, damaged := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
+	unlisted, damaged := f.datasets[0].DatasetID, f.datasets[2].DatasetID
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
 	damagedFile := filepath.Join(v.dir, damaged, "manifest")
 	f.check(os.WriteFile(damagedFile, bytes.Repeat([]byte("x"), 700), 0o600))
 	f.check(os.Remove(filepath.Join(v.dir, "state")))
-	f.datasets[1].Status = index.StatusRetired
 
 	v.restart()
 	for range 2 {
@@ -577,14 +576,13 @@ func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	}
 	problems := v.reasons(EventHoldProblem)
 	wantReason(t, problems, unlisted, "not in this feed's index")
-	wantReason(t, problems, retired, "retired")
 	wantReason(t, problems, damaged, "damaged")
-	if len(problems) != 3 {
+	if len(problems) != 2 {
 		t.Errorf("each problem must be reported once: %q", problems)
 	}
 	usage, err := v.store.DiskUsage()
 	f.check(err)
-	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 0 {
+	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 1 {
 		t.Errorf("disk use = %+v, fetched = %v, summary = %+v", usage, v.client.fetched, v.summary())
 	}
 }
@@ -626,7 +624,7 @@ func TestHoldStallsOnTheClock(t *testing.T) {
 	torrent, err := f.source.FetchMetadata(context.Background(), datasetInfoHash(id))
 	f.check(err)
 	f.check(v.store.SaveDatasetTorrent(id, torrent.Metadata))
-	v.holder.check(context.Background(), f.datasets)
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets})
 	f.clock.waitPending(t, DatasetStallTimeout)
 	f.clock.Advance(DatasetStallTimeout)
 	v.settle()

@@ -2,7 +2,7 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild` and `keys` work, `follow` stores and seeds datasets but does not evict yet, and `drop` and `survey` are not built. There is no release yet.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild` and `keys` work, `follow` stores and seeds datasets and applies retire, delete and void, but does not evict yet, and `drop` and `survey` are not built. There is no release yet.
 
 ## Stack
 
@@ -75,7 +75,7 @@ internal/store/     data directory, state caches, durable records, marker, lock,
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
-internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets and applies retire, delete and void
 docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
 docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only

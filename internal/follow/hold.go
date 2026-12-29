@@ -37,6 +37,9 @@ type HoldOptions struct {
 	// MaxDownloads is how many datasets download at once. Zero uses
 	// DefaultMaxDownloads.
 	MaxDownloads int
+	// Quarantine is how long a deleted or voided dataset waits before it is
+	// erased. Zero uses DefaultQuarantine.
+	Quarantine time.Duration
 }
 
 // HoldSummary is the client's position after a feed check.
@@ -50,9 +53,10 @@ type HoldSummary struct {
 	Waiting int
 }
 
-// holder is the hold step: it runs fill, downloads what fits and seeds what is
-// complete. One goroutine owns its fields. Downloads and piece checks run in
-// goroutines of their own and report on results. It never deletes a file.
+// holder is the hold step: it applies the operator's entries, runs fill,
+// downloads what fits and seeds what is complete. One goroutine owns its
+// fields. Downloads and piece checks run in goroutines of their own and report
+// on results. It deletes files only in erase, at the end of a quarantine.
 type holder struct {
 	opts   HoldOptions
 	store  *store.Store
@@ -61,8 +65,8 @@ type holder struct {
 	emit   func(Event)
 
 	// state is the root state cache. Nil until the first rescan succeeds.
-	state    *store.State
-	datasets []index.Dataset
+	state *store.State
+	log   heldLog
 	// round counts feed checks. tried is the round of each dataset's last
 	// failed attempt, so one check tries a dataset once.
 	round int
@@ -76,6 +80,10 @@ type holder struct {
 	// active maps each running download to its size in its add entry.
 	active  map[string]int64
 	seeding map[string]bool
+	// jobs cancels the running download or opening of a dataset. cancelled
+	// holds the jobs that a delete or void ended early.
+	jobs      map[string]context.CancelFunc
+	cancelled map[string]bool
 	// checking is set while the one goroutine that opens datasets already on
 	// disk is running.
 	checking bool
@@ -108,23 +116,29 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 	if opts.MaxDownloads <= 0 {
 		opts.MaxDownloads = DefaultMaxDownloads
 	}
+	if opts.Quarantine <= 0 {
+		opts.Quarantine = DefaultQuarantine
+	}
 	return &holder{
 		opts: opts, store: data, client: client, clock: clock, emit: emit,
-		tried:    make(map[string]int),
-		refused:  make(map[string]bool),
-		reported: make(map[string]bool),
-		active:   make(map[string]int64),
-		seeding:  make(map[string]bool),
-		results:  make(chan holdResult),
+		tried:     make(map[string]int),
+		refused:   make(map[string]bool),
+		reported:  make(map[string]bool),
+		active:    make(map[string]int64),
+		seeding:   make(map[string]bool),
+		jobs:      make(map[string]context.CancelFunc),
+		cancelled: make(map[string]bool),
+		results:   make(chan holdResult),
 	}
 }
 
 // startHold runs the hold step beside the feed loop, so that a slow check does
-// not hold up downloads. notify hands it the held index; stop ends it and waits
-// for its downloads to end.
-func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
+// not hold up downloads. notify hands it the held index and the start of the
+// feed check that has just completed, or zero; stop ends it and waits for its
+// downloads to end.
+func (f *Follower) startHold(ctx context.Context) (notify func(checked time.Time), stop func()) {
 	if f.opts.Hold == nil {
-		return func() {}, func() {}
+		return func(time.Time) {}, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	h := newHolder(*f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
@@ -135,19 +149,19 @@ func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
 			f.opts.OnEvent(event)
 		}
 	})
-	logs := make(chan []index.Dataset)
+	logs := make(chan heldLog)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		h.run(ctx, logs)
 	}()
-	notify = func() {
+	notify = func(checked time.Time) {
 		held, ok := f.CurrentIndex()
 		if !ok {
 			return
 		}
 		select {
-		case logs <- index.FoldLog(held.Log).Datasets:
+		case logs <- newHeldLog(held.Log, checked):
 		case <-ctx.Done():
 		}
 	}
@@ -157,7 +171,7 @@ func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
 	}
 }
 
-func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
+func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -167,18 +181,17 @@ func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
 				h.finish(ctx, <-h.results)
 			}
 			return
-		case datasets := <-logs:
-			h.check(ctx, datasets)
+		case log := <-logs:
+			h.check(ctx, log)
 		case result := <-h.results:
 			h.finish(ctx, result)
 		}
 	}
 }
 
-// check runs the hold step for the datasets of a verified log and reports the
-// summary.
-func (h *holder) check(ctx context.Context, datasets []index.Dataset) {
-	h.datasets = datasets
+// check runs the hold step for a verified log and reports the summary.
+func (h *holder) check(ctx context.Context, log heldLog) {
+	h.log = log
 	h.round++
 	if h.state == nil {
 		state, err := h.store.Rescan(h.clock.Now())
@@ -199,10 +212,13 @@ func (h *holder) check(ctx context.Context, datasets []index.Dataset) {
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
 }
 
-// plan runs fill on what is on disk now and starts what it selects, up to the
-// download limit. It runs again whenever a download changes the disk.
+// plan applies the operator's entries, runs fill on what is on disk now and
+// starts what it selects, up to the download limit. It runs again whenever a
+// download changes the disk.
 func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	drops, dropStatus, err := h.store.LoadDrops(h.clock.Now())
+	// Seeding stops even when the drop list cannot be read.
+	h.applyOrders(ctx, drops, err != nil || dropStatus.Blocked)
 	if err != nil {
 		return HoldSummary{}, fmt.Errorf("read the local drop list: %w", err)
 	}
@@ -249,7 +265,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 // because fill then sets its full size aside; any other is charged at its size
 // on disk. waiting counts the wanted datasets that do not fit.
 func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result place.FillResult, waiting int) {
-	candidates := slices.DeleteFunc(slices.Clone(h.datasets), func(dataset index.Dataset) bool {
+	candidates := slices.DeleteFunc(slices.Clone(h.log.datasets), func(dataset index.Dataset) bool {
 		return h.refused[dataset.DatasetID]
 	})
 	other := usage.Total
@@ -321,6 +337,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 	if err == nil {
 		err = checkTorrent(dataset, metadata)
 	}
+	ctx, h.jobs[id] = context.WithCancel(ctx)
 	h.active[id] = dataset.Size
 	h.running++
 	if err != nil {
@@ -430,9 +447,9 @@ func stallCause(ctx context.Context, err error) error {
 	return err
 }
 
-// openHeld starts seeding the datasets on disk that this feed lists. One
-// goroutine does them all, first those the state cache vouches for, because the
-// others need every piece read.
+// openHeld starts seeding the datasets in dataset folders that are listed or
+// retired in this feed. One goroutine does them all, first those the state
+// cache vouches for, because the others need every piece read.
 func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 	if h.checking || ctx.Err() != nil {
 		return
@@ -441,8 +458,8 @@ func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 	if len(onDisk) == 0 {
 		return
 	}
-	log := make(map[string]index.Dataset, len(h.datasets))
-	for _, dataset := range h.datasets {
+	log := make(map[string]index.Dataset, len(h.log.datasets))
+	for _, dataset := range h.log.datasets {
 		log[dataset.DatasetID] = dataset
 	}
 	var vouched, unchecked []index.Dataset
@@ -453,8 +470,8 @@ func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped:
 		case !known:
 			h.problemOnce(folder.ID, errors.New("on disk, but not in this feed's index; left alone and not seeded"))
-		case dataset.Status != index.StatusListed:
-			h.problemOnce(folder.ID, fmt.Errorf("on disk, but %s in this feed's index; left alone and not seeded", dataset.Status))
+		case takenDown(dataset.Status):
+			// applyOrders has reported why it is still here.
 		case folder.Complete:
 			vouched = append(vouched, dataset)
 		default:
@@ -466,12 +483,17 @@ func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 	}
 	h.checking = true
 	h.running++
+	queue := slices.Concat(vouched, unchecked)
+	contexts := make([]context.Context, len(queue))
+	for i, dataset := range queue {
+		contexts[i], h.jobs[dataset.DatasetID] = context.WithCancel(ctx)
+	}
 	go func() {
-		for i, dataset := range slices.Concat(vouched, unchecked) {
+		for i, dataset := range queue {
 			if ctx.Err() != nil {
 				break
 			}
-			h.results <- h.open(ctx, dataset, i < len(vouched))
+			h.results <- h.open(contexts[i], dataset, i < len(vouched))
 		}
 		h.results <- holdResult{kind: checkingDone}
 	}()
@@ -525,14 +547,21 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		h.saveState()
 		return
 	}
+	if cancel := h.jobs[id]; cancel != nil {
+		cancel()
+		delete(h.jobs, id)
+	}
+	cancelled := h.cancelled[id]
+	delete(h.cancelled, id)
 	if result.seeding {
 		h.seeding[id] = true
 	}
 	if result.complete {
 		h.record(id, true)
 	}
-	// What failed because the client is stopping did not fail.
-	failed := result.err != nil && ctx.Err() == nil
+	// What failed because the client is stopping, or because the dataset was
+	// taken down, did not fail.
+	failed := result.err != nil && ctx.Err() == nil && !cancelled
 	if failed {
 		h.tried[id] = h.round
 	}
@@ -545,6 +574,9 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 			h.refuse(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
 		case failed:
 			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
+		}
+		if cancelled {
+			h.replan(ctx)
 		}
 		return
 	}
@@ -564,6 +596,10 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	case result.kind == gotMetadata && result.err == nil:
 		h.saveMetadata(result.dataset, result.metadata)
 	}
+	h.replan(ctx)
+}
+
+func (h *holder) replan(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}

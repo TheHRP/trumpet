@@ -15,7 +15,8 @@ import (
 // check ends, until ctx is cancelled. A failed check is reported through
 // OnEvent and retried at the next one. Between checks it passes the DHT record
 // to and from the peers of the index swarm, and adopts a newer index one of
-// them names. With Options.Hold it also downloads and seeds datasets, from the
+// them names. With Options.Hold it also downloads and seeds datasets, and
+// applies the operator's retire, delete and void entries to them, from the
 // index already held at the start and again after each check. Only a data
 // directory that has disappeared ends the loop: Run then returns
 // store.ErrDirectoryGone, and the caller must stop the client.
@@ -24,16 +25,21 @@ func (f *Follower) Run(ctx context.Context) error {
 	defer stop()
 	hold, stopHold := f.startHold(ctx)
 	defer stopHold()
-	hold()
+	hold(time.Time{})
 	for {
-		_, _ = f.CheckOnce(ctx)
+		result, checkErr := f.CheckOnce(ctx)
 		if err := f.opts.Store.CheckPresent(); err != nil {
 			return err
 		}
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
-		hold()
+		checked := completedCheck(result, checkErr)
+		if record, _ := messages.newest(); record != nil {
+			// It names a newer index that could not be had yet.
+			checked = time.Time{}
+		}
+		hold(checked)
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {
@@ -48,7 +54,7 @@ func (f *Follower) Run(ctx context.Context) error {
 				before := f.heldHash()
 				f.checkPeerRecord(ctx, messages)
 				if f.heldHash() != before {
-					hold()
+					hold(time.Time{})
 				}
 			case <-f.nextRetirement():
 				f.mu.Lock()
@@ -58,6 +64,18 @@ func (f *Follower) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// completedCheck returns when a feed check started if it completed, or zero. A
+// completed check had an answer from every lookup, "not found" included, and
+// holds the index the current record names, or fetched and refused it. Only such
+// a check can end a quarantine: any other may have missed an entry that lists
+// the dataset again. TOOT-70 adds the lookups for freezes.
+func completedCheck(result Result, err error) time.Time {
+	if err != nil && !(result.Rejected && errors.Is(err, ErrCandidateRejected)) {
+		return time.Time{}
+	}
+	return result.Now
 }
 
 func (f *Follower) heldHash() [20]byte {
