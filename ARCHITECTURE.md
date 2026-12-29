@@ -1978,7 +1978,7 @@ The verified-holder ledger is per dataset and network group. It stores the last 
 
 The schedule is:
 
-1. **Priority set.** Keep the eight worst-scoring held datasets that are eligible for eviction, worst first. Add every dataset selected as a victim for a pending replacement, even if that temporarily makes the set larger than eight. Quarantined datasets and the index are not in it.
+1. **Priority set.** Keep the eight worst-scoring held datasets that are eligible for eviction, worst first. If there are fewer than eight, the worst-scoring wanted ones take the places that are left, because newer datasets push those out next. Add every dataset selected as a victim for a pending replacement, even if that temporarily makes the set larger than eight. Quarantined datasets and the index are not in it.
 2. **Target six, require five.** For each priority dataset, try to keep six verified groups: the required five plus one spare. The sixth does not weaken the eviction gate; it gives one expiry or failure of headroom.
 3. **Top up.** While a priority dataset has fewer than six fresh groups, run an audit round immediately and then every 6 hours. A round starts with one fresh DHT lookup; if the lookup has not completed within 60 seconds, the round has no peers. Otherwise it tries at most 12 distinct not-yet-fresh network groups from that lookup and stops early at six. Peers are still required to show a full piece set before the block request.
 4. **Refresh.** Refresh each passing group when its pass is 6 days old. If the refresh gives no answer twice, start a top-up round at once; the old pass remains valid only until day 7.

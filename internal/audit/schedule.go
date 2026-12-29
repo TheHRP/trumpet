@@ -35,11 +35,12 @@ const (
 )
 
 // Held is one dataset this client holds complete. A higher score is worse.
-// Victim marks a dataset chosen to make room for a replacement.
+// Wanted marks a dataset that fill wants, which no eviction may take now, and
+// Victim one chosen to make room for a replacement.
 type Held struct {
-	DatasetID [20]byte
-	Score     float64
-	Victim    bool
+	DatasetID      [20]byte
+	Score          float64
+	Wanted, Victim bool
 }
 
 // WorstFirst orders held datasets as eviction takes them: the worst score
@@ -67,11 +68,20 @@ type Round struct {
 }
 
 // NextRound returns the round to run now, or false when none is due. It keeps
-// PriorityTarget verified holders for the pending victims and the worst-scoring
-// held datasets, worst first, and otherwise audits the held dataset it has left
+// PriorityTarget verified holders for the pending victims and PriorityDatasets
+// others, worst score first: those an eviction may take, and then the wanted
+// ones, which are next when newer datasets push them out. It otherwise audits the held dataset it has left
 // alone the longest, one per BackgroundInterval.
 func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
-	held = slices.SortedFunc(slices.Values(held), WorstFirst)
+	held = slices.SortedFunc(slices.Values(held), func(a, b Held) int {
+		if a.Wanted != b.Wanted {
+			if b.Wanted {
+				return -1
+			}
+			return 1
+		}
+		return WorstFirst(a, b)
+	})
 	var others []Held
 	for rank, dataset := range held {
 		if rank >= PriorityDatasets && !dataset.Victim {

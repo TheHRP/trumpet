@@ -56,7 +56,7 @@ func (h *holder) held() []audit.Held {
 		}
 		id := datasetInfoHash(dataset.DatasetID)
 		if score, err := place.Score(h.opts.ClientID, id, float64(dataset.Weight)); err == nil {
-			held = append(held, audit.Held{DatasetID: id, Score: score})
+			held = append(held, audit.Held{DatasetID: id, Score: score, Wanted: h.wanted[dataset.DatasetID]})
 		}
 	}
 	return held
@@ -92,7 +92,8 @@ func (h *holder) startAudits(ctx context.Context) {
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
 		id := infoHashText(dataset.DatasetID)
-		return !h.seeding[id] || h.refused[id] || h.jobs[id] != nil
+		_, dropped := h.drops[id]
+		return dropped || !h.seeding[id] || h.refused[id] || h.jobs[id] != nil
 	})
 	now := h.clock.Now()
 	round, due := audit.NextRound(held, h.ledger, now)
@@ -170,12 +171,14 @@ func (h *holder) auditPeer(ctx context.Context, local *localCopy, peer netip.Add
 			result, err = auditor.Audit(ctx, request)
 		}
 		switch {
+		case err == nil && result.Outcome == audit.LocalCopyUnusable:
+			return result, result.Err
+		case err == nil && result.Outcome != audit.NoAnswer:
+			// An answer counts, also when the client is stopping.
 		case ctx.Err() != nil:
 			return result, ctx.Err()
 		case err != nil:
 			return result, err
-		case result.Outcome == audit.LocalCopyUnusable:
-			return result, result.Err
 		}
 		if _, known := h.lastBlock[key]; !known && len(h.lastBlock) >= maxLastBlocks {
 			for other := range h.lastBlock {
@@ -213,7 +216,10 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	h.endJob(id)
 	stopped := h.takenDown[id]
 	delete(h.takenDown, id)
-	if ctx.Err() != nil {
+	// Damage is recorded also when the client is stopping, or the next start
+	// would vouch for the copy.
+	damage := errors.Is(result.err, swarm.ErrPieceMismatch)
+	if ctx.Err() != nil && !damage {
 		return
 	}
 	// A dataset that was dropped, taken down or lost its folder during the round
@@ -228,7 +234,10 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
 	case hopeless(err):
 		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
-	case errors.Is(err, swarm.ErrPieceMismatch) && !errors.Is(folderErr, fs.ErrNotExist):
+	case errors.Is(folderErr, fs.ErrNotExist):
+		// Not refused, so that fill may fetch it again.
+		h.outOfService(id)
+	case damage:
 		h.damaged(result.dataset)
 	default:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
@@ -245,11 +254,15 @@ func (h *holder) damaged(dataset index.Dataset) {
 	h.withdraw(dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
 }
 
-// withdraw records a dataset as not complete, refuses it and stops seeding it.
+// withdraw refuses a dataset and takes it out of service.
 func (h *holder) withdraw(dataset index.Dataset, reason error) {
-	id := dataset.DatasetID
-	h.record(id, false)
 	h.refuse(dataset, reason)
+	h.outOfService(dataset.DatasetID)
+}
+
+// outOfService records a dataset as not complete and stops seeding it.
+func (h *holder) outOfService(id string) {
+	h.record(id, false)
 	if h.seeding[id] {
 		if err := h.stopSeeding(id); err != nil {
 			h.problem(id, err)

@@ -281,6 +281,77 @@ func TestDamageIsRecordedInAnUnreadableFolder(t *testing.T) {
 	}
 }
 
+// stoppingClient stops the follower as soon as a peer has answered.
+type stoppingClient struct {
+	swarm.FollowerClient
+	stop func()
+}
+
+func (c stoppingClient) RequestBlock(ctx context.Context, infoHash [20]byte, peer string, index, begin, length int) ([]byte, error) {
+	defer c.stop()
+	return c.FollowerClient.RequestBlock(ctx, infoHash, peer, index, begin, length)
+}
+
+func TestResultsCountWhenTheClientStops(t *testing.T) {
+	for _, damaged := range []bool{false, true} {
+		f := newHoldFixture(t, 1)
+		id := f.datasets[0].DatasetID
+		peer := f.peer("45.33.1.1", swarm.FakeBlockHonest)
+		v := f.volunteer(1, roomForAll)
+		v.follow(f.datasets)
+		v.audit()
+		v.wantVerified(id, 1)
+
+		// The peer or this client's own copy goes bad before the renewal.
+		f.clock.Advance(audit.RefreshAge)
+		if damaged {
+			for name, size := range map[string]int{"manifest": 700, "ab/file": holdSize - 700} {
+				f.check(os.WriteFile(filepath.Join(v.dir, id, name), bytes.Repeat([]byte{'x'}, size), 0o600))
+			}
+		} else {
+			peer.SetBlockBehavior(swarm.FakeBlockWrongBytes)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		v.holder.client = stoppingClient{v.client, cancel}
+		v.holder.startAudits(ctx)
+		for v.holder.running > 0 {
+			v.holder.finish(ctx, <-v.holder.results)
+		}
+		saved, err := v.store.LoadState()
+		f.check(err)
+		record, _ := saved.Dataset(id)
+		if passes := len(saved.AuditLedger().Passes()); record.Complete == damaged || (passes == 1) != damaged {
+			t.Errorf("damaged %v: saved as %+v with %d passes", damaged, record, passes)
+		}
+	}
+}
+
+func TestFolderGoneDuringARoundMayBeFetchedAgain(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.startJob(context.Background(), id)
+	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch})
+	if v.holder.seeding[id] || v.holder.refused[id] {
+		t.Errorf("seeding %v, refused %v", v.holder.seeding[id], v.holder.refused[id])
+	}
+	v.follow(f.datasets)
+	v.wantHeld(id)
+}
+
+func TestDroppedDatasetGetsNoRound(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.drops = map[string]struct{}{f.datasets[0].DatasetID: {}}
+	v.holder.startAudits(context.Background())
+	if v.holder.auditing {
+		t.Error("a dropped dataset is audited")
+	}
+}
+
 func TestLastBlocksAreForgottenOneAtATime(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID

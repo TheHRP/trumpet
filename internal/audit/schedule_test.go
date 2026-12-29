@@ -99,6 +99,21 @@ func TestScheduleTakesEvictionCandidatesFirst(t *testing.T) {
 	}
 }
 
+// An eviction takes only what fill does not want, whatever its score.
+func TestUnwantedDatasetsComeFirst(t *testing.T) {
+	m := newScheduleModel(20, 50)
+	for n := range m.held {
+		m.held[n].Wanted = n != 2 && n != 5
+	}
+	var got []uint32
+	for _, round := range m.tick(ledgerStart) {
+		got = append(got, binary.BigEndian.Uint32(round.DatasetID[16:]))
+	}
+	if want := "[5 2 19 18 17 16 15 14 13]"; fmt.Sprint(got) != want {
+		t.Errorf("rounds = %v, want %s", got, want)
+	}
+}
+
 // TestScheduleStaysWithinTheRate has 1,000 held datasets with 50 peers each,
 // for ten days.
 func TestScheduleStaysWithinTheRate(t *testing.T) {

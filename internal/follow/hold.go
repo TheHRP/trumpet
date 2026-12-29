@@ -88,6 +88,9 @@ type holder struct {
 	refused map[string]bool
 	// reported holds problems already reported in this process.
 	reported map[string]bool
+	// wanted holds the datasets the last fill wanted. An eviction may not take
+	// them, so audits put the others first.
+	wanted map[string]bool
 	// active maps each running download to its size in its add entry.
 	active  map[string]int64
 	seeding map[string]bool
@@ -325,6 +328,10 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	}
 	h.openHeld(ctx, usage)
 	result, waiting := h.fill(usage, drops)
+	h.wanted = make(map[string]bool)
+	for _, id := range result.WantedIDs {
+		h.wanted[id] = true
+	}
 	for _, warning := range result.Warnings {
 		h.problemOnce("", errors.New(warning))
 	}
