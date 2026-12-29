@@ -116,8 +116,10 @@ type holder struct {
 	// per DropCheckInterval.
 	eraseTries map[string]int
 	results    chan holdResult
-	// saved is when the state file was last written.
-	saved time.Time
+	// saved is when the state file was last written. unsaved is set while the
+	// last write failed.
+	saved   time.Time
+	unsaved bool
 	// announced is when each dataset was last announced to the DHT. It is kept
 	// in memory only, so a restart announces everything again.
 	announced map[string]time.Time
@@ -263,11 +265,13 @@ func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 			for h.running > 0 {
 				h.finish(ctx, <-h.results)
 			}
+			h.saveAgain()
 			return
 		case log := <-logs:
 			h.check(ctx, log)
 			h.swarmUpkeep(ctx)
 		case <-round:
+			h.saveAgain()
 			h.swarmUpkeep(ctx)
 			h.startAudits(ctx)
 			round = h.clock.After(swarmRound)
@@ -842,7 +846,7 @@ func (h *holder) record(id string, complete bool) {
 	if err != nil {
 		h.problem(id, fmt.Errorf("record the dataset: %w", err))
 	}
-	if !complete || !h.checking || h.clock.Now().Sub(h.saved) >= time.Minute {
+	if !complete || !h.checking || h.unsaved || h.clock.Now().Sub(h.saved) >= time.Minute {
 		h.saveState()
 	}
 }
@@ -850,11 +854,19 @@ func (h *holder) record(id string, complete bool) {
 func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
 	err := h.store.SaveState(h.state)
-	if err != nil {
-		h.saved = time.Time{} // so that the next record does not wait
+	h.unsaved = err != nil
+	if h.unsaved {
 		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
-	return err == nil
+	return !h.unsaved
+}
+
+// saveAgain repeats a save that failed. Until one succeeds, the old state file
+// may vouch for a copy that is damaged.
+func (h *holder) saveAgain() {
+	if h.unsaved {
+		h.saveState()
+	}
 }
 
 func (h *holder) refuse(dataset index.Dataset, err error) {

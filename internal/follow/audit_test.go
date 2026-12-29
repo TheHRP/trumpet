@@ -439,6 +439,56 @@ func TestRecordAfterAFailedSaveIsNotPutOff(t *testing.T) {
 	}
 }
 
+// No later record has to come: the loop itself repeats a failed save.
+func TestFailedSaveIsRepeated(t *testing.T) {
+	for _, when := range []string{"every minute", "when the client stops"} {
+		t.Run(when, func(t *testing.T) {
+			f := newHoldFixture(t, 1)
+			bad := f.datasets[0].DatasetID
+			v := f.volunteer(1, roomForAll)
+			v.follow(f.datasets)
+			state := filepath.Join(v.dir, "state")
+			f.check(os.Rename(state, state+".kept"))
+			f.check(os.MkdirAll(filepath.Join(state, "x"), 0o700))
+			v.holder.outOfService(bad)
+			wantReason(t, v.reasons(EventHoldProblem), "", "save the state file")
+			f.check(os.RemoveAll(state))
+			f.check(os.Rename(state+".kept", state))
+			saved := func() bool {
+				state, err := v.store.LoadState()
+				f.check(err)
+				record, ok := state.Dataset(bad)
+				return ok && !record.Complete
+			}
+			if saved() {
+				t.Fatal("the save did not fail")
+			}
+
+			v.holder.sampling = true // the end of a sampling round saves too
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				v.holder.run(ctx, nil)
+			}()
+			if when == "every minute" {
+				for deadline := time.Now().Add(30 * time.Second); !saved() && time.Now().Before(deadline); {
+					f.clock.Advance(swarmRound)
+					time.Sleep(time.Millisecond)
+				}
+				if !saved() {
+					t.Error("not saved while the client runs")
+				}
+			}
+			cancel()
+			<-done
+			if !saved() {
+				t.Error("the old record still vouches for the damaged copy")
+			}
+		})
+	}
+}
+
 func TestLastBlocksAreForgottenOneAtATime(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID
