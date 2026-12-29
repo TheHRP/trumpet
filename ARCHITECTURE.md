@@ -63,7 +63,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | Command | Who runs it | What it does |
 | --- | --- | --- |
 | `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. This build does not evict yet: when the budget is full it takes no new dataset |
-| `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
+| `trumpet drop <dataset ID> [--data-dir <path>]` | Volunteer | Erases one dataset at once and never fetches it again. Works with or without a running `follow` on the same data directory, and needs no network |
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed] [--port <n>]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT. Without it, seeds the exact index, puts the root item, ready-made key-statement items and the DHT record, then seeds every listed dataset and keeps seeding and re-putting the items until stopped |
 | `trumpet publish --seed-only --feed-key <file> [--work-dir <path>] [--port <n>]` | Archive | Skips packing. Seeds the existing index and datasets and re-puts the root item, ready-made key-statement items and the current DHT record, then keeps running. This is the restart form after a reboot. If the root item is missing and the current key is not the address hint, seeding still starts and reports that the item must be repaired |
 | `trumpet publish --repair-root-item [--work-dir <path>] --feed-key <file>` | Archive | Restores `root.item` with the address hint key after a rotation, opens no network connection, and changes neither the index nor `publish-state`. The old key is accepted for this one command; the running seeder must be stopped first |
@@ -152,7 +152,8 @@ Datasets sit directly under the data directory as `<data directory>/<dataset ID>
 ├── state.tmp                            R  exists only during an atomic state write
 ├── control/                             R  short-lived command handoff
 │   ├── <token>.request                  R  a follow or drop request
-│   └── <token>.ack                      R  the running client's answer
+│   ├── <token>.ack                      R  the running client's answer
+│   └── <token>.*.tmp                    R  exists only while one of them is written
 ├── torrents/                            R  shared public dataset metadata
 │   └── <dataset ID>.torrent             R
 ├── partial/                             R  shared in-progress downloads
@@ -275,6 +276,25 @@ The implementation uses `flock(2)` on Linux, macOS and FreeBSD and `LockFileEx` 
 
 - **No running client.** It acquires the lock, appends the dataset ID to `drops`, flushes it, then erases the active dataset, any quarantine copy and any partial download through the store's single delete function, and releases the lock. If the dataset is not held, the ID is still recorded.
 - **A running `follow`.** The short-lived `drop` does not delete anything. It appends and flushes the drop list first, then writes `control/<token>.request` naming the appended offset and waits for `control/<token>.ack`. The running client notices the request (and, independently, new drop-list lines), stops seeding the dataset, erases it at once, and acknowledges the offset. Local drop is immediate by design. If the wait times out, the drop is still durable: the running client or the next startup applies it, and `drop` says so rather than reporting a false success.
+
+The details, fixed by TOOT-53:
+
+- **Time.** The running client looks for drops when it starts and then every second, also while it still waits for its feed. A drop first ends a running download or piece check of that dataset. `drop` waits up to 30 seconds for the answer. While it waits it also tries the lock, so it does the work itself if the other process has stopped.
+- **What a drop names.** One dataset ID, in lower case; not a name, a collection or a pattern. A catalog is a dataset and can be dropped. An index cannot: the ID of an index version on disk is refused before anything is written.
+- **What it erases.** `<dataset ID>/`, `quarantine/<dataset ID>/` and `partial/<dataset ID>/`. The cached public metadata, `torrents/<dataset ID>.torrent`, stays.
+- **Data directory.** `drop` never creates one. A folder that is missing, empty or not Trumpet's is refused.
+- **An erase that fails.** The running client tries it again every second and answers with the reason after the third try. `drop` then prints it and exits with code 1. A later start of `follow`, or the same drop again, also finishes it.
+- **A lost drop list.** With a client running, `drop` refuses, because only the lock holder may replace the list. With no client running it records the drop in a new list and leaves `drops.blocked` in place.
+- **No way back.** There is no command that takes a drop back.
+
+Both control files are text: a header line, then `name=value` lines in which the value runs to the end of the line. Readers ignore names they do not know. Each file is written under a temporary name and renamed. `<token>` is 32 random lowercase hex characters.
+
+| File | Header | Lines |
+| --- | --- | --- |
+| `<token>.request` | `trumpet-control-request 1` | `dataset=<dataset ID>`; `offset=<n>`, the size of `drops` in bytes once it holds the drop |
+| `<token>.ack` | `trumpet-control-ack 1` | `offset=<n>`, copied from the request; `found=yes` or `no`, whether any file of the dataset was on disk; `freed=<bytes>`; and `problem=<text>` only when the erase failed |
+
+A request is not an instruction by itself: the client erases only what `drops` names. The client removes the request it has answered, and the command removes the answer it has read.
 
 The append happens before the erase in both cases. A crash can therefore leave a dropped dataset on disk, but it can never make the client fetch it again. Two concurrent drops append whole lines with one flushed append each. The dataset ID is validated as one dataset ID before any path is built; a path-like ID is refused before anything is written.
 
@@ -700,7 +720,7 @@ Between checks, `Run` also passes the DHT record to and from the peers of the in
 
 Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
 
-What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed. The hold step adds `dataset-started`, `dataset-completed`, `dataset-stalled`, `hold-problem` and, after each check, `hold-summary`.
+What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed. The hold step adds `dataset-started`, `dataset-completed`, `dataset-stalled`, `dataset-erased` for a local drop, `hold-problem` and, after each check, `hold-summary`.
 
 The time of each item's last successful put is kept in memory only. A restart therefore puts each held item once more; it does not wait for an hour it cannot prove. If the clock is set back, the item is due again.
 
@@ -722,7 +742,7 @@ One download, in order:
 
 A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
 
-The hold step deletes nothing.
+The hold step deletes nothing except for a [local drop](#one-process-the-lock-and-drop-question-5), which it applies once a second and also before the first index is held. The space a drop frees is filled at the next plan.
 
 #### Startup and recovery
 
@@ -3145,7 +3165,7 @@ Longest files, with a 20-digit sequence and no `includes`. Three and four signat
 Two paths erase a dataset at once, for content that no holder should keep for 30 days.
 
 - **Emergency erase.** A delete entry co-signed by the operator key and more than half of the trustees skips the quarantine. Clients erase the dataset when they next read the feed. A thief holding one key cannot trigger it.
-- **Local drop.** `trumpet drop <dataset>` erases a dataset from the volunteer's own disk immediately and never fetches it again. It needs no one's permission.
+- **Local drop.** `trumpet drop <dataset>` erases a dataset from the volunteer's own disk immediately and never fetches it again. It needs no one's permission, no signature, no audit, no eviction allowance and no network. [How it works](#one-process-the-lock-and-drop-question-5).
 
 Volunteers store files under hash names and cannot easily see what they hold, so the archive's check at ingest is the only filter before publication. These two paths are the remedy when that check fails.
 
@@ -3245,6 +3265,9 @@ Every number below is a first guess to be tuned against a real swarm.
 | Retrieve and rebuild stall timeout, per dataset, when the argument is a feed | 5 minutes for the metadata, then 5 minutes without new data |
 | Datasets downloading at once in `follow` | 4 |
 | Dataset stall timeout in `follow` | 5 minutes for the metadata, then 5 minutes without new verified data |
+| Local-drop check interval in a running client | 1 second |
+| Wait of `trumpet drop` for the running client | 30 seconds |
+| Failed erases before a local drop reports the failure | 3 |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Replaced index version kept open for record messages | 1 minute, only while peers that support the message are connected |
 | Index-record message maximum payload | 1,280 bytes |

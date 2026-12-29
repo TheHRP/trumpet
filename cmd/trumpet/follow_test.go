@@ -246,7 +246,7 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 		AfterFunc: func(d time.Duration) <-chan time.Time {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			if d == follow.DropCheckInterval {
+			if d == follow.DropCheckInterval || d == dropPollInterval {
 				if h.during != nil {
 					return time.After(time.Millisecond)
 				}
