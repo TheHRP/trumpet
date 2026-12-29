@@ -175,10 +175,15 @@ func TestDropReportsAFailedErase(t *testing.T) {
 		t.Skip("no symbolic links here:", err)
 	}
 	handoff := v.requestDrop(id)
-	for try := 1; try <= dropEraseTries; try++ {
+	// Jobs that end within one interval try again, but count as one try.
+	for range dropEraseTries {
+		v.holder.applyDrops(context.Background())
+	}
+	for try := 2; try <= dropEraseTries; try++ {
 		if _, ok, err := handoff.Answer(); ok || err != nil {
 			t.Fatalf("answered before try %d: %v, %v", try, ok, err)
 		}
+		f.clock.Advance(DropCheckInterval)
 		v.holder.applyDrops(context.Background())
 	}
 	answer, ok, err := handoff.Answer()
@@ -213,6 +218,9 @@ func TestDropKeepsTheAnswerForACommandStillWaiting(t *testing.T) {
 	v.holder.applyDrops(context.Background())
 	f.check(os.RemoveAll(blocked))
 	v.holder.applyDrops(context.Background())
+	// A third command's request comes just after the others were answered.
+	handoffs = append(handoffs, v.requestDrop(id))
+	v.holder.applyDrops(context.Background())
 	for _, handoff := range handoffs {
 		v.wantAnswer(handoff, store.DropAnswer{Found: true, Freed: holdSize})
 	}
@@ -238,8 +246,27 @@ func TestDropAnswersOnlyTheCommandThatErased(t *testing.T) {
 	}
 }
 
+// The client looks for drops only once per interval, so a later command's
+// request can be there before the client next looks at how old the erase is.
+func TestDropForgetsAnEraseBeforeALaterCommandAsks(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	f.check(v.store.RecordDrop(id, f.clock.Now()))
+	v.holder.applyDrops(context.Background()) // a job ended between two ticks
+	for _, wait := range []time.Duration{DropCheckInterval / 2, DropCheckInterval} {
+		f.clock.Advance(wait)
+		v.holder.applyDrops(context.Background())
+	}
+	handoff := v.requestDrop(id)
+	f.clock.Advance(DropCheckInterval)
+	v.holder.applyDrops(context.Background())
+	v.wantAnswer(handoff, store.DropAnswer{})
+}
+
 // A dataset folder that disappears is fetched again, also while the dataset
-// waits to be opened, and never has two jobs at once.
+// waits to be opened, and is neither opened twice nor given two jobs at once.
 func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
 	f := newHoldFixture(t, 2)
 	v := f.volunteer(1, roomForAll)
@@ -249,15 +276,27 @@ func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
 	v.follow(f.datasets)
 	v.wantHeld(idsOf(f.datasets)...)
 
-	f.check(os.Remove(filepath.Join(v.dir, "state")))
-	v.restart()
-	v.holder.check(context.Background(), heldLog{datasets: f.datasets}) // opens the first of the two
-	waiting := v.holder.queue[0].dataset.DatasetID
-	f.check(os.RemoveAll(filepath.Join(v.dir, waiting)))
-	_, err := v.holder.plan(context.Background())
-	f.check(err)
-	v.settle()
-	v.wantHeld(idsOf(f.datasets)...)
+	for _, first := range []holdKind{opened, downloaded} {
+		f.check(os.Remove(filepath.Join(v.dir, "state")))
+		v.restart()
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets}) // opens the first of the two
+		waiting := v.holder.queue[0].dataset.DatasetID
+		f.check(os.RemoveAll(filepath.Join(v.dir, waiting)))
+		_, err := v.holder.plan(context.Background())
+		f.check(err)
+		results := []holdResult{<-v.holder.results, <-v.holder.results}
+		if results[0].kind != first {
+			slices.Reverse(results)
+		}
+		for _, result := range results {
+			v.holder.finish(context.Background(), result)
+		}
+		v.settle()
+		v.wantHeld(idsOf(f.datasets)...)
+		if slices.Contains(v.client.hashed, waiting) {
+			t.Errorf("result %d first: the downloaded dataset was opened again", first)
+		}
+	}
 }
 
 // A folder that was away for one look at the disk is held again without a

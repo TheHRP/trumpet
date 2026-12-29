@@ -257,7 +257,12 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 			if h.waits < 5 && strings.Count(h.stderr.String(), "waiting for the feed") > h.waits {
 				h.waits++
 				if h.onWait != nil {
-					h.onWait(h.waits, d)
+					// Unlocked, because onWait may run a command that waits too.
+					func(n int) {
+						h.mu.Unlock()
+						defer h.mu.Lock()
+						h.onWait(n, d)
+					}(h.waits)
 				}
 				fired := make(chan time.Time, 1)
 				fired <- time.Time{}
