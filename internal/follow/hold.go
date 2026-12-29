@@ -821,6 +821,11 @@ func checkTorrent(listed index.Dataset, metadata []byte) error {
 // would vouch for it.
 func (h *holder) record(id string, complete bool) {
 	bytes, err := h.store.DatasetDiskUse(id)
+	if err != nil && !complete {
+		// Its size matters less than that the old record must go.
+		known, _ := h.state.Dataset(id)
+		bytes, err = known.Bytes, nil
+	}
 	if err == nil {
 		err = h.state.SetDataset(store.DatasetState{ID: id, Bytes: bytes, Complete: complete, LastCheck: h.clock.Now()})
 	}

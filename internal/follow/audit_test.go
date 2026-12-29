@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -171,6 +172,9 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if name == "linked" && runtime.GOOS == "windows" {
+				t.Skip("symlinks need a privilege on Windows")
+			}
 			f := newHoldFixture(t, 1)
 			id := f.datasets[0].DatasetID
 			f.peer("45.33.1.1", swarm.FakeBlockHonest)
@@ -237,6 +241,9 @@ func TestTakingADatasetAwayEndsItsAudits(t *testing.T) {
 
 // The round itself ended well, but a link appeared while it ran.
 func TestLinkMadeDuringAnAuditRound(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need a privilege on Windows")
+	}
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID
 	v := f.volunteer(1, roomForAll)
@@ -249,6 +256,45 @@ func TestLinkMadeDuringAnAuditRound(t *testing.T) {
 		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
 	}
 	wantReason(t, v.reasons(EventHoldProblem), id, "left alone and not seeded")
+}
+
+// The folder cannot be read any more, so neither can its size.
+func TestDamageIsRecordedInAnUnreadableFolder(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs folder permissions that hold")
+	}
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.startJob(context.Background(), id)
+	v.holder.emit = func(Event) {} // the fixture measures the folder at every event
+	folder := filepath.Join(v.dir, id, "ab")
+	f.check(os.Chmod(folder, 0))
+	defer os.Chmod(folder, 0o700)
+	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch})
+	v.settle()
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if record, ok := saved.Dataset(id); v.holder.seeding[id] || !ok || record.Complete {
+		t.Errorf("seeding %v, saved as %+v", v.holder.seeding[id], record)
+	}
+}
+
+func TestLastBlocksAreForgottenOneAtATime(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	for port := range maxLastBlocks {
+		v.holder.lastBlock[auditedPeer{peer: netip.AddrPortFrom(netip.MustParseAddr("45.33.2.1"), uint16(port))}] = audit.Block{}
+	}
+	v.audit()
+	v.wantVerified(id, 1)
+	if got := len(v.holder.lastBlock); got != maxLastBlocks {
+		t.Errorf("%d blocks remembered, want %d", got, maxLastBlocks)
+	}
 }
 
 func TestFileInPlaceOfAFolderIsDamage(t *testing.T) {

@@ -22,7 +22,8 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// maxLastBlocks bounds the memory of which block each peer was asked for.
+// maxLastBlocks bounds the memory of which block each peer was asked for. When it
+// is full, a new peer takes the place of any other.
 const maxLastBlocks = 10_000
 
 // auditedPeer names one peer of one dataset.
@@ -176,8 +177,11 @@ func (h *holder) auditPeer(ctx context.Context, local *localCopy, peer netip.Add
 		case result.Outcome == audit.LocalCopyUnusable:
 			return result, result.Err
 		}
-		if len(h.lastBlock) >= maxLastBlocks {
-			clear(h.lastBlock)
+		if _, known := h.lastBlock[key]; !known && len(h.lastBlock) >= maxLastBlocks {
+			for other := range h.lastBlock {
+				delete(h.lastBlock, other)
+				break
+			}
 		}
 		h.lastBlock[key] = result.Block
 		if result.Outcome != audit.NoAnswer || errors.Is(result.Err, swarm.ErrOwnAddress) || retried {
@@ -224,7 +228,7 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
 	case hopeless(err):
 		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
-	case errors.Is(err, swarm.ErrPieceMismatch) && folderErr == nil:
+	case errors.Is(err, swarm.ErrPieceMismatch) && !errors.Is(folderErr, fs.ErrNotExist):
 		h.damaged(result.dataset)
 	default:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
