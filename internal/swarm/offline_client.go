@@ -135,6 +135,11 @@ func (c *OfflineClient) SeedTorrent(context.Context, []byte, string) (Torrent, e
 	return Torrent{}, ErrOffline
 }
 
+// ResumeSeeding refuses: seeding would open the network.
+func (c *OfflineClient) ResumeSeeding(context.Context, []byte, string) (Torrent, error) {
+	return Torrent{}, ErrOffline
+}
+
 // StopSeedingFrom refuses: there is no local seeding session.
 func (c *OfflineClient) StopSeedingFrom([20]byte, string) error { return ErrOffline }
 

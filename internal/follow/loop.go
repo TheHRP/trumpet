@@ -15,11 +15,16 @@ import (
 // check ends, until ctx is cancelled. A failed check is reported through
 // OnEvent and retried at the next one. Between checks it passes the DHT record
 // to and from the peers of the index swarm, and adopts a newer index one of
-// them names. Only a data directory that has disappeared ends the loop: Run
-// then returns store.ErrDirectoryGone, and the caller must stop the client.
+// them names. With Options.Hold it also downloads and seeds datasets, from the
+// index already held at the start and again after each check. Only a data
+// directory that has disappeared ends the loop: Run then returns
+// store.ErrDirectoryGone, and the caller must stop the client.
 func (f *Follower) Run(ctx context.Context) error {
 	messages, stop := f.startMessages(ctx)
 	defer stop()
+	hold, stopHold := f.startHold(ctx)
+	defer stopHold()
+	hold()
 	for {
 		_, _ = f.CheckOnce(ctx)
 		if err := f.opts.Store.CheckPresent(); err != nil {
@@ -28,6 +33,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
+		hold()
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {
@@ -39,7 +45,11 @@ func (f *Follower) Run(ctx context.Context) error {
 			case <-next:
 				waiting = false
 			case <-messages.found:
+				before := f.heldHash()
 				f.checkPeerRecord(ctx, messages)
+				if f.heldHash() != before {
+					hold()
+				}
 			case <-f.nextRetirement():
 				f.mu.Lock()
 				f.cleanupVersions()
@@ -48,6 +58,12 @@ func (f *Follower) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+func (f *Follower) heldHash() [20]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.heldInfoHash
 }
 
 // republish re-puts the held record, the root item and the allowed statement

@@ -311,6 +311,15 @@ func (c *FakeClient) Metadata(infoHash [20]byte) (Torrent, bool, error) {
 // files already present in dir. It verifies every piece before becoming a
 // source, so a corrupted copy is never served.
 func (c *FakeClient) SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	return c.seedTorrent(ctx, metadata, dir, true)
+}
+
+// ResumeSeeding is SeedTorrent without hashing the pieces.
+func (c *FakeClient) ResumeSeeding(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	return c.seedTorrent(ctx, metadata, dir, false)
+}
+
+func (c *FakeClient) seedTorrent(ctx context.Context, metadata []byte, dir string, hash bool) (Torrent, error) {
 	if err := ctx.Err(); err != nil {
 		return Torrent{}, err
 	}
@@ -350,7 +359,7 @@ func (c *FakeClient) SeedTorrent(ctx context.Context, metadata []byte, dir strin
 			return Torrent{}, err
 		}
 		data, err := readPiece(layout, target, piece)
-		if err != nil || sha1.Sum(data) != layout.pieces[piece] {
+		if err != nil || hash && sha1.Sum(data) != layout.pieces[piece] {
 			if existing != nil {
 				c.swarm.mu.Lock()
 				if swarmTorrent := c.swarm.torrents[infoHash]; swarmTorrent != nil {

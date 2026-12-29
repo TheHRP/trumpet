@@ -199,7 +199,7 @@ These are **recommended, not required**. Publication does not wait for them: the
 
 If the first model is published before these land, the archive has no way to ask clients to delete it yet. A kill switch is not a substitute: an emergency erase also needs the trustee signatures and client support.
 
-`follow` is not implemented either. Until volunteers can run it, the archive's machine may hold the only copy and must keep seeding.
+`follow` can store and seed datasets, but there is no release yet. Until volunteers run it, the archive's machine may hold the only copy and must keep seeding.
 
 ## Worked plan
 

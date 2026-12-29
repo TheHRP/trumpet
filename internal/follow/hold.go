@@ -1,0 +1,676 @@
+package follow
+
+import (
+	"cmp"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/dataset"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/place"
+	"github.com/TheHRP/trumpet/internal/store"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+const (
+	// DefaultMaxDownloads is how many datasets download at once.
+	DefaultMaxDownloads = 4
+	// DatasetStallTimeout is how long a dataset download may go without a new
+	// verified piece, or without its metadata, before it gives its place to
+	// another dataset.
+	DatasetStallTimeout = 5 * time.Minute
+)
+
+// ErrDatasetStalled means a dataset download made no progress for
+// DatasetStallTimeout. The dataset stays wanted.
+var ErrDatasetStalled = errors.New("follow: no holder sent anything new")
+
+// HoldOptions makes Run hold a share of the feed's datasets.
+type HoldOptions struct {
+	ClientID   place.ClientID
+	Budget     int64
+	Only, Skip []string
+	// MaxDownloads is how many datasets download at once. Zero uses
+	// DefaultMaxDownloads.
+	MaxDownloads int
+}
+
+// HoldSummary is the client's position after a feed check.
+type HoldSummary struct {
+	// Held is the number of complete, verified datasets on disk.
+	Held int
+	// Used is every byte in the data directory.
+	Used, Budget int64
+	// Waiting is the number of wanted datasets that do not fit until
+	// something is evicted.
+	Waiting int
+}
+
+// holder is the hold step: it runs fill, downloads what fits and seeds what is
+// complete. One goroutine owns its fields. Downloads and piece checks run in
+// goroutines of their own and report on results. It never deletes a file.
+type holder struct {
+	opts   HoldOptions
+	store  *store.Store
+	client swarm.FollowerClient
+	clock  Clock
+	emit   func(Event)
+
+	// state is the root state cache. Nil until the first rescan succeeds.
+	state    *store.State
+	datasets []index.Dataset
+	// round counts feed checks. tried is the round of each dataset's last
+	// failed attempt, so one check tries a dataset once.
+	round int
+	tried map[string]int
+	// refused holds datasets that no retry in this process can help: a bad
+	// torrent, or a folder that failed its piece check. Fill does not see them,
+	// so they keep no space from the datasets after them.
+	refused map[string]bool
+	// reported holds problems already reported in this process.
+	reported map[string]bool
+	// active maps each running download to its size in its add entry.
+	active  map[string]int64
+	seeding map[string]bool
+	// checking is set while the one goroutine that opens datasets already on
+	// disk is running.
+	checking bool
+	running  int
+	results  chan holdResult
+	// saved is when the state file was last written.
+	saved time.Time
+}
+
+type holdKind int
+
+const (
+	gotMetadata holdKind = iota // a download got its torrent metadata
+	downloaded                  // a download ended
+	opened                      // a dataset already on disk was opened to seed
+	checkingDone
+)
+
+type holdResult struct {
+	kind     holdKind
+	dataset  index.Dataset
+	metadata []byte
+	// complete means the dataset folder has passed a check of every piece.
+	complete bool
+	seeding  bool
+	err      error
+}
+
+func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
+	if opts.MaxDownloads <= 0 {
+		opts.MaxDownloads = DefaultMaxDownloads
+	}
+	return &holder{
+		opts: opts, store: data, client: client, clock: clock, emit: emit,
+		tried:    make(map[string]int),
+		refused:  make(map[string]bool),
+		reported: make(map[string]bool),
+		active:   make(map[string]int64),
+		seeding:  make(map[string]bool),
+		results:  make(chan holdResult),
+	}
+}
+
+// startHold runs the hold step beside the feed loop, so that a slow check does
+// not hold up downloads. notify hands it the held index; stop ends it and waits
+// for its downloads to end.
+func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
+	if f.opts.Hold == nil {
+		return func() {}, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	h := newHolder(*f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
+		// Not through the loop's queue: that one waits for a check to let go
+		// of the follower's lock, so that OnEvent may call the follower.
+		if f.opts.OnEvent != nil {
+			event.Time = f.now()
+			f.opts.OnEvent(event)
+		}
+	})
+	logs := make(chan []index.Dataset)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.run(ctx, logs)
+	}()
+	notify = func() {
+		held, ok := f.CurrentIndex()
+		if !ok {
+			return
+		}
+		select {
+		case logs <- index.FoldLog(held.Log).Datasets:
+		case <-ctx.Done():
+		}
+	}
+	return notify, func() {
+		cancel()
+		<-done
+	}
+}
+
+func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
+	for {
+		select {
+		case <-ctx.Done():
+			// Every job ends with ctx. A dataset that finished anyway is
+			// recorded, so the next start need not check it again.
+			for h.running > 0 {
+				h.finish(ctx, <-h.results)
+			}
+			return
+		case datasets := <-logs:
+			h.check(ctx, datasets)
+		case result := <-h.results:
+			h.finish(ctx, result)
+		}
+	}
+}
+
+// check runs the hold step for the datasets of a verified log and reports the
+// summary.
+func (h *holder) check(ctx context.Context, datasets []index.Dataset) {
+	h.datasets = datasets
+	h.round++
+	if h.state == nil {
+		state, err := h.store.Rescan(h.clock.Now())
+		if err != nil {
+			h.problem("", fmt.Errorf("rescan the data directory: %w", err))
+			return
+		}
+		h.state = state
+		for _, warning := range state.Report.Warnings {
+			h.problem("", errors.New(warning))
+		}
+	}
+	summary, err := h.plan(ctx)
+	if err != nil {
+		h.problem("", err)
+		return
+	}
+	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
+}
+
+// plan runs fill on what is on disk now and starts what it selects, up to the
+// download limit. It runs again whenever a download changes the disk.
+func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
+	drops, dropStatus, err := h.store.LoadDrops(h.clock.Now())
+	if err != nil {
+		return HoldSummary{}, fmt.Errorf("read the local drop list: %w", err)
+	}
+	h.openHeld(ctx, drops)
+	usage, err := h.store.DiskUsage()
+	if err != nil {
+		return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
+	}
+	result, waiting := h.fill(usage, drops)
+	for _, warning := range result.Warnings {
+		h.problemOnce("", errors.New(warning))
+	}
+
+	// Everything in ToFetchNow fits together, so the order decides only who
+	// goes first: score order, but a dataset that got nowhere in an earlier
+	// check waits behind the rest. Otherwise a few datasets with no holder
+	// could keep every place for ever.
+	queue := slices.Clone(result.ToFetchNow)
+	slices.SortStableFunc(queue, func(a, b index.Dataset) int {
+		return cmp.Compare(h.tried[a.DatasetID], h.tried[b.DatasetID])
+	})
+	for _, dataset := range queue {
+		// Without a drop list, a dataset the volunteer dropped could come back.
+		if dropStatus.Blocked || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
+			break
+		}
+		if h.tried[dataset.DatasetID] < h.round {
+			h.download(ctx, dataset)
+		}
+	}
+
+	summary := HoldSummary{Used: usage.Total, Budget: h.opts.Budget, Waiting: waiting}
+	for _, dataset := range h.state.Datasets() {
+		if dataset.Complete {
+			summary.Held++
+		}
+	}
+	return summary, nil
+}
+
+// fill calls place.Fill with every byte in the data directory charged once: a
+// dataset folder at its size on disk and a running download at its full size. An
+// idle partial download costs nothing extra when it is to be fetched now,
+// because fill then sets its full size aside; any other is charged at its size
+// on disk. waiting counts the wanted datasets that do not fit.
+func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result place.FillResult, waiting int) {
+	candidates := slices.DeleteFunc(slices.Clone(h.datasets), func(dataset index.Dataset) bool {
+		return h.refused[dataset.DatasetID]
+	})
+	other := usage.Total
+	var held []place.HeldDataset
+	charge := func(id string, bytes int64) { held = append(held, place.HeldDataset{ID: id, Size: bytes}) }
+	for id, bytes := range usage.Datasets {
+		other -= bytes
+		charge(id, bytes)
+	}
+	for id, bytes := range h.active {
+		if _, moved := usage.Datasets[id]; !moved {
+			charge(id, bytes)
+		}
+	}
+	idle := make(map[string]int64)
+	for id, bytes := range usage.Partials {
+		other -= bytes
+		if _, running := h.active[id]; !running {
+			idle[id] = bytes
+		}
+	}
+	charged := make(map[string]bool)
+	for {
+		result = place.Fill(place.FillInput{
+			ClientID:     h.opts.ClientID,
+			Datasets:     candidates,
+			Budget:       h.opts.Budget,
+			Reserve:      place.ReserveFor(h.opts.Budget),
+			Only:         h.opts.Only,
+			Skip:         h.opts.Skip,
+			Drops:        drops,
+			OtherCharges: other,
+			Held:         held,
+		})
+		for _, dataset := range result.ToFetchNow {
+			delete(idle, dataset.DatasetID)
+		}
+		if len(idle) == 0 {
+			break
+		}
+		// Charging these can push out a partial that was to be fetched, so
+		// that one is looked at again.
+		for id, bytes := range idle {
+			charge(id, bytes)
+			charged[id] = true
+		}
+		clear(idle)
+		for id, bytes := range usage.Partials {
+			if _, running := h.active[id]; !running && !charged[id] {
+				idle[id] = bytes
+			}
+		}
+	}
+	waiting = len(result.WaitingForEviction)
+	for _, id := range result.WantedIDs {
+		if charged[id] {
+			waiting++
+		}
+	}
+	return result, waiting
+}
+
+// download starts one dataset's next step: its metadata, and once that is
+// checked and saved, its files. The plan between the two charges the metadata
+// to the budget before any file is downloaded.
+func (h *holder) download(ctx context.Context, dataset index.Dataset) {
+	id := dataset.DatasetID
+	metadata, err := h.store.LoadDatasetTorrent(id)
+	if err == nil {
+		err = checkTorrent(dataset, metadata)
+	}
+	h.active[id] = dataset.Size
+	h.running++
+	if err != nil {
+		// Missing or bad: it is a cache.
+		go func() {
+			metadata, err := h.fetchMetadata(ctx, id)
+			h.results <- holdResult{kind: gotMetadata, dataset: dataset, metadata: metadata, err: err}
+		}()
+		return
+	}
+	h.emit(datasetEvent(EventDatasetStarted, dataset, nil))
+	go func() {
+		result := holdResult{kind: downloaded, dataset: dataset}
+		if result.err = h.fetch(ctx, id); result.err == nil {
+			result.complete = true
+			result.err = h.seed(ctx, id, metadata, h.client.ResumeSeeding)
+			result.seeding = result.err == nil
+		}
+		h.results <- result
+	}()
+}
+
+func (h *holder) fetchMetadata(ctx context.Context, id string) ([]byte, error) {
+	ctx, _, stop := h.stallGuard(ctx)
+	defer stop()
+	torrent, err := h.client.FetchMetadata(ctx, datasetInfoHash(id))
+	return torrent.Metadata, stallCause(ctx, err)
+}
+
+// fetch downloads a dataset into its partial folder, checks every piece and
+// moves it to its dataset folder. Pieces an earlier attempt left are reused.
+func (h *holder) fetch(ctx context.Context, id string) error {
+	dir, err := h.store.PreparePartial(id)
+	if err != nil {
+		return err
+	}
+	infoHash := datasetInfoHash(id)
+	err = h.fetchPieces(ctx, infoHash, dir)
+	// The swarm client goes on downloading after a cancelled Fetch, so the
+	// torrent is always closed: an idle partial must not grow.
+	if closeErr := h.client.Release(infoHash, dir); !errors.Is(closeErr, swarm.ErrTorrentNotFound) {
+		err = errors.Join(err, closeErr)
+	}
+	if err != nil {
+		return err
+	}
+	return h.store.ActivatePartial(id)
+}
+
+// fetchPieces downloads a dataset and checks every piece. A file an earlier
+// attempt finished is trusted by its name and size, so Fetch alone does not
+// prove it. The check marks bad pieces missing, and a second Fetch replaces
+// them.
+func (h *holder) fetchPieces(ctx context.Context, infoHash [20]byte, dir string) error {
+	var bad []int
+	for range 2 {
+		fetchCtx, progress, stop := h.stallGuard(ctx)
+		err := stallCause(fetchCtx, h.client.Fetch(fetchCtx, infoHash, dir, nil, progress))
+		stop()
+		if err != nil {
+			return err
+		}
+		if bad, err = h.client.Verify(ctx, infoHash); err != nil || len(bad) == 0 {
+			return err
+		}
+	}
+	return fmt.Errorf("%d pieces failed their check", len(bad))
+}
+
+// stallGuard returns a context that ends with ErrDatasetStalled when
+// DatasetStallTimeout passes with no new verified byte.
+func (h *holder) stallGuard(ctx context.Context) (context.Context, func(swarm.FetchProgress), func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	moved := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-h.clock.After(DatasetStallTimeout):
+				cancel(ErrDatasetStalled)
+			case <-moved:
+				continue
+			case <-ctx.Done():
+			}
+			return
+		}
+	}()
+	var most int64
+	progress := func(p swarm.FetchProgress) {
+		if err := h.store.CheckPresent(); err != nil {
+			cancel(err)
+			return
+		}
+		// Only a new high counts: a piece that keeps failing its hash is not
+		// progress.
+		if p.BytesCompleted > most {
+			most = p.BytesCompleted
+			signal(moved)
+		}
+	}
+	return ctx, progress, func() { cancel(nil) }
+}
+
+func stallCause(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); err != nil && cause != nil {
+		return cause
+	}
+	return err
+}
+
+// openHeld starts seeding the datasets on disk that this feed lists. One
+// goroutine does them all, first those the state cache vouches for, because the
+// others need every piece read.
+func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
+	if h.checking || ctx.Err() != nil {
+		return
+	}
+	onDisk := h.state.Datasets()
+	if len(onDisk) == 0 {
+		return
+	}
+	log := make(map[string]index.Dataset, len(h.datasets))
+	for _, dataset := range h.datasets {
+		log[dataset.DatasetID] = dataset
+	}
+	var vouched, unchecked []index.Dataset
+	for _, folder := range onDisk {
+		dataset, known := log[folder.ID]
+		_, dropped := drops[folder.ID]
+		switch {
+		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped:
+		case !known:
+			h.problemOnce(folder.ID, errors.New("on disk, but not in this feed's index; left alone and not seeded"))
+		case dataset.Status != index.StatusListed:
+			h.problemOnce(folder.ID, fmt.Errorf("on disk, but %s in this feed's index; left alone and not seeded", dataset.Status))
+		case folder.Complete:
+			vouched = append(vouched, dataset)
+		default:
+			unchecked = append(unchecked, dataset)
+		}
+	}
+	if len(vouched)+len(unchecked) == 0 {
+		return
+	}
+	h.checking = true
+	h.running++
+	go func() {
+		for i, dataset := range slices.Concat(vouched, unchecked) {
+			if ctx.Err() != nil {
+				break
+			}
+			h.results <- h.open(ctx, dataset, i < len(vouched))
+		}
+		h.results <- holdResult{kind: checkingDone}
+	}()
+}
+
+// open seeds one dataset already in its dataset folder. Without the state
+// cache's word, every piece is checked first.
+func (h *holder) open(ctx context.Context, dataset index.Dataset, vouched bool) holdResult {
+	id := dataset.DatasetID
+	result := holdResult{kind: opened, dataset: dataset}
+	metadata, err := h.store.LoadDatasetTorrent(id)
+	if err == nil {
+		err = checkTorrent(dataset, metadata)
+	}
+	if err != nil {
+		if metadata, result.err = h.fetchMetadata(ctx, id); result.err != nil {
+			return result
+		}
+		if result.err = checkTorrent(dataset, metadata); result.err != nil {
+			return result
+		}
+		if result.err = h.store.SaveDatasetTorrent(id, metadata); result.err != nil {
+			return result
+		}
+	}
+	add := h.client.SeedTorrent
+	if vouched {
+		add = h.client.ResumeSeeding
+	}
+	result.err = h.seed(ctx, id, metadata, add)
+	result.seeding = result.err == nil
+	result.complete = result.seeding && !vouched
+	return result
+}
+
+func (h *holder) seed(ctx context.Context, id string, metadata []byte, add func(context.Context, []byte, string) (swarm.Torrent, error)) error {
+	dir, err := h.store.PlainDatasetDir(id)
+	if err != nil {
+		return err
+	}
+	_, err = add(ctx, metadata, dir)
+	return err
+}
+
+// finish takes one result, records it and, after a download, plans again.
+func (h *holder) finish(ctx context.Context, result holdResult) {
+	id := result.dataset.DatasetID
+	if result.kind == checkingDone {
+		h.checking = false
+		h.running--
+		h.saveState()
+		return
+	}
+	if result.seeding {
+		h.seeding[id] = true
+	}
+	if result.complete {
+		h.record(id, true)
+	}
+	// What failed because the client is stopping did not fail.
+	failed := result.err != nil && ctx.Err() == nil
+	if failed {
+		h.tried[id] = h.round
+	}
+	if result.kind == opened {
+		switch {
+		case failed && errors.Is(result.err, swarm.ErrPieceMismatch):
+			h.record(id, false)
+			h.refuse(result.dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
+		case failed && hopeless(result.err):
+			h.refuse(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
+		case failed:
+			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
+		}
+		return
+	}
+
+	delete(h.active, id)
+	h.running--
+	switch {
+	case result.complete:
+		h.emit(datasetEvent(EventDatasetCompleted, result.dataset, nil))
+		if failed {
+			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
+		}
+	case failed && hopeless(result.err):
+		h.refuse(result.dataset, result.err)
+	case failed:
+		h.emit(datasetEvent(EventDatasetStalled, result.dataset, result.err))
+	case result.kind == gotMetadata && result.err == nil:
+		h.saveMetadata(result.dataset, result.metadata)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := h.plan(ctx); err != nil {
+		h.problem("", err)
+	}
+}
+
+// saveMetadata checks and saves the metadata a peer sent, so that the next plan
+// can download the files it names.
+func (h *holder) saveMetadata(dataset index.Dataset, metadata []byte) {
+	if err := checkTorrent(dataset, metadata); err != nil {
+		h.refuse(dataset, err)
+	} else if err := h.store.SaveDatasetTorrent(dataset.DatasetID, metadata); err != nil {
+		h.tried[dataset.DatasetID] = h.round
+		h.emit(datasetEvent(EventDatasetStalled, dataset, err))
+	}
+}
+
+// errBadTorrent means a dataset's torrent is not one the client may hold.
+var errBadTorrent = errors.New("bad torrent")
+
+// hopeless reports whether trying again cannot help: the torrent is bad, or a
+// link or a file is in the way that only the volunteer may remove.
+func hopeless(err error) bool {
+	return errors.Is(err, errBadTorrent) || errors.Is(err, store.ErrOutside) || errors.Is(err, store.ErrInvalidPath)
+}
+
+// checkTorrent refuses metadata that must not be downloaded for a dataset.
+func checkTorrent(listed index.Dataset, metadata []byte) error {
+	size, err := store.CheckDatasetTorrent(listed.DatasetID, metadata)
+	if err == nil {
+		err = swarm.CheckV1Metadata(metadata)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBadTorrent, err)
+	}
+	if size > listed.Size {
+		return fmt.Errorf("%w: it holds %d bytes, more than the %d in its add entry", errBadTorrent, size, listed.Size)
+	}
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errBadTorrent, err)
+	}
+	// Empty files cost no bytes, so the budget does not limit them. The file cap
+	// does not count manifest and wholes.
+	files := 0
+	for _, name := range info.Files {
+		if name != "manifest" && name != "wholes" {
+			files++
+		}
+	}
+	if files > dataset.DefaultFileCap {
+		return fmt.Errorf("%w: it holds %d files, over the cap of %d", errBadTorrent, files, dataset.DefaultFileCap)
+	}
+	return nil
+}
+
+// record puts a dataset's piece-check result in the state cache. While many
+// datasets are being checked it writes the file at most once a minute: every
+// write holds all the records, and a crash costs only the checks since the last.
+func (h *holder) record(id string, complete bool) {
+	bytes, err := h.store.DatasetDiskUse(id)
+	if err == nil {
+		err = h.state.SetDataset(store.DatasetState{ID: id, Bytes: bytes, Complete: complete, LastCheck: h.clock.Now()})
+	}
+	if err != nil {
+		h.problem(id, fmt.Errorf("record the dataset: %w", err))
+	}
+	if !h.checking || h.clock.Now().Sub(h.saved) >= time.Minute {
+		h.saveState()
+	}
+}
+
+func (h *holder) saveState() {
+	h.saved = h.clock.Now()
+	if err := h.store.SaveState(h.state); err != nil {
+		h.problem("", fmt.Errorf("save the state file: %w", err))
+	}
+}
+
+func (h *holder) refuse(dataset index.Dataset, err error) {
+	h.refused[dataset.DatasetID] = true
+	h.problem(dataset.DatasetID, err)
+}
+
+func (h *holder) problem(id string, err error) {
+	h.emit(Event{Kind: EventHoldProblem, DatasetID: id, Reason: err.Error(), Err: err})
+}
+
+func (h *holder) problemOnce(id string, err error) {
+	if key := id + " " + err.Error(); !h.reported[key] {
+		h.reported[key] = true
+		h.problem(id, err)
+	}
+}
+
+func datasetEvent(kind EventKind, dataset index.Dataset, err error) Event {
+	event := Event{Kind: kind, DatasetID: dataset.DatasetID, Name: dataset.Name, Bytes: dataset.Size, Err: err}
+	if err != nil {
+		event.Reason = err.Error()
+	}
+	return event
+}
+
+// datasetInfoHash returns the info hash that is a valid dataset ID.
+func datasetInfoHash(id string) (infoHash [20]byte) {
+	_, _ = hex.Decode(infoHash[:], []byte(id))
+	return infoHash
+}

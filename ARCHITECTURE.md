@@ -62,7 +62,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 | Command | Who runs it | What it does |
 | --- | --- | --- |
-| `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. This build follows the index only; downloading datasets waits for TOOT-50 |
+| `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. This build does not evict yet: when the budget is full it takes no new dataset |
 | `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed] [--port <n>]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT. Without it, seeds the exact index, puts the root item, ready-made key-statement items and the DHT record, then seeds every listed dataset and keeps seeding and re-putting the items until stopped |
 | `trumpet publish --seed-only --feed-key <file> [--work-dir <path>] [--port <n>]` | Archive | Skips packing. Seeds the existing index and datasets and re-puts the root item, ready-made key-statement items and the current DHT record, then keeps running. This is the restart form after a reboot. If the root item is missing and the current key is not the address hint, seeding still starts and reports that the item must be repaired |
@@ -87,7 +87,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 4. Print the feed address, the class and the whole content policy.
 5. Apply the class gate, described under [Trust](#trust). Nothing but the index has been fetched.
 6. Print what a volunteer should know: the IP address is visible to peers, the volunteer carries the responsibility for what the feed lists, and `trumpet drop` removes any dataset at once.
-7. Record the budget and collection choices, then run the feed check loop until interrupted.
+7. Record the budget and collection choices, then run the feed check loop until interrupted. The loop also downloads and seeds datasets, as [The hold step](#the-hold-step) describes.
 
 An interrupt stops the client cleanly and releases the data directory. A second interrupt ends the process at once.
 
@@ -700,9 +700,29 @@ Between checks, `Run` also passes the DHT record to and from the peers of the in
 
 Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
 
-What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed.
+What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed. The hold step adds `dataset-started`, `dataset-completed`, `dataset-stalled`, `hold-problem` and, after each check, `hold-summary`.
 
 The time of each item's last successful put is kept in memory only. A restart therefore puts each held item once more; it does not wait for an hour it cannot prove. If the clock is set back, the item is due again.
+
+#### The hold step
+
+The hold step is how a follower comes to hold data. It runs beside the loop, so a slow check does not hold up a download, and a long download does not hold up a check. It runs once at the start if an index is held, after every check, and when a peer's record brings a newer index. It uses the verified log only.
+
+1. The first run [rescans](#rescan-question-9) the data directory.
+2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet.
+3. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Fill runs again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
+4. A summary is reported: datasets held, bytes used of the budget, and wanted datasets waiting for space.
+
+One download, in order:
+
+1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are safe, and unique even when case is ignored, it is at most 16 MiB itself, it obeys the file cap, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
+2. **Files.** They download into `partial/<dataset ID>/`, which must hold no link. Pieces an earlier attempt left there are kept.
+3. **Check.** Every piece is checked. Bad pieces are downloaded again, once.
+4. **Move.** The files are flushed, then the folder is renamed to `<dataset ID>/`, seeded from there and recorded in `state` as complete.
+
+A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
+
+The hold step deletes nothing.
 
 #### Startup and recovery
 
@@ -2296,11 +2316,13 @@ Under the rejected skip alternative, fill would take d1 and d2, skip d3, take d4
 
 #### 3a. What fill reports alongside wanted
 
-Fill also reports three caller-facing lists. The caller supplies the budget `B`, the reserve `R` and every non-dataset charge in `A`: the index, metadata, quarantine, partial downloads and control files. Fill adds the on-disk sizes of held datasets outside the candidate set to `A`. Candidate folders are not in `A`, because the wanted set accounts for them; this lets a wanted replacement use the space of a held candidate that eviction may later remove. That is target-set accounting only: it is not permission to stage the replacement in occupied space. Eviction staging needs actual free headroom under [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82), and the held candidate is not evicted until the replacement is verified.
+Fill also reports three caller-facing lists. The caller supplies the budget `B`, the reserve `R` and every non-dataset charge in `A`: the index, metadata, quarantine and control files. Fill adds the on-disk sizes of held datasets outside the candidate set to `A`. Candidate folders are not in `A`, because the wanted set accounts for them; this lets a wanted replacement use the space of a held candidate that eviction may later remove. That is target-set accounting only: it is not permission to stage the replacement in occupied space. Eviction staging needs actual free headroom under [reserve staging](#10a-reserve-staging-which-free-space-may-hold-the-replacement-toot-82), and the held candidate is not evicted until the replacement is verified.
 
-- **To fetch now** is the wanted datasets that are not held and fit in the space free right now without touching the reserve, in score order. That free space is `B - R - A` minus the on-disk sizes of held candidates, which are the only dataset charges not already in `A`. Each fetched dataset takes its logical size from the space left for the next. A dataset that does not fit is skipped while later datasets are still considered; this is not the stop rule, which belongs to the wanted set. Fetching is a later ticket.
+- **To fetch now** is the wanted datasets that are not held and fit in the space free right now without touching the reserve, in score order. That free space is `B - R - A` minus the on-disk sizes of held candidates, which are the only dataset charges not already in `A`. Each fetched dataset takes its logical size from the space left for the next. A dataset that does not fit is skipped while later datasets are still considered; this is not the stop rule, which belongs to the wanted set. [The hold step](#the-hold-step) fetches them.
 - **Waiting for eviction** is the unheld wanted datasets that did not fit in that free space. They stay wanted and are reported; fill does not fetch them and does not start an eviction.
 - **Held but not wanted** is every held dataset outside the wanted set, worst score first, with equal scores ordered by the higher dataset ID first. It is a list of eviction candidates, not a decision. A held dataset that leaves wanted because of a new dataset, `--only` or `--skip` stays on disk and keeps seeding until the eviction rules allow removal.
+
+The caller charges each partial download once. One that is running is passed as held, at the size in its add entry. An idle one that is in "to fetch now" costs nothing extra, because fill already sets its full size aside. Any other idle one is passed as held, at its size on disk; if it is wanted, it is still reported as waiting.
 
 A dataset that is both wanted and held is in none of the last three lists. The index is always held, charged through `A` and never a candidate; catalogs are candidates like any other dataset.
 
@@ -3221,6 +3243,8 @@ Every number below is a first guess to be tuned against a real swarm.
 | Feed-check and publish DHT lookup and put timeout | 60 seconds |
 | Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
 | Retrieve and rebuild stall timeout, per dataset, when the argument is a feed | 5 minutes for the metadata, then 5 minutes without new data |
+| Datasets downloading at once in `follow` | 4 |
+| Dataset stall timeout in `follow` | 5 minutes for the metadata, then 5 minutes without new verified data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Replaced index version kept open for record messages | 1 minute, only while peers that support the message are connected |
 | Index-record message maximum payload | 1,280 bytes |

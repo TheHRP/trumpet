@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -240,6 +241,17 @@ func VerifyMetadata(metadata []byte, expected [20]byte) error {
 	return nil
 }
 
+// CheckV1Metadata accepts metadata only when it is a BitTorrent v1 torrent with
+// one piece hash for every piece, so that every byte can be checked.
+func CheckV1Metadata(metadata []byte) error {
+	info, err := parseMetadata(metadata)
+	if err != nil {
+		return err
+	}
+	_, err = newTorrentLayout(info)
+	return err
+}
+
 // metadataInfoBytes returns the info dictionary bytes inside a .torrent file.
 func metadataInfoBytes(metadata []byte) ([]byte, error) {
 	mi, err := metainfo.Load(bytes.NewReader(metadata))
@@ -405,13 +417,17 @@ func newTorrentLayout(info *metainfo.Info) (*torrentLayout, error) {
 			offset: fi.TorrentOffset,
 			length: fi.Length,
 		})
+		if fi.Length < 0 || layout.total > math.MaxInt64-fi.Length {
+			return nil, errors.New("swarm: torrent has an invalid file length")
+		}
 		layout.total += fi.Length
 	}
-	wantPieces := 0
-	if layout.pieceLength > 0 {
-		wantPieces = int((layout.total + layout.pieceLength - 1) / layout.pieceLength)
+	// Not an int, which a 32-bit target would cut short.
+	wantPieces := layout.total / layout.pieceLength
+	if layout.total%layout.pieceLength != 0 {
+		wantPieces++
 	}
-	if len(layout.pieces) != wantPieces {
+	if int64(len(layout.pieces)) != wantPieces {
 		return nil, fmt.Errorf("swarm: torrent has %d piece hashes, want %d", len(layout.pieces), wantPieces)
 	}
 	return layout, nil

@@ -376,6 +376,27 @@ func (r *Real) Metadata(infoHash [20]byte) (Torrent, bool, error) {
 // whose file order is part of its info hash keeps the same identity. Every
 // piece is verified before upload is enabled.
 func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	return r.seedTorrent(ctx, metadata, dir, verifyTorrentPieces)
+}
+
+// ResumeSeeding is SeedTorrent without reading the pieces. The library's file
+// storage takes a file with its final name and full size as complete, but only
+// when it opens the torrent, so an open one has its files looked at again.
+func (r *Real) ResumeSeeding(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
+	return r.seedTorrent(ctx, metadata, dir, func(ctx context.Context, tr *torrent.Torrent) error {
+		if err := requireComplete(ctx, tr); err != nil {
+			return err
+		}
+		for _, file := range tr.Files() {
+			if _, ready := fileProgress(dir, file); !ready {
+				return ErrPieceMismatch
+			}
+		}
+		return nil
+	})
+}
+
+func (r *Real) seedTorrent(ctx context.Context, metadata []byte, dir string, check func(context.Context, *torrent.Torrent) error) (Torrent, error) {
 	if err := ctx.Err(); err != nil {
 		return Torrent{}, err
 	}
@@ -435,7 +456,7 @@ func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (To
 		if existingDir == "" {
 			return Torrent{}, errors.New("swarm: torrent is already open without a directory")
 		}
-		if err := verifyTorrentPieces(ctx, tr); err != nil {
+		if err := check(ctx, tr); err != nil {
 			tr.DisallowDataUpload()
 			return result, err
 		}
@@ -443,7 +464,7 @@ func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (To
 		return result, nil
 	}
 	r.track(infoHash, target, torrentStorage)
-	if err := verifyTorrentPieces(ctx, tr); err != nil {
+	if err := check(ctx, tr); err != nil {
 		tr.Drop()
 		r.forget(infoHash)
 		return result, err
@@ -456,6 +477,10 @@ func verifyTorrentPieces(ctx context.Context, tr *torrent.Torrent) error {
 	if err := tr.VerifyDataContext(ctx); err != nil {
 		return err
 	}
+	return requireComplete(ctx, tr)
+}
+
+func requireComplete(ctx context.Context, tr *torrent.Torrent) error {
 	if err := settlePieces(ctx, tr); err != nil {
 		return err
 	}
