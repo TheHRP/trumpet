@@ -587,13 +587,14 @@ func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	problems := v.reasons(EventHoldProblem)
 	wantReason(t, problems, unlisted, "not in this feed's index")
 	wantReason(t, problems, retired, "retired")
-	wantReason(t, problems, damaged, "damaged")
-	if len(problems) != 3 {
+	if len(problems) != 2 {
 		t.Errorf("each problem must be reported once: %q", problems)
 	}
 	usage, err := v.store.DiskUsage()
 	f.check(err)
-	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 0 {
+	// The damaged one is listed, so it is repaired; the others are not held.
+	wantReason(t, v.reasons(EventDatasetDamaged), damaged, "piece check")
+	if len(usage.Datasets) != 3 || !slices.Equal(v.client.fetched, []string{damaged}) || v.summary().Held != 1 {
 		t.Errorf("disk use = %+v, fetched = %v, summary = %+v", usage, v.client.fetched, v.summary())
 	}
 }

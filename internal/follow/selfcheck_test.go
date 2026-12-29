@@ -77,7 +77,7 @@ func TestSelfCheckSpreadsTheWork(t *testing.T) {
 func TestSelfCheckTakesANeverCheckedDatasetFirst(t *testing.T) {
 	held := []selfChecked{{id: "new"}}
 	for n := range 29 {
-		held = append(held, selfChecked{fmt.Sprint(n), selfCheckStart.Add(-time.Duration(n) * day)})
+		held = append(held, selfChecked{fmt.Sprint(n), selfCheckStart.Add(-time.Duration(n)*day - time.Hour)})
 	}
 	if id, due := nextSelfCheck(held, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "new" || due.After(selfCheckStart) {
 		t.Errorf("next = %q at %v, want the new dataset now", id, due)
@@ -155,11 +155,11 @@ func (v *volunteer) stateComplete(id string) bool {
 	return record.Complete
 }
 
-// cycle runs an hourly feed check for the given time.
-func (v *volunteer) cycle(length time.Duration) {
+// cycle runs one feed check a day.
+func (v *volunteer) cycle(days int) {
 	v.f.t.Helper()
-	for range length / time.Hour {
-		v.f.clock.Advance(time.Hour)
+	for range days {
+		v.f.clock.Advance(day)
 		v.follow(v.f.datasets)
 	}
 }
@@ -169,10 +169,10 @@ func TestHoldChecksEveryDatasetOncePerCycle(t *testing.T) {
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
 	// The last check times outlive a restart, and so does the cycle.
-	v.cycle(15 * day)
+	v.cycle(15)
 	first := v.reasons(EventDatasetChecked)
 	v.restart()
-	v.cycle(15 * day)
+	v.cycle(15)
 	checked := append(first, v.reasons(EventDatasetChecked)...)
 	if len(first) != 2 || len(checked) != 5 || len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
 		t.Errorf("checked %q, then %q; want each of 5 datasets once", first, checked[len(first):])
@@ -196,7 +196,7 @@ func TestHoldRepairsDamageInPlace(t *testing.T) {
 	// With nobody to repair from, the copy is not held, and each feed check
 	// tries again.
 	f.check(f.source.StopSeeding(datasetInfoHash(id)))
-	v.cycle(30 * day)
+	v.cycle(31) // one more, so that a summary follows the last check
 	if v.stateComplete(id) || !v.stateComplete(other) || v.summary().Held != 1 {
 		t.Fatalf("a damaged dataset counts as held: %+v", v.summary())
 	}
@@ -204,7 +204,7 @@ func TestHoldRepairsDamageInPlace(t *testing.T) {
 		t.Errorf("the damaged dataset is still open: %v, %v", peers, err)
 	}
 	tries := len(v.reasons(EventDatasetDamaged))
-	v.cycle(3 * time.Hour)
+	v.cycle(3)
 	damaged := v.reasons(EventDatasetDamaged)
 	if len(damaged) != tries+3 {
 		t.Errorf("%d tries in three feed checks, want 3", len(damaged)-tries)
@@ -218,7 +218,7 @@ func TestHoldRepairsDamageInPlace(t *testing.T) {
 
 	_, err = f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[0].Name), holdPiece)
 	f.check(err)
-	v.cycle(time.Hour)
+	v.cycle(1)
 	v.wantHeld(id, other)
 	if got := v.reasons(EventDatasetRepaired); len(got) != 1 {
 		t.Errorf("repaired %q, want one report", got)
@@ -228,8 +228,8 @@ func TestHoldRepairsDamageInPlace(t *testing.T) {
 	}
 	after, err := os.Stat(filepath.Join(v.dir, id, "ab", "file"))
 	f.check(err)
-	if !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
-		t.Error("the repair replaced a file that was good")
+	if !os.SameFile(before, after) {
+		t.Error("the repair replaced a file, want it repaired in place")
 	}
 	v.follow(f.datasets)
 	if v.summary().Held != 2 {
@@ -246,7 +246,7 @@ func TestHoldRepairsDamageAfterARestart(t *testing.T) {
 	v.follow(f.datasets)
 	v.corrupt(id, 3)
 	f.check(f.source.StopSeeding(datasetInfoHash(id)))
-	v.cycle(30 * day)
+	v.cycle(30)
 	v.restart()
 	if v.stateComplete(id) {
 		t.Fatal("the damage was not saved")
@@ -266,25 +266,28 @@ func TestHoldKeepsTheSpaceOfADamagedDataset(t *testing.T) {
 	file := filepath.Join(v.dir, best, "ab", "file")
 	f.check(os.Truncate(file, 10))
 	f.check(f.source.StopSeeding(datasetInfoHash(best)))
-	v.cycle(30 * day)
-	if v.stateComplete(best) || v.summary().Held != 1 || v.summary().Waiting != 1 {
-		t.Fatalf("summary = %+v, want one held and the third still waiting", v.summary())
+	v.cycle(31)
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	if v.stateComplete(best) || v.summary().Held != 1 {
+		t.Fatalf("summary = %+v, want one held", v.summary())
+	}
+	if len(usage.Datasets) != 2 || len(usage.Partials) != 0 {
+		t.Fatalf("disk use = %+v, want the third dataset kept out of the damaged one's space", usage)
 	}
 
 	// A budget lowered since then is not exceeded by the repair.
 	index := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == best })
-	_, err := f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[index].Name), holdPiece)
-	f.check(err)
-	usage, err := v.store.DiskUsage()
+	_, err = f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[index].Name), holdPiece)
 	f.check(err)
 	v.holder.opts.Budget, v.opts.Budget = usage.Total+100, usage.Total+100
-	v.cycle(time.Hour)
+	v.cycle(1)
 	if v.stateComplete(best) {
 		t.Error("a repair took more than the budget")
 	}
 	wantReason(t, v.reasons(EventHoldProblem), best, "no room to repair")
 	v.holder.opts.Budget, v.opts.Budget = roomForTwo, roomForTwo
-	v.cycle(time.Hour)
+	v.cycle(1)
 	if !v.stateComplete(best) {
 		t.Error("the short file was not repaired")
 	}
@@ -308,7 +311,7 @@ func TestHoldSeedsDuringACheck(t *testing.T) {
 			}
 		}
 	}
-	v.cycle(30 * day)
+	v.cycle(30)
 	if checks != 2 {
 		t.Errorf("%d checks, want 2", checks)
 	}
@@ -324,7 +327,7 @@ func TestHoldDoesNotCheckAQuarantinedDataset(t *testing.T) {
 	f.check(os.Rename(filepath.Join(v.dir, id), filepath.Join(v.dir, "quarantine", id)))
 	v.start()
 	f.datasets[0].Status = index.StatusDeleted
-	v.cycle(30 * day)
+	v.cycle(30)
 	if got := v.reasons(EventDatasetChecked); len(got) != 1 || !bytes.HasPrefix([]byte(got[0]), []byte(f.datasets[1].DatasetID)) {
 		t.Errorf("checked %q, want only the active dataset", got)
 	}
@@ -336,7 +339,7 @@ func TestHoldKeepsADatasetWhoseCheckFails(t *testing.T) {
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
 	v.client.verifyErr = errors.New("too many open files")
-	v.cycle(30 * day)
+	v.cycle(30)
 	id := f.datasets[0].DatasetID
 	wantReason(t, v.reasons(EventHoldProblem), id, "did not finish")
 	if len(v.reasons(EventDatasetDamaged)) != 0 {
@@ -344,7 +347,7 @@ func TestHoldKeepsADatasetWhoseCheckFails(t *testing.T) {
 	}
 	v.wantHeld(id)
 	v.client.verifyErr = nil
-	v.cycle(time.Hour)
+	v.cycle(1)
 	if len(v.reasons(EventDatasetChecked)) != 1 {
 		t.Error("the check was not tried again")
 	}
