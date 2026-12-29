@@ -246,6 +246,25 @@ func TestDropAnswersOnlyTheCommandThatErased(t *testing.T) {
 	}
 }
 
+// The client looks for drops only once per interval, so a later command's
+// request can be there before the client next looks at how old the erase is.
+func TestDropForgetsAnEraseBeforeALaterCommandAsks(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	f.check(v.store.RecordDrop(id, f.clock.Now()))
+	v.holder.applyDrops(context.Background()) // a job ended between two ticks
+	for _, wait := range []time.Duration{DropCheckInterval / 2, DropCheckInterval} {
+		f.clock.Advance(wait)
+		v.holder.applyDrops(context.Background())
+	}
+	handoff := v.requestDrop(id)
+	f.clock.Advance(DropCheckInterval)
+	v.holder.applyDrops(context.Background())
+	v.wantAnswer(handoff, store.DropAnswer{})
+}
+
 // A dataset folder that disappears is fetched again, also while the dataset
 // waits to be opened, and is neither opened twice nor given two jobs at once.
 func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {

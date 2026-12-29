@@ -18,11 +18,12 @@ const (
 	// takes to report the failure. An upload that just ended can hold a file open
 	// for a moment on Windows.
 	dropEraseTries = 3
-	// dropAnswerTime is how long the result of an erase is kept for the commands
-	// that asked for it. A drop is in the list a moment before its request is
-	// written, so the erase, and the answer to another command, can come first. A
-	// later command did not cause that erase.
-	dropAnswerTime = 2 * DropCheckInterval
+	// dropAnswerTime is how long the result of an erase is kept, at least, for the
+	// commands that asked for it. A drop is in the list a moment before its request
+	// is written, so the erase, and the answer to another command, can come first.
+	// The first look for drops after this time still answers from it, then forgets
+	// it: a later command did not cause that erase.
+	dropAnswerTime = DropCheckInterval
 )
 
 // eraseResult is the answer about one dropped dataset, and when it was last
