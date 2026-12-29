@@ -29,8 +29,9 @@ const followUsage = `usage: trumpet follow <feed address> --space <size> [--only
 
 Follow a feed: verify it, show its class and content policy, then keep its
 index current and store and seed a share of its datasets until interrupted.
-A dataset the feed's operator deletes is no longer seeded, and is erased 30 days
-later. This build never evicts: when the budget is full it takes no new dataset.
+A dataset the feed's operator deletes is no longer seeded. It is erased at the
+first complete feed check at least 30 days after this client first saw the
+delete. This build never evicts: when the budget is full it takes no new dataset.
 
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
 such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
@@ -131,6 +132,9 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 
 	// Peers met in the first check must be able to pass records later.
 	follower.PassRecords()
+	// It can take long to find the feed, and a local drop must not wait.
+	stopDrops := follower.WatchDrops(ctx)
+	defer stopDrops()
 	held, err := startFeed(ctx, follower, data, stderr)
 	if ctx.Err() != nil {
 		fmt.Fprintf(stderr, "%s: interrupted\n", command)
@@ -154,6 +158,7 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return fail("record the budget and collection choices: %v", err)
 	}
 	fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
+	stopDrops()
 	looping = true
 	if err := follower.Run(ctx); ctx.Err() == nil {
 		return fail("%v", err)
@@ -167,18 +172,13 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 	refuse := func(format string, args ...any) (followConfig, int, bool) {
 		return followConfig{}, keysOneLineError(stderr, command, 2, format, args...), false
 	}
-	defaultDir := ""
-	if home, err := os.UserHomeDir(); err == nil {
-		defaultDir = filepath.Join(home, "trumpet-data")
-	}
-
 	var only, skip repeatedFlag
 	flags := newKeysFlagSet(command, followUsage, stderr)
 	space := flags.String("space", "", "budget for this feed")
 	flags.Var(&only, "only", "collection to follow; may be repeated")
 	flags.Var(&skip, "skip", "collection to decline; may be repeated")
 	acceptClass := flags.String("accept-class", "", "feed class to accept besides open")
-	dataDir := flags.String("data-dir", defaultDir, "data directory")
+	dataDir := flags.String("data-dir", defaultDataDir(), "data directory")
 	port := flags.Int("port", swarm.DefaultPort, "BitTorrent and DHT port")
 	positional, code, ok := parseKeysFlags(flags, args, stderr)
 	if !ok {
@@ -224,6 +224,15 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 		dataDir:     *dataDir,
 		port:        *port,
 	}, 0, true
+}
+
+// defaultDataDir returns "" when there is no home folder.
+func defaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "trumpet-data")
 }
 
 // parseSpace reads a budget: a whole number and a decimal unit.
@@ -408,7 +417,11 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 	case follow.EventDatasetRestored:
 		fmt.Fprintf(stdout, "dataset restored: %s (%s): its delete or void no longer applies; checking its files, then seeding resumes\n", event.DatasetID, printable(event.Name))
 	case follow.EventDatasetErased:
-		fmt.Fprintf(stdout, "dataset erased: %s (%s): its quarantine ended\n", event.DatasetID, printable(event.Name))
+		if event.Reason == "" {
+			fmt.Fprintf(stdout, "dataset dropped: %s; %d bytes freed\n", event.DatasetID, event.Bytes)
+		} else {
+			fmt.Fprintf(stdout, "dataset erased: %s (%s): %s; %d bytes freed\n", event.DatasetID, printable(event.Name), reason, event.Bytes)
+		}
 	case follow.EventHoldSummary:
 		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d\n",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,

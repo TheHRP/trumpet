@@ -53,8 +53,11 @@ type followHarness struct {
 	heldIndex bool
 	// blockFetch makes the index download hang until it is cancelled.
 	blockFetch bool
-	stdout     lockedBuffer
-	stderr     lockedBuffer
+	// during runs once the feed loop waits for its next check, while follow is
+	// still running and looks for local drops.
+	during func()
+	stdout lockedBuffer
+	stderr lockedBuffer
 }
 
 type lockedBuffer struct {
@@ -243,6 +246,12 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 		AfterFunc: func(d time.Duration) <-chan time.Time {
 			h.mu.Lock()
 			defer h.mu.Unlock()
+			if d == follow.DropCheckInterval || d == dropPollInterval {
+				if h.during != nil {
+					return time.After(time.Millisecond)
+				}
+				return nil
+			}
 			// A wait is announced before its timer is set, so the count of
 			// announcements tells it from a DHT timeout.
 			if h.waits < 5 && strings.Count(h.stderr.String(), "waiting for the feed") > h.waits {
@@ -255,7 +264,12 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 				return fired
 			}
 			if d == follow.DefaultCheckInterval {
-				cancel()
+				go func() {
+					if h.during != nil {
+						h.during()
+					}
+					cancel()
+				}()
 			}
 			return nil
 		},

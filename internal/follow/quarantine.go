@@ -9,7 +9,6 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/store"
-	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
 // DefaultQuarantine is how long a deleted or voided dataset stays on disk,
@@ -89,7 +88,7 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 // partial download is never seeded, so it stays where it is and is erased at
 // the same time as a complete copy would be. An error means that quarantine/
 // could not be read, so a dataset there may look absent.
-func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) error {
+func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 	quarantined := make(map[string]bool)
 	onDisk := make(map[string]bool)
 	// active holds the datasets that may still be seeded or have to be moved.
@@ -122,23 +121,16 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var running []*job
-		for _, jobs := range []map[string]*job{h.opens, h.downloads} {
-			if job := jobs[id]; job != nil {
-				running = append(running, job)
-			}
-		}
-		if !onDisk[id] && len(running) == 0 {
+		cancel := h.jobs[id]
+		if !onDisk[id] && cancel == nil {
 			continue
 		}
 		delete(onDisk, id)
 		if takenDown(dataset.Status) {
-			// finish plans again when a job has ended.
-			for _, job := range running {
-				job.takenDown = true
-				job.cancel()
-			}
-			if len(running) != 0 {
+			if cancel != nil {
+				// finish plans again when the job has ended.
+				h.takenDown[id] = true
+				cancel()
 				continue
 			}
 			if err := h.takeDown(dataset, active[id]); err != nil {
@@ -146,14 +138,14 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 			}
 			continue
 		}
-		_, dropped := drops[id]
+		_, dropped := h.drops[id]
 		if !quarantined[id] || dropped || dropsBlocked || activeErr != nil || h.tried[id] == h.round {
 			continue
 		}
 		if active[id] {
 			// Not from this client. The active copy is seeded as usual.
 			h.problemOnce(id, errors.New("listed again, but a copy is still in quarantine, because the dataset folder exists too; that copy is left alone"))
-			if _, folder := h.state.Dataset(id); !folder {
+			if _, err := h.store.PlainDatasetDir(id); err != nil {
 				// A file or a link, which a download could not replace either.
 				h.tried[id] = h.round
 			}
@@ -213,23 +205,6 @@ func (h *holder) takeDown(dataset index.Dataset, active bool) error {
 	return moveErr
 }
 
-func (h *holder) stopSeeding(id string) error {
-	// First without a path, so that a folder replaced by a link cannot keep the
-	// upload going.
-	if err := h.client.StopSeeding(datasetInfoHash(id)); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
-		return fmt.Errorf("stop seeding: %w", err)
-	}
-	delete(h.seeding, id)
-	dir, err := h.store.DatasetDir(id)
-	if err != nil {
-		return err
-	}
-	if err := h.client.Release(datasetInfoHash(id), dir); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
-		return fmt.Errorf("close the torrent: %w", err)
-	}
-	return nil
-}
-
 func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 	seen, err := h.orderSeen(h.log.orders[dataset.DatasetID])
 	if err != nil {
@@ -262,12 +237,22 @@ func (h *holder) erase(dataset index.Dataset) error {
 	if action, _, err := h.decide(dataset); err != nil || action != eraseNow || h.log.outdated() {
 		return err
 	}
-	if err := h.store.DeleteDataset(dataset.DatasetID); err != nil {
+	// Behind a link in the place of quarantine/ or partial/, a copy would look
+	// erased already.
+	_, quarantineErr := h.store.QuarantinedDatasets()
+	_, partialErr := h.store.PartialDatasets()
+	if err := errors.Join(quarantineErr, partialErr); err != nil {
+		return fmt.Errorf("erase after quarantine: %w", err)
+	}
+	freed, _, err := h.store.EraseDataset(dataset.DatasetID)
+	if err != nil {
 		return fmt.Errorf("erase after quarantine: %w", err)
 	}
 	h.state.RemoveRecord("dataset", dataset.DatasetID)
 	delete(h.refused, dataset.DatasetID)
-	h.emit(datasetEvent(EventDatasetErased, dataset, nil))
+	event := datasetEvent(EventDatasetErased, dataset, nil)
+	event.Bytes, event.Reason = freed, "its quarantine ended"
+	h.emit(event)
 	return nil
 }
 

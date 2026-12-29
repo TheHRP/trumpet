@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -408,9 +409,9 @@ func TestDeleteStopsAPieceCheck(t *testing.T) {
 	v.wantQuarantined(id)
 }
 
-// A dataset deleted just after it was opened stops at once. The plan at the end
-// of the batch moves it: not one plan for each dataset.
-func TestDeleteDuringABatchOfPieceChecks(t *testing.T) {
+// A delete during the piece checks after a restart takes down what waits for its
+// check at once, and the dataset that was just opened as soon as its result is in.
+func TestDeleteDuringPieceChecks(t *testing.T) {
 	f := newOrderFixture(t, 3)
 	v := f.volunteer(1, roomForAll)
 	v.apply(f)
@@ -420,24 +421,19 @@ func TestDeleteDuringABatchOfPieceChecks(t *testing.T) {
 	if !result.seeding {
 		t.Fatalf("the first dataset was not opened: %v", result.err)
 	}
-	for _, dataset := range f.datasets {
-		f.delete(dataset.DatasetID)
-	}
+	opened := result.dataset.DatasetID
+	others := slices.DeleteFunc(idsOf(f.datasets), func(id string) bool { return id == opened })
+	waiting, kept := others[0], others[1]
+	f.delete(opened)
+	f.delete(waiting)
 	v.holder.check(context.Background(), f.held(f.clock.Now()))
-	for ; result.kind == opened; result = <-v.holder.results {
-		v.holder.finish(context.Background(), result)
-		id := result.dataset.DatasetID
-		if _, known, _ := v.client.Metadata(datasetInfoHash(id)); known {
-			t.Errorf("deleted dataset %s is still open", id)
-		}
-		if _, err := os.Stat(filepath.Join(v.dir, id)); err != nil {
-			t.Errorf("a plan ran before the end of the batch: %v", err)
-		}
-	}
+	v.wantQuarantined(waiting)
 	v.holder.finish(context.Background(), result)
+	v.wantQuarantined(opened)
 	v.settle()
-	for _, dataset := range f.datasets {
-		v.wantQuarantined(dataset.DatasetID)
+	v.wantHeld(kept)
+	if problems := v.reasons(EventHoldProblem); len(problems) != 0 {
+		t.Errorf("problems = %q, want none", problems)
 	}
 }
 
@@ -569,12 +565,10 @@ func TestDeleteStopsSeedingBehindALink(t *testing.T) {
 		v.apply(f)
 		reader := f.volunteer(9, roomForAll)
 		fetch := func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
-			return reader.client.FakeClient.Fetch(ctx, datasetInfoHash(id), filepath.Join(reader.dir, "fetched"), nil, nil)
+			return reader.client.FakeClient.Fetch(context.Background(), datasetInfoHash(id), filepath.Join(reader.dir, "fetched"), nil, nil)
 		}
-		if fetch() == nil {
-			t.Errorf("inside=%v: the deleted dataset is still uploaded", inside)
+		if err := fetch(); !errors.Is(err, swarm.ErrNoPeer) {
+			t.Errorf("inside=%v: fetching the deleted dataset: %v, want no peer", inside, err)
 		}
 		if _, err := os.Stat(filepath.Join(target, "manifest")); err != nil {
 			t.Errorf("inside=%v: %v", inside, err)
@@ -694,8 +688,10 @@ func TestFollowAppliesADelete(t *testing.T) {
 		defer close(done)
 		_ = k.follow.Run(ctx)
 	}()
+	release := sync.OnceFunc(func() { close(goOn) })
 	defer func() {
 		cancel()
+		release()
 		<-done
 	}()
 	next(EventDatasetCompleted)
@@ -737,7 +733,7 @@ func TestFollowAppliesADelete(t *testing.T) {
 	copyTree(t, k.versionDir(2), k.versionDir(3))
 	k.publish(k.versionDir(3), k.log(t, f.entries[:2], f.entries[2:4], f.entries[4:]), 3)
 	_, err = k.follow.CheckOnce(ctx)
-	close(goOn)
+	release()
 	f.check(err)
 	if kinds := next(EventHoldSummary); slices.Contains(kinds, EventDatasetErased) {
 		t.Fatal("a dataset was erased although a newer index lists it again")
@@ -893,7 +889,7 @@ func TestACopyInQuarantineBesideTheActiveOne(t *testing.T) {
 	v.holder.emit = func(Event) {}
 	v.holder.log = f.held(f.clock.Now())
 	f.check(os.Chmod(v.dir, 0o300))
-	_ = v.holder.applyOrders(context.Background(), nil, false)
+	_ = v.holder.applyOrders(context.Background(), false)
 	f.check(os.Chmod(v.dir, 0o700))
 	v.holder.emit = emit
 	v.apply(f)
@@ -928,20 +924,45 @@ func TestAFileInTheWayOfARestore(t *testing.T) {
 	v.wantHeld(id)
 }
 
-// A folder that goes missing while the client is off its guard is fetched
-// again, although the attempt to open it fails in the same pass.
-func TestAMissingFolderIsFetchedAgain(t *testing.T) {
+// With a link in the place of quarantine/ a copy looks erased. No erase is
+// reported then.
+func TestNoEraseBehindALinkedQuarantineFolder(t *testing.T) {
 	f := newOrderFixture(t, 1)
 	id := f.datasets[0].DatasetID
 	v := f.volunteer(1, roomForAll)
 	v.apply(f)
-	v.restart()
-	state, err := v.store.Rescan(f.clock.Now())
-	f.check(err)
-	v.holder.state = state
-	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+	f.delete(id)
 	v.apply(f)
-	v.wantHeld(id)
+	folder := filepath.Join(v.dir, "quarantine")
+	f.check(os.Rename(folder, filepath.Join(v.dir, "aside")))
+	f.check(os.Symlink(t.TempDir(), folder))
+	f.check(os.MkdirAll(filepath.Join(v.dir, "partial", id), 0o700))
+	f.clock.Advance(30 * day)
+	v.apply(f)
+	wantReason(t, v.reasons(EventHoldProblem), id, "erase after quarantine")
+	if v.count(EventDatasetErased) != 0 {
+		t.Error("an erase was reported")
+	}
+}
+
+// The volunteer's own drop does not wait for the end of the quarantine.
+func TestADropErasesFromQuarantine(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.delete(id)
+	v.apply(f)
+	f.check(v.store.RecordDrop(id, f.clock.Now()))
+	v.holder.applyDrops(context.Background())
+	if v.onDisk(id) {
+		t.Error("the dropped dataset is still on disk")
+	}
+	f.clock.Advance(30 * day)
+	v.apply(f)
+	if v.count(EventDatasetErased) != 1 {
+		t.Errorf("%d erases reported, want the drop only", v.count(EventDatasetErased))
+	}
 }
 
 // The volunteer's own drop wins over an entry that lists the dataset again.

@@ -106,7 +106,7 @@ func TestDeleteRemovesEveryCopyOfOneDataset(t *testing.T) {
 		writeTestFile(t, filepath.Join(s.Root(), parent, id, "file"), 10)
 		writeTestFile(t, filepath.Join(s.Root(), parent, other, "file"), 10)
 	}
-	if err := s.DeleteDataset(id); err != nil {
+	if _, _, err := s.EraseDataset(id); err != nil {
 		t.Fatal(err)
 	}
 	for _, parent := range parents {
@@ -130,7 +130,7 @@ func TestDeleteRemovesTheOtherCopiesBesideALink(t *testing.T) {
 	for _, parent := range []string{"quarantine", "partial"} {
 		writeTestFile(t, filepath.Join(s.Root(), parent, id, "file"), 10)
 	}
-	if s.DeleteDataset(id) == nil {
+	if _, _, err := s.EraseDataset(id); err == nil {
 		t.Error("a link was not reported")
 	}
 	for _, parent := range []string{"quarantine", "partial"} {
