@@ -166,7 +166,7 @@ func (h *holder) holderEstimate(id string) holderestimate.Estimate {
 // candidates returns the datasets this client may hold, by ID.
 func (h *holder) candidates(drops map[string]struct{}) map[string]index.Dataset {
 	candidates := make(map[string]index.Dataset)
-	for _, dataset := range h.datasets {
+	for _, dataset := range h.log.datasets {
 		_, dropped := drops[dataset.DatasetID]
 		if !dropped && !h.refused[dataset.DatasetID] && place.IsCandidate(dataset, h.opts.Only, h.opts.Skip) {
 			candidates[dataset.DatasetID] = dataset

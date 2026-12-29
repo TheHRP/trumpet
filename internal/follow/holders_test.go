@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/holderestimate"
-	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
 )
 
@@ -108,7 +107,7 @@ func TestHolderSampleIncludesThisClient(t *testing.T) {
 	v.follow(f.datasets)
 	f.check(os.Remove(filepath.Join(v.dir, "state")))
 	v.restart()
-	v.holder.check(t.Context(), f.datasets)
+	v.holder.check(t.Context(), heldLog{datasets: f.datasets})
 	v.holder.swarmUpkeep(t.Context())
 	if !v.holder.checking || v.holder.sampling {
 		t.Errorf("checking = %v, sampling = %v, want no sample during the check", v.holder.checking, v.holder.sampling)
@@ -206,7 +205,7 @@ func TestHoldLoopRunsTheRounds(t *testing.T) {
 	announced := make(chan string, 1)
 	v.client.onAnnounce = announced
 	ctx, cancel := context.WithCancel(t.Context())
-	logs, done := make(chan []index.Dataset), make(chan struct{})
+	logs, done := make(chan heldLog), make(chan struct{})
 	go func() {
 		defer close(done)
 		v.holder.run(ctx, logs)
@@ -215,7 +214,7 @@ func TestHoldLoopRunsTheRounds(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	logs <- f.datasets
+	logs <- heldLog{datasets: f.datasets}
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		select {
 		case id := <-announced:

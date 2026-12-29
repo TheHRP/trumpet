@@ -29,7 +29,9 @@ const followUsage = `usage: trumpet follow <feed address> --space <size> [--only
 
 Follow a feed: verify it, show its class and content policy, then keep its
 index current and store and seed a share of its datasets until interrupted.
-This build never evicts: when the budget is full it takes no new dataset.
+A dataset the feed's operator deletes is no longer seeded. It is erased at the
+first complete feed check at least 30 days after this client first saw the
+delete. This build never evicts: when the budget is full it takes no new dataset.
 
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
 such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
@@ -409,8 +411,17 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "dataset completed: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
 	case follow.EventDatasetStalled:
 		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
+	case follow.EventDatasetQuarantined:
+		fmt.Fprintf(stdout, "dataset stopped: %s (%s): %s; seeding stopped; it stays on disk and is erased at the first complete feed check after %s\n",
+			event.DatasetID, printable(event.Name), reason, event.Until.UTC().Format("2006-01-02 15:04 UTC"))
+	case follow.EventDatasetRestored:
+		fmt.Fprintf(stdout, "dataset restored: %s (%s): its delete or void no longer applies; checking its files, then seeding resumes\n", event.DatasetID, printable(event.Name))
 	case follow.EventDatasetErased:
-		fmt.Fprintf(stdout, "dataset dropped: %s; %d bytes freed\n", event.DatasetID, event.Bytes)
+		if event.Reason == "" {
+			fmt.Fprintf(stdout, "dataset dropped: %s; %d bytes freed\n", event.DatasetID, event.Bytes)
+		} else {
+			fmt.Fprintf(stdout, "dataset erased: %s (%s): %s; %d bytes freed\n", event.DatasetID, printable(event.Name), reason, event.Bytes)
+		}
 	case follow.EventHoldSummary:
 		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d\n",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,

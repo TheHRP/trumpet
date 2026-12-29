@@ -2,7 +2,9 @@ package store
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -244,5 +246,25 @@ func TestFirstSeenStatementsSnapshotDoesNotReturnLostCache(t *testing.T) {
 	}
 	if len(records) != 0 {
 		t.Fatalf("lost snapshot returned %d records, want 0", len(records))
+	}
+}
+
+// A time too large for time.Time could look old and end a 30-day wait at once.
+func TestFirstSeenOutOfRangeLosesTheLog(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	if _, err := s.RecordEntryFirstSeen("a", now); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Root(), "first-seen")
+	contents := fmt.Sprintf("%s\nseen=%d\tentry=a\n", firstSeenHeader, int64(maxUnixSeconds)+1)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if records, status, err := s.LoadFirstSeen(now); err != nil || !status.Lost || len(records) != 0 {
+		t.Fatalf("records = %v, status = %+v, err = %v; want a lost log", records, status, err)
+	}
+	if seen, _, err := s.ObserveFirstSeen(FirstSeenEntry, "a", now); err != nil || !seen.Equal(now) {
+		t.Errorf("the wait starts at %v, %v; want now", seen, err)
 	}
 }
