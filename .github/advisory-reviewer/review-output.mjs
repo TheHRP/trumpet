@@ -205,7 +205,11 @@ function hasSeverityHeading(text) {
  * Validate and bound the model's review before it can become a PR comment.
  * Returns a reason code, never raw rejected model output.
  */
-export function sanitizeReviewText(input, secretValues = []) {
+export function sanitizeReviewText(
+  input,
+  secretValues = [],
+  { maxChars = MAX_REVIEW_CHARS, maxFindings = MAX_FINDINGS } = {},
+) {
   if (typeof input !== "string") {
     return { ok: false, reason: "malformed", detail: "review is not text" };
   }
@@ -228,8 +232,12 @@ export function sanitizeReviewText(input, secretValues = []) {
     return { ok: false, reason: "credential_guard", detail: "credential material in review" };
   }
 
-  if (!text || text.length > MAX_REVIEW_CHARS) {
-    return { ok: false, reason: "output_limit", detail: "review is empty or exceeds 20,000 characters" };
+  if (!text || text.length > maxChars) {
+    return {
+      ok: false,
+      reason: "output_limit",
+      detail: `review is empty or exceeds ${maxChars.toLocaleString("en-US")} characters`,
+    };
   }
   if (!text.startsWith("What this change does:")) {
     return { ok: false, reason: "malformed", detail: "missing review preamble" };
@@ -246,7 +254,7 @@ export function sanitizeReviewText(input, secretValues = []) {
     if (!verdict || noFindings) {
       return { ok: false, reason: "malformed", detail: "findings without verdict" };
     }
-    if (findingCount === 0 || findingCount > MAX_FINDINGS) {
+    if (findingCount === 0 || findingCount > maxFindings) {
       return { ok: false, reason: "malformed", detail: "invalid finding count" };
     }
     if (referenceCount < findingCount) {
