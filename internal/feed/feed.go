@@ -10,8 +10,8 @@
 // string holding the complete statement file.
 //
 // A follower holds complete signed items and re-puts them without a private
-// key. Only SignRecord and SignRootItem need a private key, and only a
-// publisher calls them. No function here starts a timer or a goroutine that
+// key. Only SignRecord, SignRootItem and SignStatementItem need a private key: a
+// publisher calls the first two, and an offline signer the last. No function here starts a timer or a goroutine that
 // outlives its call.
 package feed
 
@@ -59,6 +59,9 @@ var (
 	ErrInvalidStatementValue = errors.New("feed: malformed key statement value")
 	// ErrStatementKind means a statement kind has no version-1 DHT salt.
 	ErrStatementKind = errors.New("feed: key statement kind has no DHT salt")
+	// ErrNotSigner means the key asked to sign a key-statement item has no
+	// valid signature in the statement.
+	ErrNotSigner = errors.New("feed: the key has not validly signed this statement")
 	// ErrInvalidItem means a ready-to-put item file is malformed.
 	ErrInvalidItem = errors.New("feed: malformed DHT item file")
 	// ErrItemVersion means a ready-to-put item file has another version.
