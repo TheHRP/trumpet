@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -893,12 +894,15 @@ func TestTOOT38SupersededStatementItemsAreNotReput(t *testing.T) {
 	}
 	oldPath := filepath.Join(base, "old.dht-item")
 	saveStatementItemFile(t, oldPath, id.root.RootHash(), oldStatement, id.operator, 1)
-	if items := online.statementItems(); len(items) != 0 {
-		t.Fatalf("old item was selected without the new item file: %d", len(items))
+	if items, err := online.statementItems(); err != nil || len(items) != 0 {
+		t.Fatalf("old item was selected without the new item file: %d, %v", len(items), err)
 	}
 	newPath := filepath.Join(base, "new.dht-item")
 	saveStatementItemFile(t, newPath, id.root.RootHash(), newStatement, id.operator, 2)
-	items := online.statementItems()
+	items, err := online.statementItems()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 1 {
 		t.Fatalf("selected %d items, want only the newest", len(items))
 	}
@@ -960,7 +964,10 @@ func TestTOOT38IgnoredStatementDoesNotSuppressValidItem(t *testing.T) {
 		},
 	}
 	saveStatementItemFile(t, filepath.Join(base, "valid.dht-item"), id.root.RootHash(), valid, id.operator, 1)
-	items := online.statementItems()
+	items, err := online.statementItems()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 1 {
 		t.Fatalf("selected %d items, want the valid one", len(items))
 	}
@@ -1296,11 +1303,6 @@ func TestTOOT38RootItemFailureIsRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer online.Close()
-	// OpenOnline repairs a missing root item from the work directory;
-	// remove it again so the injected save failure is exercised.
-	if err := os.Remove(filepath.Join(work, rootItemFileName)); err != nil {
-		t.Fatal(err)
-	}
 	if err := online.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1345,11 +1347,12 @@ func TestTOOT38InterruptDuringStartupIsClean(t *testing.T) {
 	}
 }
 
+// recordingStopClient records the torrents the client was told to stop and
+// every torrent it was given to seed.
 type recordingStopClient struct {
 	*swarm.FakeClient
-	stops          [][20]byte
-	seedNamedErr   error
-	seedNamedWrong [20]byte
+	stops [][20]byte
+	seeds [][20]byte
 }
 
 func (c *recordingStopClient) StopSeeding(id [20]byte) error {
@@ -1358,13 +1361,18 @@ func (c *recordingStopClient) StopSeeding(id [20]byte) error {
 }
 
 func (c *recordingStopClient) SeedNamed(ctx context.Context, dir, name string, pieceLength int64) (swarm.Torrent, error) {
-	if c.seedNamedErr != nil {
-		return swarm.Torrent{InfoHash: c.seedNamedWrong}, c.seedNamedErr
-	}
-	return c.FakeClient.SeedNamed(ctx, dir, name, pieceLength)
+	torrent, err := c.FakeClient.SeedNamed(ctx, dir, name, pieceLength)
+	c.seeds = append(c.seeds, torrent.InfoHash)
+	return torrent, err
 }
 
-func TestTOOT38WrongRebuiltDatasetTorrentIsStopped(t *testing.T) {
+func (c *recordingStopClient) SeedTorrent(ctx context.Context, metadata []byte, dir string) (swarm.Torrent, error) {
+	torrent, err := c.FakeClient.SeedTorrent(ctx, metadata, dir)
+	c.seeds = append(c.seeds, torrent.InfoHash)
+	return torrent, err
+}
+
+func TestTOOT38WrongRebuiltDatasetTorrentIsNeverSeeded(t *testing.T) {
 	base := t.TempDir()
 	source := filepath.Join(base, "demo")
 	work := filepath.Join(base, "work")
@@ -1380,7 +1388,7 @@ func TestTOOT38WrongRebuiltDatasetTorrentIsStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Remove the saved metadata and add a file. The fallback rebuild has a
-	// different info hash and must not be left seeding.
+	// different info hash and must never reach the client.
 	if err := os.Remove(filepath.Join(work, "torrents", target.ID+".torrent")); err != nil {
 		t.Fatal(err)
 	}
@@ -1403,18 +1411,27 @@ func TestTOOT38WrongRebuiltDatasetTorrentIsStopped(t *testing.T) {
 	if err := online.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	stoppedWrong := false
-	stoppedWanted := false
-	for _, stopped := range client.stops {
-		if stopped == targetID {
-			stoppedWanted = true
+	listed := map[[20]byte]bool{published.IndexInfoHash: true}
+	for _, dataset := range published.Datasets[1:] {
+		infoHash, err := parseDatasetID(dataset.ID)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if stopped != targetID {
-			stoppedWrong = true
+		listed[infoHash] = true
+	}
+	for _, seeded := range client.seeds {
+		if !listed[seeded] {
+			t.Fatalf("client was given torrent %x, which the index does not list with these files", seeded)
 		}
 	}
-	if !stoppedWrong || !stoppedWanted {
-		t.Fatalf("stops = %v, want both the wrong rebuild and the listed dataset ID %s", client.stops, target.ID)
+	if len(client.seeds) != len(listed) {
+		t.Fatalf("seeded %d torrents, want the index and the %d intact datasets", len(client.seeds), len(listed)-1)
+	}
+	if !slices.Contains(client.stops, targetID) {
+		t.Fatalf("stops = %x, want the listed dataset ID %s", client.stops, target.ID)
+	}
+	if !strings.Contains(stderr.String(), "no longer hash to their dataset ID") {
+		t.Fatalf("stderr does not report the changed dataset:\n%s", stderr.String())
 	}
 }
 
@@ -1543,7 +1560,10 @@ func TestTOOT38ForeignStatementDoesNotSuppressValidItem(t *testing.T) {
 		},
 	}
 	saveStatementItemFile(t, filepath.Join(base, "local.dht-item"), id.root.RootHash(), local, trustees[0], 1)
-	items := online.statementItems()
+	items, err := online.statementItems()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 1 {
 		t.Fatalf("selected %d items, want the local one", len(items))
 	}
@@ -1992,7 +2012,6 @@ func TestTOOT38ReconcilePicksUpRestoredDataset(t *testing.T) {
 		FeedKeyPath: id.keyPath,
 		Client:      client,
 		Clock:       &onlineTestClock{now: testNow},
-		SkipSeed:    true,
 		Stdout:      &bytes.Buffer{},
 		Stderr:      &bytes.Buffer{},
 	})
@@ -2308,7 +2327,7 @@ func TestTOOT38SkipSeedMarksOnlyProvidedDatasets(t *testing.T) {
 		Client:         client,
 		Clock:          &onlineTestClock{now: testNow},
 		SkipSeed:       true,
-		SeededDatasets: []string{},
+		SeededDatasets: map[string]string{},
 		Stdout:         &bytes.Buffer{},
 		Stderr:         &bytes.Buffer{},
 	})
@@ -2778,7 +2797,10 @@ func TestTOOT38ChainInvalidStatementDoesNotSuppressValidItem(t *testing.T) {
 	// It is still signed by a trustee, so the old KeyStatements-based
 	// selection would have re-put it.
 	saveStatementItemFile(t, filepath.Join(base, "chain-invalid.dht-item"), id.root.RootHash(), bad, testKey(t, 1), 2)
-	items := online.statementItems()
+	items, err := online.statementItems()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 1 {
 		t.Fatalf("selected %d items, want only the valid one", len(items))
 	}
@@ -3011,10 +3033,12 @@ func (c *blockingAppendClient) SeedTorrent(ctx context.Context, metadata []byte,
 }
 
 func (c *blockingAppendClient) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, seq int64, value []byte, signature [64]byte) error {
-	if bytes.Equal(salt, feed.RecordSalt(c.root)) {
+	// Count only accepted puts: a refused re-put refreshes nothing.
+	err := c.FakeClient.PutMutable(ctx, publicKey, salt, seq, value, signature)
+	if err == nil && bytes.Equal(salt, feed.RecordSalt(c.root)) {
 		atomic.AddInt32(&c.puts, 1)
 	}
-	return c.FakeClient.PutMutable(ctx, publicKey, salt, seq, value, signature)
+	return err
 }
 
 func TestTOOT38AppendRePutsRecordDuringDatasetPass(t *testing.T) {
@@ -3314,10 +3338,12 @@ type countingRecordClient struct {
 }
 
 func (c *countingRecordClient) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, seq int64, value []byte, signature [64]byte) error {
-	if bytes.Equal(salt, feed.RecordSalt(c.root)) {
+	// Count only accepted puts: a refused re-put refreshes nothing.
+	err := c.FakeClient.PutMutable(ctx, publicKey, salt, seq, value, signature)
+	if err == nil && bytes.Equal(salt, feed.RecordSalt(c.root)) {
 		atomic.AddInt32(&c.puts, 1)
 	}
-	return c.FakeClient.PutMutable(ctx, publicKey, salt, seq, value, signature)
+	return err
 }
 
 func TestTOOT38DatasetPassTickerRunsDuringBlockedReconcile(t *testing.T) {
@@ -3469,20 +3495,29 @@ func TestTOOT38AppendIndexSeedFailureDoesNotPutRecord(t *testing.T) {
 	toot39WriteEntryFile(t, entryPath, entry)
 	fakeSwarm := swarm.NewFakeSwarm()
 	client := fakeSwarm.NewClient(swarm.FakeClientConfig{DataDir: work})
+	seedFailure := errors.New("index not seeded")
+	seedCalled := false
 	_, err := Append(context.Background(), AppendOptions{
-		WorkDir:     work,
-		EntryPaths:  []string{entryPath},
-		NoSeed:      false,
-		Client:      client,
-		SeedIndex:   func(context.Context, swarm.Client, []byte, [20]byte) error { return errors.New("index not seeded") },
+		WorkDir:    work,
+		EntryPaths: []string{entryPath},
+		NoSeed:     false,
+		Client:     client,
+		SeedIndex: func(context.Context, swarm.Client, []byte, [20]byte) error {
+			seedCalled = true
+			return seedFailure
+		},
 		FeedKeyPath: id.keyPath,
 		Now:         testNow,
 	})
-	if err == nil {
-		t.Fatal("Append succeeded despite the index seed failure")
+	if !seedCalled || !errors.Is(err, seedFailure) {
+		t.Fatalf("Append error = %v (SeedIndex called: %v), want the index seed failure", err, seedCalled)
 	}
-	if record, found, err := feed.GetRecord(context.Background(), client, id.root.RootHash(), id.feed.PublicKey(), nil); err == nil && found {
-		t.Fatalf("record was put for an unseeded index: sequence %d", record.Sequence())
+	// Read the raw target: any item there is a failure, usable or not.
+	var key [32]byte
+	copy(key[:], id.feed.PublicKey())
+	_, sequence, _, err := client.GetMutable(context.Background(), key, feed.RecordSalt(id.root.RootHash()))
+	if !errors.Is(err, swarm.ErrNotFound) {
+		t.Fatalf("record target after an unseeded index: sequence %d, err %v; want no item", sequence, err)
 	}
 }
 
@@ -3510,7 +3545,7 @@ func TestTOOT38SkipSeedDoesNotMarkMissingDataset(t *testing.T) {
 		Client:         client,
 		Clock:          &onlineTestClock{now: testNow},
 		SkipSeed:       true,
-		SeededDatasets: []string{target.ID},
+		SeededDatasets: map[string]string{target.ID: "taken before the files went missing"},
 		Stdout:         &bytes.Buffer{},
 		Stderr:         &bytes.Buffer{},
 	})
@@ -3659,60 +3694,6 @@ func TestTOOT38LookupFailureReSignsStateLastRecord(t *testing.T) {
 	}
 	if record.Sequence() != 1 || record.IndexInfoHash != online.indexInfo {
 		t.Fatalf("rebuilt record = sequence %d index %x, want sequence 1 index %x", record.Sequence(), record.IndexInfoHash, online.indexInfo)
-	}
-}
-
-func TestTOOT38FailedRebuildStopsReturnedWrongTorrent(t *testing.T) {
-	base := t.TempDir()
-	source := filepath.Join(base, "demo")
-	work := filepath.Join(base, "work")
-	makeWorkedSource(t, source)
-	id := makeIdentity(t, base)
-	published, err := Run(context.Background(), id.options(source, work))
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := published.Datasets[0]
-	targetID, err := parseDatasetID(target.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(work, "torrents", target.ID+".torrent")); err != nil {
-		t.Fatal(err)
-	}
-	wrong := [20]byte{9}
-	client := &recordingStopClient{
-		FakeClient:     swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work}),
-		seedNamedErr:   errors.New("piece verification failed"),
-		seedNamedWrong: wrong,
-	}
-	defer client.Close()
-	var stdout, stderr bytes.Buffer
-	online, err := OpenOnline(OnlineOptions{
-		WorkDir:     work,
-		FeedKeyPath: id.keyPath,
-		Client:      client,
-		Clock:       &onlineTestClock{now: testNow},
-		Stdout:      &stdout,
-		Stderr:      &stderr,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer online.Close()
-	_ = online.Start(context.Background())
-	stoppedWrong := false
-	stoppedWanted := false
-	for _, stopped := range client.stops {
-		if stopped == wrong {
-			stoppedWrong = true
-		}
-		if stopped == targetID {
-			stoppedWanted = true
-		}
-	}
-	if !stoppedWrong || !stoppedWanted {
-		t.Fatalf("stops = %v, want both the wrong rebuild and the listed dataset ID %s", client.stops, target.ID)
 	}
 }
 

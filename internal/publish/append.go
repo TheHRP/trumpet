@@ -93,6 +93,9 @@ type DeletedDataset struct {
 	Directory      string
 	SeedingStopped bool
 	SeedingResumed bool
+	// Fingerprint describes the directory's files just before Append seeded
+	// them. It is set only with SeedingResumed.
+	Fingerprint string
 }
 
 // AppendResult is the outcome of one append.
@@ -749,6 +752,10 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 		indexSeeded = true
 		r.indexSeeded = true
 	}
+	// The root item and key-statement items go before the record, as in
+	// Online.Start: a record alone does not let a new client bootstrap.
+	items := r.onlineItems()
+	itemsFailed := items.putRootAndStatements(r.ctx)
 	if indexSeeded {
 		if r.options.FeedKeyPath == "" {
 			result.pending = true
@@ -757,7 +764,7 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 		}
 	}
 
-	if err := r.resumeDatasets(client, infoHash, indexSeeded); err != nil {
+	if err := r.resumeDatasets(client, infoHash, indexSeeded, items, itemsFailed); err != nil {
 		rememberDataset(err)
 	}
 	r.seedErrors = datasetErr != nil
@@ -788,14 +795,13 @@ func (r *appendRun) onlineItems() *Online {
 // resumeDatasets seeds every listed or retired dataset the archive holds.
 // It runs after the record so a slow pass cannot delay a takedown; the
 // long-lived online loop retries failures.
-func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, indexSeeded bool) error {
+func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, indexSeeded bool, items *Online, itemsFailed bool) error {
 	var firstErr error
 	remember := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	items := r.onlineItems()
 	putRecord := func() bool {
 		if !indexSeeded || r.options.FeedKeyPath == "" {
 			return false
@@ -806,7 +812,6 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 		}
 		return false
 	}
-	itemsFailed := items.putRootAndStatements(r.ctx)
 
 	// A dataset pass can take hours. Keep the root item, key-statement
 	// items and record fresh while it runs, not only between datasets.
@@ -842,23 +847,21 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 			stopWanted()
 			continue
 		}
-		torrent, err := seedDataset(r.ctx, client, r.work, r.stderr, resume.DatasetID, resume.Name, resume.Directory, [20]byte(wantID))
+		// Take the fingerprint before the seed verifies the files, so a
+		// later edit always looks changed to the online half.
+		fingerprint, err := datasetFingerprint(resume.Directory)
 		if err != nil {
+			remember(fmt.Errorf("publish: inspect dataset %s: %w", resume.DatasetID, err))
+			stopWanted()
+			continue
+		}
+		if err := seedDataset(r.ctx, client, r.work, r.stderr, resume.DatasetID, resume.Name, resume.Directory, [20]byte(wantID)); err != nil {
 			remember(err)
 			stopWanted()
 			continue
 		}
-		if torrent.InfoHash != [20]byte(wantID) {
-			// Stop both the rebuilt wrong torrent and the stale torrent
-			// that was serving the wanted ID.
-			if stopErr := client.StopSeeding(torrent.InfoHash); stopErr != nil && !errors.Is(stopErr, swarm.ErrTorrentNotFound) && !errors.Is(stopErr, swarm.ErrOffline) {
-				remember(fmt.Errorf("publish: stop unexpected torrent for dataset %s: %w", resume.DatasetID, stopErr))
-			}
-			stopWanted()
-			remember(fmt.Errorf("publish: dataset %s files no longer hash to their dataset ID", resume.DatasetID))
-			continue
-		}
 		resume.SeedingResumed = true
+		resume.Fingerprint = fingerprint
 	}
 	// The end of a dataset can be the longest step; refresh once more
 	// before the long-lived loop takes over. Stop the ticker first so it

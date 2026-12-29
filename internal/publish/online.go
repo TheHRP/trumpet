@@ -99,11 +99,11 @@ type OnlineOptions struct {
 	// seeded the current index torrent. The online run still publishes the
 	// root item, key-statement items and record.
 	SkipSeed bool
-	// SeededDatasets lists the dataset IDs the caller already seeded. It
-	// is used only with SkipSeed; nil means every listed dataset the work
-	// directory holds. The hourly reconciliation seeds the rest and picks
-	// up any that were missing and are restored later.
-	SeededDatasets []string
+	// SeededDatasets maps each dataset ID the caller already seeded to the
+	// fingerprint its directory had just before that seed. The next dataset
+	// pass verifies every dataset that is not listed or whose files changed
+	// since that fingerprint.
+	SeededDatasets map[string]string
 
 	// saveItem is a test seam for the atomic item-file write. Nil uses
 	// saveWorkItem.
@@ -367,14 +367,9 @@ func (o *Online) Start(ctx context.Context) error {
 	// pass; the final count is printed when the pass ends.
 	o.printStatus()
 	if !o.options.SkipSeed {
-		// The caller's list names datasets already seeded by the
-		// append path; they can skip a re-hash. SkipSeed mode uses
-		// markSeededDatasets below, which only marks directories this
-		// client actually holds.
-		for _, id := range o.options.SeededDatasets {
-			o.seededIDs[id] = true
-			o.markSeeded(id, filepath.Join(o.work.DatasetsDir(), id))
-		}
+		// Datasets the caller seeded can skip a re-hash while their
+		// files still match the fingerprint it took.
+		o.markSeededDatasets(o.options.SeededDatasets)
 		seeded := 0
 		err := o.withRepublishTicker(ctx, func() error {
 			var err error
@@ -403,7 +398,9 @@ func (o *Online) Start(ctx context.Context) error {
 func (o *Online) Run(ctx context.Context) error {
 	defer o.Close()
 	if err := o.Start(ctx); err != nil {
-		if ctx.Err() != nil {
+		// Only the cancellation itself is a clean stop. An interrupt must
+		// not hide a real failure that happened at the same time.
+		if errors.Is(err, context.Canceled) {
 			return nil
 		}
 		return err
@@ -577,20 +574,6 @@ func datasetFingerprint(dir string) (string, error) {
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
-// markSeeded records both the seeding decision and the fingerprint that
-// justified it, so the next reconciliation can detect changed files.
-func (o *Online) markSeeded(id, dir string) {
-	fingerprint, err := datasetFingerprint(dir)
-	if err != nil {
-		return
-	}
-	if o.seededFingerprints == nil {
-		o.seededFingerprints = make(map[string]string)
-	}
-	o.seededIDs[id] = true
-	o.seededFingerprints[id] = fingerprint
-}
-
 // seedDatasets seeds every listed or retired dataset the work directory
 // holds. It keeps going after an error, so one bad dataset does not stop
 // the others. Missing dataset directories are reported and skipped: the
@@ -661,20 +644,11 @@ func (o *Online) seedDatasets(ctx context.Context) (int, error) {
 			seeded++
 			continue
 		}
-		torrent, err := o.seedDataset(ctx, resume.DatasetID, resume.Name, resume.Directory, want)
-		if err != nil {
+		if err := seedDataset(ctx, o.client, o.work, o.stderr, resume.DatasetID, resume.Name, resume.Directory, want); err != nil {
+			// The torrent under the wanted ID is no longer backed by
+			// these files.
 			remember(err)
 			stop()
-			continue
-		}
-		if torrent.InfoHash != want {
-			// The rebuilt torrent is wrong, and the old torrent under the
-			// wanted ID is no longer backed by these files. Stop both.
-			stop()
-			if stopErr := o.client.StopSeeding(torrent.InfoHash); stopErr != nil && !errors.Is(stopErr, swarm.ErrTorrentNotFound) && !errors.Is(stopErr, swarm.ErrOffline) {
-				remember(fmt.Errorf("publish: stop wrong torrent for dataset %s: %w", resume.DatasetID, stopErr))
-			}
-			remember(fmt.Errorf("publish: dataset %s files no longer hash to their dataset ID", resume.DatasetID))
 			continue
 		}
 		o.seededIDs[resume.DatasetID] = true
@@ -687,22 +661,19 @@ func (o *Online) seedDatasets(ctx context.Context) (int, error) {
 	return seeded, firstErr
 }
 
-func (o *Online) seedDataset(ctx context.Context, id, name, dir string, want [20]byte) (swarm.Torrent, error) {
-	return seedDataset(ctx, o.client, o.work, o.stderr, id, name, dir, want)
-}
-
 // seedDataset seeds a dataset from its saved .torrent metadata, so an extra
 // file in the directory cannot change its dataset ID. It falls back to
-// rebuilding the torrent only when the saved metadata is missing or invalid.
-func seedDataset(ctx context.Context, client swarm.Client, work *WorkDir, stderr io.Writer, id, name, dir string, want [20]byte) (swarm.Torrent, error) {
+// rebuilding the torrent only when the saved metadata is missing or invalid,
+// and gives the client a rebuilt torrent only after its info hash matches:
+// a wrong one would announce files the signed index does not list.
+func seedDataset(ctx context.Context, client swarm.Client, work *WorkDir, stderr io.Writer, id, name, dir string, want [20]byte) error {
 	metadataPath := filepath.Join(work.TorrentsDir(), id+".torrent")
 	if metadata, err := readFileIfRegular(metadataPath); err == nil {
 		if err := swarm.VerifyMetadata(metadata, want); err == nil {
-			torrent, err := seedTorrent(ctx, client, metadata, dir)
-			if err != nil {
-				return swarm.Torrent{}, fmt.Errorf("publish: seed dataset %s: %w", id, err)
+			if _, err := seedTorrent(ctx, client, metadata, dir); err != nil {
+				return fmt.Errorf("publish: seed dataset %s: %w", id, err)
 			}
-			return torrent, nil
+			return nil
 		}
 		fmt.Fprintf(stderr, "trumpet publish: dataset %s torrent file does not match its ID; rebuilding it\n", id)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -711,34 +682,31 @@ func seedDataset(ctx context.Context, client swarm.Client, work *WorkDir, stderr
 		// repair the cache only when it is safe to replace it.
 		fmt.Fprintf(stderr, "trumpet publish: dataset %s torrent file cannot be read (%v); rebuilding it\n", id, err)
 	}
-	torrent, err := client.SeedNamed(ctx, dir, name, swarm.DefaultPieceLength)
+	torrent, err := client.CreateNamed(ctx, dir, name, swarm.DefaultPieceLength)
 	if err != nil {
-		// A real client can register a rebuilt torrent before it reports
-		// a verification error. Do not leave that wrong torrent announced.
-		if torrent.InfoHash != ([20]byte{}) {
-			if stopErr := client.StopSeeding(torrent.InfoHash); stopErr != nil && !errors.Is(stopErr, swarm.ErrTorrentNotFound) && !errors.Is(stopErr, swarm.ErrOffline) {
-				fmt.Fprintf(stderr, "trumpet publish: stop wrong torrent for dataset %s: %v\n", id, stopErr)
-			}
-		}
-		return swarm.Torrent{}, fmt.Errorf("publish: seed dataset %s: %w", id, err)
+		return fmt.Errorf("publish: rebuild torrent for dataset %s: %w", id, err)
 	}
-	if torrent.InfoHash == want {
-		// Repair the metadata cache so the next restart does not re-hash
-		// the dataset, and an extra file cannot change its identity.
-		if err := os.MkdirAll(work.TorrentsDir(), 0o755); err != nil {
-			fmt.Fprintf(stderr, "trumpet publish: save rebuilt metadata for dataset %s: %v\n", id, err)
-			return torrent, nil
-		}
-		relative := filepath.Join("torrents", id+".torrent")
-		if cacheReplaceable(metadataPath) {
-			if err := atomicWriteFile(work, relative, torrent.Metadata, 0o644); err != nil {
-				if warn := committedWriteError(stderr, err); warn != nil {
-					fmt.Fprintf(stderr, "trumpet publish: save rebuilt metadata for dataset %s: %v\n", id, warn)
-				}
+	if torrent.InfoHash != want {
+		return fmt.Errorf("publish: dataset %s files no longer hash to their dataset ID", id)
+	}
+	if _, err := seedTorrent(ctx, client, torrent.Metadata, dir); err != nil {
+		return fmt.Errorf("publish: seed dataset %s: %w", id, err)
+	}
+	// Repair the metadata cache so the next restart does not re-hash
+	// the dataset, and an extra file cannot change its identity.
+	if err := os.MkdirAll(work.TorrentsDir(), 0o755); err != nil {
+		fmt.Fprintf(stderr, "trumpet publish: save rebuilt metadata for dataset %s: %v\n", id, err)
+		return nil
+	}
+	relative := filepath.Join("torrents", id+".torrent")
+	if cacheReplaceable(metadataPath) {
+		if err := atomicWriteFile(work, relative, torrent.Metadata, 0o644); err != nil {
+			if warn := committedWriteError(stderr, err); warn != nil {
+				fmt.Fprintf(stderr, "trumpet publish: save rebuilt metadata for dataset %s: %v\n", id, warn)
 			}
 		}
 	}
-	return torrent, nil
+	return nil
 }
 
 // cacheReplaceable reports whether a metadata cache path may be
@@ -755,30 +723,22 @@ func cacheReplaceable(path string) bool {
 	return info.Mode().IsRegular()
 }
 
-// markSeededDatasets records the datasets the caller already seeded. When
-// seeded is nil it means every listed dataset the work directory holds.
-// The hourly reconciliation retries the rest instead of re-hashing them.
-func (o *Online) markSeededDatasets(seeded []string) int {
-	if o.seededIDs == nil {
-		o.seededIDs = make(map[string]bool)
-	}
-	wanted := make(map[string]bool, len(seeded))
-	for _, id := range seeded {
-		wanted[id] = true
-	}
+// markSeededDatasets records the datasets the caller already seeded, with
+// the fingerprints it took before seeding them. A fingerprint taken here
+// would vouch for files nobody verified.
+func (o *Online) markSeededDatasets(seeded map[string]string) int {
 	_, resumes := seedReconciliation(o.verified.Log.State(), o.work)
 	count := 0
 	for _, resume := range resumes {
 		if err := ensureRealDir(resume.Directory, false); err != nil {
 			continue
 		}
-		if seeded != nil && !wanted[resume.DatasetID] {
+		fingerprint := seeded[resume.DatasetID]
+		if fingerprint == "" {
 			continue
 		}
-		o.markSeeded(resume.DatasetID, resume.Directory)
-		if !o.seededIDs[resume.DatasetID] {
-			continue
-		}
+		o.seededIDs[resume.DatasetID] = true
+		o.seededFingerprints[resume.DatasetID] = fingerprint
 		count++
 	}
 	return count
@@ -934,7 +894,12 @@ func (o *Online) putRootAndStatements(ctx context.Context) (failed bool) {
 			failed = true
 		}
 	}
-	for _, item := range o.statementItems() {
+	items, err := o.statementItems()
+	if err != nil {
+		fmt.Fprintf(o.stderr, "trumpet publish: read key-statement items: %v; will retry\n", err)
+		failed = true
+	}
+	for _, item := range items {
 		if err := feed.PutStatementItem(ctx, o.client, item); err != nil {
 			fmt.Fprintf(o.stderr, "trumpet publish: put key-statement item: %v; will retry\n", err)
 			failed = true
@@ -958,9 +923,23 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 	if existingErr != nil {
 		return plan, fmt.Errorf("publish: read saved dht record: %w", existingErr)
 	}
-	if existingOK && existing.Sequence() >= highest {
-		highest = existing.Sequence()
-		highestIndex = dataset.FormatDatasetID(existing.IndexInfoHash)
+	// conflict means two different indexes are known at the highest
+	// sequence. Either may already be in the DHT, so neither may be signed
+	// there again. An empty index is unknown, not different.
+	conflict := false
+	if existingOK {
+		existingText := dataset.FormatDatasetID(existing.IndexInfoHash)
+		switch {
+		case existing.Sequence() > highest || (existing.Sequence() == highest && highestIndex == ""):
+			highest = existing.Sequence()
+			highestIndex = existingText
+		case existing.Sequence() == highest && existingText != highestIndex:
+			conflict = true
+		}
+	}
+	savedSequence, savedIndex := highest, highestIndex
+	if conflict {
+		savedIndex = ""
 	}
 	// A reservation made before a put for another index may already have
 	// been used. Treat it as used so a new index never reuses its sequence.
@@ -968,6 +947,7 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 	if reserved != "" && reserved != currentText && state.NextRecordSequence > highest {
 		highest = state.NextRecordSequence
 		highestIndex = reserved
+		conflict = false
 	}
 	// A reservation for this index is retried at the same sequence. If the
 	// put succeeded, this is a re-put of the same value; if it failed, it is
@@ -975,6 +955,7 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 	if reserved == currentText && state.NextRecordSequence > highest {
 		highest = state.NextRecordSequence
 		highestIndex = currentText
+		conflict = false
 	}
 
 	// Every signing decision consults the DHT first. A local record can
@@ -984,61 +965,38 @@ func planRecord(ctx context.Context, dht swarm.DHT, work *WorkDir, state publish
 	// safe: a higher DHT sequence is used instead of a losing lower one.
 	dhtSequence, dhtIndex, dhtFound, err := currentDHTRecord(ctx, dht, root, feedKey)
 	if err != nil {
-		// A same-index re-put needs no new sequence. If the saved
-		// record already names this index, a failed lookup must not
-		// stop the refresh: the put may still succeed.
-		if existingOK && existing.IndexInfoHash == indexInfo {
-			switch {
-			case state.NextRecordIndex == currentText && existing.Sequence() == state.NextRecordSequence:
-				// The reservation describes this exact saved record;
-				// re-put it and clear the reservation.
-				plan.record = existing
-				plan.sequence = existing.Sequence()
-				plan.reuse = true
-				return plan, nil
-			case state.NextRecordIndex == currentText && state.NextRecordSequence > existing.Sequence():
-				// A higher sequence is reserved for this index. Falling
-				// back to the saved record would put a lower sequence and
-				// then clear the reservation, so keep the lookup error.
-				return plan, fmt.Errorf("publish: look up current DHT record: %w", err)
-			case state.LastRecordIndex == currentText && existing.Sequence() == state.LastRecordSequence:
-				plan.record = existing
-				plan.sequence = existing.Sequence()
-				plan.reuse = true
-				return plan, nil
-			case existing.Sequence() > state.LastRecordSequence:
-				// The state write after a successful put can fail, leaving
-				// the saved record newer than the state. Re-put that record
-				// instead of falling back to the stale state sequence.
-				plan.record = existing
-				plan.sequence = existing.Sequence()
-				plan.reuse = true
-				return plan, nil
-			}
+		// A same-index re-put needs no new sequence, so a failed lookup
+		// must not stop the refresh when the saved record or publish-state
+		// already names this index at the last known sequence. A higher
+		// reservation for this index, or two indexes at that sequence, does
+		// need the lookup: re-putting the old one could move the feed back.
+		pending := reserved == currentText && state.NextRecordSequence > savedSequence
+		if savedSequence < 1 || savedIndex != currentText || pending {
+			return plan, fmt.Errorf("publish: look up current DHT record: %w", err)
 		}
-		// The record cache can be lost while publish-state still names
-		// the last successful put. Re-sign that same index and sequence
-		// so a read outage does not stop refreshes.
-		if state.LastRecordIndex == currentText && state.LastRecordSequence >= 1 {
-			if state.NextRecordIndex == currentText && state.NextRecordSequence > state.LastRecordSequence {
-				return plan, fmt.Errorf("publish: look up current DHT record: %w", err)
-			}
-			record, signErr := feed.SignRecord(root.RootHash(), indexInfo, state.LastRecordSequence, feedKey)
-			if signErr == nil {
-				plan.record = record
-				plan.sequence = record.Sequence()
-				plan.reuse = true
-				plan.save = true
-				return plan, nil
-			}
+		plan.sequence = savedSequence
+		plan.reuse = true
+		if existingOK && existing.IndexInfoHash == indexInfo && existing.Sequence() == savedSequence {
+			plan.record = existing
+			return plan, nil
 		}
-		return plan, fmt.Errorf("publish: look up current DHT record: %w", err)
+		// The record cache can be lost while publish-state still names the
+		// last successful put. Re-sign that same index and sequence.
+		record, signErr := feed.SignRecord(root.RootHash(), indexInfo, savedSequence, feedKey)
+		if signErr != nil {
+			return recordPlan{}, signErr
+		}
+		plan.record = record
+		plan.save = true
+		return plan, nil
 	}
-	conflict := false
 	if dhtFound {
 		switch {
 		case dhtSequence > highest:
 			highest = dhtSequence
+			highestIndex = dhtIndex
+			conflict = false
+		case dhtSequence == highest && highestIndex == "":
 			highestIndex = dhtIndex
 		case dhtSequence == highest && dhtIndex != highestIndex:
 			// The same sequence holds a different value. It cannot be
@@ -1258,9 +1216,11 @@ func (o *Online) putRecord(ctx context.Context) {
 // statementItems reads the ready-made key-statement items at the root of
 // the work directory. It selects the newest statement per signer and kind
 // among items that belong to this feed, are signed by that signer, and are
-// carried by the verified index. Superseded items are not re-put.
-func (o *Online) statementItems() []feed.Item {
-	paths := o.statementItemPaths()
+// carried by the verified index. Superseded items are not re-put. An error
+// means some item files could not be listed; the items returned with it are
+// still valid.
+func (o *Online) statementItems() ([]feed.Item, error) {
+	paths, pathsErr := o.statementItemPaths()
 	type group struct {
 		signer string
 		kind   keys.StatementKind
@@ -1351,7 +1311,7 @@ func (o *Online) statementItems() []feed.Item {
 		}
 		return bytes.Compare(items[i].Salt, items[j].Salt) < 0
 	})
-	return items
+	return items, pathsErr
 }
 
 // authorizedStatements returns the statements the key resolver accepted:
@@ -1374,13 +1334,16 @@ func (o *Online) authorizedStatements() []keys.Statement {
 }
 
 // statementItemPaths returns the ready-made item files directly in the work
-// directory and in its optional dht-items directory, in a stable order.
-func (o *Online) statementItemPaths() []string {
+// directory and in its optional dht-items directory, in a stable order. A
+// missing file or directory is normal; any other read failure is returned
+// with the paths that could be listed.
+func (o *Online) statementItemPaths() ([]string, error) {
 	var paths []string
+	var errs []error
 	for _, dir := range []string{o.work.Root, filepath.Join(o.work.Root, "dht-items")} {
 		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
 		}
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), statementItemSuffix) {
@@ -1388,14 +1351,20 @@ func (o *Online) statementItemPaths() []string {
 			}
 			path := filepath.Join(dir, entry.Name())
 			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() {
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
 				continue
 			}
 			paths = append(paths, path)
 		}
 	}
 	sort.Strings(paths)
-	return paths
+	return paths, errors.Join(errs...)
 }
 
 func (o *Online) printStatus() {

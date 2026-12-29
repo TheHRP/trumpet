@@ -232,10 +232,10 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 					reportedErr = true
 					fmt.Fprintf(stderr, "trumpet publish: %v\n", result.OnlineError)
 				}
-				seeded := make([]string, 0, len(result.SeedResumes))
+				seeded := make(map[string]string, len(result.SeedResumes))
 				for _, resume := range result.SeedResumes {
 					if resume.SeedingResumed {
-						seeded = append(seeded, resume.DatasetID)
+						seeded[resume.DatasetID] = resume.Fingerprint
 					}
 				}
 				if err := serveOnline(ctx, publish.OnlineOptions{
@@ -361,22 +361,17 @@ func runOnlineCommand(ctx context.Context, stdout, stderr io.Writer, options pub
 	return 0
 }
 
+// serveOnline runs the online half. Only a cancelled context is a clean stop:
+// a real failure is returned even when an interrupt arrived meanwhile.
 func serveOnline(ctx context.Context, options publish.OnlineOptions) error {
 	online, err := publish.OpenOnlineContext(ctx, options)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
 		return err
 	}
-	defer online.Close()
-	if err := online.Run(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	return nil
+	return online.Run(ctx)
 }
 
 func printAppendResult(stdout io.Writer, result publish.AppendResult) {

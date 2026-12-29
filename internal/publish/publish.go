@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -494,6 +495,9 @@ func (r *publishRun) loadIdentity() error {
 		if err != nil {
 			return fmt.Errorf("publish: build feed address: %w", err)
 		}
+		if err := checkFirstRootItem(work, address); err != nil {
+			return err
+		}
 		r.address = address
 		return nil
 	}
@@ -513,6 +517,25 @@ func (r *publishRun) loadIdentity() error {
 	}
 	r.address = address
 	r.supplied = supplied
+	return nil
+}
+
+// checkFirstRootItem refuses a first publish over another address's
+// root.item. That file may be the only signed copy left when the work
+// directory lost its other files, and only the old hint key can sign it
+// again. An interrupted first publish leaves an item that still verifies.
+func checkFirstRootItem(work *WorkDir, address keys.FeedAddress) error {
+	path := work.Path(rootItemFileName)
+	if !fileExists(path) {
+		return nil
+	}
+	item, err := feed.LoadItem(path)
+	if err == nil {
+		_, err = feed.VerifyRootItem(item, address)
+	}
+	if err != nil {
+		return fmt.Errorf("publish: %s is not the root item of the feed address this first publish would create: %w; restore the old work directory, or move the file away if that feed is no longer needed", path, err)
+	}
 	return nil
 }
 
@@ -1029,6 +1052,9 @@ func (r *publishRun) finish() (Result, error) {
 func (r *publishRun) noNewResult(result Result) (Result, error) {
 	result.NothingNew = true
 	result.HeadEntryHash = r.oldHead
+	if err := r.ensureRootItem(); err != nil {
+		return result, err
+	}
 	// Rebuild index.torrent first: the max-sequence check needs the
 	// verified current index identity, not a missing or stale cache.
 	if err := r.repairMetadata(); err != nil {
@@ -1183,7 +1209,11 @@ func (r *publishRun) repairMetadata() error {
 	if err != nil {
 		return fmt.Errorf("publish: read saved dht record: %w", err)
 	}
-	if recordOK && record.Sequence() >= desired.LastRecordSequence {
+	// At an equal sequence the record only fills in an unknown index. When
+	// the two name different indexes, keep the state's: planRecord then sees
+	// the disagreement and moves to the next sequence.
+	if recordOK && (record.Sequence() > desired.LastRecordSequence ||
+		(record.Sequence() == desired.LastRecordSequence && desired.LastRecordIndex == "")) {
 		desired.LastRecordSequence = record.Sequence()
 		desired.LastRecordIndex = dataset.FormatDatasetID(record.IndexInfoHash)
 	}
@@ -1195,9 +1225,6 @@ func (r *publishRun) repairMetadata() error {
 	// above the durable record.
 	if desired.NextRecordIndex != "" && reservedSequence <= desired.LastRecordSequence {
 		desired.NextRecordIndex = ""
-	}
-	if err := r.ensureRootItem(); err != nil {
-		return err
 	}
 	if !ok || state != desired {
 		if err := writePublishState(r.work, desired); err != nil {
@@ -1805,8 +1832,18 @@ func writeHintRootItem(work *WorkDir, stderr io.Writer, root keys.RootStatement,
 	return nil
 }
 
+// syncOpenFlag is how to open an existing file in order to flush it. Windows
+// flushes only through a handle with write access; elsewhere read access is
+// enough and also works for a file the operator made read-only.
+func syncOpenFlag(goos string) int {
+	if goos == "windows" {
+		return os.O_RDWR
+	}
+	return os.O_RDONLY
+}
+
 func syncFileAndDirectory(path string) error {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, syncOpenFlag(runtime.GOOS), 0)
 	if err != nil {
 		return err
 	}

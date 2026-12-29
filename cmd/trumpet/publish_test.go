@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/publish"
 )
 
 func TestReorderPublishArgsKeepsFlagsAfterDirectory(t *testing.T) {
@@ -78,5 +84,44 @@ func TestReorderPublishArgsModeFlagsAreBoolean(t *testing.T) {
 		if len(positional) != 0 || !slices.Equal(flags, args) {
 			t.Fatalf("reorder %v = %v, %v; want the flags unchanged", args, positional, flags)
 		}
+	}
+}
+
+// interruptClock cancels the run the first time the online half asks for the
+// time, which is while it opens the work directory.
+type interruptClock struct {
+	publish.Clock
+	cancel context.CancelFunc
+}
+
+func (c interruptClock) Now() time.Time {
+	c.cancel()
+	return time.Unix(1700000000, 0).UTC()
+}
+
+func TestServeOnlineInterruptDoesNotHideOpenError(t *testing.T) {
+	base := t.TempDir()
+	id := toot39IdentityFor(t, base)
+	source := filepath.Join(base, "source")
+	work := filepath.Join(base, "work")
+	toot39WriteFile(t, filepath.Join(source, "a.txt"), []byte("a"), 0o644)
+	toot39Publish(t, source, work, id)
+	serve := func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		return serveOnline(ctx, publish.OnlineOptions{
+			WorkDir:     work,
+			FeedKeyPath: id.feedPath,
+			Clock:       interruptClock{cancel: cancel},
+		})
+	}
+	if err := serve(); err != nil {
+		t.Fatalf("interrupted open of a good work directory: %v, want a clean stop", err)
+	}
+	if err := os.Remove(filepath.Join(work, "index", "policy.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := serve(); err == nil {
+		t.Fatal("an interrupt hid the damaged index")
 	}
 }
