@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/dht/v2"
+	"github.com/anacrolix/torrent"
 )
 
 func TestFakeRequestBlockReachesOnlyNamedPeer(t *testing.T) {
@@ -117,5 +121,48 @@ func TestRealRequestBlockFromOnePeer(t *testing.T) {
 
 	if _, err := b.RequestBlock(ctx, seededA.InfoHash, peer, 3, 0, 1); !errors.Is(err, ErrInvalidBlock) {
 		t.Fatalf("out-of-range error = %v, want ErrInvalidBlock", err)
+	}
+}
+
+func TestRealClaimsAll(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	holderDir := t.TempDir()
+	holder, asker := newTestReal(t, holderDir, nil), newTestReal(t, t.TempDir(), nil)
+	writeFakeFile(t, filepath.Join(holderDir, "payload"), "data.bin", fakeTestBytes(realTestPieceLength*2+321, 23))
+	seeded, err := holder.Seed(ctx, filepath.Join(holderDir, "payload"), realTestPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The asking client does not have the torrent open.
+	peer := realPeerAddr(t, holder)
+	if all, err := asker.ClaimsAll(ctx, seeded.InfoHash, peer, 3); err != nil || !all {
+		t.Errorf("a holder: %v, %v", all, err)
+	}
+	if all, err := holder.ClaimsAll(ctx, seeded.InfoHash, peer, 3); err != nil || all {
+		t.Errorf("this client itself: %v, %v, want no claim", all, err)
+	}
+	if all, err := asker.ClaimsAll(ctx, [20]byte{1}, peer, 3); err == nil || all {
+		t.Errorf("a peer without the torrent: %v, %v", all, err)
+	}
+}
+
+// A client that is offline must not take silence for a swarm without peers.
+func TestRealFindPeersNeedsAnAnswer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testContext(t)
+	defer cancel()
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	client := newTestReal(t, t.TempDir(), func(cfg *torrent.ClientConfig) {
+		cfg.DhtStartingNodes = func(string) dht.StartingNodesGetter {
+			return func() ([]dht.Addr, error) { return []dht.Addr{dht.NewAddr(silent.LocalAddr())}, nil }
+		}
+	})
+	if peers, err := client.FindPeers(ctx, [20]byte{1}); !errors.Is(err, ErrNoDHTAnswer) {
+		t.Errorf("FindPeers = %v, %v, want ErrNoDHTAnswer", peers, err)
 	}
 }

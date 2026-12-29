@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +150,45 @@ func TestStateDuplicateRecordLastWinsAndWriterSorts(t *testing.T) {
 	future := strings.Index(string(contents), "future ")
 	if firstDataset < 0 || future < 0 || firstDataset > future {
 		t.Fatalf("records are not sorted by type:\n%s", contents)
+	}
+}
+
+func TestHolderSamplesRecord(t *testing.T) {
+	id, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	line := func(id, fields string) string { return stateHeader + "\nholders " + id + "\t" + fields + "\n" }
+	for _, test := range []struct {
+		fields string
+		want   []int
+	}{{"start=1800000000\tcounts=2,0,65", []int{2, 0, 65}}, {"start=1800000000\tcounts=", nil}} {
+		state, err := parseState([]byte(line(id, test.fields)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		samples := state.HolderSamples(id)
+		if samples.DatasetID != id || samples.Start.Unix() != 1800000000 || !slices.Equal(samples.Counts, test.want) {
+			t.Errorf("%q reads as %+v", test.fields, samples)
+		}
+		written := NewState()
+		if err := written.SetHolderSamples(samples); err != nil {
+			t.Fatal(err)
+		}
+		if text, err := written.MarshalText(); err != nil || string(text) != line(id, test.fields) {
+			t.Errorf("%q is written as %q, %v", test.fields, text, err)
+		}
+	}
+	for _, fields := range []string{"counts=1", "start=1", "start=x\tcounts=1", "start=1\tcounts=-1", "start=1\tcounts=1,,2", "start=1\tcounts=2147483647", "start=1\tcounts=1,1,1,1,1,1,1,1,1"} {
+		if _, err := parseState([]byte(line(id, fields))); !errors.Is(err, ErrStateCorrupt) {
+			t.Errorf("%q gives %v", fields, err)
+		}
+	}
+	state := NewState()
+	for _, id := range []string{id, other} {
+		if err := state.SetHolderSamples(HolderSamples{DatasetID: id, Start: time.Unix(1, 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.KeepHolderSamples(func(kept string) bool { return kept == other })
+	if !state.HolderSamples(id).Start.IsZero() || state.HolderSamples(other).Start.IsZero() {
+		t.Errorf("records left: %+v", state.Records())
 	}
 }
