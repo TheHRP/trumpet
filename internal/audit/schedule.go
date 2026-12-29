@@ -134,15 +134,14 @@ func (l *Ledger) settled(datasetID [20]byte, now time.Time) map[netip.Prefix]boo
 }
 
 // lastRound is when the dataset last had a round of either kind. A time in the
-// future is a clock that was set back, and must not put the dataset off.
+// future comes from a clock that was set back, and is left out.
 func (l *Ledger) lastRound(datasetID [20]byte, now time.Time) time.Time {
+	var last time.Time
 	tally := l.tallies[datasetID]
-	last := tally.Priority
-	if tally.Background.After(last) {
-		last = tally.Background
-	}
-	if last.After(now) {
-		return time.Time{}
+	for _, start := range []time.Time{tally.Priority, tally.Background} {
+		if start.After(last) && !start.After(now) {
+			last = start
+		}
 	}
 	return last
 }

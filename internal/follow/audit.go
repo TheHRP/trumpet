@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -190,7 +191,7 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	switch {
 	case ctx.Err() != nil:
 		return
-	case errors.Is(result.err, swarm.ErrPieceMismatch):
+	case errors.Is(result.err, swarm.ErrPieceMismatch) && h.store.CheckPresent() == nil:
 		h.damaged(result.dataset)
 	case result.err != nil:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", result.err))
@@ -297,14 +298,16 @@ func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
 	return io.ErrUnexpectedEOF
 }
 
+// copyFilePart returns ErrPieceMismatch for a file that is missing or too short.
+// Any other error may pass, and does not show that the copy is damaged.
 func copyFilePart(w io.Writer, dir, name string, from, length int64) error {
 	file, err := os.OpenInRoot(dir, filepath.FromSlash(name))
-	if err != nil {
-		return err
+	if err == nil {
+		defer file.Close()
+		_, err = io.CopyN(w, io.NewSectionReader(file, from, length), length)
 	}
-	defer file.Close()
-	if _, err := io.CopyN(w, io.NewSectionReader(file, from, length), length); err != nil {
-		return fmt.Errorf("read %s: %w", name, err)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: read %s: %w", swarm.ErrPieceMismatch, name, err)
 	}
-	return nil
+	return err
 }

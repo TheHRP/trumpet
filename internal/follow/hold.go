@@ -224,6 +224,11 @@ func (h *holder) check(ctx context.Context, datasets []index.Dataset) {
 		h.problem("", err)
 		return
 	}
+	if held := h.held(); len(held) > 0 {
+		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
+		count, _ := h.ledger.VerifiedHolders(worst, h.clock.Now())
+		summary.WorstHeld, summary.VerifiedHolders = infoHashText(worst), count.Int()
+	}
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
 }
 
@@ -267,11 +272,6 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		if dataset.Complete {
 			summary.Held++
 		}
-	}
-	if held := h.held(); len(held) > 0 {
-		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
-		count, _ := h.ledger.VerifiedHolders(worst, h.clock.Now())
-		summary.WorstHeld, summary.VerifiedHolders = infoHashText(worst), count.Int()
 	}
 	return summary, nil
 }

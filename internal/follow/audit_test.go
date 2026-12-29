@@ -155,25 +155,35 @@ func TestFollowerDoesNotCountItself(t *testing.T) {
 }
 
 func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
-	f := newHoldFixture(t, 1)
-	id := f.datasets[0].DatasetID
-	f.peer("45.33.1.1", swarm.FakeBlockHonest)
-	v := f.volunteer(1, roomForAll)
-	v.follow(f.datasets)
-	for name, size := range map[string]int{"manifest": 700, "ab/file": holdSize - 700} {
-		f.check(os.WriteFile(filepath.Join(v.dir, id, name), bytes.Repeat([]byte{'x'}, size), 0o600))
-	}
-	v.audit()
-	v.wantVerified(id, 0)
-	if got := v.tally(id); got.Failed != 0 || got.Passed != 0 {
-		t.Errorf("tally = %+v, want nothing against the peer", got)
-	}
-	wantReason(t, v.reasons(EventHoldProblem), id, "damaged")
-	if v.holder.seeding[id] {
-		t.Error("the damaged dataset is still seeded")
-	}
-	if record, ok := v.holder.state.Dataset(id); !ok || record.Complete {
-		t.Errorf("the damaged dataset is recorded as %+v", record)
+	for name, damage := range map[string]func(path string, size int) error{
+		"changed": func(path string, size int) error {
+			return os.WriteFile(path, bytes.Repeat([]byte{'x'}, size), 0o600)
+		},
+		"short":   func(path string, _ int) error { return os.Truncate(path, 0) },
+		"missing": func(path string, _ int) error { return os.Remove(path) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHoldFixture(t, 1)
+			id := f.datasets[0].DatasetID
+			f.peer("45.33.1.1", swarm.FakeBlockHonest)
+			v := f.volunteer(1, roomForAll)
+			v.follow(f.datasets)
+			for name, size := range map[string]int{"manifest": 700, "ab/file": holdSize - 700} {
+				f.check(damage(filepath.Join(v.dir, id, name), size))
+			}
+			v.audit()
+			v.wantVerified(id, 0)
+			if got := v.tally(id); got.Failed != 0 || got.Passed != 0 {
+				t.Errorf("tally = %+v, want nothing against the peer", got)
+			}
+			wantReason(t, v.reasons(EventHoldProblem), id, "damaged")
+			if v.holder.seeding[id] {
+				t.Error("the damaged dataset is still seeded")
+			}
+			if record, ok := v.holder.state.Dataset(id); !ok || record.Complete {
+				t.Errorf("the damaged dataset is recorded as %+v", record)
+			}
+		})
 	}
 }
 

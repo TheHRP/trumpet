@@ -51,13 +51,10 @@ func (s *State) SetAuditLedger(ledger *audit.Ledger) error {
 			return err
 		}
 	}
-	for _, record := range s.Records() {
-		if record.Type == "audit-pass" && !kept[record.Key] {
-			s.RemoveRecord(record.Type, record.Key)
-		}
-	}
 	for id, tally := range ledger.Tallies() {
-		if err := s.putKnown("audit", dataset.FormatDatasetID(id), []StateField{
+		key := dataset.FormatDatasetID(id)
+		kept[key] = true
+		if err := s.putKnown("audit", key, []StateField{
 			{Name: "passed", Value: strconv.FormatUint(tally.Passed, 10)},
 			{Name: "failed", Value: strconv.FormatUint(tally.Failed, 10)},
 			{Name: "no-answer", Value: strconv.FormatUint(tally.NoAnswer, 10)},
@@ -65,6 +62,11 @@ func (s *State) SetAuditLedger(ledger *audit.Ledger) error {
 			{Name: "background", Value: formatUnix(tally.Background)},
 		}); err != nil {
 			return err
+		}
+	}
+	for _, record := range s.Records() {
+		if (record.Type == "audit" || record.Type == "audit-pass") && !kept[record.Key] {
+			s.RemoveRecord(record.Type, record.Key)
 		}
 	}
 	return nil

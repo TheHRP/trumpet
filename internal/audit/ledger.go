@@ -50,7 +50,8 @@ type passKey struct {
 }
 
 // NewLedger returns a ledger with the given saved contents. A pass from an
-// address that is not public is left out.
+// address that is not public is left out, and so is a pass for a dataset without
+// a tally: the ledger does not cover that dataset.
 func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 	l := &Ledger{
 		passes:  make(map[passKey]PassRecord),
@@ -58,7 +59,8 @@ func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 		own:     make(map[netip.Prefix]bool),
 	}
 	for _, pass := range passes {
-		if group, ok := Group(pass.Peer.Addr()); ok {
+		_, covered := tallies[pass.DatasetID]
+		if group, ok := Group(pass.Peer.Addr()); ok && covered {
 			l.passes[passKey{pass.DatasetID, group}] = pass
 		}
 	}

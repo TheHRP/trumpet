@@ -87,6 +87,25 @@ func TestAuditLedgerSurvivesARestart(t *testing.T) {
 		t.Errorf("passes after a fail = %v", got)
 	}
 
+	// A pass without its dataset's tally is not evidence.
+	lone, err := parseState([]byte(stateHeader + "\naudit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, covered := lone.AuditLedger().VerifiedHolders(held, now); count.Int() != 0 || covered {
+		t.Errorf("a pass alone gives %d verified holders, covered %v", count.Int(), covered)
+	}
+
+	// An empty ledger replaces every audit record.
+	if err := state.SetAuditLedger(audit.NewLedger(nil, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range state.Records() {
+		if strings.HasPrefix(record.Type, "audit") {
+			t.Errorf("record %s %s is left", record.Type, record.Key)
+		}
+	}
+
 	// A lost state file gives zero, and says that nothing is known.
 	if err := os.Remove(filepath.Join(s.Root(), "state")); err != nil {
 		t.Fatal(err)

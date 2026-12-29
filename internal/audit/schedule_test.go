@@ -178,6 +178,23 @@ func TestBackgroundRoundsTakeTurns(t *testing.T) {
 	}
 }
 
+func TestFutureRoundTimeDoesNotHideAnEarlierOne(t *testing.T) {
+	m := newScheduleModel(10, 5)
+	// The clock was set back after dataset 1 had a priority round.
+	m.ledger.Start(Round{DatasetID: modelID(1)}, ledgerStart.Add(30*day))
+	seen := make(map[[20]byte]int)
+	for hour := range 4 {
+		for _, round := range m.tick(ledgerStart.Add(time.Duration(hour) * time.Hour)) {
+			if round.Background {
+				seen[round.DatasetID]++
+			}
+		}
+	}
+	if seen[modelID(0)] != 2 || seen[modelID(1)] != 2 {
+		t.Errorf("background rounds = %v, want two for each dataset", seen)
+	}
+}
+
 func TestFailedRefreshLooksForOthersAtOnce(t *testing.T) {
 	m := newScheduleModel(1, 50)
 	m.tick(ledgerStart)
