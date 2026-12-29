@@ -205,7 +205,7 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	if result.kind == audited {
 		if errors.Is(result.audit.Err, swarm.ErrOwnAddress) {
 			if peer, err := netip.ParseAddrPort(result.audit.Peer); err == nil {
-				h.ledger.AddOwn(peer.Addr())
+				h.ledger.LearnOwn(peer.Addr())
 			}
 		} else {
 			h.ledger.Record(result.audit)
@@ -231,6 +231,9 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	// A link may have been made during the round, also one that passed.
 	err := errors.Join(result.err, folderErr)
 	switch {
+	case damage && folderErr == nil && (dropped || !h.seeding[id]):
+		// The erase may fail, and the old record would then vouch for the copy.
+		h.outOfService(id)
 	case err == nil || dropped || !h.seeding[id] || stopped && !damage && folderErr == nil:
 	case h.store.CheckPresent() != nil:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))

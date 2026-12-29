@@ -114,28 +114,36 @@ func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
 }
 
 func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) {
-	round := Round{DatasetID: datasetID, peers: PriorityPeers, skip: l.settled(datasetID, now)}
-	round.need = PriorityTarget
+	round := Round{DatasetID: datasetID, need: PriorityTarget, peers: PriorityPeers, skip: l.settled(datasetID, now)}
 	last := l.tallies[datasetID].Priority
+	var old []PassRecord
+	newlyOld := false
 	for _, pass := range l.Passes() {
 		if pass.DatasetID != datasetID || !younger(pass.Time, now, Validity) {
 			continue
 		}
 		if younger(pass.Time, now, RefreshAge) {
 			round.need--
-		} else if len(round.Refresh) < round.peers && (pass.Renewed.IsZero() || pass.Renewed.After(now)) {
-			// Once per pass. If it fails, the top-up rounds take over. Those
-			// that do not fit in this round wait for the next.
-			round.Refresh = append(round.Refresh, pass.Peer)
+		} else if pass.Renewed.IsZero() || pass.Renewed.After(now) {
+			// Once per pass. If it fails, the top-up rounds take over.
+			old = append(old, pass)
+			newlyOld = newlyOld || pass.Time.Add(RefreshAge).After(last)
 		}
 	}
 	if round.need <= 0 {
 		return Round{}, false
 	}
+	// No more than the round needs, so that each is asked and places are left for
+	// peers from a lookup. The first to expire go first.
+	slices.SortStableFunc(old, func(a, b PassRecord) int { return a.Time.Compare(b.Time) })
+	for _, pass := range old[:min(len(old), round.need)] {
+		round.Refresh = append(round.Refresh, pass.Peer)
+	}
 	round.topUp = !younger(last, now, PriorityInterval)
 	// Every round starts the wait for the next one again. So renewals that cannot
-	// reach the target alone wait for the next top-up, which is before they expire.
-	return round, round.topUp || round.need <= len(round.Refresh)
+	// reach the target alone wait for the next top-up, and so do those that the
+	// last round left over.
+	return round, round.topUp || newlyOld && round.need == len(round.Refresh)
 }
 
 // settled returns the groups a round for the dataset leaves alone from the start.

@@ -155,7 +155,10 @@ func TestFollowerDoesNotCountItself(t *testing.T) {
 	v.audit()
 	v.wantVerified(id, 0)
 
-	// From now on its whole network group is known to be its own.
+	// From now on its whole network group is known to be its own, also after a
+	// restart.
+	v.restart()
+	v.follow(f.datasets)
 	neighbour := f.peer("45.33.1.2", swarm.FakeBlockHonest)
 	f.peer("45.33.2.1", swarm.FakeBlockHonest)
 	f.clock.Advance(audit.PriorityInterval)
@@ -400,6 +403,35 @@ func TestDamageFoundBeforeADeleteWasUndoneCounts(t *testing.T) {
 	v.settle()
 	if record, _ := v.holder.state.Dataset(id); v.holder.seeding[id] || record.Complete {
 		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
+	}
+}
+
+// The erase of a dropped dataset may fail, so the damage must be on record.
+func TestDamageInADroppedDatasetIsRecorded(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	ended := holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch}
+	v.holder.startJob(context.Background(), id)
+	v.holder.drops = map[string]struct{}{id: {}}
+	// The client is stopping, so nothing is erased.
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	v.holder.finishAudit(stopped, ended)
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if record, ok := saved.Dataset(id); !ok || record.Complete || v.holder.seeding[id] {
+		t.Errorf("saved as %+v, seeding %v", record, v.holder.seeding[id])
+	}
+
+	// A folder that is gone gets no new record.
+	v.holder.state.RemoveRecord("dataset", id)
+	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+	v.holder.startJob(context.Background(), id)
+	v.holder.finishAudit(stopped, ended)
+	if record, ok := v.holder.state.Dataset(id); ok {
+		t.Errorf("a dataset that is gone is recorded as %+v", record)
 	}
 }
 

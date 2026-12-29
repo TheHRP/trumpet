@@ -41,8 +41,10 @@ type Tally struct {
 type Ledger struct {
 	passes  map[passKey]PassRecord
 	tallies map[[20]byte]Tally
-	// own holds the network groups this client is known to be in.
-	own map[netip.Prefix]bool
+	// own holds the network groups this client is known to be in, and learned
+	// those of them that only an audit could show. They are saved: after a
+	// restart, a neighbour in one could count until an audit shows it again.
+	own, learned map[netip.Prefix]bool
 }
 
 type passKey struct {
@@ -59,6 +61,7 @@ func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 		passes:  make(map[passKey]PassRecord),
 		tallies: make(map[[20]byte]Tally),
 		own:     make(map[netip.Prefix]bool),
+		learned: make(map[netip.Prefix]bool),
 	}
 	for _, pass := range passes {
 		_, covered := tallies[pass.DatasetID]
@@ -93,6 +96,19 @@ func (l *Ledger) AddOwn(address netip.Addr) (removed bool) {
 	before := len(l.passes)
 	maps.DeleteFunc(l.passes, func(key passKey, _ PassRecord) bool { return key.group == own })
 	return len(l.passes) < before
+}
+
+// LearnOwn is AddOwn for an address that an audit showed to be this client's.
+func (l *Ledger) LearnOwn(address netip.Addr) {
+	if group, ok := Group(address); ok {
+		l.AddOwn(address)
+		l.learned[group] = true
+	}
+}
+
+// Learned returns the groups LearnOwn added.
+func (l *Ledger) Learned() []netip.Prefix {
+	return slices.SortedFunc(maps.Keys(l.learned), netip.Prefix.Compare)
 }
 
 // Record takes the result of one audit. A pass counts for the peer's network

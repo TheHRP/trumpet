@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -265,17 +266,23 @@ func TestRenewalsDoNotPutOffTheTopUp(t *testing.T) {
 	}
 }
 
-// More passes grow old at once than one round may ask, and only the last answer.
+// More passes grow old at once than one round needs, and only the last answer.
 func TestRenewalsThatDoNotFitGetALaterRound(t *testing.T) {
-	const passes = PriorityPeers + 5
+	const passes = 2*PriorityTarget + 5
 	m := newScheduleModel(1, 0)
 	for n := range passes {
 		m.ledger.Record(Result{Peer: fmt.Sprintf("45.33.%d.1:1", n), DatasetID: modelID(0), Outcome: Pass, Time: ledgerStart.Add(-RefreshAge)})
 	}
 	asked := make(map[netip.AddrPort]int)
-	m.asked = func(_ Round, peer netip.AddrPort, _ time.Time) { asked[peer]++ }
+	m.asked = func(_ Round, peer netip.AddrPort, now time.Time) {
+		asked[peer]++
+		turn := time.Duration(peer.Addr().As4()[2]) / PriorityTarget
+		if want := ledgerStart.Add(turn * PriorityInterval); !now.Equal(want) {
+			t.Errorf("%s was asked at %v, want %v", peer, now, want)
+		}
+	}
 	m.answer = func(_ [20]byte, peer netip.AddrPort, _ time.Time) Outcome {
-		if peer.Addr().As4()[2] < PriorityPeers {
+		if peer.Addr().As4()[2] < 2*PriorityTarget {
 			return NoAnswer
 		}
 		return Pass
@@ -293,6 +300,33 @@ func TestRenewalsThatDoNotFitGetALaterRound(t *testing.T) {
 	}
 	if got := m.count(0, ledgerStart.Add(day)); got != 5 {
 		t.Errorf("%d verified holders after the old passes expired, want 5", got)
+	}
+}
+
+// A round that needs one pass renews one, the first to expire, and has places
+// left for peers from a lookup when that fails.
+func TestRoundRenewsOnlyWhatItNeeds(t *testing.T) {
+	m := newScheduleModel(1, 0)
+	put := func(n int, at time.Time) {
+		m.ledger.Record(Result{Peer: fmt.Sprintf("45.33.%d.1:1", n), DatasetID: modelID(0), Outcome: Pass, Time: at})
+	}
+	for n := range PriorityTarget - 1 {
+		put(n, ledgerStart)
+	}
+	for n := range PriorityPeers {
+		put(100+n, ledgerStart.Add(-RefreshAge-time.Duration(n)*time.Minute))
+	}
+	m.answer = func([20]byte, netip.AddrPort, time.Time) Outcome { return NoAnswer }
+	for turn := range 3 {
+		now := ledgerStart.Add(time.Duration(turn) * PriorityInterval)
+		rounds := m.tick(now)
+		want := netip.AddrPortFrom(netip.AddrFrom4([4]byte{45, 33, byte(100 + PriorityPeers - 1 - turn), 1}), 1)
+		if len(rounds) != 1 || !slices.Equal(rounds[0].Refresh, []netip.AddrPort{want}) || m.lookups != turn+1 {
+			t.Fatalf("turn %d: rounds %+v after %d lookups, want one that renews %s", turn, rounds, m.lookups, want)
+		}
+		if rounds = m.tick(now.Add(time.Minute)); len(rounds) != 0 {
+			t.Fatalf("turn %d: another round a minute later: %+v", turn, rounds)
+		}
 	}
 }
 

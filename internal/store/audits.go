@@ -18,6 +18,7 @@ import (
 func (s *State) AuditLedger() *audit.Ledger {
 	var passes []audit.PassRecord
 	tallies := make(map[[20]byte]audit.Tally)
+	var own []netip.Prefix
 	for _, record := range s.Records() {
 		switch record.Type {
 		case "audit":
@@ -28,9 +29,17 @@ func (s *State) AuditLedger() *audit.Ledger {
 			if pass, err := parseAuditPass(record); err == nil {
 				passes = append(passes, pass)
 			}
+		case "audit-own":
+			if group, err := parseAuditOwn(record); err == nil {
+				own = append(own, group)
+			}
 		}
 	}
-	return audit.NewLedger(passes, tallies)
+	ledger := audit.NewLedger(passes, tallies)
+	for _, group := range own {
+		ledger.LearnOwn(group.Addr())
+	}
+	return ledger
 }
 
 // SetAuditLedger replaces the audit records with the ledger's. The caller saves
@@ -65,8 +74,14 @@ func (s *State) SetAuditLedger(ledger *audit.Ledger) error {
 			return err
 		}
 	}
+	for _, group := range ledger.Learned() {
+		kept[group.String()] = true
+		if err := s.putKnown("audit-own", group.String(), nil); err != nil {
+			return err
+		}
+	}
 	for _, record := range s.Records() {
-		if (record.Type == "audit" || record.Type == "audit-pass") && !kept[record.Key] {
+		if (record.Type == "audit" || record.Type == "audit-pass" || record.Type == "audit-own") && !kept[record.Key] {
 			s.RemoveRecord(record.Type, record.Key)
 		}
 	}
@@ -121,6 +136,17 @@ func parseAuditPass(record StateRecord) (pass audit.PassRecord, err error) {
 	}
 	pass.Renewed, err = auditTime(record, "renewed")
 	return pass, err
+}
+
+func parseAuditOwn(record StateRecord) (netip.Prefix, error) {
+	own, err := netip.ParsePrefix(record.Key)
+	if err != nil {
+		return own, err
+	}
+	if group, ok := audit.Group(own.Addr()); !ok || group != own {
+		return own, fmt.Errorf("%q is not a public network group", record.Key)
+	}
+	return own, nil
 }
 
 // auditTime reads a time field. Zero is the zero time: never.

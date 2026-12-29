@@ -370,6 +370,9 @@ func validateKnownRecord(record StateRecord) error {
 	case "audit-pass":
 		_, err := parseAuditPass(record)
 		return err
+	case "audit-own":
+		_, err := parseAuditOwn(record)
+		return err
 	case "holders":
 		_, err := parseHolderSamples(record)
 		return err
