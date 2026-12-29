@@ -34,7 +34,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
-		hold(completedCheck(result, checkErr))
+		hold(completedCheck(result, checkErr, f.heldHash()))
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {
@@ -65,8 +65,12 @@ func (f *Follower) Run(ctx context.Context) error {
 // completed check had an answer from every lookup, "not found" included, and
 // holds the index the current record names, or fetched and refused it. Only such
 // a check can end a quarantine: any other may have missed an entry that lists
-// the dataset again. TOOT-70 adds the lookups for freezes.
-func completedCheck(result Result, err error) time.Time {
+// the dataset again. An index adopted from a peer since the check has not been
+// checked, so held must still be the one the check ended with. TOOT-70 adds the lookups for freezes.
+func completedCheck(result Result, err error, held [20]byte) time.Time {
+	if result.IndexInfoHash != held {
+		return time.Time{}
+	}
 	if err != nil && !(result.Rejected && errors.Is(err, ErrCandidateRejected)) {
 		return time.Time{}
 	}

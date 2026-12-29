@@ -71,6 +71,8 @@ func (s *Store) QuarantinedDatasets() ([]string, error) { return s.datasetFolder
 // PartialDatasets lists the datasets with an in-progress download folder.
 func (s *Store) PartialDatasets() ([]string, error) { return s.datasetFolders("partial") }
 
+// datasetFolders also names an entry that is a link or a file. Every use of it is
+// refused later, with an error, where leaving it out would hide it.
 func (s *Store) datasetFolders(parent string) ([]string, error) {
 	dir, err := s.checkedDirectory(parent, true)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -85,7 +87,7 @@ func (s *Store) datasetFolders(parent string) ([]string, error) {
 	}
 	var ids []string
 	for _, entry := range entries {
-		if entry.IsDir() && ValidDatasetID(entry.Name()) {
+		if ValidDatasetID(entry.Name()) {
 			ids = append(ids, entry.Name())
 		}
 	}

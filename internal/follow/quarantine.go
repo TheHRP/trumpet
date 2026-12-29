@@ -94,9 +94,9 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 	onDisk := make(map[string]bool)
 	// active holds the datasets that may still be seeded or have to be moved.
 	active := maps.Clone(h.seeding)
-	folders, err := h.store.ActiveDatasets()
-	if err != nil {
-		h.problemOnce("", fmt.Errorf("list the dataset folders: %w", err))
+	folders, activeErr := h.store.ActiveDatasets()
+	if activeErr != nil {
+		h.problemOnce("", fmt.Errorf("list the dataset folders: %w", activeErr))
 	}
 	for _, id := range folders {
 		active[id] = true
@@ -109,7 +109,8 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 	for _, id := range ids {
 		quarantined[id], onDisk[id] = true, true
 	}
-	if ids, err = h.store.PartialDatasets(); err != nil {
+	ids, err := h.store.PartialDatasets()
+	if err != nil {
 		h.problemOnce("", fmt.Errorf("list the partial downloads: %w", err))
 	}
 	for _, id := range ids {
@@ -146,7 +147,7 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 			continue
 		}
 		_, dropped := drops[id]
-		if !quarantined[id] || dropped || dropsBlocked || h.tried[id] == h.round {
+		if !quarantined[id] || dropped || dropsBlocked || activeErr != nil || h.tried[id] == h.round {
 			continue
 		}
 		if active[id] {

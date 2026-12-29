@@ -516,6 +516,11 @@ func TestAnUnauthorizedLogGivesNoOrders(t *testing.T) {
 	f := newOrderFixture(t, 1)
 	f.delete(f.datasets[0].DatasetID, f.keys.feedKey)
 	log := f.log()
+	unread := log
+	unread.EntryInfo = nil
+	if held, ok := newHeldLog(unread, f.clock.Now()); ok {
+		t.Errorf("got %+v from a log that nobody authorized", held)
+	}
 	if err := index.VerifyAuthorization(&log, keys.KeySet{Err: errors.New("no keys")}); err == nil {
 		t.Fatal("the log was authorized without keys")
 	}
@@ -619,8 +624,12 @@ func TestCompletedCheck(t *testing.T) {
 		{"a damaged held index could not be replaced", false, errors.Join(ErrHeldIndexDamaged, ErrCandidateRejected), time.Time{}},
 		{"a lookup failed and the index was refused before", true, other, time.Time{}},
 	} {
-		if got := completedCheck(Result{Now: now, Rejected: test.rejected}, test.err); !got.Equal(test.want) {
+		result := Result{Now: now, Rejected: test.rejected, IndexInfoHash: [20]byte{1}}
+		if got := completedCheck(result, test.err, [20]byte{1}); !got.Equal(test.want) {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
+		}
+		if got := completedCheck(result, test.err, [20]byte{2}); !got.IsZero() {
+			t.Errorf("%s, then another index from a peer: got %v", test.name, got)
 		}
 	}
 }
@@ -829,20 +838,12 @@ func TestAFolderInTheWayOfAMove(t *testing.T) {
 	v.apply(f)
 	deleted := f.delete(id)
 	v.apply(f)
-	f.check(os.WriteFile(filepath.Join(v.dir, id), nil, 0o600))
+	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
 	f.void(deleted)
 	v.apply(f)
 	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
 	v.wantQuarantined(id)
-	// A crash just after the move must not find the old record.
-	state, err := v.store.LoadState()
-	f.check(err)
-	if record, ok := state.Dataset(id); ok {
-		t.Errorf("the state file still vouches for the dataset: %+v", record)
-	}
 
-	f.check(os.Remove(filepath.Join(v.dir, id)))
-	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
 	f.delete(id)
 	v.restart()
 	v.apply(f)
@@ -867,6 +868,16 @@ func TestACopyInQuarantineBesideTheActiveOne(t *testing.T) {
 	v.stop()
 	copyTree(t, filepath.Join(v.dir, id), filepath.Join(v.dir, "quarantine", id))
 	v.start()
+	v.apply(f)
+	// Nothing is moved, or forgotten, while the dataset folders cannot be listed.
+	f.check(v.holder.stopSeeding(id))
+	emit := v.holder.emit
+	v.holder.emit = func(Event) {}
+	v.holder.log = f.held(f.clock.Now())
+	f.check(os.Chmod(v.dir, 0o300))
+	_ = v.holder.applyOrders(context.Background(), nil, false)
+	f.check(os.Chmod(v.dir, 0o700))
+	v.holder.emit = emit
 	v.apply(f)
 	dir, err := v.store.DatasetDir(id)
 	f.check(err)
@@ -905,4 +916,41 @@ func TestADroppedDatasetStaysInQuarantine(t *testing.T) {
 	v.apply(f)
 	v.wantHeld()
 	v.wantQuarantined(id)
+	// Without the drop list the client cannot know, so it stays too.
+	f.check(os.Remove(filepath.Join(v.dir, "drops")))
+	v.apply(f)
+	v.wantHeld()
+	v.wantQuarantined(id)
+}
+
+// A quarantine copy replaced by a link is reported, both when it should come back
+// and when it should be erased, and no second copy is fetched.
+func TestALinkedQuarantineCopyIsReported(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	deleted := f.delete(id)
+	v.apply(f)
+	held, moved := filepath.Join(v.dir, "quarantine", id), filepath.Join(t.TempDir(), "moved")
+	f.check(os.Rename(held, moved))
+	f.check(os.Symlink(moved, held))
+	f.void(deleted)
+	v.apply(f)
+	v.wantHeld()
+	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
+	// A crash just after a move must not find the old record.
+	state, err := v.store.LoadState()
+	f.check(err)
+	if record, ok := state.Dataset(id); ok {
+		t.Errorf("the state file still vouches for the dataset: %+v", record)
+	}
+	f.delete(id)
+	v.apply(f)
+	f.clock.Advance(30 * day)
+	v.apply(f)
+	wantReason(t, v.reasons(EventHoldProblem), id, "erase after quarantine")
+	if _, err := os.Stat(filepath.Join(moved, "manifest")); err != nil {
+		t.Errorf("the link's target was touched: %v", err)
+	}
 }
