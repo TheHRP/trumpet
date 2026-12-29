@@ -229,6 +229,8 @@ func TestRecordReachesAClientWithoutTheDHT(t *testing.T) {
 		}
 
 		// The same record from the DHT afterwards causes no second download.
+		// The clock may have moved far enough above to start a check.
+		c.clock.waitPending(t, DefaultCheckInterval)
 		c.client.change(func(client *memberClient) { client.dhtErr = nil; client.gets = 0 })
 		c.clock.Advance(DefaultCheckInterval)
 		eventually(t, "C's next check", func() bool {
@@ -344,14 +346,16 @@ func TestNewPeerReceivesTheCurrentRecord(t *testing.T) {
 		defer a.client.mu.Unlock()
 		return a.client.gets == 12
 	})
-	// CurrentIndex waits for the lock the check holds.
-	a.CurrentIndex()
+	// Move the clock once, and only between checks. A jump during a check
+	// times out its lookups, and one right after the adoption closes version 1
+	// before the message is sent on it.
+	a.clock.waitPending(t, DefaultCheckInterval)
 	f.publishTwo(t, first)
-	eventually(t, "A waits for its next check", func() bool {
-		a.clock.Advance(DefaultCheckInterval)
-		return a.client.fetchCount(firstHash) == 1 && len(received) > 0
-	})
+	a.clock.Advance(DefaultCheckInterval)
 	next(2)
+	if n := a.client.fetchCount(firstHash); n != 1 {
+		t.Fatalf("A downloaded version 1 %d times", n)
+	}
 }
 
 // messageFixture is one recordMessages without a running loop, with record 2
