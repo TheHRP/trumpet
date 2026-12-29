@@ -76,6 +76,9 @@ func (c *FakeClient) RequestBlock(ctx context.Context, infoHash [20]byte, peer s
 	if target == nil {
 		return nil, ErrNoPeer
 	}
+	if target == c {
+		return nil, ErrOwnAddress
+	}
 	target.mu.Lock()
 	target.blockRequests = append(target.blockRequests, BlockRequest{
 		InfoHash: infoHash,

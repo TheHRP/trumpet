@@ -119,3 +119,21 @@ func TestRealRequestBlockFromOnePeer(t *testing.T) {
 		t.Fatalf("out-of-range error = %v, want ErrInvalidBlock", err)
 	}
 }
+
+func TestRequestBlockRecognisesItself(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	dir := t.TempDir()
+	writeFakeFile(t, filepath.Join(dir, "payload"), "data.bin", fakeTestBytes(100, 1))
+	real := newTestReal(t, dir, nil)
+	fake := NewFakeSwarm().NewClient(FakeClientConfig{DataDir: dir, Port: 7000, IP: "45.33.1.1"})
+	for address, client := range map[string]Client{realPeerAddr(t, real): real, "45.33.1.1:7000": fake} {
+		torrent, err := client.Seed(ctx, filepath.Join(dir, "payload"), 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.RequestBlock(ctx, torrent.InfoHash, address, 0, 0, 64); !errors.Is(err, ErrOwnAddress) {
+			t.Errorf("%T asked itself: %v, want ErrOwnAddress", client, err)
+		}
+	}
+}

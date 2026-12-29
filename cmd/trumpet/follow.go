@@ -401,8 +401,12 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 	case follow.EventDatasetStalled:
 		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
 	case follow.EventHoldSummary:
-		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d\n",
+		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting)
+		if event.Hold.WorstHeld != "" {
+			fmt.Fprintf(stdout, "; verified holders of the worst-scoring dataset held, %s: %d", event.Hold.WorstHeld, event.Hold.VerifiedHolders)
+		}
+		fmt.Fprintln(stdout)
 	case follow.EventHoldProblem:
 		if event.DatasetID != "" {
 			reason = "dataset " + event.DatasetID + ": " + reason

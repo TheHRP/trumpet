@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
@@ -48,11 +50,17 @@ type HoldSummary struct {
 	// Waiting is the number of wanted datasets that do not fit until
 	// something is evicted.
 	Waiting int
+	// WorstHeld is the ID of the worst-scoring held dataset, and
+	// VerifiedHolders is how many verified holders it has. WorstHeld is empty
+	// when nothing is held.
+	WorstHeld       string
+	VerifiedHolders int
 }
 
-// holder is the hold step: it runs fill, downloads what fits and seeds what is
-// complete. One goroutine owns its fields. Downloads and piece checks run in
-// goroutines of their own and report on results. It never deletes a file.
+// holder is the hold step: it runs fill, downloads what fits, seeds what is
+// complete and audits the other holders. One goroutine owns its fields.
+// Downloads, piece checks and audits run in goroutines of their own and report
+// on results. It never deletes a file.
 type holder struct {
 	opts   HoldOptions
 	store  *store.Store
@@ -83,6 +91,15 @@ type holder struct {
 	results  chan holdResult
 	// saved is when the state file was last written.
 	saved time.Time
+
+	// ledger holds this client's audit results. It is loaded with state.
+	ledger *audit.Ledger
+	// auditing is set while the one goroutine that runs an audit round is
+	// running. That goroutine alone uses lastBlock, the block each peer was last
+	// asked for.
+	auditing     bool
+	lastBlock    map[auditedPeer]audit.Block
+	ownAddresses func() []netip.Addr
 }
 
 type holdKind int
@@ -92,6 +109,8 @@ const (
 	downloaded                  // a download ended
 	opened                      // a dataset already on disk was opened to seed
 	checkingDone
+	audited   // one peer of an audit round has its result
+	roundDone // an audit round ended
 )
 
 type holdResult struct {
@@ -101,6 +120,7 @@ type holdResult struct {
 	// complete means the dataset folder has passed a check of every piece.
 	complete bool
 	seeding  bool
+	audit    audit.Result
 	err      error
 }
 
@@ -116,6 +136,9 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		active:   make(map[string]int64),
 		seeding:  make(map[string]bool),
 		results:  make(chan holdResult),
+
+		lastBlock:    make(map[auditedPeer]audit.Block),
+		ownAddresses: localAddresses,
 	}
 }
 
@@ -158,6 +181,7 @@ func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
+	tick := h.clock.After(auditTick)
 	for {
 		select {
 		case <-ctx.Done():
@@ -171,6 +195,9 @@ func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
 			h.check(ctx, datasets)
 		case result := <-h.results:
 			h.finish(ctx, result)
+		case <-tick:
+			h.startAudits(ctx)
+			tick = h.clock.After(auditTick)
 		}
 	}
 }
@@ -187,6 +214,7 @@ func (h *holder) check(ctx context.Context, datasets []index.Dataset) {
 			return
 		}
 		h.state = state
+		h.ledger = state.AuditLedger()
 		for _, warning := range state.Report.Warnings {
 			h.problem("", errors.New(warning))
 		}
@@ -239,6 +267,11 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		if dataset.Complete {
 			summary.Held++
 		}
+	}
+	if held := h.held(); len(held) > 0 {
+		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
+		count, _ := h.ledger.VerifiedHolders(worst, h.clock.Now())
+		summary.WorstHeld, summary.VerifiedHolders = infoHashText(worst), count.Int()
 	}
 	return summary, nil
 }
@@ -519,6 +552,10 @@ func (h *holder) seed(ctx context.Context, id string, metadata []byte, add func(
 // finish takes one result, records it and, after a download, plans again.
 func (h *holder) finish(ctx context.Context, result holdResult) {
 	id := result.dataset.DatasetID
+	if result.kind == audited || result.kind == roundDone {
+		h.finishAudit(ctx, result)
+		return
+	}
 	if result.kind == checkingDone {
 		h.checking = false
 		h.running--
@@ -539,8 +576,7 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	if result.kind == opened {
 		switch {
 		case failed && errors.Is(result.err, swarm.ErrPieceMismatch):
-			h.record(id, false)
-			h.refuse(result.dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
+			h.damaged(result.dataset)
 		case failed && hopeless(result.err):
 			h.refuse(result.dataset, fmt.Errorf("left alone and not seeded: %w", result.err))
 		case failed:
@@ -638,11 +674,13 @@ func (h *holder) record(id string, complete bool) {
 	}
 }
 
-func (h *holder) saveState() {
+func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
-	if err := h.store.SaveState(h.state); err != nil {
+	err := h.store.SaveState(h.state)
+	if err != nil {
 		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
+	return err == nil
 }
 
 func (h *holder) refuse(dataset index.Dataset, err error) {

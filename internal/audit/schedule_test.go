@@ -1,0 +1,235 @@
+package audit
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math/rand/v2"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+// scheduleModel runs the schedule against a swarm that exists only as a function
+// from a peer to the outcome of its audit. One audit takes no time.
+type scheduleModel struct {
+	held    []Held
+	peers   []string
+	ledger  *Ledger
+	random  *rand.Rand
+	answer  func(dataset [20]byte, peer netip.AddrPort, now time.Time) Outcome
+	asked   func(round Round, peer netip.AddrPort, now time.Time)
+	lookups int
+}
+
+func newScheduleModel(datasets, peers int) *scheduleModel {
+	m := &scheduleModel{
+		ledger: newTestLedger(), random: rand.New(rand.NewPCG(56, 2)),
+		answer: func([20]byte, netip.AddrPort, time.Time) Outcome { return Pass },
+		asked:  func(Round, netip.AddrPort, time.Time) {},
+	}
+	for n := range datasets {
+		m.held = append(m.held, Held{DatasetID: modelID(n), Score: float64(n)})
+	}
+	for n := range peers {
+		m.peers = append(m.peers, fmt.Sprintf("45.33.%d.1:6881", n))
+	}
+	return m
+}
+
+func modelID(n int) (id [20]byte) {
+	binary.BigEndian.PutUint32(id[16:], uint32(n))
+	return id
+}
+
+// tick runs every round due now and returns their datasets in order.
+func (m *scheduleModel) tick(now time.Time) (rounds []Round) {
+	ask := func(round *Round, peers []netip.AddrPort) {
+		for _, peer := range peers {
+			if round.Done() {
+				return
+			}
+			m.asked(*round, peer, now)
+			outcome := m.answer(round.DatasetID, peer, now)
+			round.Took(peer, outcome)
+			m.ledger.Record(Result{Outcome: outcome, Peer: peer.String(), DatasetID: round.DatasetID, Time: now})
+		}
+	}
+	for {
+		round, due := NextRound(m.held, m.ledger, now)
+		if !due {
+			return rounds
+		}
+		m.ledger.Start(round, now)
+		rounds = append(rounds, round)
+		ask(&round, round.Refresh)
+		if round.LookUp() {
+			m.lookups++
+			ask(&round, round.Choose(m.peers, m.random.Shuffle))
+		}
+	}
+}
+
+func (m *scheduleModel) count(n int, now time.Time) int {
+	count, _ := m.ledger.VerifiedHolders(modelID(n), now)
+	return count.Int()
+}
+
+func TestScheduleTakesEvictionCandidatesFirst(t *testing.T) {
+	m := newScheduleModel(20, 50)
+	m.held[3].Victim = true
+	var got []uint32
+	for _, round := range m.tick(ledgerStart) {
+		got = append(got, binary.BigEndian.Uint32(round.DatasetID[16:]))
+	}
+	// The eight worst, the pending victim, and one of the others.
+	if want := "[19 18 17 16 15 14 13 12 3 11]"; fmt.Sprint(got) != want {
+		t.Errorf("rounds = %v, want %s", got, want)
+	}
+	for n := range m.held {
+		want := 0
+		switch {
+		case n >= 12 || n == 3:
+			want = 6
+		case n == 11:
+			want = 1
+		}
+		if got := m.count(n, ledgerStart); got != want {
+			t.Errorf("dataset %d has %d verified holders, want %d", n, got, want)
+		}
+	}
+}
+
+// TestScheduleStaysWithinTheRate has 1,000 held datasets with 50 peers each,
+// for ten days.
+func TestScheduleStaysWithinTheRate(t *testing.T) {
+	const days, step = 10, 10 // minutes
+	never := func([20]byte, netip.AddrPort, time.Time) Outcome { return NoAnswer }
+	for name, tc := range map[string]struct {
+		answer                    func([20]byte, netip.AddrPort, time.Time) Outcome
+		priority, background, dht int // the most in one day
+		gap                       time.Duration
+	}{
+		// 8 datasets × 4 rounds × 12 peers, 24 rounds × 3 peers.
+		"no peer answers": {answer: never, priority: 384, background: 72, dht: 32 + 24, gap: 6 * time.Hour},
+		// 8 datasets × 6 groups, all on one day of six.
+		"every peer passes": {priority: 48, background: 24, dht: 8 + 24, gap: 6 * day},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newScheduleModel(1000, 50)
+			if tc.answer != nil {
+				m.answer = tc.answer
+			}
+			var priority, background int
+			last := make(map[string]time.Time)
+			m.asked = func(round Round, peer netip.AddrPort, now time.Time) {
+				if round.Background {
+					background++
+				} else {
+					priority++
+				}
+				key := fmt.Sprintf("%x %s", round.DatasetID, peer)
+				if before, ok := last[key]; ok && now.Sub(before) < tc.gap {
+					t.Fatalf("%s audited again after %v", key, now.Sub(before))
+				}
+				last[key] = now
+			}
+			for minute := 0; minute < days*24*60; minute += step {
+				if minute%(24*60) == 0 {
+					priority, background, m.lookups = 0, 0, 0
+				}
+				now := ledgerStart.Add(time.Duration(minute) * time.Minute)
+				m.tick(now)
+				if priority > tc.priority || background > tc.background || m.lookups > tc.dht {
+					t.Fatalf("day %d: %d priority audits, %d background audits, %d lookups", minute/(24*60), priority, background, m.lookups)
+				}
+				if tc.answer != nil {
+					continue
+				}
+				for n := 992; n < 1000; n++ {
+					if got := m.count(n, now); got != 6 {
+						t.Fatalf("minute %d: dataset %d has %d verified holders", minute, n, got)
+					}
+				}
+			}
+			if background == 0 || tc.answer != nil && priority != tc.priority {
+				t.Errorf("last day: %d priority and %d background audits", priority, background)
+			}
+		})
+	}
+}
+
+func TestBackgroundRoundsTakeTurns(t *testing.T) {
+	m := newScheduleModel(12, 5)
+	seen := make(map[[20]byte]int)
+	for hour := range 8 {
+		for _, round := range m.tick(ledgerStart.Add(time.Duration(hour) * time.Hour)) {
+			if round.Background {
+				seen[round.DatasetID]++
+			}
+		}
+	}
+	if len(seen) != 4 {
+		t.Errorf("8 background rounds reached %d of 4 datasets", len(seen))
+	}
+	for id, rounds := range seen {
+		if rounds != 2 {
+			t.Errorf("dataset %x had %d background rounds, want 2", id, rounds)
+		}
+	}
+}
+
+func TestFailedRefreshLooksForOthersAtOnce(t *testing.T) {
+	m := newScheduleModel(1, 50)
+	m.tick(ledgerStart)
+	gone := m.ledger.Passes()[0].Peer
+	m.answer = func(_ [20]byte, peer netip.AddrPort, _ time.Time) Outcome {
+		if peer == gone {
+			return NoAnswer
+		}
+		return Pass
+	}
+	if rounds := m.tick(ledgerStart.Add(6*day - time.Second)); len(rounds) != 0 {
+		t.Fatalf("a round ran before the refresh was due: %+v", rounds)
+	}
+	asked := 0
+	m.asked = func(_ Round, peer netip.AddrPort, _ time.Time) {
+		if peer == gone {
+			asked++
+		}
+	}
+	now := ledgerStart.Add(6 * day)
+	if rounds := m.tick(now); len(rounds) != 1 || len(rounds[0].Refresh) != 6 || m.lookups != 2 {
+		t.Fatalf("rounds = %+v after %d lookups", rounds, m.lookups)
+	}
+	if asked != 1 {
+		t.Errorf("the silent peer was asked %d times in one round", asked)
+	}
+	// Its old pass lasts to day 7.
+	if got := m.count(0, now); got != 7 {
+		t.Errorf("count at day 6 = %d, want 7", got)
+	}
+	if got := m.count(0, ledgerStart.Add(7*day)); got != 6 {
+		t.Errorf("count at day 7 = %d, want 6", got)
+	}
+}
+
+func TestChooseLeavesGroupsAlone(t *testing.T) {
+	m := newScheduleModel(1, 0)
+	m.ledger.AddOwn(netip.MustParseAddr("45.33.9.9"))
+	m.ledger.Record(Result{Outcome: Pass, Peer: "45.33.1.1:1", DatasetID: modelID(0), Time: ledgerStart})
+	round, due := NextRound(m.held, m.ledger, ledgerStart)
+	if !due {
+		t.Fatal("no round is due")
+	}
+	got := round.Choose([]string{
+		"45.33.9.1:1", "45.33.1.2:1", "127.0.0.1:1", "10.0.0.1:1", "nonsense", "45.33.2.1:1", "45.33.2.2:1", "[2600:1::1]:1",
+	}, m.random.Shuffle)
+	groups := make(map[netip.Prefix]bool)
+	for _, peer := range got {
+		group, _ := Group(peer.Addr())
+		groups[group] = true
+	}
+	if len(got) != 2 || !groups[netip.MustParsePrefix("45.33.2.0/24")] || !groups[netip.MustParsePrefix("2600:1::/32")] {
+		t.Errorf("chose %v", got)
+	}
+}

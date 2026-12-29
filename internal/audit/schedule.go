@@ -1,0 +1,191 @@
+package audit
+
+import (
+	"bytes"
+	"cmp"
+	"maps"
+	"net/netip"
+	"slices"
+	"time"
+)
+
+// The approved audit schedule's starting values.
+const (
+	// PriorityDatasets is how many of the worst-scoring held datasets are kept
+	// ready for an eviction, besides the pending victims.
+	PriorityDatasets = 8
+	// PriorityTarget is the verified holders sought for each of them: the five
+	// an eviction needs and one spare.
+	PriorityTarget = 6
+	// PriorityInterval is the wait between two rounds that look for more.
+	PriorityInterval = 6 * time.Hour
+	// PriorityPeers is how many peers one priority round may ask.
+	PriorityPeers = 12
+	// RefreshAge is the age at which a priority dataset's pass is renewed.
+	RefreshAge = 6 * 24 * time.Hour
+	// BackgroundInterval is the wait between two rounds for other datasets.
+	BackgroundInterval = time.Hour
+	// BackgroundPeers is how many peers one background round may ask. It ends
+	// at the first pass.
+	BackgroundPeers = 3
+	// RetryDelay is the wait before the one retry of a peer that did not answer.
+	RetryDelay = 60 * time.Second
+	// LookupTimeout bounds the DHT lookup of a round.
+	LookupTimeout = 60 * time.Second
+)
+
+// Held is one dataset this client holds complete. A higher score is worse.
+// Victim marks a dataset chosen to make room for a replacement.
+type Held struct {
+	DatasetID [20]byte
+	Score     float64
+	Victim    bool
+}
+
+// WorstFirst orders held datasets as eviction takes them: the worst score
+// first, and equal scores by the higher dataset ID first.
+func WorstFirst(a, b Held) int {
+	return cmp.Or(cmp.Compare(b.Score, a.Score), bytes.Compare(b.DatasetID[:], a.DatasetID[:]))
+}
+
+// Round is the next audits to run for one dataset. The caller asks the peers in
+// Refresh and then, if LookUp says so, those Choose picks from one fresh DHT
+// lookup. It reports each peer's last result to Took and stops when Done.
+type Round struct {
+	DatasetID  [20]byte
+	Background bool
+	// Refresh holds peers whose passes are about to expire.
+	Refresh []netip.AddrPort
+
+	topUp bool
+	// need is how many more passes end the round, and peers how many more
+	// peers it may ask.
+	need, peers int
+	// skip holds the groups not to ask: this client's own, those with a pass
+	// that need not be renewed yet, and those this round has asked.
+	skip map[netip.Prefix]bool
+}
+
+// NextRound returns the round to run now, or false when none is due. It keeps
+// PriorityTarget verified holders for the pending victims and the worst-scoring
+// held datasets, worst first, and otherwise audits the held dataset it has left
+// alone the longest, one per BackgroundInterval.
+func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
+	held = slices.SortedFunc(slices.Values(held), WorstFirst)
+	var others []Held
+	for rank, dataset := range held {
+		if rank >= PriorityDatasets && !dataset.Victim {
+			others = append(others, dataset)
+			continue
+		}
+		if round, due := ledger.priorityRound(dataset.DatasetID, now); due {
+			return round, true
+		}
+	}
+
+	for _, tally := range ledger.tallies {
+		if younger(tally.Background, now, BackgroundInterval) {
+			return Round{}, false
+		}
+	}
+	if len(others) == 0 {
+		return Round{}, false
+	}
+	next := slices.MinFunc(others, func(a, b Held) int {
+		return ledger.lastRound(a.DatasetID, now).Compare(ledger.lastRound(b.DatasetID, now))
+	})
+	return Round{
+		DatasetID: next.DatasetID, Background: true, topUp: true,
+		need: 1, peers: BackgroundPeers, skip: ledger.settled(next.DatasetID, now),
+	}, true
+}
+
+func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) {
+	round := Round{DatasetID: datasetID, peers: PriorityPeers, skip: l.settled(datasetID, now)}
+	round.need = PriorityTarget
+	last := l.tallies[datasetID].Priority
+	for _, pass := range l.Passes() {
+		if pass.DatasetID != datasetID || !younger(pass.Time, now, Validity) {
+			continue
+		}
+		if younger(pass.Time, now, RefreshAge) {
+			round.need--
+		} else if last.Before(pass.Time.Add(RefreshAge)) || last.After(now) {
+			// Once per pass. If it fails, the top-up rounds take over.
+			round.Refresh = append(round.Refresh, pass.Peer)
+		}
+	}
+	if round.need <= 0 {
+		return Round{}, false
+	}
+	round.topUp = !younger(last, now, PriorityInterval)
+	return round, round.topUp || len(round.Refresh) > 0
+}
+
+// settled returns the groups a round for the dataset leaves alone from the start.
+func (l *Ledger) settled(datasetID [20]byte, now time.Time) map[netip.Prefix]bool {
+	skip := maps.Clone(l.own)
+	for key, pass := range l.passes {
+		if key.datasetID == datasetID && younger(pass.Time, now, RefreshAge) {
+			skip[key.group] = true
+		}
+	}
+	return skip
+}
+
+// lastRound is when the dataset last had a round of either kind. A time in the
+// future is a clock that was set back, and must not put the dataset off.
+func (l *Ledger) lastRound(datasetID [20]byte, now time.Time) time.Time {
+	tally := l.tallies[datasetID]
+	last := tally.Priority
+	if tally.Background.After(last) {
+		last = tally.Background
+	}
+	if last.After(now) {
+		return time.Time{}
+	}
+	return last
+}
+
+// Done reports whether the round has the passes it needs or has asked as many
+// peers as it may.
+func (r *Round) Done() bool { return r.need <= 0 || r.peers <= 0 }
+
+// LookUp reports whether the round goes on with peers from the DHT: when it is
+// time to look for more, or at once when a refresh did not pass.
+func (r *Round) LookUp() bool { return r.topUp && !r.Done() }
+
+// Took records the last outcome of the audit of one peer in this round.
+func (r *Round) Took(peer netip.AddrPort, outcome Outcome) {
+	if group, ok := Group(peer.Addr()); ok {
+		r.skip[group] = true
+	}
+	r.peers--
+	if outcome == Pass {
+		r.need--
+	} else {
+		r.topUp = true
+	}
+}
+
+// Choose picks the peers to ask from the addresses a DHT lookup returned, in
+// the order to ask them: one per network group, and none in a group the round
+// leaves alone. An address only nominates a peer. shuffle decides the order, so
+// that a few dead addresses cannot keep the others from being asked.
+func (r *Round) Choose(addresses []string, shuffle func(n int, swap func(i, j int))) []netip.AddrPort {
+	addresses = slices.Clone(addresses)
+	shuffle(len(addresses), func(i, j int) { addresses[i], addresses[j] = addresses[j], addresses[i] })
+	taken := maps.Clone(r.skip)
+	var peers []netip.AddrPort
+	for _, address := range addresses {
+		peer, group, ok := parsePeer(address)
+		if !ok || taken[group] {
+			continue
+		}
+		taken[group] = true
+		if peers = append(peers, peer); len(peers) >= r.peers {
+			break
+		}
+	}
+	return peers
+}

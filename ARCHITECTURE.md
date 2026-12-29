@@ -230,9 +230,11 @@ trumpet-state 1
 
 Each following line is one record: a record type, an optional key, then tab-separated `name=value` fields. IDs are lowercase hex, integers are decimal, and values contain no whitespace. `<entry hash>` and `<statement hash>` are the hashes defined by the entry and statement formats, written as lowercase hex; those byte layouts belong to TOOT-25 and TOOT-19. Blank lines are ignored. A later duplicate of a record replaces the earlier one. Writers sort records by type and key. These are the records defined now:
 
-| File | Record | Fields | Meaning, all rebuildable |
+| File | Record | Fields | Meaning. All can be rebuilt, except the audit records: they are lost with the file, and the client audits again |
 | --- | --- | --- | --- |
 | root `state` | `dataset <dataset ID>` | `bytes=<n>`, `complete=yes` or `no`, `last-check=<unix seconds>` | Presence and size of an active dataset, and when its pieces last passed a full check. `bytes` is logical file size, which is physical size while hard links are out of scope |
+| root `state` | `audit <dataset ID>` | `passed=<n>`, `failed=<n>`, `no-answer=<n>`, `priority=<unix seconds>`, `background=<unix seconds>` | How this client's audits of other holders ended, for reporting only, and when the last audit round of each kind started, `0` for never. The record exists from the first round, so without it nothing is known about the dataset |
+| root `state` | `audit-pass <dataset ID>/<network group>` | `peer=<IP:port>`, `time=<unix seconds>` | The last audit a network group passed for the dataset, and the address that passed. The group is written as a prefix, such as `45.33.22.0/24` or `2600:1f00::/32`, and must be the public group of `peer`. These records are the verified-holder ledger. A fail removes the group's record |
 | per-feed `state` | `index <index info hash>` | `sequence=<n>`, `checked=<unix seconds>` | Last verified index and when it was checked |
 | per-feed `state` | `record` | `key=<feed key>`, `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record for that feed key |
 | per-feed `state` | `budget` | `bytes=<n>` | The `--space` of the last `follow` that passed the class gate. A record only: `follow` never reads a budget from here |
@@ -256,7 +258,7 @@ A rescan never reads every piece by default. A full check of 200 GB can take hou
 On startup the client:
 
 1. Opens and locks the data directory, then reads the durable files and applies their loss rules before any network or destructive action.
-2. Reads both state files. For each root `<dataset ID>/`, it checks the expected file names and sizes from the cached torrent, without reading the file contents. If state says the dataset was complete, the files and sizes match, and the torrent metadata matches the ID, the dataset is present and may seed at once. A due 30-day piece check is scheduled in the background, as it is during normal running.
+2. Reads both state files. For each root `<dataset ID>/`, it checks the expected file names and sizes from the cached torrent, without reading the file contents. If state says the dataset was complete, the files and sizes match, and the torrent metadata matches the ID, the dataset is present and may seed at once. A due 30-day piece check is scheduled in the background, as it is during normal running. The `dataset`, `audit` and `audit-pass` records of a dataset whose folder is gone are removed.
 3. If the state file is missing, or its record is absent or says `complete=no`, the client marks the dataset unverified. It checks every piece in the background and does not seed that dataset or count it as a holder until the check passes. This is the slow path after state loss. It is deliberate: presence-only seeding could serve corrupt bytes, while a full check on every start would make every restart slow.
 4. Refetches missing torrent metadata by dataset ID before it can check or seed that dataset. A torrent that does not match the ID is discarded. Unknown files and malformed folder names are ignored for placement but still count as disk use; they are never deleted by rescan. No dataset path may be a symbolic link or resolve outside the data directory: such a dataset is not seeded, and the client leaves it for the volunteer rather than reading, repairing or deleting through the link.
 5. For `partial/<dataset ID>/`, verifies only the pieces recorded as complete before resuming. A partial dataset is never held, seeded or counted as a copy. Discarding a partial download loses bandwidth, not a dataset copy.
@@ -711,7 +713,7 @@ The hold step is how a follower comes to hold data. It runs beside the loop, so 
 1. The first run [rescans](#rescan-question-9) the data directory.
 2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet.
 3. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Fill runs again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
-4. A summary is reported: datasets held, bytes used of the budget, and wanted datasets waiting for space.
+4. A summary is reported: datasets held, bytes used of the budget, wanted datasets waiting for space, and the number of verified holders of the worst-scoring held dataset.
 
 One download, in order:
 
@@ -722,7 +724,9 @@ One download, in order:
 
 A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
 
-The hold step deletes nothing.
+**Audits.** Beside the downloads, the hold step looks once a minute for a due round of the [audit schedule](#7-audit-schedule-question-7) and runs one round at a time, one peer at a time. Only a dataset that is complete, `listed` and being seeded is audited. Each result is saved in the ledger as it arrives, and the start of a round is saved before its first audit, so restarts do not add audits. If an audit shows that the client's own copy is damaged, nothing is held against the peer: the dataset is recorded as not complete, reported, and no longer seeded. The pending victims of the schedule's priority set come with eviction and are not there yet.
+
+The hold step deletes no dataset file.
 
 #### Startup and recovery
 
@@ -1924,9 +1928,12 @@ The schedule is:
 2. **Target six, require five.** For each priority dataset, try to keep six verified groups: the required five plus one spare. The sixth does not weaken the eviction gate; it gives one expiry or failure of headroom.
 3. **Top up.** While a priority dataset has fewer than six fresh groups, run an audit round immediately and then every 6 hours. A round starts with one fresh DHT lookup; if the lookup has not completed within 60 seconds, the round has no peers. Otherwise it tries at most 12 distinct not-yet-fresh network groups from that lookup and stops early at six. Peers are still required to show a full piece set before the block request.
 4. **Refresh.** Refresh each passing group when its pass is 6 days old. If the refresh gives no answer twice, start a top-up round at once; the old pass remains valid only until day 7.
+   The renewal asks the address that passed, without a lookup, and once per pass. It counts toward the 12 groups of its round. If it gives wrong data or no answer, the lookup follows in the same round. A dataset that already has six groups with passes younger than 6 days needs no renewal of a seventh.
 5. **Background.** For every other held dataset, audit one dataset per hour in round-robin order. Start with one fresh DHT lookup under the same timeout, try at most three full-claiming peers and stop after one group passes. A later promotion to the priority set uses the top-up rule to reach six. This keeps some evidence warm without auditing every holder of every dataset.
 
 With stable peers, eight priority datasets refreshing six groups per week need about seven block audits per day, plus at most 24 background dataset rounds per day. In a swarm with no usable peers, the ordinary eight-dataset priority set has a hard bound of 8 × 4 × 12 = 384 attempts per day; each pending eviction victim outside that set adds up to another 48. Background rounds add at most 24 × 3 = 72 attempts per day. These bounds are before retries. The normal case is far below them. Peer discovery needs at most 32 priority lookups and 24 background lookups per day for the ordinary set, plus 4 per pending victim outside it. These audit lookups are separate from the holder-sampling counts in question 2.
+
+A round picks its groups from the lookup in random order, one address per group, so a few dead addresses cannot keep the others from being asked. It asks no group twice.
 
 The scheduler never treats a claimed full piece set as a pass. It also never counts a group twice. Five passing peers on one /24 give one verified holder, not five.
 
@@ -1938,7 +1945,7 @@ For grouping:
 
 - IPv4 uses the first 24 bits (`/24`). IPv6 uses the first 32 bits (`/32`). An IPv4-mapped IPv6 address is normalized to IPv4 first.
 - A group has at most one entry in the verified-holder count, regardless of how many of its peers pass. A later pass in the same group only refreshes that entry.
-- This client never audits itself and never adds its own holder count to the five. Every address assigned to a local interface, and the client's observed public address when known, has its whole group excluded from the five. A second peer in the same group is therefore not “other” for this purpose.
+- This client never audits itself and never adds its own holder count to the five. Every address assigned to a local interface, and the client's observed public address when known, has its whole group excluded from the five. A second peer in the same group is therefore not “other” for this purpose. A client learns its public address when a lookup returns it and the audit's handshake answers with the client's own peer ID: that audit has no result, the group's passes go, and the group is left out until the client restarts.
 - Loopback, private, link-local, carrier-grade NAT, multicast, unspecified, documentation, benchmarking and reserved addresses are not written to the verified-holder ledger. A private address is not evidence of a distinct public holder. The special-purpose test is part of the pure placement function, with fixed test addresses.
 - A peer reached on a public address is grouped by the address actually used for the audit, not by a hostname, peer ID, DHT token or address it reports about itself.
 
@@ -3307,7 +3314,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
 - The erase confirmation and its index-swarm message `tr_erase_confirmation`. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) proposes the exact bytes. Still missing are the changes to the data directory's layout and loss tables, the layout of the shun file, how a collector stores confirmations, and the command names and flags.
-- The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
+- The state-cache record layouts for holder observations, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
 
 ## Open questions
 

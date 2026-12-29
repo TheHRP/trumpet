@@ -73,9 +73,9 @@ internal/place/     score, fill, staging, eviction and the rescue join test
 internal/retrieve/  files by path from one dataset or a feed, and rebuild of a whole feed: catalog lookup, manifest, path-safe restore, part join and verification
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
-internal/audit/     one block audit against one holder, with no state between calls
+internal/audit/     one block audit against one holder; the verified-holder ledger, its count and the audit schedule, as plain data and pure functions
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
-internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets and audits other holders
 docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
 docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only

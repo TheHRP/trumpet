@@ -87,6 +87,9 @@ func (r *Real) RequestBlock(ctx context.Context, infoHash [20]byte, peer string,
 	if handshake.Hash != hash {
 		return nil, fmt.Errorf("%w: %s answered for a different info hash", ErrNoBlockAnswer, peer)
 	}
+	if handshake.PeerID == [20]byte(r.torrent.PeerID()) {
+		return nil, fmt.Errorf("%w: %s", ErrOwnAddress, peer)
+	}
 
 	decoder := pp.Decoder{R: bufio.NewReader(conn), MaxLength: maxPeerMessageLength}
 	full, err := readPieceSet(conn, &decoder, len(layout.pieces), handshakeDeadline)

@@ -1,0 +1,210 @@
+package follow
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/audit"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// peer adds a client at ip that seeds and announces every dataset.
+func (f *holdFixture) peer(ip string, behavior swarm.FakeBlockBehavior) *swarm.FakeClient {
+	f.t.Helper()
+	client := f.swarm.NewClient(swarm.FakeClientConfig{DataDir: f.root, Port: 43001, IP: ip})
+	client.SetBlockBehavior(behavior)
+	for _, dataset := range f.datasets {
+		_, err := client.Seed(context.Background(), filepath.Join(f.root, dataset.Name), holdPiece)
+		f.check(err)
+		f.check(client.Announce(context.Background(), datasetInfoHash(dataset.DatasetID)))
+	}
+	return client
+}
+
+// audit runs every audit round due now.
+func (v *volunteer) audit() {
+	v.f.t.Helper()
+	v.holder.startAudits(context.Background())
+	v.settle()
+}
+
+func (v *volunteer) wantVerified(id string, want int) {
+	v.f.t.Helper()
+	count, covered := v.holder.ledger.VerifiedHolders(datasetInfoHash(id), v.f.clock.Now())
+	if count.Int() != want || !covered {
+		v.f.t.Errorf("verified holders = %d, covered %v, want %d\nevents: %+v", count.Int(), covered, want, v.events)
+	}
+}
+
+func (v *volunteer) tally(id string) audit.Tally {
+	return v.holder.ledger.Tallies()[datasetInfoHash(id)]
+}
+
+func TestFollowerCountsVerifiedHolders(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	f.peer("45.33.1.2", swarm.FakeBlockHonest)
+	f.peer("45.33.2.1", swarm.FakeBlockHonest)
+	bad := f.peer("45.33.3.1", swarm.FakeBlockWrongBytes)
+	f.peer("192.168.0.9", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	ranked := f.ranked(v.opts.ClientID)
+	worst := ranked[len(ranked)-1]
+	if got := v.summary(); got.WorstHeld != "" {
+		t.Errorf("a summary before anything is held names %s", got.WorstHeld)
+	}
+
+	v.audit()
+	for _, id := range ranked {
+		v.wantVerified(id, 2)
+		if got := v.tally(id); got.Passed != 2 || got.Failed != 1 || got.NoAnswer != 0 {
+			t.Errorf("tally = %+v", got)
+		}
+	}
+	if got := len(bad.BlockRequests()); got != 2 {
+		t.Errorf("the peer with wrong bytes was asked %d times for two datasets", got)
+	}
+	v.follow(f.datasets)
+	if got := v.summary(); got.WorstHeld != worst || got.VerifiedHolders != 2 {
+		t.Errorf("summary = %+v, want 2 verified holders of %s", got, worst)
+	}
+
+	// Nothing more is due, before a restart or after it.
+	v.audit()
+	v.restart()
+	v.follow(f.datasets)
+	v.audit()
+	v.wantVerified(worst, 2)
+	if got := len(bad.BlockRequests()); got != 2 {
+		t.Errorf("%d requests after a restart, want still 2", got)
+	}
+	f.clock.Advance(audit.PriorityInterval)
+	v.audit()
+	if got := len(bad.BlockRequests()); got != 4 {
+		t.Errorf("%d requests after six hours, want 4", got)
+	}
+
+	v.stop()
+	f.check(os.Remove(filepath.Join(v.dir, "state")))
+	v.start()
+	v.follow(f.datasets)
+	v.follow(f.datasets)
+	if got := v.summary(); got.WorstHeld != worst || got.VerifiedHolders != 0 {
+		t.Errorf("summary after losing the ledger = %+v, want no verified holders", got)
+	}
+}
+
+func TestSilentPeerIsAskedAgainOnce(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	silent := f.peer("45.33.1.1", swarm.FakeBlockSilent)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.startAudits(context.Background())
+	started := f.clock.Now()
+	for v.holder.running > 0 {
+		select {
+		case result := <-v.holder.results:
+			v.holder.finish(context.Background(), result)
+		case <-time.After(time.Millisecond):
+			// After one request the round waits on the clock.
+			if len(silent.BlockRequests()) == 1 {
+				f.clock.Advance(audit.RetryDelay)
+			}
+		}
+	}
+	requests := silent.BlockRequests()
+	if len(requests) != 2 || requests[0] == requests[1] {
+		t.Errorf("requests = %+v, want two different blocks", requests)
+	}
+	if f.clock.Now().Sub(started) < audit.RetryDelay {
+		t.Error("the retry did not wait")
+	}
+	id := f.datasets[0].DatasetID
+	v.wantVerified(id, 0)
+	if got := v.tally(id); got.NoAnswer != 1 {
+		t.Errorf("tally = %+v", got)
+	}
+}
+
+func TestFollowerDoesNotCountItself(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	// The client's own public address comes back from the DHT.
+	v.client.SetIP("45.33.1.1")
+	f.check(v.client.Announce(context.Background(), datasetInfoHash(id)))
+	v.audit()
+	v.wantVerified(id, 0)
+
+	// From now on its whole network group is known to be its own.
+	neighbour := f.peer("45.33.1.2", swarm.FakeBlockHonest)
+	f.peer("45.33.2.1", swarm.FakeBlockHonest)
+	f.clock.Advance(audit.PriorityInterval)
+	v.audit()
+	v.wantVerified(id, 1)
+	if got := neighbour.BlockRequests(); len(got) != 0 {
+		t.Errorf("a peer in the client's own group was asked %d times", len(got))
+	}
+}
+
+func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	for name, size := range map[string]int{"manifest": 700, "ab/file": holdSize - 700} {
+		f.check(os.WriteFile(filepath.Join(v.dir, id, name), bytes.Repeat([]byte{'x'}, size), 0o600))
+	}
+	v.audit()
+	v.wantVerified(id, 0)
+	if got := v.tally(id); got.Failed != 0 || got.Passed != 0 {
+		t.Errorf("tally = %+v, want nothing against the peer", got)
+	}
+	wantReason(t, v.reasons(EventHoldProblem), id, "damaged")
+	if v.holder.seeding[id] {
+		t.Error("the damaged dataset is still seeded")
+	}
+	if record, ok := v.holder.state.Dataset(id); !ok || record.Complete {
+		t.Errorf("the damaged dataset is recorded as %+v", record)
+	}
+}
+
+// TestRunAudits proves that the loop itself starts the rounds.
+func TestRunAudits(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	summaries := make(chan HoldSummary, 1)
+	v.holder.emit = func(event Event) {
+		if event.Kind == EventHoldSummary {
+			summaries <- event.Hold
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	logs, done := make(chan []index.Dataset), make(chan struct{})
+	go func() {
+		defer close(done)
+		v.holder.run(ctx, logs)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for deadline := time.Now().Add(30 * time.Second); ; f.clock.Advance(auditTick) {
+		logs <- f.datasets
+		if (<-summaries).VerifiedHolders == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the loop ran no audit")
+		}
+	}
+}

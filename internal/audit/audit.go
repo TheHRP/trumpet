@@ -2,9 +2,14 @@
 //
 // A holder picks one random 16 KiB block of a dataset, reads the same block
 // from its own complete, verified copy, and asks one named peer for it. The
-// answer is pass, fail, no answer, or local copy unusable. The package keeps
-// no state between calls: the caller supplies the local copy, the random
-// source, the clock, and the block used for this peer last time.
+// answer is pass, fail, no answer, or local copy unusable. An audit keeps no
+// state between calls: the caller supplies the local copy, the random source,
+// the clock, and the block used for this peer last time.
+//
+// The package also holds the ledger of those results, which is the only source
+// of a verified-holder count, and the schedule that says what to audit next.
+// Both are plain data and pure functions: the caller runs the audits and saves
+// the ledger.
 package audit
 
 import (

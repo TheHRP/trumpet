@@ -41,6 +41,9 @@ var (
 	ErrPeerLacksPiece = errors.New("swarm: peer does not hold the requested piece")
 	// ErrNoBlockAnswer means the peer did not answer a block request in time.
 	ErrNoBlockAnswer = errors.New("swarm: peer did not answer the block request")
+	// ErrOwnAddress means a block request reached this client itself, for
+	// example at the public address of its own router.
+	ErrOwnAddress = errors.New("swarm: the address is this client's own")
 )
 
 // BlockRequest names one block of a torrent: a piece index, a byte offset in
@@ -77,11 +80,13 @@ type Peer struct {
 
 // MetadataInfo is the library-independent view of a .torrent file needed by
 // format checks. Files are slash-separated paths in info-dictionary order,
-// and FileSizes holds each file's length in the same order.
+// and FileSizes holds each file's length in the same order. PieceHashes is the
+// 20-byte SHA-1 hash of every piece, one after another.
 type MetadataInfo struct {
 	InfoHash     [20]byte
 	Name         string
 	PieceLength  int64
+	PieceHashes  []byte
 	Files        []string
 	FileSizes    []int64
 	V1           bool
@@ -184,6 +189,7 @@ func ReadMetadata(metadata []byte) (MetadataInfo, error) {
 	copy(result.InfoHash[:], ih[:])
 	result.Name = info.BestName()
 	result.PieceLength = info.PieceLength
+	result.PieceHashes = info.Pieces
 	result.V1 = info.HasV1()
 	result.V2 = info.HasV2()
 	result.HasPrivate = info.Private != nil

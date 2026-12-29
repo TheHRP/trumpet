@@ -496,14 +496,14 @@ func (f *Follower) withIndexTimeout(ctx context.Context) (context.Context, func(
 		plain, cancel := context.WithCancel(ctx)
 		return plain, func(error) { cancel() }
 	}
-	return f.withTimeout(ctx, timeout, ErrIndexTimeout)
+	return withTimeout(ctx, f.clock, timeout, ErrIndexTimeout)
 }
 
 // withTimeout returns a context cancelled with cause when the injected clock
 // passes timeout.
-func (f *Follower) withTimeout(ctx context.Context, timeout time.Duration, cause error) (context.Context, func(error)) {
+func withTimeout(ctx context.Context, clock Clock, timeout time.Duration, cause error) (context.Context, func(error)) {
 	timed, cancel := context.WithCancelCause(ctx)
-	timer := f.clock.After(timeout)
+	timer := clock.After(timeout)
 	go func() {
 		select {
 		case <-timer:
