@@ -343,6 +343,21 @@ func TestFolderGoneDuringARoundMayBeFetchedAgain(t *testing.T) {
 	}
 }
 
+// A delete ends the round, and the dataset is listed again before its result.
+func TestDamageFoundBeforeADeleteWasUndoneCounts(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.holder.startJob(context.Background(), id)
+	v.holder.takenDown[id] = true
+	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch})
+	v.settle()
+	if record, _ := v.holder.state.Dataset(id); v.holder.seeding[id] || record.Complete {
+		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
+	}
+}
+
 func TestDroppedDatasetGetsNoRound(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	v := f.volunteer(1, roomForAll)

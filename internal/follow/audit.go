@@ -222,14 +222,14 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	if ctx.Err() != nil && !damage {
 		return
 	}
-	// A dataset that was dropped, taken down or lost its folder during the round
-	// is not damaged.
+	// A round that a drop, delete or void ended is no problem. Damage found before
+	// it ended still counts: the dataset may be listed again by now.
 	_, dropped := h.drops[id]
 	_, folderErr := h.store.PlainDatasetDir(id)
 	// A link may have been made during the round, also one that passed.
 	err := errors.Join(result.err, folderErr)
 	switch {
-	case err == nil || dropped || stopped || !h.seeding[id]:
+	case err == nil || dropped || !h.seeding[id] || stopped && !damage && folderErr == nil:
 	case h.store.CheckPresent() != nil:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
 	case errors.Is(folderErr, fs.ErrNotExist):
