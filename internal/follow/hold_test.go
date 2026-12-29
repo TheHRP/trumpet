@@ -113,6 +113,9 @@ type holdClient struct {
 	// trustPartial makes the first Fetch succeed with the files as they are,
 	// like the real client with files at their final names.
 	trustPartial bool
+	// verifying runs in the middle of each piece check, and verifyErr fails it.
+	verifying func()
+	verifyErr error
 
 	mu      sync.Mutex
 	fetched []string
@@ -151,6 +154,12 @@ func (c *holdClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 }
 
 func (c *holdClient) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	if c.verifying != nil {
+		c.verifying()
+	}
+	if c.verifyErr != nil {
+		return nil, c.verifyErr
+	}
 	bad, err := c.FakeClient.Verify(ctx, infoHash)
 	if errors.Is(err, swarm.ErrTorrentNotFound) {
 		return []int{0}, nil // after trustPartial, the fake has not opened it

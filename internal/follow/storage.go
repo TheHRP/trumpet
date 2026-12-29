@@ -430,6 +430,7 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 	f.held = verification
 	f.heldCurrent = nil
 	f.heldDir = dir
+	f.heldChecked = f.now()
 	f.hasHeld = true
 	f.pointerHash = infoHash
 	f.pointerUnverified = false
@@ -1078,6 +1079,7 @@ func (f *Follower) ensureSeeding(ctx context.Context) error {
 	_ = f.opts.Store.SaveIndexTorrent(f.storeAddress, metadata)
 	f.seeded = true
 	f.seededHash = f.heldInfoHash
+	f.heldChecked = f.now()
 	return nil
 }
 

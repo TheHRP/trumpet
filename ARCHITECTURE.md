@@ -700,7 +700,7 @@ Between checks, `Run` also passes the DHT record to and from the peers of the in
 
 Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
 
-What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed. The hold step adds `dataset-started`, `dataset-completed`, `dataset-stalled`, `hold-problem` and, after each check, `hold-summary`.
+What happened is reported through a callback, never printed: `index-adopted`, `index-repaired`, `candidate-rejected` once for each candidate that failed verification, `check-failed` for anything that will be retried, and `upkeep-failed` when a re-put or the removal of an old version failed. The hold step adds `dataset-started`, `dataset-completed`, `dataset-stalled`, `dataset-checked`, `dataset-damaged`, `dataset-repaired`, `hold-problem` and, after each check, `hold-summary`. `index-checked` reports the index's own [self-check](#the-self-check).
 
 The time of each item's last successful put is kept in memory only. A restart therefore puts each held item once more; it does not wait for an hour it cannot prove. If the clock is set back, the item is due again.
 
@@ -709,7 +709,7 @@ The time of each item's last successful put is kept in memory only. A restart th
 The hold step is how a follower comes to hold data. It runs beside the loop, so a slow check does not hold up a download, and a long download does not hold up a check. It runs once at the start if an index is held, after every check, and when a peer's record brings a newer index. It uses the verified log only.
 
 1. The first run [rescans](#rescan-question-9) the data directory.
-2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet.
+2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link. One whose piece check fails is damaged, and is [repaired](#the-self-check).
 3. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Fill runs again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
 4. A summary is reported: datasets held, bytes used of the budget, and wanted datasets waiting for space.
 
@@ -720,9 +720,25 @@ One download, in order:
 3. **Check.** Every piece is checked. Bad pieces are downloaded again, once.
 4. **Move.** The files are flushed, then the folder is renamed to `<dataset ID>/`, seeded from there and recorded in `state` as complete.
 
-A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
+A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
 
 The hold step deletes nothing.
+
+#### The self-check
+
+Disks damage data silently, so the client reads every piece it stores again about every 30 days (TOOT-52).
+
+**When.** After each feed check the hold step asks a pure scheduler which held dataset to check next and whether it is due. A dataset's deadline is one cycle after its `last-check` in `state`. The dataset with the earliest deadline goes first, early enough for all of them to meet their deadlines one step apart, where a step is the cycle divided by the number of held datasets. So 30 datasets that arrived on one day are checked about one a day, and a new dataset never delays the others. A dataset with no `last-check`, one with a time in the future, and one already overdue when the client started get a place in the cycle that starts at that moment: the first is due at once, the rest a step apart. A late feed check can delay a self-check by the same time.
+
+Losing the state file does not change step 3 of the [rescan](#rescan-question-9): every dataset is still checked in full before it is seeded again, one at a time. That check counts, and the scheduler spreads the next ones over the cycle that follows.
+
+**How.** One dataset is read at a time, one piece after another, while it and the others are still seeded. A dataset that is not seeded is not checked. That covers one in quarantine and one that this feed no longer lists.
+
+**Damage.** When a piece fails, the client closes the torrent and records `complete=no` at once. The dataset is then not held for any purpose: it is not seeded, it answers no audit and the summary does not count it. It is repaired in its own folder: files that match stay as they are, only pieces that fail are downloaded again, and every piece is checked before the dataset is held and seeded again. While a repair downloads, the client shows peers an incomplete piece set, as for any download. A damaged file carries the ending `.part` until it is whole.
+
+A repair takes one of the 4 download places, does not start while the drop list is lost, and ends under the same 5-minute rule as a download. If it fails, the client reports that this copy is damaged and could not be repaired yet, and tries again after the next feed check. Meanwhile the dataset keeps its full size in the budget. If the volunteer has lowered the budget so far that missing bytes no longer fit, the repair waits. A restart checks the dataset again first. A check that ends with an error, not a failed piece, proves nothing; the dataset stays held and the check is tried again.
+
+**The index.** The feed check reads every piece of the held index again when a cycle has passed since the last full check. That time is kept in memory only, because every start checks the index in full. A damaged index is given up and rebuilt as [Startup and recovery](#startup-and-recovery) says.
 
 #### Startup and recovery
 
@@ -732,7 +748,7 @@ The hold step deletes nothing.
 - **Proven damaged.** The directory is missing, its file set is wrong, or a piece fails its hash. That exact version is rebuilt in scratch from the files that still match and from peers, whether or not the DHT record still names it. The damaged copy stays in place until the replacement has verified. If no peer has that version, the follower keeps the damaged copy, holds nothing, reports the failure and tries again at the next check. It does not adopt a newer version in the meantime, because it could not show that the newer log extends the one it lost.
 - **Unresolved.** The metadata is unavailable, the client could not seed, or a file could not be read. Nothing is proven, so nothing is used, downloaded or removed, and the next check tries again. The same holds when the bytes are exactly the ones the info hash names but the log does not verify.
 
-While running, only a failed piece or file check clears the held index; a transient seeding error does not. The held files are hashed when they are loaded and when seeding has to be started again, not at every check, so damage that happens in between is found at the next restart.
+While running, only a failed piece or file check clears the held index; a transient seeding error does not. The held files are hashed when they are loaded, when seeding has to be started again and once per [self-check](#the-self-check) cycle, not at every check, so damage that happens in between is found within 30 days.
 
 If `index/current` is missing or malformed, the follower looks at every version directory, and at a scratch or previous copy whose version directory a crash left missing. It picks the version whose log and key history extend all others that verify, and writes the pointer again. If two verified versions do not extend one another, or a copy is unresolved, it adopts nothing and keeps them all; a person must remove the wrong one. Copies proven damaged, and partial downloads that have no metadata and are not a valid index, do not count. If none is left, the follower starts as a new client does. A pointer that exists but cannot be read is an I/O error, not a lost pointer, and is retried.
 
@@ -2322,7 +2338,7 @@ Fill also reports three caller-facing lists. The caller supplies the budget `B`,
 - **Waiting for eviction** is the unheld wanted datasets that did not fit in that free space. They stay wanted and are reported; fill does not fetch them and does not start an eviction.
 - **Held but not wanted** is every held dataset outside the wanted set, worst score first, with equal scores ordered by the higher dataset ID first. It is a list of eviction candidates, not a decision. A held dataset that leaves wanted because of a new dataset, `--only` or `--skip` stays on disk and keeps seeding until the eviction rules allow removal.
 
-The caller charges each partial download once. One that is running is passed as held, at the size in its add entry. An idle one that is in "to fetch now" costs nothing extra, because fill already sets its full size aside. Any other idle one is passed as held, at its size on disk; if it is wanted, it is still reported as waiting.
+The caller charges each partial download once. One that is running is passed as held, at the size in its add entry. An idle one that is in "to fetch now" costs nothing extra, because fill already sets its full size aside. Any other idle one is passed as held, at its size on disk; if it is wanted, it is still reported as waiting. A dataset folder that is not complete is passed as held at no less than its full size, because a repair may fill it.
 
 A dataset that is both wanted and held is in none of the last three lists. The index is always held, charged through `A` and never a candidate; catalogs are candidates like any other dataset.
 

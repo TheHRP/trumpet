@@ -28,6 +28,7 @@ const followUsage = `usage: trumpet follow <feed address> --space <size> [--only
 
 Follow a feed: verify it, show its class and content policy, then keep its
 index current and store and seed a share of its datasets until interrupted.
+Every stored piece is checked again about every 30 days, and damage is repaired.
 This build never evicts: when the budget is full it takes no new dataset.
 
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
@@ -400,6 +401,14 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "dataset completed: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
 	case follow.EventDatasetStalled:
 		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
+	case follow.EventDatasetChecked:
+		fmt.Fprintf(stdout, "dataset checked: %s (%s, %d bytes): every piece is good\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventDatasetDamaged:
+		fmt.Fprintf(stderr, "trumpet follow: warning: dataset damaged: %s (%s, %d bytes): %s\n", event.DatasetID, printable(event.Name), event.Bytes, reason)
+	case follow.EventDatasetRepaired:
+		fmt.Fprintf(stdout, "dataset repaired: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventIndexChecked:
+		fmt.Fprintf(stdout, "index checked: %x: every piece is good\n", event.InfoHash)
 	case follow.EventHoldSummary:
 		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d\n",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting)

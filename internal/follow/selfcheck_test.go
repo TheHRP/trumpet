@@ -1,0 +1,380 @@
+package follow
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+const day = 24 * time.Hour
+
+var selfCheckStart = time.Unix(1_800_000_000, 0)
+
+// runSelfChecks does every check that falls due until end and returns the times
+// of each dataset's checks.
+func runSelfChecks(held []selfChecked, started, end time.Time) map[string][]time.Time {
+	checks := make(map[string][]time.Time)
+	for now := started; ; {
+		id, due := nextSelfCheck(held, started, now, SelfCheckCycle)
+		if due.After(now) {
+			now = due
+		}
+		if id == "" || !now.Before(end) {
+			return checks
+		}
+		checks[id] = append(checks[id], now)
+		held[slices.IndexFunc(held, func(d selfChecked) bool { return d.id == id })].last = now
+	}
+}
+
+func TestSelfCheckSpreadsTheWork(t *testing.T) {
+	for name, last := range map[string]func(int) time.Time{
+		"all arrived together": func(int) time.Time { return selfCheckStart },
+		"times lost":           func(int) time.Time { return time.Time{} },
+		"off for two months":   func(n int) time.Time { return selfCheckStart.Add(-60*day - time.Duration(n)*time.Hour) },
+		"clock was set back":   func(int) time.Time { return selfCheckStart.Add(400 * day) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var held []selfChecked
+			for n := range 30 {
+				held = append(held, selfChecked{fmt.Sprintf("%02d", n), last(n)})
+			}
+			// The first period ends just after the last check that may be due.
+			checks := runSelfChecks(held, selfCheckStart, selfCheckStart.Add(30*day+time.Second))
+			perDay := make(map[int]int)
+			total := 0
+			for id, times := range checks {
+				if len(times) > 2 {
+					t.Errorf("dataset %s was checked at %v", id, times)
+				}
+				for _, at := range times {
+					perDay[int(at.Sub(selfCheckStart)/day)]++
+					total++
+				}
+			}
+			if len(checks) != 30 || total > 31 {
+				t.Errorf("%d checks of %d datasets, want one each", total, len(checks))
+			}
+			for number, count := range perDay {
+				if count > 1 {
+					t.Errorf("%d checks on day %d, want about one", count, number)
+				}
+			}
+		})
+	}
+}
+
+func TestSelfCheckTakesANeverCheckedDatasetFirst(t *testing.T) {
+	held := []selfChecked{{id: "new"}}
+	for n := range 29 {
+		held = append(held, selfChecked{fmt.Sprint(n), selfCheckStart.Add(-time.Duration(n) * day)})
+	}
+	if id, due := nextSelfCheck(held, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "new" || due.After(selfCheckStart) {
+		t.Errorf("next = %q at %v, want the new dataset now", id, due)
+	}
+	if id, _ := nextSelfCheck(nil, selfCheckStart, selfCheckStart, SelfCheckCycle); id != "" {
+		t.Errorf("next of nothing = %q", id)
+	}
+}
+
+// Whatever arrives and leaves, no dataset waits longer than a cycle.
+func TestSelfCheckMeetsEveryDeadline(t *testing.T) {
+	random := rand.New(rand.NewPCG(52, 52))
+	for range 200 {
+		var held []selfChecked
+		by := make(map[string]time.Time) // each dataset's deadline
+		add := func(now, last time.Time) {
+			id := fmt.Sprintf("%04d", len(by))
+			held = append(held, selfChecked{id, last})
+			by[id] = now.Add(SelfCheckCycle)
+			if !last.IsZero() {
+				by[id] = last.Add(SelfCheckCycle)
+			}
+		}
+		hours := func(limit int) time.Duration { return time.Duration(random.IntN(limit)) * time.Hour }
+		for range random.IntN(40) {
+			last := time.Time{}
+			if random.IntN(4) > 0 {
+				last = selfCheckStart.Add(-hours(30 * 24))
+			}
+			add(selfCheckStart, last)
+		}
+		change := selfCheckStart.Add(hours(100))
+		for now := selfCheckStart; now.Before(selfCheckStart.Add(150 * day)); {
+			id, due := nextSelfCheck(held, selfCheckStart, now, SelfCheckCycle)
+			if id == "" || change.Before(due) && change.After(now) {
+				now = change
+				change = change.Add(hours(100) + time.Hour)
+				switch {
+				case len(held) > 0 && random.IntN(4) == 0:
+					held = slices.Delete(held, 0, 1)
+				case random.IntN(4) == 0:
+					add(now, time.Time{})
+				default:
+					add(now, now)
+				}
+				continue
+			}
+			if due.After(now) {
+				now = due
+			}
+			if now.After(by[id]) {
+				t.Fatalf("dataset %s was checked at %v, after its deadline %v", id, now, by[id])
+			}
+			by[id] = now.Add(SelfCheckCycle)
+			held[slices.IndexFunc(held, func(d selfChecked) bool { return d.id == id })].last = now
+		}
+		for _, dataset := range held {
+			if by[dataset.id].Before(selfCheckStart.Add(150 * day)) {
+				t.Fatalf("dataset %s missed its deadline %v", dataset.id, by[dataset.id])
+			}
+		}
+	}
+}
+
+func (v *volunteer) corrupt(id string, piece int) {
+	v.f.t.Helper()
+	v.f.check(v.client.Corrupt(datasetInfoHash(id), piece))
+}
+
+func (v *volunteer) stateComplete(id string) bool {
+	v.f.t.Helper()
+	state, err := v.store.LoadState()
+	v.f.check(err)
+	record, _ := state.Dataset(id)
+	return record.Complete
+}
+
+// cycle runs an hourly feed check for the given time.
+func (v *volunteer) cycle(length time.Duration) {
+	v.f.t.Helper()
+	for range length / time.Hour {
+		v.f.clock.Advance(time.Hour)
+		v.follow(v.f.datasets)
+	}
+}
+
+func TestHoldChecksEveryDatasetOncePerCycle(t *testing.T) {
+	f := newHoldFixture(t, 5)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	// The last check times outlive a restart, and so does the cycle.
+	v.cycle(15 * day)
+	first := v.reasons(EventDatasetChecked)
+	v.restart()
+	v.cycle(15 * day)
+	checked := append(first, v.reasons(EventDatasetChecked)...)
+	if len(first) != 2 || len(checked) != 5 || len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
+		t.Errorf("checked %q, then %q; want each of 5 datasets once", first, checked[len(first):])
+	}
+	if len(v.client.fetched)+len(v.client.hashed) != 0 {
+		t.Errorf("the checks fetched %v and hashed %v again", v.client.fetched, v.client.hashed)
+	}
+	v.wantHeld(idsOf(f.datasets)...)
+}
+
+func TestHoldRepairsDamageInPlace(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	id, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	before, err := os.Stat(filepath.Join(v.dir, id, "ab", "file"))
+	f.check(err)
+	v.corrupt(id, 0) // only in the manifest
+	fetched := v.client.PiecesFetched(datasetInfoHash(id))
+
+	// With nobody to repair from, the copy is not held, and each feed check
+	// tries again.
+	f.check(f.source.StopSeeding(datasetInfoHash(id)))
+	v.cycle(30 * day)
+	if v.stateComplete(id) || !v.stateComplete(other) || v.summary().Held != 1 {
+		t.Fatalf("a damaged dataset counts as held: %+v", v.summary())
+	}
+	if peers, err := f.source.Peers(datasetInfoHash(id)); err != nil || len(peers) != 0 {
+		t.Errorf("the damaged dataset is still open: %v, %v", peers, err)
+	}
+	tries := len(v.reasons(EventDatasetDamaged))
+	v.cycle(3 * time.Hour)
+	damaged := v.reasons(EventDatasetDamaged)
+	if len(damaged) != tries+3 {
+		t.Errorf("%d tries in three feed checks, want 3", len(damaged)-tries)
+	}
+	wantReason(t, damaged, id, "could not be repaired yet")
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	if usage.Datasets[id] != holdSize || len(usage.Partials) != 0 {
+		t.Errorf("disk use = %+v, want the damaged copy left in its folder", usage)
+	}
+
+	_, err = f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[0].Name), holdPiece)
+	f.check(err)
+	v.cycle(time.Hour)
+	v.wantHeld(id, other)
+	if got := v.reasons(EventDatasetRepaired); len(got) != 1 {
+		t.Errorf("repaired %q, want one report", got)
+	}
+	if got := v.client.PiecesFetched(datasetInfoHash(id)) - fetched; got != 1 {
+		t.Errorf("the repair downloaded %d pieces, want the bad one", got)
+	}
+	after, err := os.Stat(filepath.Join(v.dir, id, "ab", "file"))
+	f.check(err)
+	if !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the repair replaced a file that was good")
+	}
+	v.follow(f.datasets)
+	if v.summary().Held != 2 {
+		t.Errorf("summary = %+v, want both held", v.summary())
+	}
+}
+
+// Damage found just before a stop is not forgotten by the restart, and is
+// repaired when the check at the start finds it.
+func TestHoldRepairsDamageAfterARestart(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.corrupt(id, 3)
+	f.check(f.source.StopSeeding(datasetInfoHash(id)))
+	v.cycle(30 * day)
+	v.restart()
+	if v.stateComplete(id) {
+		t.Fatal("the damage was not saved")
+	}
+	_, err := f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[0].Name), holdPiece)
+	f.check(err)
+	v.follow(f.datasets)
+	v.wantHeld(id)
+}
+
+// A damaged dataset keeps its full size in the budget while a file is short.
+func TestHoldKeepsTheSpaceOfADamagedDataset(t *testing.T) {
+	f := newHoldFixture(t, 3)
+	v := f.volunteer(1, roomForTwo)
+	v.follow(f.datasets)
+	best := f.ranked(v.opts.ClientID)[0]
+	file := filepath.Join(v.dir, best, "ab", "file")
+	f.check(os.Truncate(file, 10))
+	f.check(f.source.StopSeeding(datasetInfoHash(best)))
+	v.cycle(30 * day)
+	if v.stateComplete(best) || v.summary().Held != 1 || v.summary().Waiting != 1 {
+		t.Fatalf("summary = %+v, want one held and the third still waiting", v.summary())
+	}
+
+	// A budget lowered since then is not exceeded by the repair.
+	index := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == best })
+	_, err := f.source.Seed(context.Background(), filepath.Join(f.root, f.datasets[index].Name), holdPiece)
+	f.check(err)
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	v.holder.opts.Budget, v.opts.Budget = usage.Total+100, usage.Total+100
+	v.cycle(time.Hour)
+	if v.stateComplete(best) {
+		t.Error("a repair took more than the budget")
+	}
+	wantReason(t, v.reasons(EventHoldProblem), best, "no room to repair")
+	v.holder.opts.Budget, v.opts.Budget = roomForTwo, roomForTwo
+	v.cycle(time.Hour)
+	if !v.stateComplete(best) {
+		t.Error("the short file was not repaired")
+	}
+}
+
+// While one dataset is checked, it and the others are served.
+func TestHoldSeedsDuringACheck(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	f.source.Close()
+	checks := 0
+	v.client.verifying = func() {
+		checks++
+		dir := t.TempDir()
+		reader := f.swarm.NewClient(swarm.FakeClientConfig{DataDir: dir, Port: 43900 + checks, IP: "10.0.0.9"})
+		defer reader.Close()
+		for _, id := range idsOf(f.datasets) {
+			if err := reader.Fetch(context.Background(), datasetInfoHash(id), filepath.Join(dir, id), nil, nil); err != nil {
+				t.Errorf("dataset %s is not served during a check: %v", id, err)
+			}
+		}
+	}
+	v.cycle(30 * day)
+	if checks != 2 {
+		t.Errorf("%d checks, want 2", checks)
+	}
+}
+
+func TestHoldDoesNotCheckAQuarantinedDataset(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	v.stop()
+	f.check(os.MkdirAll(filepath.Join(v.dir, "quarantine"), 0o700))
+	f.check(os.Rename(filepath.Join(v.dir, id), filepath.Join(v.dir, "quarantine", id)))
+	v.start()
+	f.datasets[0].Status = index.StatusDeleted
+	v.cycle(30 * day)
+	if got := v.reasons(EventDatasetChecked); len(got) != 1 || !bytes.HasPrefix([]byte(got[0]), []byte(f.datasets[1].DatasetID)) {
+		t.Errorf("checked %q, want only the active dataset", got)
+	}
+}
+
+// A check that cannot finish proves nothing about the data.
+func TestHoldKeepsADatasetWhoseCheckFails(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.client.verifyErr = errors.New("too many open files")
+	v.cycle(30 * day)
+	id := f.datasets[0].DatasetID
+	wantReason(t, v.reasons(EventHoldProblem), id, "did not finish")
+	if len(v.reasons(EventDatasetDamaged)) != 0 {
+		t.Errorf("events = %+v", v.events)
+	}
+	v.wantHeld(id)
+	v.client.verifyErr = nil
+	v.cycle(time.Hour)
+	if len(v.reasons(EventDatasetChecked)) != 1 {
+		t.Error("the check was not tried again")
+	}
+}
+
+func TestIndexIsCheckedOncePerCycle(t *testing.T) {
+	f := newFixture(t)
+	_, infoHash, dir := f.adoptOne(t)
+	follower := f.follow
+	var kinds []EventKind
+	follower.opts.OnEvent = func(event Event) { kinds = append(kinds, event.Kind) }
+	f.clock.Advance(SelfCheckCycle - time.Second)
+	mustCheck(t, follower)
+	if len(kinds) != 0 {
+		t.Fatalf("events before the cycle ends = %v", kinds)
+	}
+	f.clock.Advance(time.Second)
+	mustCheck(t, follower)
+	mustCheck(t, follower)
+	if want := []EventKind{EventIndexChecked}; !slices.Equal(kinds, want) {
+		t.Fatalf("events = %v, want %v", kinds, want)
+	}
+
+	damageFile(t, filepath.Join(dir, "segments", "000001"))
+	kinds = nil
+	f.clock.Advance(SelfCheckCycle)
+	mustCheck(t, follower)
+	if want := []EventKind{EventIndexRepaired}; !slices.Equal(kinds, want) {
+		t.Fatalf("events = %v, want %v", kinds, want)
+	}
+	f.requireOnlyVersion(t, infoHash)
+	f.verifyCurrent(t)
+}

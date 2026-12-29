@@ -159,6 +159,18 @@ const (
 	// EventDatasetStalled means a download ended early. The dataset stays
 	// wanted and is tried again after the next check.
 	EventDatasetStalled EventKind = "dataset-stalled"
+	// EventDatasetChecked means every piece of a held dataset passed the check
+	// of the self-check cycle.
+	EventDatasetChecked EventKind = "dataset-checked"
+	// EventDatasetDamaged means a dataset on disk failed a piece check, or that
+	// a repair of it ended early and is tried again after the next check. It is
+	// not held until it is repaired.
+	EventDatasetDamaged EventKind = "dataset-damaged"
+	// EventDatasetRepaired means a damaged dataset passed its piece check again.
+	EventDatasetRepaired EventKind = "dataset-repaired"
+	// EventIndexChecked means every piece of the held index passed the check of
+	// the self-check cycle.
+	EventIndexChecked EventKind = "index-checked"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
 	EventHoldProblem EventKind = "hold-problem"
@@ -293,6 +305,9 @@ type Follower struct {
 	pointerUnverified bool
 	seeded            bool
 	seededHash        [20]byte
+	// heldChecked is when every piece of the held index last passed. It is not
+	// saved, because every start checks the index in full.
+	heldChecked time.Time
 	// heldCurrent caches currentHeld's entry statuses for the keys named by
 	// heldCurrentVersion.
 	heldCurrent        *index.DirectoryVerification

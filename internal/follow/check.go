@@ -47,6 +47,11 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	now := f.now()
 	result := Result{Address: f.address, RootID: f.address.RootStatementID(), RootStatementID: f.address.RootStatementID(), FeedID: f.address.RootStatementID(), Now: now}
 	var checkErr error
+	selfCheck := false
+	if elapsed := now.Sub(f.heldChecked); f.hasHeld && f.seeded && (elapsed < 0 || elapsed >= SelfCheckCycle) {
+		// Seeding it again reads every piece. The index stays open meanwhile.
+		f.seeded, selfCheck = false, true
+	}
 	if f.hasHeld && !f.seeded {
 		if err := f.ensureSeeding(ctx); errors.Is(err, ErrHeldIndexDamaged) {
 			// Only proven damage gives up the held index. The load below
@@ -54,6 +59,8 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 			f.invalidateHeld()
 		} else if err != nil {
 			checkErr = errors.Join(checkErr, err)
+		} else if selfCheck {
+			f.emit(Event{Kind: EventIndexChecked, InfoHash: f.heldInfoHash})
 		}
 	}
 	if !f.loaded {
