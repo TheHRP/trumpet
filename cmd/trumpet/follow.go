@@ -17,6 +17,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/catalog"
 	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/follow"
+	"github.com/TheHRP/trumpet/internal/holderestimate"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/place"
@@ -409,8 +410,9 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 	case follow.EventDatasetErased:
 		fmt.Fprintf(stdout, "dataset erased: %s (%s): its quarantine ended\n", event.DatasetID, printable(event.Name))
 	case follow.EventHoldSummary:
-		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d\n",
-			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting)
+		fmt.Fprintf(stdout, "datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d\n",
+			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,
+			event.Hold.Estimated, holderestimate.Floor, event.Hold.BelowFloor)
 	case follow.EventHoldProblem:
 		if event.DatasetID != "" {
 			reason = "dataset " + event.DatasetID + ": " + reason

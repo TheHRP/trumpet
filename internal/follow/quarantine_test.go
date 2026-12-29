@@ -591,6 +591,23 @@ func TestDeleteStopsSeedingBehindALink(t *testing.T) {
 	}
 }
 
+// Only what is seeded is announced: a retired dataset, but not a deleted one.
+func TestADeletedDatasetIsNotAnnounced(t *testing.T) {
+	f := newOrderFixture(t, 2)
+	deleted, retired := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.upkeep()
+	f.delete(deleted)
+	f.retire(retired)
+	v.apply(f)
+	f.clock.Advance(AnnounceInterval)
+	v.upkeep()
+	if v.client.announces[deleted] != 1 || v.client.announces[retired] != 2 {
+		t.Errorf("announces = %v, want the deleted dataset once and the retired one twice", v.client.announces)
+	}
+}
+
 // Without a delete entry to time it, a quarantined dataset is left alone.
 func TestQuarantineOfAnUnknownDatasetIsLeftAlone(t *testing.T) {
 	f := newOrderFixture(t, 2)

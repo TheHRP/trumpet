@@ -51,6 +51,9 @@ type HoldSummary struct {
 	// Waiting is the number of wanted datasets that do not fit until
 	// something is evicted.
 	Waiting int
+	// Estimated is the number of candidates with a holder estimate, and
+	// BelowFloor how many of those have too few holders.
+	Estimated, BelowFloor int
 }
 
 // holder is the hold step: it applies the operator's entries, runs fill,
@@ -90,6 +93,11 @@ type holder struct {
 	results  chan holdResult
 	// saved is when the state file was last written.
 	saved time.Time
+	// announced is when each dataset was last announced to the DHT. It is kept
+	// in memory only, so a restart announces everything again.
+	announced map[string]time.Time
+	// announcing and sampling are set while a round of each is running.
+	announcing, sampling bool
 }
 
 // job is one dataset's running download or opening. takenDown is set when a
@@ -112,6 +120,9 @@ const (
 	downloaded                  // a download ended
 	opened                      // a dataset already on disk was opened to seed
 	checkingDone
+	announced // a round of announces ended
+	sampled   // one holder sample ended
+	samplingDone
 )
 
 type holdResult struct {
@@ -122,6 +133,9 @@ type holdResult struct {
 	complete bool
 	seeding  bool
 	err      error
+	// at is when a sample's lookup started, and holders is its count.
+	at      time.Time
+	holders int
 }
 
 func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
@@ -140,6 +154,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		seeding:   make(map[string]bool),
 		opens:     make(map[string]*job),
 		downloads: make(map[string]*job),
+		announced: make(map[string]time.Time),
 		results:   make(chan holdResult),
 	}
 }
@@ -204,6 +219,7 @@ func (f *Follower) outdated(held index.DirectoryVerification, check int64, messa
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
+	round := h.clock.After(swarmRound)
 	for {
 		select {
 		case <-ctx.Done():
@@ -215,6 +231,10 @@ func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 			return
 		case log := <-logs:
 			h.check(ctx, log)
+			h.swarmUpkeep(ctx)
+		case <-round:
+			h.swarmUpkeep(ctx)
+			round = h.clock.After(swarmRound)
 		case result := <-h.results:
 			h.finish(ctx, result)
 		}
@@ -290,6 +310,14 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	for _, dataset := range h.state.Datasets() {
 		if dataset.Complete {
 			summary.Held++
+		}
+	}
+	for id := range h.candidates(drops) {
+		if estimate := h.holderEstimate(id); estimate.Known() {
+			summary.Estimated++
+			if estimate.BelowFloor() {
+				summary.BelowFloor++
+			}
 		}
 	}
 	return summary, nil
@@ -577,12 +605,28 @@ func (h *holder) seed(ctx context.Context, id string, metadata []byte, add func(
 // finish takes one result, records it and, after a download, plans again.
 func (h *holder) finish(ctx context.Context, result holdResult) {
 	id := result.dataset.DatasetID
-	if result.kind == checkingDone {
+	switch result.kind {
+	case checkingDone:
 		h.checking = false
 		h.running--
 		h.saveState()
 		// A dataset that came back from quarantine in the meantime waits for this.
 		h.replan(ctx)
+		return
+	case announced:
+		h.announcing = false
+		h.running--
+		if result.err != nil && ctx.Err() == nil {
+			h.emit(Event{Kind: EventUpkeepFailed, Reason: result.err.Error(), Err: result.err})
+		}
+		return
+	case sampled:
+		h.recordSample(ctx, result)
+		return
+	case samplingDone:
+		h.sampling = false
+		h.running--
+		h.saveState()
 		return
 	}
 	jobs := h.downloads

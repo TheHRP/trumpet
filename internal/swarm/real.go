@@ -779,6 +779,9 @@ func (r *Real) FindPeers(ctx context.Context, infoHash [20]byte) ([]string, erro
 			return nil, ctx.Err()
 		case values, ok := <-traversal.Peers:
 			if !ok {
+				if traversal.TraversalStats().NumResponses == 0 {
+					return nil, ErrNoDHTAnswer
+				}
 				return sortedStrings(addresses), nil
 			}
 			for _, peer := range values.Peers {

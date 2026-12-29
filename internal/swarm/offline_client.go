@@ -94,6 +94,11 @@ func (c *OfflineClient) RequestBlock(context.Context, [20]byte, string, int, int
 	return nil, ErrOffline
 }
 
+// ClaimsAll refuses: asking a peer would open the network.
+func (c *OfflineClient) ClaimsAll(context.Context, [20]byte, string, int) (bool, error) {
+	return false, ErrOffline
+}
+
 // FindPeers refuses: a DHT lookup would open the network.
 func (c *OfflineClient) FindPeers(context.Context, [20]byte) ([]string, error) {
 	return nil, ErrOffline

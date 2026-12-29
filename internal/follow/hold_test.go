@@ -113,10 +113,41 @@ type holdClient struct {
 	// trustPartial makes the first Fetch succeed with the files as they are,
 	// like the real client with files at their final names.
 	trustPartial bool
+	// hangLookups makes FindPeers wait for its context.
+	hangLookups bool
+	// onAnnounce gets the ID of every announced dataset.
+	onAnnounce chan string
 
-	mu      sync.Mutex
-	fetched []string
-	hashed  []string
+	mu        sync.Mutex
+	fetched   []string
+	hashed    []string
+	lookups   int
+	announces map[string]int
+}
+
+func (c *holdClient) FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error) {
+	c.mu.Lock()
+	c.lookups++
+	c.mu.Unlock()
+	if c.hangLookups {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.FakeClient.FindPeers(ctx, infoHash)
+}
+
+func (c *holdClient) Announce(ctx context.Context, infoHash [20]byte) error {
+	id := dataset.FormatDatasetID(infoHash)
+	c.mu.Lock()
+	c.announces[id]++
+	c.mu.Unlock()
+	if c.onAnnounce != nil {
+		select {
+		case c.onAnnounce <- id:
+		default:
+		}
+	}
+	return c.FakeClient.Announce(ctx, infoHash)
 }
 
 func (c *holdClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
@@ -193,7 +224,7 @@ func (v *volunteer) start() {
 	_, err = data.LoadDurable(v.f.clock.Now())
 	v.f.check(err)
 	port := 43002 + int(v.opts.ClientID[0])
-	v.client = &holdClient{v: v, FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
+	v.client = &holdClient{v: v, announces: make(map[string]int), FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
 	v.events = nil
 	v.holder = newHolder(v.opts, data, v.client, v.f.clock, func(event Event) {
 		v.events = append(v.events, event)
