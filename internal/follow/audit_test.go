@@ -262,6 +262,10 @@ func TestAuditsNeedTheOwnAddresses(t *testing.T) {
 	if got := peer.BlockRequests(); len(got) != 0 {
 		t.Errorf("%d audits without the client's own addresses", len(got))
 	}
+	v.follow(f.datasets)
+	if got := v.summary(); got.WorstHeld != "" {
+		t.Errorf("summary = %+v, want no count", got)
+	}
 	wantReason(t, v.reasons(EventHoldProblem), "", "no interfaces")
 
 	// The metadata file is a cache, so audits go on without it.
@@ -269,6 +273,17 @@ func TestAuditsNeedTheOwnAddresses(t *testing.T) {
 	f.check(os.Remove(filepath.Join(v.dir, "torrents", id+".torrent")))
 	v.audit()
 	v.wantVerified(id, 1)
+
+	// The client moved into the network of the holder that passed.
+	v.restart()
+	v.holder.ownAddresses = func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("45.33.1.9")}, nil }
+	v.follow(f.datasets) // fetches the metadata again
+	v.follow(f.datasets)
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if got := v.summary(); got.WorstHeld != id || got.VerifiedHolders != 0 || len(saved.AuditLedger().Passes()) != 0 {
+		t.Errorf("summary = %+v, saved passes = %+v, want none", got, saved.AuditLedger().Passes())
+	}
 }
 
 // A retired dataset leaves only by the ordinary eviction, so it is audited.

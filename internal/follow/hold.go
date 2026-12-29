@@ -58,7 +58,7 @@ type HoldSummary struct {
 	Estimated, BelowFloor int
 	// WorstHeld is the ID of the worst-scoring held dataset, and
 	// VerifiedHolders is how many verified holders it has. WorstHeld is empty
-	// when nothing is held.
+	// when nothing is held, or this computer's own addresses are unknown.
 	WorstHeld       string
 	VerifiedHolders int
 }
@@ -298,7 +298,7 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		h.problem("", err)
 		return
 	}
-	if held := h.held(); len(held) > 0 {
+	if held := h.held(); len(held) > 0 && h.leaveOutOwn() {
 		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
 		count, _ := h.ledger.VerifiedHolders(worst, h.clock.Now())
 		summary.WorstHeld, summary.VerifiedHolders = infoHashText(worst), count.Int()

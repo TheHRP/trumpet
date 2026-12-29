@@ -80,14 +80,17 @@ func (l *Ledger) Passes() []PassRecord {
 func (l *Ledger) Tallies() map[[20]byte]Tally { return maps.Clone(l.tallies) }
 
 // AddOwn says that address is this client's own. Its whole network group is not
-// "other", so the group's passes go and it never counts again.
-func (l *Ledger) AddOwn(address netip.Addr) {
+// "other", so the group's passes go and it never counts again. It reports whether
+// there were any.
+func (l *Ledger) AddOwn(address netip.Addr) (removed bool) {
 	own, ok := Group(address)
 	if !ok || l.own[own] {
-		return
+		return false
 	}
 	l.own[own] = true
+	before := len(l.passes)
 	maps.DeleteFunc(l.passes, func(key passKey, _ PassRecord) bool { return key.group == own })
+	return len(l.passes) < before
 }
 
 // Record takes the result of one audit. A pass counts for the peer's network

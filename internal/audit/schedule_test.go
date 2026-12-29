@@ -230,6 +230,24 @@ func TestFailedRefreshLooksForOthersAtOnce(t *testing.T) {
 	}
 }
 
+func TestRenewalsDoNotPutOffTheTopUp(t *testing.T) {
+	m := newScheduleModel(1, 0)
+	for n, hour := range []int{5, 10, 15, 20} {
+		peer := fmt.Sprintf("45.33.%d.1:1", n)
+		m.ledger.Record(Result{Peer: peer, DatasetID: modelID(0), Outcome: Pass, Time: ledgerStart.Add(time.Duration(hour)*time.Hour - RefreshAge)})
+	}
+	for hour := range 48 {
+		now := ledgerStart.Add(time.Duration(hour) * time.Hour)
+		m.tick(now)
+		if want := hour/6 + 1; m.lookups != want {
+			t.Fatalf("hour %d: %d lookups, want %d", hour, m.lookups, want)
+		}
+		if got := m.count(0, now); got != 4 {
+			t.Fatalf("hour %d: %d verified holders, want 4", hour, got)
+		}
+	}
+}
+
 func TestChooseLeavesGroupsAlone(t *testing.T) {
 	m := newScheduleModel(1, 0)
 	m.ledger.AddOwn(netip.MustParseAddr("45.33.9.9"))

@@ -59,20 +59,33 @@ func (h *holder) held() []audit.Held {
 	return held
 }
 
+// leaveOutOwn takes this computer's own network groups out of the ledger. It
+// reports false when the addresses are unknown: a peer in one of those groups
+// could then count as another holder.
+func (h *holder) leaveOutOwn() bool {
+	own, err := h.ownAddresses()
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("no audits while this computer's addresses are unknown: %w", err))
+		return false
+	}
+	removed := false
+	for _, address := range own {
+		removed = h.ledger.AddOwn(address) || removed
+	}
+	if removed {
+		h.saveLedger()
+	}
+	return true
+}
+
 // startAudits starts the audit round that is due, if there is one. Rounds run
 // one at a time, beside the downloads.
 func (h *holder) startAudits(ctx context.Context) {
 	if h.auditing || h.state == nil || ctx.Err() != nil {
 		return
 	}
-	own, err := h.ownAddresses()
-	if err != nil {
-		// A peer in this client's own network group could count as another.
-		h.problemOnce("", fmt.Errorf("no audits while this computer's addresses are unknown: %w", err))
+	if !h.leaveOutOwn() {
 		return
-	}
-	for _, address := range own {
-		h.ledger.AddOwn(address)
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
 		id := infoHashText(dataset.DatasetID)

@@ -119,7 +119,9 @@ func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) 
 		return Round{}, false
 	}
 	round.topUp = !younger(last, now, PriorityInterval)
-	return round, round.topUp || len(round.Refresh) > 0
+	// Every round starts the wait for the next one again. So renewals that cannot
+	// reach the target alone wait for the next top-up, which is before they expire.
+	return round, round.topUp || round.need <= len(round.Refresh)
 }
 
 // settled returns the groups a round for the dataset leaves alone from the start.
