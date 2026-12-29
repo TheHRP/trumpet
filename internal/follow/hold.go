@@ -817,6 +817,8 @@ func checkTorrent(listed index.Dataset, metadata []byte) error {
 // record puts a dataset's piece-check result in the state cache. While many
 // datasets are being checked it writes the file at most once a minute: every
 // write holds all the records, and a crash costs only the checks since the last.
+// A copy that is not complete is written at once: after a crash, the old record
+// would vouch for it.
 func (h *holder) record(id string, complete bool) {
 	bytes, err := h.store.DatasetDiskUse(id)
 	if err == nil {
@@ -825,7 +827,7 @@ func (h *holder) record(id string, complete bool) {
 	if err != nil {
 		h.problem(id, fmt.Errorf("record the dataset: %w", err))
 	}
-	if !h.checking || h.clock.Now().Sub(h.saved) >= time.Minute {
+	if !complete || !h.checking || h.clock.Now().Sub(h.saved) >= time.Minute {
 		h.saveState()
 	}
 }

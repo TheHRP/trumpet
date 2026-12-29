@@ -50,8 +50,9 @@ type passKey struct {
 }
 
 // NewLedger returns a ledger with the given saved contents. A pass from an
-// address that is not public is left out, and so is a pass for a dataset without
-// a tally: the ledger does not cover that dataset.
+// address that is not public or has no port is left out, because no audit can
+// have asked it. So is a pass for a dataset without a tally: the ledger does not
+// cover that dataset.
 func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 	l := &Ledger{
 		passes:  make(map[passKey]PassRecord),
@@ -60,7 +61,7 @@ func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 	}
 	for _, pass := range passes {
 		_, covered := tallies[pass.DatasetID]
-		if group, ok := Group(pass.Peer.Addr()); ok && covered {
+		if group, ok := Group(pass.Peer.Addr()); ok && covered && pass.Peer.Port() != 0 {
 			l.passes[passKey{pass.DatasetID, group}] = pass
 		}
 	}
@@ -174,8 +175,8 @@ func parsePeer(address string) (netip.AddrPort, netip.Prefix, bool) {
 }
 
 // notPublic lists the special-purpose ranges that IsGlobalUnicast and IsPrivate
-// let through: shared, protocol, documentation, benchmarking, 6to4 and reserved
-// addresses.
+// let through: shared, protocol, documentation, benchmarking, 6to4, 6bone and
+// reserved addresses.
 var notPublic = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
@@ -189,6 +190,7 @@ var notPublic = []netip.Prefix{
 	netip.MustParsePrefix("2001::/23"),
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3ffe::/16"),
 	netip.MustParsePrefix("3fff::/20"),
 }
 

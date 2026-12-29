@@ -42,7 +42,7 @@ func TestCountGroups(t *testing.T) {
 			"224.0.0.1:1", "0.0.0.0:1", "0.1.2.3:1", "192.0.2.1:1", "198.51.100.1:1", "203.0.113.1:1", "198.18.0.1:1",
 			"240.0.0.1:1", "255.255.255.255:1", "192.0.0.1:1", "[::1]:1", "[::]:1", "[fe80::1]:1", "[fe80::1%eth0]:1",
 			"[fd00::1]:1", "[ff02::1]:1", "[2001:db8::1]:1", "[2001:2::1]:1", "[2001::1]:1", "[2002:7f00:1::1]:1",
-			"[3fff::1]:1", "[64:ff9b::1]:1", "[::ffff:10.0.0.1]:1", "45.33.1.1:0", "a.example:1", "",
+			"[3ffe::1]:1", "[3fff::1]:1", "[64:ff9b::1]:1", "[::ffff:10.0.0.1]:1", "45.33.1.1:0", "a.example:1", "",
 		}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -137,6 +137,17 @@ func TestCountNeverExceedsTheGroupsThatPassed(t *testing.T) {
 			if got, _ := l.VerifiedHolders(datasetD, now); got.Int() > len(groups) {
 				t.Fatalf("count %d, but only %d groups passed in the window", got.Int(), len(groups))
 			}
+		}
+	}
+}
+
+func TestReloadedPassNeedsAPort(t *testing.T) {
+	id := [20]byte{1}
+	for peer, want := range map[string]int{"45.33.1.1:1": 1, "45.33.1.1:0": 0} {
+		pass := PassRecord{DatasetID: id, Peer: netip.MustParseAddrPort(peer), Time: ledgerStart}
+		l := NewLedger([]PassRecord{pass}, map[[20]byte]Tally{id: {}})
+		if got, _ := l.VerifiedHolders(id, ledgerStart); got.Int() != want {
+			t.Errorf("a saved pass from %s counts %d, want %d", peer, got.Int(), want)
 		}
 	}
 }

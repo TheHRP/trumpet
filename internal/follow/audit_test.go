@@ -171,6 +171,7 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 			for name, size := range map[string]int{"manifest": 700, "ab/file": holdSize - 700} {
 				f.check(damage(filepath.Join(v.dir, id, name), size))
 			}
+			v.holder.checking = true // other datasets are still being opened
 			v.audit()
 			v.wantVerified(id, 0)
 			if got := v.tally(id); got.Failed != 0 || got.Passed != 0 {
@@ -180,8 +181,10 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 			if v.holder.seeding[id] {
 				t.Error("the damaged dataset is still seeded")
 			}
-			if record, ok := v.holder.state.Dataset(id); !ok || record.Complete {
-				t.Errorf("the damaged dataset is recorded as %+v", record)
+			saved, err := v.store.LoadState()
+			f.check(err)
+			if record, ok := saved.Dataset(id); !ok || record.Complete {
+				t.Errorf("the damaged dataset is saved as %+v", record)
 			}
 		})
 	}
