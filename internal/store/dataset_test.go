@@ -53,6 +53,9 @@ func TestDatasetTorrentCache(t *testing.T) {
 	for name, files := range map[string][]torrentFile{
 		"unsafe path":    {{"../a", 1}},
 		"duplicate path": {{"a", 1}, {"a", 1}},
+		"same but case":  {{"a", 1}, {"A", 1}},
+		"file as folder": {{"a", 1}, {"A/b", 1}},
+		"huge metadata":  {{strings.Repeat("a", maxDatasetTorrentBytes), 1}},
 		"huge total":     {{"a", 1 << 62}, {"b", 1 << 62}},
 	} {
 		if id, metadata := datasetTorrent(files...); s.SaveDatasetTorrent(id, metadata) == nil {

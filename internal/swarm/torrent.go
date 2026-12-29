@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -416,6 +417,9 @@ func newTorrentLayout(info *metainfo.Info) (*torrentLayout, error) {
 			offset: fi.TorrentOffset,
 			length: fi.Length,
 		})
+		if fi.Length < 0 || layout.total > math.MaxInt64-fi.Length {
+			return nil, errors.New("swarm: torrent has an invalid file length")
+		}
 		layout.total += fi.Length
 	}
 	// Not an int, which a 32-bit target would cut short.

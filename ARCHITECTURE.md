@@ -715,7 +715,7 @@ The hold step is how a follower comes to hold data. It runs beside the loop, so 
 
 One download, in order:
 
-1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are unique and safe, it obeys the file cap, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
+1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are safe, and unique even when case is ignored, it is at most 16 MiB itself, it obeys the file cap, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
 2. **Files.** They download into `partial/<dataset ID>/`, which must hold no link. Pieces an earlier attempt left there are kept.
 3. **Check.** Every piece is checked. Bad pieces are downloaded again, once.
 4. **Move.** The files are flushed, then the folder is renamed to `<dataset ID>/`, seeded from there and recorded in `state` as complete.

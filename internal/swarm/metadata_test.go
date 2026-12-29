@@ -20,6 +20,7 @@ func TestCheckV1MetadataWantsAHashForEveryPiece(t *testing.T) {
 		{"a piece without a hash", 20, 10, 15, false},
 		{"a cut hash", 39, 10, 15, false},
 		{"more pieces than 32 bits count", 100, 1, 1<<32 + 5, false},
+		{"a negative file length", 20, 10, -2, false},
 		{"no piece length", 40, 0, 15, false},
 	} {
 		info, err := bencode.Marshal(metainfo.Info{

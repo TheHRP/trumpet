@@ -380,9 +380,20 @@ func (r *Real) SeedTorrent(ctx context.Context, metadata []byte, dir string) (To
 }
 
 // ResumeSeeding is SeedTorrent without reading the pieces. The library's file
-// storage takes a file with its final name and full size as complete.
+// storage takes a file with its final name and full size as complete, but only
+// when it opens the torrent, so an open one has its files looked at again.
 func (r *Real) ResumeSeeding(ctx context.Context, metadata []byte, dir string) (Torrent, error) {
-	return r.seedTorrent(ctx, metadata, dir, requireComplete)
+	return r.seedTorrent(ctx, metadata, dir, func(ctx context.Context, tr *torrent.Torrent) error {
+		if err := requireComplete(ctx, tr); err != nil {
+			return err
+		}
+		for _, file := range tr.Files() {
+			if _, ready := fileProgress(dir, file); !ready {
+				return ErrPieceMismatch
+			}
+		}
+		return nil
+	})
 }
 
 func (r *Real) seedTorrent(ctx context.Context, metadata []byte, dir string, check func(context.Context, *torrent.Torrent) error) (Torrent, error) {

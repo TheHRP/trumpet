@@ -587,9 +587,9 @@ func (h *holder) saveMetadata(dataset index.Dataset, metadata []byte) {
 var errBadTorrent = errors.New("bad torrent")
 
 // hopeless reports whether trying again cannot help: the torrent is bad, or a
-// link is in the way that only the volunteer may remove.
+// link or a file is in the way that only the volunteer may remove.
 func hopeless(err error) bool {
-	return errors.Is(err, errBadTorrent) || errors.Is(err, store.ErrOutside)
+	return errors.Is(err, errBadTorrent) || errors.Is(err, store.ErrOutside) || errors.Is(err, store.ErrInvalidPath)
 }
 
 // checkTorrent refuses metadata that must not be downloaded for a dataset.
@@ -610,7 +610,13 @@ func checkTorrent(listed index.Dataset, metadata []byte) error {
 	}
 	// Empty files cost no bytes, so the budget does not limit them. The file cap
 	// does not count manifest and wholes.
-	if files := len(info.Files); files > dataset.DefaultFileCap+2 {
+	files := 0
+	for _, name := range info.Files {
+		if name != "manifest" && name != "wholes" {
+			files++
+		}
+	}
+	if files > dataset.DefaultFileCap {
 		return fmt.Errorf("%w: it holds %d files, over the cap of %d", errBadTorrent, files, dataset.DefaultFileCap)
 	}
 	return nil

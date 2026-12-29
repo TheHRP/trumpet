@@ -838,8 +838,32 @@ func TestRealResumeMoveAndSeed(t *testing.T) {
 		t.Fatalf("fetching from the resumed holder: %v", err)
 	}
 
-	fourth := newTestReal(t, dataDir, nil)
+	// Damage that keeps the size is not seen, which shows nothing was read. The
+	// client that already seeds the folder does see a file that has gone.
 	file, aside := filepath.Join(final, "a.bin"), filepath.Join(dataDir, "aside")
+	good, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Rename(file, aside), os.WriteFile(file, make([]byte, len(good)), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	fourth := newTestReal(t, dataDir, nil)
+	if _, err := fourth.ResumeSeeding(ctx, seeded.Metadata, final); err != nil {
+		t.Errorf("ResumeSeeding read the files: %v", err)
+	}
+	if err := fourth.Release(seeded.InfoHash, final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.ResumeSeeding(ctx, seeded.Metadata, final); !errors.Is(err, ErrPieceMismatch) {
+		t.Errorf("ResumeSeeding of an open torrent with a missing file = %v, want ErrPieceMismatch", err)
+	}
+	if err := os.Rename(aside, file); err != nil {
+		t.Fatal(err)
+	}
 	for name, spoil := range map[string]func() error{
 		"missing": func() error { return nil },
 		"short":   func() error { return os.WriteFile(file, []byte("short"), 0o600) },

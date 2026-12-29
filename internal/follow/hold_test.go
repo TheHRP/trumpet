@@ -452,8 +452,9 @@ func TestHoldResumesAfterARestart(t *testing.T) {
 
 // A link must not send a download into another folder, nor be served.
 func TestHoldRefusesLinks(t *testing.T) {
-	f := newHoldFixture(t, 3)
+	f := newHoldFixture(t, 4)
 	served, written, plain := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
+	elsewhere := f.datasets[3].DatasetID // the volunteer linked its whole folder
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets[:1])
 
@@ -466,6 +467,7 @@ func TestHoldRefusesLinks(t *testing.T) {
 	f.check(os.MkdirAll(filepath.Join(v.dir, "partial", written), 0o700))
 	target := t.TempDir()
 	f.check(os.Symlink(target, filepath.Join(v.dir, "partial", written, "ab")))
+	f.check(os.Symlink(target, filepath.Join(v.dir, elsewhere)))
 
 	v.restart()
 	for range 2 {
@@ -474,8 +476,9 @@ func TestHoldRefusesLinks(t *testing.T) {
 	problems := v.reasons(EventHoldProblem)
 	wantReason(t, problems, served, "is a link")
 	wantReason(t, problems, written, "is a link")
-	// The third is the rescan's own warning about the first.
-	if len(problems) != 3 || !slices.Equal(v.client.fetched, []string{plain}) || len(v.client.hashed) != 0 {
+	wantReason(t, problems, elsewhere, "is a symbolic link")
+	// The other two are the rescan's own warnings.
+	if len(problems) != 5 || !slices.Equal(v.client.fetched, []string{plain}) || len(v.client.hashed) != 0 {
 		t.Errorf("problems = %q, fetched = %v, hashed = %v", problems, v.client.fetched, v.client.hashed)
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
@@ -488,17 +491,17 @@ func TestCheckTorrentEnforcesTheFileCap(t *testing.T) {
 	torrent := func(files int) (index.Dataset, []byte) {
 		list := strings.Builder{}
 		list.WriteString("d5:filesld6:lengthi1e4:pathl8:manifestee")
-		for n := 1; n < files; n++ {
+		for n := range files {
 			fmt.Fprintf(&list, "d6:lengthi0e4:pathl6:%06dee", n)
 		}
 		list.WriteString("e4:name4:data12:piece lengthi1024e6:pieces20:" + strings.Repeat("x", 20) + "e")
 		id := sha1.Sum([]byte(list.String()))
 		return index.Dataset{DatasetID: dataset.FormatDatasetID(id), Size: 1}, []byte("d4:info" + list.String() + "e")
 	}
-	if err := checkTorrent(torrent(dataset.DefaultFileCap + 2)); err != nil {
+	if err := checkTorrent(torrent(dataset.DefaultFileCap)); err != nil {
 		t.Errorf("a full dataset was refused: %v", err)
 	}
-	if err := checkTorrent(torrent(dataset.DefaultFileCap + 3)); !errors.Is(err, errBadTorrent) {
+	if err := checkTorrent(torrent(dataset.DefaultFileCap + 1)); !errors.Is(err, errBadTorrent) {
 		t.Errorf("a dataset over the file cap gives %v", err)
 	}
 }

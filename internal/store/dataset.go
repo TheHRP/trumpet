@@ -6,16 +6,26 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
+// maxDatasetTorrentBytes bounds the .torrent file of one dataset. A dataset at
+// both caps needs about 1 MiB.
+const maxDatasetTorrentBytes = 16 << 20
+
 // CheckDatasetTorrent accepts metadata only when its info hash is datasetID and
-// its file paths are unique and safe to write. It returns the total size of the
-// torrent's files. It does not look at the piece hashes.
+// its files can all be written, on a file system that ignores case too. It
+// returns the total size of the torrent's files. It does not look at the piece
+// hashes.
 func CheckDatasetTorrent(datasetID string, metadata []byte) (int64, error) {
 	if !ValidDatasetID(datasetID) {
 		return 0, invalidDatasetIDError(datasetID)
+	}
+	if len(metadata) > maxDatasetTorrentBytes {
+		return 0, fmt.Errorf("torrent metadata is %d bytes, over the limit of %d", len(metadata), maxDatasetTorrentBytes)
 	}
 	parsed, err := parseTorrentMetadata(metadata)
 	if err != nil {
@@ -24,8 +34,21 @@ func CheckDatasetTorrent(datasetID string, metadata []byte) (int64, error) {
 	if parsed.InfoHash != datasetID {
 		return 0, fmt.Errorf("info hash is %s, not %s", parsed.InfoHash, datasetID)
 	}
+	folded := make(map[string]bool, len(parsed.Files))
+	for name := range parsed.Files {
+		name = strings.ToLower(name)
+		if folded[name] {
+			return 0, fmt.Errorf("two files are named %q when case is ignored", name)
+		}
+		folded[name] = true
+	}
 	var total int64
-	for _, size := range parsed.Files {
+	for name, size := range parsed.Files {
+		for dir := path.Dir(strings.ToLower(name)); dir != "."; dir = path.Dir(dir) {
+			if folded[dir] {
+				return 0, fmt.Errorf("%q is both a file and a folder", dir)
+			}
+		}
 		if total > math.MaxInt64-size {
 			return 0, errors.New("torrent size overflows int64")
 		}
@@ -71,7 +94,8 @@ func (s *Store) LoadDatasetTorrent(datasetID string) ([]byte, error) {
 
 // PreparePartial creates partial/<dataset ID>/ if it is missing and returns its
 // path. Before a download writes there, it refuses a link anywhere in the
-// folder, which would send the writes somewhere else.
+// folder, which would send the writes somewhere else, and a link or a file
+// where the finished dataset has to go.
 func (s *Store) PreparePartial(datasetID string) (string, error) {
 	if !ValidDatasetID(datasetID) {
 		return "", invalidDatasetIDError(datasetID)
@@ -79,6 +103,9 @@ func (s *Store) PreparePartial(datasetID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
+		return "", err
+	}
+	if _, err := s.confinedDirectory(datasetID, false); err != nil {
 		return "", err
 	}
 	dir, err := s.confinedDirectory(filepath.Join("partial", datasetID), false)
