@@ -639,9 +639,12 @@ func (r *appendRun) commit() error {
 			_ = os.Remove(r.work.FeedAddressPath())
 		}
 	}
-	// An append never changes the feed key, so a missing root item must
-	// not block a takedown.
-	if err := warnRootItemHintUnavailable(r.stderr, writeHintRootItem(r.work, r.stderr, r.verified.Root, r.address, r.feedKey)); err != nil {
+	// An append never changes the feed key, so a missing root item, or a
+	// valid one that cannot be flushed, must not block a takedown.
+	err = writeHintRootItem(r.work, r.stderr, r.verified.Root, r.address, r.feedKey)
+	if errors.Is(err, errRootItemNotFlushed) {
+		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; %s is valid but may not survive a power loss\n", err, rootItemFileName)
+	} else if err := warnRootItemHintUnavailable(r.stderr, err); err != nil {
 		return err
 	}
 	if err := committedWriteError(r.stderr, repairFeedAddress(r.work, r.state.Address)); err != nil {

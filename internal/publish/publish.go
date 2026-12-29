@@ -1771,6 +1771,10 @@ func (r *publishRun) commitHook(point string) error {
 // key stops on it; every other run warns and continues.
 var errRootItemHintUnavailable = errors.New("root item hint key unavailable")
 
+// errRootItemNotFlushed marks a valid root item already in place that could
+// not be flushed to disk. Only an append continues past it.
+var errRootItemNotFlushed = errors.New("sync root item")
+
 // ensureRootItem writes root.item while the hint key is held. A run that
 // changes the feed key is refused without it, because the old key is about
 // to be put away. After the change a lost item is only a warning: the old
@@ -1805,7 +1809,7 @@ func writeHintRootItem(work *WorkDir, stderr io.Writer, root keys.RootStatement,
 			// A rotation relies on this file surviving power loss.
 			// Flush the file and its directory entry before continuing.
 			if err := syncFileAndDirectory(path); err != nil {
-				return fmt.Errorf("publish: sync root item: %w", err)
+				return fmt.Errorf("publish: %w: %w", errRootItemNotFlushed, err)
 			}
 			return nil
 		}
