@@ -838,6 +838,7 @@ func TestSequenceRefusedMixedErrors(t *testing.T) {
 		{"accepted", nil, false},
 		{"every node refused", errors.Join(refused, refused), true},
 		{"refusal after other errors", errors.Join(other, dht.TransactionTimeout, refused), true},
+		{"wrapped mix", fmt.Errorf("put: %w", errors.Join(other, refused)), true},
 		{"no refusal", errors.Join(other, dht.TransactionTimeout), false},
 		{"no eligible node", errors.New("no token-eligible nodes found"), false},
 	} {

@@ -1116,7 +1116,8 @@ func (r *Real) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, 
 // only have timed out. The put still failed, so callers must not count it as
 // one that succeeded.
 func sequenceRefused(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
 		return slices.ContainsFunc(joined.Unwrap(), sequenceRefused)
 	}
 	// A remote node's refusal is a pointer; the library's own store, which it
