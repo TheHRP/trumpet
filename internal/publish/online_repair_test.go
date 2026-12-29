@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -536,13 +537,17 @@ func TestTOOT132ManagedTempDirIsFlushed(t *testing.T) {
 	}
 }
 
-// expiredClock fires every DHT time limit at once and no re-put ticker.
-type expiredClock struct{ onlineTestClock }
+// stallClock lets a stalled call end the newest DHT time limit. No other
+// ticker fires.
+type stallClock struct {
+	onlineTestClock
+	limit chan time.Time
+}
 
-func (c *expiredClock) NewTicker(d time.Duration) Ticker {
+func (c *stallClock) NewTicker(d time.Duration) Ticker {
 	ch := make(chan time.Time, 1)
 	if d == dhtTimeout {
-		ch <- c.now
+		c.limit = ch
 	}
 	return &onlineTestTicker{ch: ch}
 }
@@ -551,19 +556,32 @@ func (c *expiredClock) NewTicker(d time.Duration) Ticker {
 // then says "not found", the most dangerous answer to a cut-short lookup.
 type stalledClient struct {
 	*swarm.FakeClient
-	calls int
+	clock       *stallClock
+	lookupsWork bool
+	calls       int
 }
 
-func (c *stalledClient) GetMutable(ctx context.Context, _ [32]byte, _ []byte) ([]byte, int64, [64]byte, error) {
+func (c *stalledClient) stall(ctx context.Context) {
 	c.calls++
+	c.clock.limit <- c.clock.now
 	<-ctx.Done()
+}
+
+func (c *stalledClient) GetMutable(ctx context.Context, key [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	if c.lookupsWork {
+		return c.FakeClient.GetMutable(ctx, key, salt)
+	}
+	c.stall(ctx)
 	return nil, 0, [64]byte{}, swarm.ErrNotFound
 }
 
 func (c *stalledClient) PutMutable(ctx context.Context, _ [32]byte, _ []byte, _ int64, _ []byte, _ [64]byte) error {
-	c.calls++
-	<-ctx.Done()
+	c.stall(ctx)
 	return ctx.Err()
+}
+
+func newStalledClient(client *swarm.FakeClient) *stalledClient {
+	return &stalledClient{FakeClient: client, clock: &stallClock{onlineTestClock: onlineTestClock{now: testNow}}}
 }
 
 func TestTOOT134StalledDHTDoesNotStopRePuts(t *testing.T) {
@@ -578,8 +596,8 @@ func TestTOOT134StalledDHTDoesNotStopRePuts(t *testing.T) {
 		t.Fatalf("first puts failed: %s", stderr.String())
 	}
 
-	stalled := &stalledClient{FakeClient: client}
-	online.client, online.clock = stalled, &expiredClock{*clock}
+	stalled := newStalledClient(client)
+	online.client, online.clock = stalled, stalled.clock
 	online.republish(context.Background())
 	// The root item, the key statement, the record lookup and the record.
 	if stalled.calls != 4 || !online.putFailed || online.recordPut {
@@ -597,26 +615,43 @@ func TestTOOT134StalledDHTDoesNotStopRePuts(t *testing.T) {
 }
 
 func TestTOOT134StalledDHTDoesNotStopAppend(t *testing.T) {
-	id, _, work, published := publishForOnlineTest(t)
-	base := t.TempDir()
-	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
-	retirePath := filepath.Join(base, "retire.entry")
-	toot39WriteEntryFile(t, retirePath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
-	client := &stalledClient{FakeClient: swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})}
-	_, err := Append(context.Background(), AppendOptions{
-		WorkDir:     work,
-		EntryPaths:  []string{retirePath},
-		Client:      client,
-		SeedIndex:   toot39SeedIndex(nil),
-		FeedKeyPath: id.keyPath,
-		Clock:       &expiredClock{onlineTestClock{now: testNow}},
-		Now:         testNow,
-	})
-	if !errors.Is(err, errDHTTimeout) {
-		t.Fatalf("Append error = %v, want errDHTTimeout", err)
+	for _, lookupsWork := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lookupsWork=%v", lookupsWork), func(t *testing.T) {
+			id, _, work, published := publishForOnlineTest(t)
+			base := t.TempDir()
+			head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+			retirePath := filepath.Join(base, "retire.entry")
+			toot39WriteEntryFile(t, retirePath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+			client := newStalledClient(swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work}))
+			client.lookupsWork = lookupsWork
+			_, err := Append(context.Background(), AppendOptions{
+				WorkDir:     work,
+				EntryPaths:  []string{retirePath},
+				Client:      client,
+				SeedIndex:   toot39SeedIndex(nil),
+				FeedKeyPath: id.keyPath,
+				Clock:       client.clock,
+				Now:         testNow,
+			})
+			if !errors.Is(err, errDHTTimeout) {
+				t.Fatalf("Append error = %v, want errDHTTimeout", err)
+			}
+			// Only a finished lookup is proof that the new index's sequence
+			// is free, and only a successful put records it as used.
+			state := readOnlineTestState(t, work)
+			if reserved := state.NextRecordIndex != ""; reserved != lookupsWork || state.LastRecordSequence != 0 {
+				t.Fatalf("state after a timeout: %+v", state)
+			}
+		})
 	}
-	// A timed-out lookup is not proof that the new index's sequence is free.
-	if state := readOnlineTestState(t, work); state.NextRecordIndex != "" {
-		t.Fatalf("a sequence was reserved after a timed-out lookup: %+v", state)
+}
+
+func TestTOOT134CancelledLookupIsNotNotFound(t *testing.T) {
+	client := newStalledClient(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _, err := timedDHT{DHT: client, clock: client.clock}.GetMutable(ctx, [32]byte{}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 }

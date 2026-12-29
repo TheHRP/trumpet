@@ -103,11 +103,12 @@ func (d timedDHT) withTimeout(ctx context.Context) (context.Context, context.Can
 	return ctx, cancel
 }
 
-// dhtError reports any failure after the time limit as a timeout. A lookup
-// that was cut short must never look like a real not-found answer.
+// dhtError reports any failure after the time limit or the caller's own
+// cancellation as that cause. A lookup that was cut short must never look
+// like a real not-found answer.
 func dhtError(ctx context.Context, err error) error {
-	if err != nil && errors.Is(context.Cause(ctx), errDHTTimeout) {
-		return errDHTTimeout
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
 	return err
 }
