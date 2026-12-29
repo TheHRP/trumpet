@@ -1,6 +1,6 @@
 # Architecture
 
-This is the design of record for Trumpet. Nothing is built yet. Words in **bold** on first use are defined in [TERMINOLOGY.md](TERMINOLOGY.md).
+This is the design of record for Trumpet. Part of it is built: the [README](README.md) says which commands work today. Words in **bold** on first use are defined in [TERMINOLOGY.md](TERMINOLOGY.md).
 
 Trumpet is a redesign of [Elephant](https://github.com/skorokithakis/elephant/blob/main/DESIGN.md), which solves the same problem with a central coordinator.
 
