@@ -234,12 +234,12 @@ function mergedChecked(parsed, hardLimited) {
  * Merge one or more contract-valid reviews into one contract-valid review.
  * Findings are deduplicated only across chunks (by path, line, and title or
  * body), renumbered, and capped; chunk preambles, verdicts and Not checked
- * lines never stack up in the comment. `failures` are notes about chunks with
- * no review: they come first in Not checked and are never clipped or dropped.
+ * lines never stack up in the comment. `gaps` are notes about chunks with no
+ * review: they come first in Not checked and are never clipped or dropped.
  */
 export function aggregateReviewTexts(reviews, {
   notes = [],
-  failures = [],
+  gaps = [],
   hardLimited = false,
   maxChars = MAX_REVIEW_CHARS,
   maxFindings = MAX_FINDINGS,
@@ -278,7 +278,7 @@ export function aggregateReviewTexts(reviews, {
 
   // A single reviewed chunk is already contract-valid; preserve its summary,
   // checked text and findings unless a hard-limit note must be added.
-  if (parsed.length === 1 && notes.length === 0 && failures.length === 0 && !hardLimited) {
+  if (parsed.length === 1 && notes.length === 0 && gaps.length === 0 && !hardLimited) {
     return { ok: true, text: parsed[0].text };
   }
 
@@ -313,7 +313,7 @@ export function aggregateReviewTexts(reviews, {
       output.push(mergedChecked(parsed, hardLimited));
     }
 
-    const notChecked = [...failures, ...baseNotes];
+    const notChecked = [...gaps, ...baseNotes];
     if (omitted > 0) {
       notChecked.push(`${omitted} additional finding(s) were omitted by the review size/finding limit.`);
     }

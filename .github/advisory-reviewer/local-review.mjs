@@ -733,9 +733,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     // Both are indexed by chunk, so the output order never depends on timing.
     const reviews = [];
     const failures = [];
-    const reviewNotes = [];
+    const gaps = [];
     if (prepared.hardLimited) {
-      reviewNotes.push(
+      gaps.push(
         `the ${LOCAL_MAX_REVIEW_CHUNKS}-chunk review limit was reached; ${prepared.omittedChunks} later chunk(s)` +
           `${prepared.omittedFiles.length > 0 ? ` with unreviewed content in ${prepared.omittedFiles.slice(0, 20).join(", ")}` : ""}` +
           " were not reviewed.",
@@ -932,14 +932,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (completed.length === 0) throw failed[0].error;
     const aggregated = aggregateReviewTexts(completed, {
       ...LOCAL_MERGED_REVIEW_LIMITS,
-      notes: reviewNotes,
-      failures: failed.map(({ chunk, error }) => {
+      gaps: gaps.concat(failed.map(({ chunk, error }) => {
         // Bound the names so they cannot fill the review; stderr has them all.
         const names = chunk.files.join(", ");
         const max = Math.floor(16_000 / failed.length);
         return `chunk ${chunk.index + 1} of ${chunk.count} failed (${error.kind}) and was not reviewed` +
           `${names ? `: ${names.length > max ? `${names.slice(0, max)}...` : names}` : ""}.`;
-      }),
+      })),
       hardLimited: prepared.hardLimited || failed.length > 0,
     });
     if (!aggregated.ok) {

@@ -245,7 +245,7 @@ test("aggregateReviewTexts bounds joined clean-review text", () => {
 
 test("aggregateReviewTexts keeps a full local run of long reviews within the local limits", () => {
   const long = "detail ".repeat(400);
-  const failures = [`chunk 3 of 48 failed (timeout) and was not reviewed: ${"src/file.js, ".repeat(100)}end.js.`];
+  const gaps = [`chunk 3 of 48 failed (timeout) and was not reviewed: ${"src/file.js, ".repeat(100)}end.js.`];
   for (const body of [
     [`Looks good. Ship. Checked ${long}`],
     [
@@ -264,10 +264,10 @@ test("aggregateReviewTexts keeps a full local run of long reviews within the loc
       ].join("\n"),
     }));
     const result = aggregateReviewTexts(reviews, {
-      ...LOCAL_MERGED_REVIEW_LIMITS, failures,
+      ...LOCAL_MERGED_REVIEW_LIMITS, gaps,
     });
     assert.equal(result.ok, true, result.detail);
-    assert.ok(result.text.includes(`Not checked: ${failures[0]}`));
+    assert.ok(result.text.includes(`Not checked: ${gaps[0]}`));
     assert.match(result.text, new RegExp(`part ${LOCAL_MAX_REVIEW_CHUNKS - 1} `));
     if (body.length > 1) assert.match(result.text, /additional finding\(s\) were omitted/);
     const sanitized = sanitizeReviewText(result.text, [], LOCAL_MERGED_REVIEW_LIMITS);
