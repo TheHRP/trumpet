@@ -24,7 +24,7 @@ type selfChecked struct {
 //
 // A deadline is one cycle after the last check. A dataset with no usable time,
 // or already overdue at started, when this process began, gets a place in the
-// cycle that starts then: the first is due at once, the rest a step apart.
+// cycle that starts then (started must not be after now): the first is due at once, the rest a step apart.
 func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Duration) (id string, due time.Time) {
 	if len(held) == 0 {
 		return "", time.Time{}

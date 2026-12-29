@@ -183,6 +183,23 @@ func TestHoldChecksEveryDatasetOncePerCycle(t *testing.T) {
 	v.wantHeld(idsOf(f.datasets)...)
 }
 
+// Setting the clock back does not stop the checks until it catches up, and does
+// not run them all at once.
+func TestHoldChecksAfterTheClockIsSetBack(t *testing.T) {
+	f := newHoldFixture(t, 5)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	f.clock.Advance(-60 * day)
+	v.follow(f.datasets)
+	if got := len(v.reasons(EventDatasetChecked)); got != 1 {
+		t.Errorf("%d checks when the clock was set back, want 1", got)
+	}
+	v.cycle(29)
+	if checked := v.reasons(EventDatasetChecked); len(checked) != 5 || len(slices.Compact(slices.Sorted(slices.Values(checked)))) != 5 {
+		t.Errorf("checked %q in the new cycle, want each of 5 datasets once", checked)
+	}
+}
+
 func TestHoldRepairsDamageInPlace(t *testing.T) {
 	f := newHoldFixture(t, 2)
 	id, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID

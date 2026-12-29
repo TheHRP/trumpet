@@ -83,7 +83,8 @@ type holder struct {
 	// checking is set while the one goroutine that opens datasets already on
 	// disk, or the one self-check, is running.
 	checking bool
-	// started places datasets without a usable last check in the cycle.
+	// started places datasets without a usable last check in the cycle. It is
+	// when this process began, or when the clock was last set back before that.
 	started time.Time
 	running int
 	results chan holdResult
@@ -431,8 +432,11 @@ func (h *holder) fetch(ctx context.Context, id string, repair bool) error {
 	if closeErr := h.client.Release(infoHash, dir); !errors.Is(closeErr, swarm.ErrTorrentNotFound) {
 		err = errors.Join(err, closeErr)
 	}
-	if err != nil || repair {
+	if err != nil {
 		return err
+	}
+	if repair {
+		return h.store.SyncDataset(id)
 	}
 	return h.store.ActivatePartial(id)
 }
@@ -521,6 +525,9 @@ func (h *holder) selfCheck(ctx context.Context) {
 		}
 	}
 	now := h.clock.Now()
+	if now.Before(h.started) {
+		h.started = now // the clock was set back, so a new cycle starts here
+	}
 	id, due := nextSelfCheck(held, h.started, now, SelfCheckCycle)
 	if id == "" || due.After(now) {
 		return
