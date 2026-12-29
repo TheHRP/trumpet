@@ -97,7 +97,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Survey** | A read-only crawl that reports peers seen, full-claim peers, piece-checked peers and verified holders from a local audit ledger, per dataset and per split file. Anyone can run one. It never combines those evidence levels into one count. |
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
 | **One-shot check** | One bootstrap and adoption pass that returns a verified index without starting a feed loop. With no destination it adopts and seeds the verified index; with a destination it verifies there for retrieve, rebuild or survey without moving `index/current` or leaving the torrent seeding. |
-| **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. |
+| **Rebuild** | Restoring every file of a feed to `<dir>/<collection>/<path>`, with the later add entry winning within one collection. It reads the datasets from the swarm, from a folder already on disk, or both. |
 
 ## Private feeds
 

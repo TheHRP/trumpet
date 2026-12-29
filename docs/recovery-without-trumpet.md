@@ -26,13 +26,13 @@ not check the entry hash chain. Because an emergency erase depends on
 signatures, the script refuses any dataset where a delete that had a prior
 add is followed by a later add, even when the delete was ordinary and the
 re-add was valid. It cannot prove the delete was not an emergency erase. A
-signature-verifying fold is needed for such a feed; the intended
-`trumpet rebuild` command is not implemented in this build.
+signature-verifying fold is needed for such a feed, which is what
+`trumpet rebuild` does.
 
 A person who needs the index verified against the feed address needs a
-signature-verifying tool. `trumpet rebuild` is the intended command, but it
-is not implemented in this build; an ed25519 tool that implements the formats
-below is the alternative. The exact signed bytes and key rules are in
+signature-verifying tool: `trumpet rebuild`, which also accepts folders
+downloaded this way with `--from`, or an ed25519 tool that implements the
+formats below. The exact signed bytes and key rules are in
 [ARCHITECTURE.md](../ARCHITECTURE.md), under "Keys, statements and feed
 addresses" and "Index entries, the hash chain, segments and the index
 torrent". The root Statement ID is the base32 SHA-256 of `root.txt`; each
@@ -43,7 +43,7 @@ The script also refuses manifest paths that are absolute, contain a `..`
 element, contain a backslash, or contain a carriage return. It carries other
 control bytes, such as a tab, to the output with escapes. It refuses escaped
 `sha256sum` lines (a leading `\`, used for backslashes and newlines). Names
-with those escapes need the future `trumpet rebuild`, or a real
+with those escapes need `trumpet rebuild`, or a real
 `sha256sum`-format parser.
 Empty directories, permissions, timestamps and hard-link relationships are
 not restored, as ARCHITECTURE.md says.
@@ -198,8 +198,8 @@ Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
   or void it lists the dataset again. After a delete that had a prior add,
   stop, even if a retire or void comes later: the stock-tool procedure
   refuses any later add because it cannot tell an ordinary delete from an
-  emergency erase. Use a signature-verifying fold; the intended
-  `trumpet rebuild` command is not implemented in this build.
+  emergency erase. Use a signature-verifying fold, such as
+  `trumpet rebuild`.
 - `retire` makes a listed dataset retired, or replaces an earlier retire. It
   does nothing while the dataset is deleted or voided. `delete` makes a
   dataset with a prior add deleted; a delete naming a dataset with no prior

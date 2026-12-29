@@ -30,6 +30,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runKeys(args[1:], stdout, stderr)
 	case "publish":
 		return runPublish(args[1:], stdout, stderr)
+	case "rebuild":
+		return runRebuild(args[1:], stdout, stderr)
 	case "retrieve":
 		return runRetrieve(args[1:], stdout, stderr)
 	default:

@@ -120,23 +120,12 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintln(stderr, "note: this machine's IP address is visible to the holders it downloads from")
 
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		fmt.Fprintf(stderr, "trumpet retrieve: create destination: %v\n", err)
-		return 1
-	}
-	work, err := os.MkdirTemp(dest, ".trumpet-retrieve-")
+	work, removeWork, err := temporaryFolder(dest, ".trumpet-retrieve-")
 	if err != nil {
-		fmt.Fprintf(stderr, "trumpet retrieve: create temporary folder: %v\n", err)
+		fmt.Fprintf(stderr, "trumpet retrieve: %v\n", err)
 		return 1
 	}
-	defer func() {
-		root, err := os.OpenRoot(dest)
-		if err != nil {
-			return
-		}
-		defer root.Close()
-		_ = root.RemoveAll(filepath.Base(work))
-	}()
+	defer removeWork()
 
 	ctx, stop := retrieveSignalContext()
 	defer stop()
@@ -182,6 +171,26 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "wrote %d file(s)\n", len(result.Written))
 	return 0
+}
+
+// temporaryFolder creates the destination when it is missing and a temporary
+// folder inside it. The caller runs remove when it is done.
+func temporaryFolder(dest, prefix string) (work string, remove func(), err error) {
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return "", nil, fmt.Errorf("create destination: %w", err)
+	}
+	work, err = os.MkdirTemp(dest, prefix)
+	if err != nil {
+		return "", nil, fmt.Errorf("create temporary folder: %w", err)
+	}
+	return work, func() {
+		root, err := os.OpenRoot(dest)
+		if err != nil {
+			return
+		}
+		defer root.Close()
+		_ = root.RemoveAll(filepath.Base(work))
+	}, nil
 }
 
 // reportFeedRetrieve prints what a retrieve from a feed did, including when it
