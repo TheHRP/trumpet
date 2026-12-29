@@ -18,11 +18,12 @@ const (
 )
 
 // PassRecord is the last audit one network group passed for one dataset. Peer
-// is the address that was asked.
+// is the address that was asked. Renewed is the start of the round that was to
+// renew the pass, or zero: a pass gets one renewal.
 type PassRecord struct {
-	DatasetID [20]byte
-	Peer      netip.AddrPort
-	Time      time.Time
+	DatasetID     [20]byte
+	Peer          netip.AddrPort
+	Time, Renewed time.Time
 }
 
 // Tally is what the ledger keeps about one dataset besides its passes: how its
@@ -123,7 +124,8 @@ func (l *Ledger) Record(result Result) {
 	l.tallies[result.DatasetID] = tally
 }
 
-// Start says that round begins now, and forgets the passes that have expired.
+// Start says that round begins now, with the renewals it holds, and forgets the
+// passes that have expired.
 func (l *Ledger) Start(round Round, now time.Time) {
 	tally := l.tallies[round.DatasetID]
 	if round.Background {
@@ -132,6 +134,14 @@ func (l *Ledger) Start(round Round, now time.Time) {
 		tally.Priority = wholeSeconds(now)
 	}
 	l.tallies[round.DatasetID] = tally
+	for _, peer := range round.Refresh {
+		if group, ok := Group(peer.Addr()); ok {
+			key := passKey{round.DatasetID, group}
+			pass := l.passes[key]
+			pass.Renewed = wholeSeconds(now)
+			l.passes[key] = pass
+		}
+	}
 	maps.DeleteFunc(l.passes, func(_ passKey, pass PassRecord) bool { return now.Sub(pass.Time) >= Validity })
 }
 

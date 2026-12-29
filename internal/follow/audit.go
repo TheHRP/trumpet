@@ -19,6 +19,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -124,6 +125,7 @@ func (h *holder) auditRound(ctx context.Context, round audit.Round) error {
 	if err != nil {
 		return err
 	}
+	defer local.root.Close()
 	ask := func(peers []netip.AddrPort) error {
 		for _, peer := range peers {
 			if round.Done() {
@@ -173,7 +175,7 @@ func (h *holder) auditPeer(ctx context.Context, local *localCopy, peer netip.Add
 		switch {
 		case err == nil && result.Outcome == audit.LocalCopyUnusable:
 			return result, result.Err
-		case err == nil && result.Outcome != audit.NoAnswer:
+		case err == nil && (result.Outcome != audit.NoAnswer || errors.Is(result.Err, swarm.ErrOwnAddress)):
 			// An answer counts, also when the client is stopping.
 		case ctx.Err() != nil:
 			return result, ctx.Err()
@@ -280,7 +282,7 @@ func (h *holder) saveLedger() bool {
 
 // localCopy reads blocks of a dataset this client holds complete.
 type localCopy struct {
-	dir  string
+	root *os.Root
 	info swarm.MetadataInfo
 	size int64
 }
@@ -299,17 +301,41 @@ func (h *holder) openLocal(datasetID [20]byte) (*localCopy, error) {
 	if !found {
 		return nil, swarm.ErrTorrentNotFound
 	}
-	local := &localCopy{dir: dir}
+	local := new(localCopy)
 	if local.info, err = swarm.ReadMetadata(torrent.Metadata); err != nil {
 		return nil, err
 	}
 	if local.info.InfoHash != datasetID {
 		return nil, swarm.ErrInfoHashMismatch
 	}
+	if local.root, err = openFolder(dir); err != nil {
+		return nil, err
+	}
 	for _, size := range local.info.FileSizes {
 		local.size += size
 	}
 	return local, nil
+}
+
+// openFolder opens a dataset folder for a whole round, so that a link put in its
+// place later leads nowhere. It refuses one put there since the folder was
+// checked.
+func openFolder(dir string) (*os.Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	opened, openedErr := root.Stat(".")
+	named, namedErr := os.Lstat(dir)
+	err = errors.Join(openedErr, namedErr)
+	if err == nil && !os.SameFile(opened, named) {
+		err = fmt.Errorf("%w: %s is a link", store.ErrOutside, dir)
+	}
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
 }
 
 // Complete is true: only a complete, verified dataset gets an audit round.
@@ -344,7 +370,7 @@ func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
 			continue
 		}
 		part := min(length, size-from)
-		if err := copyFilePart(w, c.dir, name, from, part); err != nil {
+		if err := copyFilePart(w, c.root, name, from, part); err != nil {
 			return err
 		}
 		if length -= part; length == 0 {
@@ -358,12 +384,7 @@ func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
 // copyFilePart returns ErrPieceMismatch for a file that is missing, too short or
 // not a file.
 // Any other error may pass, and does not show that the copy is damaged.
-func copyFilePart(w io.Writer, dir, name string, from, length int64) error {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
+func copyFilePart(w io.Writer, root *os.Root, name string, from, length int64) error {
 	// O_NONBLOCK keeps a FIFO put in the file's place from blocking the open.
 	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err == nil {

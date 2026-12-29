@@ -265,6 +265,37 @@ func TestRenewalsDoNotPutOffTheTopUp(t *testing.T) {
 	}
 }
 
+// More passes grow old at once than one round may ask, and only the last answer.
+func TestRenewalsThatDoNotFitGetALaterRound(t *testing.T) {
+	const passes = PriorityPeers + 5
+	m := newScheduleModel(1, 0)
+	for n := range passes {
+		m.ledger.Record(Result{Peer: fmt.Sprintf("45.33.%d.1:1", n), DatasetID: modelID(0), Outcome: Pass, Time: ledgerStart.Add(-RefreshAge)})
+	}
+	asked := make(map[netip.AddrPort]int)
+	m.asked = func(_ Round, peer netip.AddrPort, _ time.Time) { asked[peer]++ }
+	m.answer = func(_ [20]byte, peer netip.AddrPort, _ time.Time) Outcome {
+		if peer.Addr().As4()[2] < PriorityPeers {
+			return NoAnswer
+		}
+		return Pass
+	}
+	for hour := range 24 {
+		m.tick(ledgerStart.Add(time.Duration(hour) * time.Hour))
+	}
+	if len(asked) != passes {
+		t.Errorf("%d peers were asked, want %d", len(asked), passes)
+	}
+	for peer, times := range asked {
+		if times != 1 {
+			t.Errorf("%s was asked %d times", peer, times)
+		}
+	}
+	if got := m.count(0, ledgerStart.Add(day)); got != 5 {
+		t.Errorf("%d verified holders after the old passes expired, want 5", got)
+	}
+}
+
 func TestChooseLeavesGroupsAlone(t *testing.T) {
 	m := newScheduleModel(1, 0)
 	m.ledger.AddOwn(netip.MustParseAddr("45.33.9.9"))

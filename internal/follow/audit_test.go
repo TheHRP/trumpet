@@ -333,6 +333,44 @@ func TestResultsCountWhenTheClientStops(t *testing.T) {
 	}
 }
 
+func TestOwnAddressCountsWhenTheClientStops(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := datasetInfoHash(f.datasets[0].DatasetID)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.client.SetIP("45.33.1.1")
+	f.check(v.client.Announce(context.Background(), id))
+	own, err := v.client.FindPeers(context.Background(), id)
+	f.check(err)
+	local, err := v.holder.openLocal(id)
+	f.check(err)
+	defer local.root.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	v.holder.client = stoppingClient{v.client, cancel}
+	for _, address := range own {
+		if peer := netip.MustParseAddrPort(address); peer.Addr() == netip.MustParseAddr("45.33.1.1") {
+			if result, err := v.holder.auditPeer(ctx, local, peer); err != nil || !errors.Is(result.Err, swarm.ErrOwnAddress) {
+				t.Errorf("got %+v, %v, want ErrOwnAddress as the result", result, err)
+			}
+			return
+		}
+	}
+	t.Fatalf("the client's own address is not in %v", own)
+}
+
+func TestLinkedFolderIsNotOpened(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need a privilege on Windows")
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFolder(link); !errors.Is(err, store.ErrOutside) {
+		t.Errorf("got %v, want ErrOutside", err)
+	}
+}
+
 func TestFolderGoneDuringARoundMayBeFetchedAgain(t *testing.T) {
 	for _, cause := range []error{swarm.ErrPieceMismatch, store.ErrOutside} {
 		f := newHoldFixture(t, 1)
@@ -422,7 +460,12 @@ func TestFileInPlaceOfAFolderIsDamage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ab"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyFilePart(io.Discard, dir, "ab/file", 0, 1); !errors.Is(err, swarm.ErrPieceMismatch) {
+	root, err := openFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := copyFilePart(io.Discard, root, "ab/file", 0, 1); !errors.Is(err, swarm.ErrPieceMismatch) {
 		t.Errorf("got %v, want ErrPieceMismatch", err)
 	}
 }

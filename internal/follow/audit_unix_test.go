@@ -18,8 +18,13 @@ func TestFIFOInPlaceOfAFileDoesNotBlock(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "file"), 0o600); err != nil {
 		t.Skip(err)
 	}
+	root, err := openFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	done := make(chan error, 1)
-	go func() { done <- copyFilePart(io.Discard, dir, "file", 0, 1) }()
+	go func() { done <- copyFilePart(io.Discard, root, "file", 0, 1) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, swarm.ErrPieceMismatch) {

@@ -47,6 +47,7 @@ func (s *State) SetAuditLedger(ledger *audit.Ledger) error {
 		if err := s.putKnown("audit-pass", key, []StateField{
 			{Name: "peer", Value: pass.Peer.String()},
 			{Name: "time", Value: formatUnix(pass.Time)},
+			{Name: "renewed", Value: formatUnix(pass.Renewed)},
 		}); err != nil {
 			return err
 		}
@@ -112,10 +113,13 @@ func parseAuditPass(record StateRecord) (pass audit.PassRecord, err error) {
 	if group, ok := audit.Group(pass.Peer.Addr()); !ok || group.String() != groupText {
 		return pass, fmt.Errorf("audit peer %q is not in the public network group %q", peerText, groupText)
 	}
-	pass.Time, err = auditTime(record, "time")
-	if err == nil && pass.Time.IsZero() {
-		err = errors.New("audit pass has no time")
+	if pass.Time, err = auditTime(record, "time"); err != nil {
+		return pass, err
 	}
+	if pass.Time.IsZero() {
+		return pass, errors.New("audit pass has no time")
+	}
+	pass.Renewed, err = auditTime(record, "renewed")
 	return pass, err
 }
 

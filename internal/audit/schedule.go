@@ -123,8 +123,9 @@ func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) 
 		}
 		if younger(pass.Time, now, RefreshAge) {
 			round.need--
-		} else if last.Before(pass.Time.Add(RefreshAge)) || last.After(now) {
-			// Once per pass. If it fails, the top-up rounds take over.
+		} else if len(round.Refresh) < round.peers && (pass.Renewed.IsZero() || pass.Renewed.After(now)) {
+			// Once per pass. If it fails, the top-up rounds take over. Those
+			// that do not fit in this round wait for the next.
 			round.Refresh = append(round.Refresh, pass.Peer)
 		}
 	}

@@ -54,8 +54,8 @@ func TestAuditLedgerSurvivesARestart(t *testing.T) {
 	}
 	for _, line := range []string{
 		"audit " + held.String() + "\tpassed=2\tfailed=1\tno-answer=1\tpriority=1800000000\tbackground=0\n",
-		"audit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:6881\ttime=1800000000\n",
-		"audit-pass " + held.String() + "/2600:1::/32\tpeer=[2600:1::1]:6881\ttime=1800000000\n",
+		"audit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:6881\ttime=1800000000\trenewed=0\n",
+		"audit-pass " + held.String() + "/2600:1::/32\tpeer=[2600:1::1]:6881\ttime=1800000000\trenewed=0\n",
 	} {
 		if !strings.Contains(string(contents), line) {
 			t.Errorf("state lacks %q:\n%s", line, contents)
@@ -88,7 +88,7 @@ func TestAuditLedgerSurvivesARestart(t *testing.T) {
 	}
 
 	// A pass without its dataset's tally is not evidence.
-	lone, err := parseState([]byte(stateHeader + "\naudit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\n"))
+	lone, err := parseState([]byte(stateHeader + "\naudit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\trenewed=0\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 	id := strings.Repeat("a", 40)
 	good := []string{
 		"audit " + id + "\tpassed=0\tfailed=0\tno-answer=0\tpriority=0\tbackground=0\tlater=x",
-		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1",
+		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1\trenewed=0",
 	}
 	if _, err := parseState([]byte(stateHeader + "\n" + strings.Join(good, "\n") + "\n")); err != nil {
 		t.Fatal(err)
@@ -131,12 +131,13 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit x\tpassed=0\tfailed=0\tno-answer=0\tpriority=0\tbackground=0",
 		"audit " + id + "\tpassed=-1\tfailed=0\tno-answer=0\tpriority=0\tbackground=0",
 		"audit " + id + "\tpassed=0\tfailed=0\tno-answer=0\tpriority=0",
-		"audit-pass " + id + "\tpeer=45.33.1.1:1\ttime=1",
-		"audit-pass " + id + "/45.33.2.0/24\tpeer=45.33.1.1:1\ttime=1",
-		"audit-pass " + id + "/10.0.0.0/24\tpeer=10.0.0.1:1\ttime=1",
-		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1\ttime=1",
-		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=0",
-		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=9223371974719179008",
+		"audit-pass " + id + "\tpeer=45.33.1.1:1\ttime=1\trenewed=0",
+		"audit-pass " + id + "/45.33.2.0/24\tpeer=45.33.1.1:1\ttime=1\trenewed=0",
+		"audit-pass " + id + "/10.0.0.0/24\tpeer=10.0.0.1:1\ttime=1\trenewed=0",
+		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1\ttime=1\trenewed=0",
+		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=0\trenewed=0",
+		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1",
+		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=9223371974719179008\trenewed=0",
 	} {
 		if _, err := parseState([]byte(stateHeader + "\n" + line + "\n")); err == nil {
 			t.Errorf("accepted %q", line)
