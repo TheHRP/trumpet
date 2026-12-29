@@ -232,11 +232,11 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	case err == nil || dropped || stopped || !h.seeding[id]:
 	case h.store.CheckPresent() != nil:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
-	case hopeless(err):
-		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
 	case errors.Is(folderErr, fs.ErrNotExist):
 		// Not refused, so that fill may fetch it again.
 		h.outOfService(id)
+	case hopeless(err):
+		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
 	case damage:
 		h.damaged(result.dataset)
 	default:

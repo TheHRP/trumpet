@@ -327,18 +327,20 @@ func TestResultsCountWhenTheClientStops(t *testing.T) {
 }
 
 func TestFolderGoneDuringARoundMayBeFetchedAgain(t *testing.T) {
-	f := newHoldFixture(t, 1)
-	id := f.datasets[0].DatasetID
-	v := f.volunteer(1, roomForAll)
-	v.follow(f.datasets)
-	v.holder.startJob(context.Background(), id)
-	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
-	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch})
-	if v.holder.seeding[id] || v.holder.refused[id] {
-		t.Errorf("seeding %v, refused %v", v.holder.seeding[id], v.holder.refused[id])
+	for _, cause := range []error{swarm.ErrPieceMismatch, store.ErrOutside} {
+		f := newHoldFixture(t, 1)
+		id := f.datasets[0].DatasetID
+		v := f.volunteer(1, roomForAll)
+		v.follow(f.datasets)
+		v.holder.startJob(context.Background(), id)
+		f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+		v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: cause})
+		if v.holder.seeding[id] || v.holder.refused[id] {
+			t.Errorf("%v: seeding %v, refused %v", cause, v.holder.seeding[id], v.holder.refused[id])
+		}
+		v.follow(f.datasets)
+		v.wantHeld(id)
 	}
-	v.follow(f.datasets)
-	v.wantHeld(id)
 }
 
 func TestDroppedDatasetGetsNoRound(t *testing.T) {

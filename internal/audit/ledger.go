@@ -99,15 +99,16 @@ func (l *Ledger) AddOwn(address netip.Addr) (removed bool) {
 // copy that cannot be used, says nothing about an earlier pass.
 func (l *Ledger) Record(result Result) {
 	peer, group, ok := parsePeer(result.Peer)
-	// The state cache cannot hold a time from before 1970, and no clock that is
-	// set gives one.
-	if !ok || l.own[group] || result.Time.Unix() <= 0 {
+	if !ok || l.own[group] {
 		return
 	}
 	key := passKey{result.DatasetID, group}
 	tally := l.tallies[result.DatasetID]
 	switch result.Outcome {
 	case Pass:
+		if !clockSet(result.Time) {
+			return
+		}
 		tally.Passed++
 		l.passes[key] = PassRecord{DatasetID: result.DatasetID, Peer: peer, Time: wholeSeconds(result.Time)}
 	case Fail:
@@ -165,6 +166,10 @@ func younger(t, now time.Time, age time.Duration) bool {
 	elapsed := now.Sub(t)
 	return !t.IsZero() && elapsed >= 0 && elapsed < age
 }
+
+// clockSet reports whether t is after 1970. The state cache holds no earlier
+// time, and no clock that is set gives one.
+func clockSet(t time.Time) bool { return t.Unix() > 0 }
 
 // wholeSeconds is t as the state cache keeps it. It also drops the monotonic
 // reading, which stands still while a computer sleeps and would make a pass

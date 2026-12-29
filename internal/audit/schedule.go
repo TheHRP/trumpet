@@ -73,6 +73,9 @@ type Round struct {
 // ones, which are next when newer datasets push them out. It otherwise audits the held dataset it has left
 // alone the longest, one per BackgroundInterval.
 func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
+	if !clockSet(now) {
+		return Round{}, false
+	}
 	held = slices.SortedFunc(slices.Values(held), func(a, b Held) int {
 		if a.Wanted != b.Wanted {
 			if b.Wanted {

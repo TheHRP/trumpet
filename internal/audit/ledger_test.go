@@ -162,4 +162,14 @@ func TestNoTimeIsNoPass(t *testing.T) {
 	if younger(time.Time{}, time.Time{}, Validity) {
 		t.Error("never is taken for just now")
 	}
+	if round, due := NextRound([]Held{{DatasetID: id}}, l, time.Unix(-1, 0)); due {
+		t.Errorf("a clock before 1970 starts %+v", round)
+	}
+
+	// A fail needs no time to take a pass away.
+	l.Record(Result{Peer: "45.33.1.1:1", DatasetID: id, Outcome: Pass, Time: ledgerStart})
+	l.Record(Result{Peer: "45.33.1.1:1", DatasetID: id, Outcome: Fail})
+	if got := l.Passes(); len(got) != 0 {
+		t.Errorf("a fail without a time left %+v", got)
+	}
 }
