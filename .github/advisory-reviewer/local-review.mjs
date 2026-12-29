@@ -32,6 +32,7 @@ import {
   buildReviewPrompt,
   LOCAL_MAX_STDOUT_BYTES,
   LOCAL_MODEL_MAX_OUTPUT_TOKENS,
+  LOCAL_REVIEW_IDLE_TIMEOUT_MS,
   LOCAL_REVIEW_TIMEOUT_MS,
   MAX_DIFF_BYTES,
   MAX_REVIEW_CHUNKS,
@@ -462,7 +463,29 @@ function killChild(child, signal = "SIGKILL") {
   }
 }
 
-function runPiProcess({ command, args, cwd, env, timeoutMs, maxStdoutBytes, onChild }) {
+/** Say how far Pi got, from event types only; never echo event contents. */
+export function describePiProgress(stdout) {
+  let answers = 0;
+  let last;
+  for (const line of (stdout || "").split("\n")) {
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue; // blank, or cut off when Pi was stopped
+    }
+    if (typeof event?.type !== "string") continue;
+    last = event.type;
+    if (last === "message_end" && event.message?.role === "assistant") answers += 1;
+  }
+  if (!last) return "Pi sent no events.";
+  return `Pi had received ${answers} model answer(s); its last event was ${last}` +
+    `${last === "turn_start" ? " (waiting for the model)" : ""}.`;
+}
+
+export function runPiProcess({
+  command, args, cwd, env, timeoutMs, idleTimeoutMs, maxStdoutBytes, onChild,
+}) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, {
       cwd,
@@ -476,16 +499,25 @@ function runPiProcess({ command, args, cwd, env, timeoutMs, maxStdoutBytes, onCh
     let stdoutBytes = 0;
     let stderr = "";
     let timedOut = false;
+    let stalled = false;
     let overflow = false;
-    const timer = setTimeout(() => {
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(idleTimer);
       timedOut = true;
       killChild(child, "SIGTERM");
       setTimeout(() => killChild(child, "SIGKILL"), 5000).unref();
-    }, timeoutMs);
+    };
+    const timer = setTimeout(stop, timeoutMs);
+    const idleTimer = setTimeout(() => {
+      stalled = true;
+      stop();
+    }, idleTimeoutMs);
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (!timedOut) idleTimer.refresh();
       stdoutBytes += Buffer.byteLength(chunk, "utf8");
       if (stdoutBytes > maxStdoutBytes) {
         overflow = true;
@@ -499,13 +531,15 @@ function runPiProcess({ command, args, cwd, env, timeoutMs, maxStdoutBytes, onCh
     });
     child.on("error", (error) => {
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       onChild?.(null);
       reject(error);
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       onChild?.(null);
-      resolvePromise({ code, signal, stdout, stderr, timedOut, overflow });
+      resolvePromise({ code, signal, stdout, stderr, timedOut, stalled, overflow });
     });
   });
 }
@@ -735,6 +769,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           cwd: headDir,
           env,
           timeoutMs: LOCAL_REVIEW_TIMEOUT_MS,
+          idleTimeoutMs: LOCAL_REVIEW_IDLE_TIMEOUT_MS,
           maxStdoutBytes: LOCAL_MAX_STDOUT_BYTES,
           onChild: (child) => {
             activeChild = child;
@@ -756,8 +791,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       if (failure.kind === "timeout") {
         throw new ReviewSetupError(
-          `Pi review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes${chunkLabel}`,
-          "No review was produced. The review did not finish within its deadline; re-run with a smaller diff or a larger timeout in review-config.mjs.",
+          run.stalled
+            ? `Pi stalled: no event for ${LOCAL_REVIEW_IDLE_TIMEOUT_MS / 60_000} minutes${chunkLabel}`
+            : `Pi review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes${chunkLabel}`,
+          `${describePiProgress(run.stdout)}\nNo review was produced. ` + (run.stalled
+            ? "The model service or connection stopped answering; the diff size is not the likely cause. Re-run the review."
+            : "Pi was still working at its deadline; re-run with a smaller diff or a larger timeout in review-config.mjs."),
           "timeout",
         );
       }
