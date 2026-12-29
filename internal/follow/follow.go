@@ -282,6 +282,9 @@ type Follower struct {
 	// lastPut holds the time of each DHT item's last successful put, by the
 	// item's signature, which covers its salt, sequence and value.
 	lastPut map[[64]byte]time.Time
+	// messages is set while Run passes records between peers.
+	messages *recordMessages
+	retiring map[[20]byte]retiringIndex
 
 	oneShotBaseline          *index.DirectoryVerification
 	oneShotBaselineHash      [20]byte
@@ -333,6 +336,7 @@ func New(opts Options) (*Follower, error) {
 		rejected:       make(map[[20]byte]error),
 		firstSeen:      make(map[store.FirstSeenKey]time.Time),
 		lastPut:        make(map[[64]byte]time.Time),
+		retiring:       make(map[[20]byte]retiringIndex),
 	}, nil
 }
 

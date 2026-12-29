@@ -33,6 +33,9 @@ var (
 	// ErrPieceMismatch means the files on disk do not match the torrent
 	// metadata a seed was asked to use. No upload is enabled for it.
 	ErrPieceMismatch = errors.New("swarm: seeded files do not match the torrent")
+	// ErrNoMessagePeer means no connected peer of the torrent has that
+	// address and supports the extension message.
+	ErrNoMessagePeer = errors.New("swarm: no connected peer supports the message")
 )
 
 // DHT is the BEP 44 item store. Implementations verify mutable-item
@@ -171,4 +174,24 @@ type FollowerClient interface {
 	// Release drops a torrent from the client but keeps its files, only when
 	// it is open in dir.
 	Release(infoHash [20]byte, dir string) error
+
+	// HandleMessages registers the BEP 10 extension message name on one
+	// torrent. It applies to connections made after the call, so register
+	// before the torrent is opened. The registration outlives the torrent;
+	// a nil handler removes it.
+	HandleMessages(infoHash [20]byte, name string, handler *MessageHandler) error
+
+	// MessagePeers lists the torrent's connected peers that support the
+	// message, by the address MessageHandler describes.
+	MessagePeers(infoHash [20]byte, name string) []string
+
+	// SendMessage queues payload for one of MessagePeers. It returns
+	// ErrNoMessagePeer when that peer is not connected. A nil error does not
+	// prove delivery.
+	SendMessage(infoHash [20]byte, name, peer string, payload []byte) error
+
+	// HintPeers names peers that Fetch and FetchMetadata dial for infoHash as
+	// well as those the DHT returns. It replaces earlier hints; an empty list
+	// removes them.
+	HintPeers(infoHash [20]byte, peers []string)
 }

@@ -558,7 +558,7 @@ The chosen root item is mutable under the feed key hint, with a salt derived fro
 
 This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. TOOT-46 re-opens the bootstrap construction and adds the root item; decision 0007 records that amendment. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
 
-`internal/feed` implements the root item, the DHT record value, all three salts, the ready-to-put item file, record acceptance, keyless re-puts, the root and key-statement lookups, and bootstrap from an address. It starts no timer and holds no private key on a follower path. The root statement is also `root.txt` in the index torrent; `internal/keys` verifies its exact bytes against a feed address. The index-swarm message, timers and index download belong to their own tickets.
+`internal/feed` implements the root item, the DHT record value, all three salts, the ready-to-put item file, record acceptance, keyless re-puts, the root and key-statement lookups, bootstrap from an address, and the bytes of the index-swarm record message. It starts no timer and holds no private key on a follower path. The root statement is also `root.txt` in the index torrent; `internal/keys` verifies its exact bytes against a feed address. `internal/follow` owns the timers, the index download, and when a record message is sent and accepted.
 
 The ten questions in TOOT-35 have these answers.
 
@@ -686,13 +686,15 @@ An index download ends when 5 minutes pass without 4 MiB of new data that passed
 
 A key statement can arrive from the DHT before an index that carries it. The follower then applies the new feed-key terms to the held log before it returns that log as current, so an add by the old key after a new anchor inside the held log is ignored. If an anchor is not in the held log, or is before the previous anchor, only the terms before that statement are applied: entries already held keep their effect, and the exact rule applies once the client holds a log with the anchor.
 
-After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
+After verification the follower records every new entry and key-statement first-seen time through the store's batch API, seeds the candidate from its verified metadata, and only then atomically replaces `index/current`. Seeding verifies every piece before the pointer moves. The previous version is stopped and removed only after the new pointer is in place, and stays open up to a minute longer while peers that take the [record message](#index-swarm-record-message) are connected to it. No unverified index is ever made current. When a verified held index is reloaded after first-seen loss, the missing entry and key-statement times are restored at the restart time through the same batch API. The store keeps one shared first-seen snapshot per process, so a follower does not retain a full copy of the global log.
 
 `OneShot(ctx)` performs exactly one adopting check and returns the verified log without starting a loop. `OneShot(ctx, dir)` is the retrieve/rebuild/survey form: it requires an absent or empty destination, fetches and verifies in a confined staging directory, copies the verified files without replacing anything, returns the verified log, leaves `index/current` untouched and releases the fetched torrent so it is not left seeding. A failed one-shot removes only the files it created, and a destination inside the source index or reached through a symbolic link is refused. Statement copies with one Statement ID are merged by signature before caching, so a restart cannot lose a co-signature, and a lower transport sequence never replaces a verified item. Event callbacks run after the follower lock is released, so a caller may safely call back into it.
 
 #### The feed check loop
 
 `Run` makes one check at once and then one check 30 minutes after each check ends, on the injected clock. One check, in order: loads the held index if it is not loaded, refreshes the key set, fetches the record, adopts a newer index, re-puts the DHT items that are due, and removes old index versions. A failed check changes nothing that was verified. The held index stays current and seeding, and the next check tries again; there is no faster retry. Only a data directory that has disappeared ends the loop ([Location and marker](#location-and-marker-questions-1-and-2)).
+
+Between checks, `Run` also passes the DHT record to and from the peers of the index swarm, as [Index-swarm record message](#index-swarm-record-message) describes. A newer record from a peer goes through the same acceptance check, download, verification and adoption as one from the DHT, under the key set the last check resolved. It needs no DHT lookup, so it works while a check cannot complete. It waits for a running check to end. If its index cannot be downloaded, the record is kept in memory and tried again after the next check, or sooner when another peer sends it.
 
 Every DHT lookup and put in a check is bounded at 60 seconds, and every metadata fetch at the 5-minute index timeout. A payload download ends after 5 minutes without 4 MiB of new data. A stalled network therefore cannot stop the loop. A re-put round stops at its first timeout and leaves the rest for the next check.
 
@@ -773,6 +775,7 @@ Sending rules:
 - After the extension handshakes, send the current verified record once to the new peer, if this client has one.
 - When this client adopts a newer record, send it to every connected peer of that index swarm. Do not send an unchanged record on every feed check.
 - Coalesce to the newest record and send at most one message per peer address per 30 seconds. If an update arrives inside that interval, send the newest at the next permitted instant.
+- When a newer index replaces the old one, keep the old index torrent open, without uploading, for one minute if peers that support the message are connected to it. Peers still on the old version hear of the new one only there, and a peer that was sent a message just before the adoption can be sent the next one inside that minute.
 - Send only on the index torrent swarm. The message carries no key statement, root statement, stats payload or dataset list. Key statements have their own message, `tr_key_statement`, under [How statements travel](#how-statements-travel).
 
 Receiving limits:
@@ -783,6 +786,10 @@ Receiving limits:
 | More than one message from one peer address less than 30 seconds after the previous one | Drop the excess; after three rate drops from that address in 10 minutes, ignore its extension messages for 10 minutes |
 | Three malformed, oversized or wrongly signed messages from one peer address in 10 minutes | Ignore that address's extension messages for 1 hour |
 | Valid but stale, equal, conflicting or old-key record | Apply the normal acceptance rules; do not count it as malformed |
+
+A peer address here is the IP and port a peer accepts connections at: the port it states in the extension handshake when it dialled this client, and otherwise the port this client dialled. It is fixed for the life of a connection, and names the same client in the old and the new index swarm. A sender waits one second longer than the interval, so network jitter does not make a message arrive early. The interval is measured from the last message that was not dropped. A correctly signed record under a feed key this client has never verified counts as wrongly signed, because the client cannot tell it from a forgery.
+
+A client downloads the index a message names from the peers that sent it as well as from any the DHT returns, so the download works without the DHT when one of them can be dialled.
 
 Ignoring the extension does not disconnect the BitTorrent peer. The limits bound parsing and traffic only; they never feed placement, rescue, audit or eviction.
 
@@ -823,7 +830,7 @@ The receiver decodes the same `k`, salt, sequence, signature and `v`, checks the
 #### When the DHT is unreachable
 
 - **At start, with no verified index.** The client has no root and cannot invent one from the hint. It retries the root-item lookup with backoff, 1 minute at first and doubling, capped at the normal 30-minute feed-check interval, and reports that bootstrap is waiting. It does not contact another host or use a stock web gateway. It may accept an out-of-band index torrent and key statements, but it performs steps 3, 4, 6 and 7 before using them and still treats currency as unproven until it verifies a record under the current feed key.
-- **At start, with a cached verified index.** A returning follower loads that index, root and key history, keeps seeding, and joins the index swarm at once. It can receive a newer record from a peer even with no DHT. It retries the DHT in the background.
+- **At start, with a cached verified index.** A returning follower loads that index, root and key history, keeps seeding, and joins the index swarm at once. It can receive a newer record from a peer even with no DHT. It retries the DHT in the background. A newer version is a new torrent with its own swarm. If every peer has already left the swarm of the cached version, nobody there can pass on the newer record, and the client waits for the DHT.
 - **After running.** Keep the last verified index, key state, seeding and ordinary local behaviour. Do not interpret silence as a delete, freeze, key replacement or permission to erase. Keep the last verified record for re-put attempts, accept records received through the index swarm under the same checks, and retry the DHT at the next feed check. A later successful check resumes the normal sequence and conflict rules; it never rolls back a verified higher sequence.
 
 ### Content policy
@@ -3154,7 +3161,7 @@ No single machine, domain, person or key can destroy the data. The worst a stole
 | Up to two trustees lost | Freeze, delayed replacement and emergency erase are still possible. With two lost, nothing can be replaced at once, so a thief with the operator key can veto every successor and only a fork helps |
 | Every key lost or compromised | Anyone can fork the feed, and volunteers keep their data |
 | Fake peers announced in the DHT | Rescues are delayed; placement and eviction are unaffected |
-| DHT lookups blocked for a client | Updates still arrive through the index swarm. Waits do not end, so delayed replacements and erasures are held back until lookups work again |
+| DHT lookups blocked for a client | Updates still arrive through the index swarm, from peers that were in it with the client when they adopted the update. Waits do not end, so delayed replacements and erasures are held back until lookups work again |
 
 Known weaknesses:
 
@@ -3200,6 +3207,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
 | Retrieve stall timeout, per dataset in the feed form | 5 minutes for the metadata, then 5 minutes without new data |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
+| Replaced index version kept open for record messages | 1 minute, only while peers that support the message are connected |
 | Index-record message maximum payload | 1,280 bytes |
 | Index-record invalid messages before peer ignore | 3 in 10 minutes |
 | Index-record peer ignore after invalid messages | 1 hour |
