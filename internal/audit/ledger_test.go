@@ -74,7 +74,7 @@ func TestCountWindow(t *testing.T) {
 	l.want(t, ledgerStart.Add(8*day), 0)
 	// A clock that was set back does not make a pass last longer.
 	l.want(t, ledgerStart.Add(-time.Second), 0)
-	if got := CountVerifiedHolders(l.Passes(), datasetD, ledgerStart.Add(day), day); got.Int() != 0 {
+	if got := countVerifiedHolders(l.Passes(), datasetD, ledgerStart.Add(day), day); got.Int() != 0 {
 		t.Errorf("a one-day window counts a pass one day old")
 	}
 	// A later pass in the group renews it.

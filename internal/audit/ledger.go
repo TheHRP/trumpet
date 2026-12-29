@@ -135,15 +135,15 @@ func (l *Ledger) Start(round Round, now time.Time) {
 // record of it: the count is then zero because nothing is known.
 func (l *Ledger) VerifiedHolders(datasetID [20]byte, now time.Time) (count VerifiedHolderCount, covered bool) {
 	_, covered = l.tallies[datasetID]
-	return CountVerifiedHolders(l.Passes(), datasetID, now, Validity), covered
+	return countVerifiedHolders(l.Passes(), datasetID, now, Validity), covered
 }
 
-// CountVerifiedHolders counts the network groups that passed one of this
+// countVerifiedHolders counts the network groups that passed one of this
 // client's audits of the dataset less than window ago. Passes are its only
 // evidence: no DHT result and no peer's claim is an input. A pass in the future
 // does not count until the clock reaches it, so setting the clock back cannot
 // make a pass last longer. The ledger holds no pass from the client's own group.
-func CountVerifiedHolders(passes []PassRecord, datasetID [20]byte, now time.Time, window time.Duration) VerifiedHolderCount {
+func countVerifiedHolders(passes []PassRecord, datasetID [20]byte, now time.Time, window time.Duration) VerifiedHolderCount {
 	groups := make(map[netip.Prefix]bool)
 	for _, pass := range passes {
 		if pass.DatasetID != datasetID || !younger(pass.Time, now, window) {
