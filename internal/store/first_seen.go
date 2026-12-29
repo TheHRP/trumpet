@@ -212,7 +212,7 @@ func (s *Store) loadFirstSeenLocked() (map[FirstSeenKey]time.Time, FirstSeenStat
 			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
 		}
 		seen, err := parseDecimal(seenText)
-		if err != nil || seen < 0 {
+		if err != nil || !validUnixSeconds(seen) {
 			return map[FirstSeenKey]time.Time{}, FirstSeenStatus{Lost: true}, nil
 		}
 		entryHash, hasEntry := fieldValue(fields, "entry")

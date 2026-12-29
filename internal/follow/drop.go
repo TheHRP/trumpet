@@ -36,7 +36,7 @@ type eraseResult struct {
 // before Run, which does it too: a client that still waits for its feed must
 // also erase what its volunteer drops.
 func (f *Follower) WatchDrops(ctx context.Context) (stop func()) {
-	_, stop = f.startHold(ctx)
+	_, stop = f.startHold(ctx, nil)
 	return stop
 }
 
@@ -110,19 +110,21 @@ func (h *holder) eraseDropped(id string) {
 }
 
 // stopSeeding closes a dataset's torrent, so that no file of it is served or
-// open when it is erased.
+// open when it is moved or erased.
 func (h *holder) stopSeeding(id string) error {
-	if !h.seeding[id] {
-		return nil
-	}
-	dir, err := h.store.DatasetDir(id)
-	if err == nil {
-		err = h.client.Release(datasetInfoHash(id), dir)
+	// First without a path, so that a folder replaced by a link cannot keep the
+	// upload going.
+	err := h.client.StopSeeding(datasetInfoHash(id))
+	if err == nil || errors.Is(err, swarm.ErrTorrentNotFound) {
+		delete(h.seeding, id)
+		var dir string
+		if dir, err = h.store.DatasetDir(id); err == nil {
+			err = h.client.Release(datasetInfoHash(id), dir)
+		}
 	}
 	if err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
 		return fmt.Errorf("stop seeding: %w", err)
 	}
-	delete(h.seeding, id)
 	return nil
 }
 

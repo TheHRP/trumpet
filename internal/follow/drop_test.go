@@ -79,7 +79,7 @@ func TestDropEndsADownload(t *testing.T) {
 	f.check(err)
 	f.check(v.store.SaveDatasetTorrent(dropped.DatasetID, torrent.Metadata))
 	v.client.hang = true
-	v.holder.check(context.Background(), []index.Dataset{dropped})
+	v.holder.check(context.Background(), heldLog{datasets: []index.Dataset{dropped}})
 	f.clock.waitPending(t, DatasetStallTimeout)
 	partial, err := v.store.PartialDir(dropped.DatasetID)
 	f.check(err)
@@ -117,7 +117,7 @@ func TestDropDoesNotWaitForAnotherPieceCheck(t *testing.T) {
 	v.follow(f.datasets)
 	f.check(os.Remove(filepath.Join(v.dir, "state")))
 	v.restart()
-	v.holder.check(context.Background(), f.datasets) // opens the first of the two
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets}) // opens the first of the two
 	if len(v.holder.queue) != 1 || len(v.holder.jobs) != 1 {
 		t.Fatalf("queue = %+v with %d jobs, want one of each", v.holder.queue, len(v.holder.jobs))
 	}
@@ -260,7 +260,7 @@ func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
 	for _, first := range []holdKind{opened, downloaded} {
 		f.check(os.Remove(filepath.Join(v.dir, "state")))
 		v.restart()
-		v.holder.check(context.Background(), f.datasets) // opens the first of the two
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets}) // opens the first of the two
 		waiting := v.holder.queue[0].dataset.DatasetID
 		f.check(os.RemoveAll(filepath.Join(v.dir, waiting)))
 		_, err := v.holder.plan(context.Background())

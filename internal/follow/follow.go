@@ -159,8 +159,15 @@ const (
 	// EventDatasetStalled means a download ended early. The dataset stays
 	// wanted and is tried again after the next check.
 	EventDatasetStalled EventKind = "dataset-stalled"
-	// EventDatasetErased means a local drop erased a dataset. Bytes is what
-	// that freed on disk.
+	// EventDatasetQuarantined means a dataset on disk was deleted or voided.
+	// It is no longer seeded, and is erased at the first completed feed check
+	// at or after Until. Reason says which entry asked for it.
+	EventDatasetQuarantined EventKind = "dataset-quarantined"
+	// EventDatasetRestored means a dataset left quarantine because it is listed
+	// or retired again. It is seeded once every piece has been checked.
+	EventDatasetRestored EventKind = "dataset-restored"
+	// EventDatasetErased means a dataset was erased: for a local drop, or, with
+	// a Reason, at the end of its quarantine. Bytes is what that freed on disk.
 	EventDatasetErased EventKind = "dataset-erased"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
@@ -171,7 +178,7 @@ const (
 
 // Event is one callback report. It is data; the caller decides what to print.
 // DatasetID, Name and Bytes are set on the dataset events, from the add entry;
-// EventDatasetErased has no Name.
+// EventDatasetErased has no Name for a local drop.
 type Event struct {
 	Kind      EventKind
 	Time      time.Time
@@ -180,6 +187,7 @@ type Event struct {
 	DatasetID string
 	Name      string
 	Bytes     int64
+	Until     time.Time
 	Hold      HoldSummary
 	Reason    string
 	Err       error
@@ -202,6 +210,8 @@ type Result struct {
 	Adopted         bool
 	Rejected        bool
 	Reason          error
+
+	check int64 // the number of this check, from Follower.checks
 }
 
 // FirstSeenRecorder is the durable first-seen log the one-shot path needs.
@@ -276,6 +286,7 @@ type Follower struct {
 
 	mu     sync.Mutex
 	loaded bool
+	checks int64 // the number of feed checks started
 
 	eventMu sync.Mutex
 	events  []Event
