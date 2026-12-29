@@ -168,3 +168,29 @@ func TestDroppedOnDiskReportsWhatItCannotCheck(t *testing.T) {
 		t.Error("EraseDataset hid that it could not look")
 	}
 }
+
+func TestOpenRemovesWhatCrashedCommandsLeft(t *testing.T) {
+	s := openTestStore(t)
+	control := filepath.Join(s.Root(), "control")
+	old := time.Now().Add(-2 * staleControlAge)
+	for _, name := range []string{"a.ack", "b.request", "c.ack.tmp", "other", "new.ack"} {
+		writeTestFile(t, filepath.Join(control, name), 1)
+		if name != "new.ack" {
+			if err := os.Chtimes(filepath.Join(control, name), old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenExisting(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	entries, err := os.ReadDir(control)
+	if err != nil || len(entries) != 2 || entries[0].Name() != "new.ack" || entries[1].Name() != "other" {
+		t.Errorf("control/ holds %v, %v; want new.ack and other", entries, err)
+	}
+}

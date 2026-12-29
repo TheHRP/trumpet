@@ -245,9 +245,7 @@ func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
 	v := f.volunteer(1, roomForAll)
 	v.follow(f.datasets)
 	id := f.datasets[0].DatasetID
-	f.check(v.client.Release(datasetInfoHash(id), filepath.Join(v.dir, id)))
 	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
-	delete(v.holder.seeding, id)
 	v.follow(f.datasets)
 	v.wantHeld(idsOf(f.datasets)...)
 
@@ -260,4 +258,41 @@ func TestHoldFetchesADatasetWhoseFolderIsGone(t *testing.T) {
 	f.check(err)
 	v.settle()
 	v.wantHeld(idsOf(f.datasets)...)
+}
+
+// A folder that was away for one look at the disk is held again without a
+// restart.
+func TestHoldSeedsADatasetWhoseFolderCameBack(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	id := f.datasets[0].DatasetID
+	folder, away := filepath.Join(v.dir, id), filepath.Join(t.TempDir(), id)
+	f.check(os.Rename(folder, away))
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	v.holder.openHeld(context.Background(), usage)
+	if v.holder.seeding[id] {
+		t.Error("a dataset that is not on disk is seeded")
+	}
+	f.check(os.Rename(away, folder))
+	v.follow(f.datasets) // opens it
+	v.follow(f.datasets) // counts it
+	v.wantHeld(id)
+	if !v.holder.seeding[id] || v.summary().Held != 1 {
+		t.Errorf("seeding = %v, summary = %+v", v.holder.seeding, v.summary())
+	}
+}
+
+// A holder sample names a dataset, but it is not that dataset's job.
+func TestHolderSampleLeavesTheJobRunning(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	ctx := v.holder.startJob(context.Background(), f.datasets[0].DatasetID)
+	v.holder.finish(context.Background(), holdResult{kind: sampled, dataset: f.datasets[0], at: f.clock.Now()})
+	if ctx.Err() != nil || v.holder.running != 1 {
+		t.Errorf("the job ended: %v, running = %d", ctx.Err(), v.holder.running)
+	}
+	v.holder.endJob(f.datasets[0].DatasetID)
 }

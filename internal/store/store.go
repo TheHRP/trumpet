@@ -113,6 +113,7 @@ func open(path string, create, lock bool) (*Store, error) {
 		s.dir.Close()
 		return nil, err
 	}
+	s.removeStaleControl()
 	return s, nil
 }
 

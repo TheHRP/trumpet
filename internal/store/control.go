@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // A short-lived command hands a local drop to the client that holds the lock
@@ -19,6 +20,7 @@ import (
 const (
 	controlRequestHeader = "trumpet-control-request 1"
 	controlAckHeader     = "trumpet-control-ack 1"
+	staleControlAge      = time.Hour
 )
 
 // DropRequest is one waiting command's drop. It is never an instruction by
@@ -254,6 +256,28 @@ func (s *Store) readControlLocked(name, header string) (map[string]string, error
 		fields[name] = value
 	}
 	return fields, nil
+}
+
+// removeStaleControl removes what commands that crashed left in control/. The
+// lock holder calls it when it starts. A command waits far less than
+// staleControlAge, and its drop is in the drop list, so nothing is lost. What
+// cannot be removed is only a small file, and is left for the next start.
+func (s *Store) removeStaleControl() {
+	dir, err := s.confinedDirectory("control", true)
+	if err != nil {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) < staleControlAge {
+			continue
+		}
+		switch filepath.Ext(entry.Name()) {
+		case ".request", ".ack", ".tmp":
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 // removeControl removes one file in control/. One that is not there is fine.

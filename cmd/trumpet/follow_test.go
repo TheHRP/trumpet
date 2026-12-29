@@ -411,7 +411,7 @@ func TestFollowOpenFeed(t *testing.T) {
 		`"trumpet drop <dataset>" removes any dataset`,
 		"following the feed with a budget of 200000000000 bytes",
 		"datasets held: 0; using ",
-		" of 200000000000 bytes; datasets waiting for space: 0\n",
+		" of 200000000000 bytes; datasets waiting for space: 0; with a holder estimate: 0, below 3 holders: 0\n",
 		"stopped",
 	)
 	if h.port != 4300 {

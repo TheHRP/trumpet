@@ -48,6 +48,9 @@ type HoldSummary struct {
 	// Waiting is the number of wanted datasets that do not fit until
 	// something is evicted.
 	Waiting int
+	// Estimated is the number of candidates with a holder estimate, and
+	// BelowFloor how many of those have too few holders.
+	Estimated, BelowFloor int
 }
 
 // holder is the hold step: it runs fill, downloads what fits and seeds what is
@@ -95,6 +98,11 @@ type holder struct {
 	results    chan holdResult
 	// saved is when the state file was last written.
 	saved time.Time
+	// announced is when each dataset was last announced to the DHT. It is kept
+	// in memory only, so a restart announces everything again.
+	announced map[string]time.Time
+	// announcing and sampling are set while a round of each is running.
+	announcing, sampling bool
 }
 
 type holdKind int
@@ -103,6 +111,9 @@ const (
 	gotMetadata holdKind = iota // a download got its torrent metadata
 	downloaded                  // a download ended
 	opened                      // a dataset already on disk was opened to seed
+	announced                   // a round of announces ended
+	sampled                     // one holder sample ended
+	samplingDone
 )
 
 type queuedOpen struct {
@@ -118,6 +129,9 @@ type holdResult struct {
 	complete bool
 	seeding  bool
 	err      error
+	// at is when a sample's lookup started, and holders is its count.
+	at      time.Time
+	holders int
 }
 
 func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
@@ -132,6 +146,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		active:     make(map[string]int64),
 		seeding:    make(map[string]bool),
 		jobs:       make(map[string]context.CancelFunc),
+		announced:  make(map[string]time.Time),
 		erased:     make(map[string]eraseResult),
 		eraseTries: make(map[string]int),
 		results:    make(chan holdResult),
@@ -179,6 +194,7 @@ func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
 func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
 	h.applyDrops(ctx)
 	tick := h.clock.After(DropCheckInterval)
+	round := h.clock.After(swarmRound)
 	for {
 		select {
 		case <-ctx.Done():
@@ -190,6 +206,10 @@ func (h *holder) run(ctx context.Context, logs <-chan []index.Dataset) {
 			return
 		case datasets := <-logs:
 			h.check(ctx, datasets)
+			h.swarmUpkeep(ctx)
+		case <-round:
+			h.swarmUpkeep(ctx)
+			round = h.clock.After(swarmRound)
 		case result := <-h.results:
 			h.finish(ctx, result)
 		case <-tick:
@@ -263,6 +283,14 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	for _, dataset := range h.state.Datasets() {
 		if dataset.Complete {
 			summary.Held++
+		}
+	}
+	for id := range h.candidates(drops) {
+		if estimate := h.holderEstimate(id); estimate.Known() {
+			summary.Estimated++
+			if estimate.BelowFloor() {
+				summary.BelowFloor++
+			}
 		}
 	}
 	return summary, nil
@@ -472,12 +500,17 @@ func stallCause(ctx context.Context, err error) error {
 // openHeld starts seeding the datasets on disk that this feed lists, one at a
 // time, first those the state cache vouches for, because the others need every
 // piece read. A dataset whose folder has gone is forgotten, so that fill may
-// fetch it again.
+// fetch it again, and one whose folder came back is checked like a new one.
 func (h *holder) openHeld(ctx context.Context, usage store.DiskUsage) {
 	if h.checking || ctx.Err() != nil {
 		return
 	}
 	onDisk := h.state.Datasets()
+	for id := range usage.Datasets {
+		if _, recorded := h.state.Dataset(id); !recorded {
+			onDisk = append(onDisk, store.DatasetState{ID: id})
+		}
+	}
 	if len(onDisk) == 0 {
 		return
 	}
@@ -488,13 +521,17 @@ func (h *holder) openHeld(ctx context.Context, usage store.DiskUsage) {
 	var vouched, unchecked []queuedOpen
 	for _, folder := range onDisk {
 		if _, there := usage.Datasets[folder.ID]; !there {
+			if err := h.stopSeeding(folder.ID); err != nil {
+				h.problemOnce(folder.ID, err)
+				continue
+			}
 			h.state.RemoveRecord("dataset", folder.ID)
 			continue
 		}
 		dataset, known := log[folder.ID]
 		_, dropped := h.drops[folder.ID]
 		switch {
-		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped:
+		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped || h.jobs[folder.ID] != nil:
 		case !known:
 			h.problemOnce(folder.ID, errors.New("on disk, but not in this feed's index; left alone and not seeded"))
 		case dataset.Status != index.StatusListed:
@@ -573,6 +610,23 @@ func (h *holder) seed(ctx context.Context, id string, metadata []byte, add func(
 // finish takes one result, records it and, after a download, plans again.
 func (h *holder) finish(ctx context.Context, result holdResult) {
 	id := result.dataset.DatasetID
+	switch result.kind {
+	case announced:
+		h.announcing = false
+		h.running--
+		if result.err != nil && ctx.Err() == nil {
+			h.emit(Event{Kind: EventUpkeepFailed, Reason: result.err.Error(), Err: result.err})
+		}
+		return
+	case sampled:
+		h.recordSample(ctx, result)
+		return
+	case samplingDone:
+		h.sampling = false
+		h.running--
+		h.saveState()
+		return
+	}
 	h.endJob(id)
 	// A drop may have ended this job, and could not erase the dataset before.
 	defer h.applyDrops(ctx)
