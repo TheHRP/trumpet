@@ -77,21 +77,23 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 // deleted or voided one stops being seeded and moves to quarantine/, one listed
 // or retired again moves back, and one whose quarantine is over is erased. A
 // partial download is never seeded, so it stays where it is and is erased at
-// the same time as a complete copy would be.
-func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) {
+// the same time as a complete copy would be. An error means that quarantine/
+// could not be read, so a dataset there may look absent.
+func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dropsBlocked bool) error {
 	quarantined := make(map[string]bool)
 	onDisk := make(map[string]bool)
 	for _, dataset := range h.state.Datasets() {
 		onDisk[dataset.ID] = true
 	}
-	ids, err := h.store.QuarantinedDatasets()
-	if err != nil {
-		h.problemOnce("", fmt.Errorf("list the quarantined datasets: %w", err))
+	ids, listErr := h.store.QuarantinedDatasets()
+	if listErr != nil {
+		h.problemOnce("", fmt.Errorf("nothing is downloaded while the quarantined datasets cannot be listed: %w", listErr))
 	}
 	for _, id := range ids {
 		quarantined[id], onDisk[id] = true, true
 	}
-	if ids, err = h.store.PartialDatasets(); err != nil {
+	ids, err := h.store.PartialDatasets()
+	if err != nil {
 		h.problemOnce("", fmt.Errorf("list the partial downloads: %w", err))
 	}
 	for _, id := range ids {
@@ -100,19 +102,26 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 
 	for _, dataset := range h.log.datasets {
 		id := dataset.DatasetID
-		cancel := h.jobs[id]
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
-		if !onDisk[id] && cancel == nil {
+		var running []*job
+		for _, jobs := range []map[string]*job{h.opens, h.downloads} {
+			if job := jobs[id]; job != nil {
+				running = append(running, job)
+			}
+		}
+		if !onDisk[id] && len(running) == 0 {
 			continue
 		}
 		delete(onDisk, id)
 		if takenDown(dataset.Status) {
-			if cancel != nil {
-				// finish plans again when the job has ended.
-				h.cancelled[id] = true
-				cancel()
+			// finish plans again when a job has ended.
+			for _, job := range running {
+				job.takenDown = true
+				job.cancel()
+			}
+			if len(running) != 0 {
 				continue
 			}
 			if err := h.takeDown(dataset); err != nil {
@@ -137,6 +146,7 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 			h.problemOnce(id, errors.New("in quarantine, but not in this feed's index; left alone, not seeded and not erased"))
 		}
 	}
+	return listErr
 }
 
 // takeDown stops seeding a deleted or voided dataset, moves it to quarantine/
@@ -151,12 +161,15 @@ func (h *holder) takeDown(dataset index.Dataset) error {
 		return fmt.Errorf("stop seeding: %w", err)
 	}
 	delete(h.seeding, id)
+	// A failed move does not hold back the erase: that takes every copy.
+	var moveErr error
 	if _, active := h.state.Dataset(id); active {
 		if err := h.store.QuarantineDataset(id); err != nil {
-			return fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
+			moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
+		} else {
+			// Not saved for each one: a rescan forgets a folder that has moved.
+			h.state.RemoveRecord("dataset", id)
 		}
-		// Not saved for each one: a rescan forgets a folder that has moved.
-		h.state.RemoveRecord("dataset", id)
 	}
 	action, until, err := h.decide(dataset)
 	if err != nil {
@@ -175,7 +188,7 @@ func (h *holder) takeDown(dataset index.Dataset) error {
 		}
 		h.emit(event)
 	}
-	return nil
+	return moveErr
 }
 
 func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
@@ -213,13 +226,19 @@ func (h *holder) erase(dataset index.Dataset) error {
 	if err := h.store.DeleteDataset(dataset.DatasetID); err != nil {
 		return fmt.Errorf("erase after quarantine: %w", err)
 	}
+	h.state.RemoveRecord("dataset", dataset.DatasetID)
 	h.emit(datasetEvent(EventDatasetErased, dataset, nil))
 	return nil
 }
 
 // restore moves a quarantined dataset back. It is recorded as unchecked, so
-// every piece is checked before it is seeded.
+// every piece is checked before it is seeded. The state file must have lost its
+// old record first: after a crash that would vouch for the files unread.
 func (h *holder) restore(id string) error {
+	h.state.RemoveRecord("dataset", id)
+	if err := h.store.SaveState(h.state); err != nil {
+		return err
+	}
 	if err := h.store.RestoreDataset(id); err != nil {
 		return err
 	}

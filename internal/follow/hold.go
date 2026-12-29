@@ -80,10 +80,9 @@ type holder struct {
 	// active maps each running download to its size in its add entry.
 	active  map[string]int64
 	seeding map[string]bool
-	// jobs cancels the running download or opening of a dataset. cancelled
-	// holds the jobs that a delete or void ended early.
-	jobs      map[string]context.CancelFunc
-	cancelled map[string]bool
+	// opens and downloads hold the running jobs. One dataset can have both, when
+	// its folder went missing after the rescan.
+	opens, downloads map[string]*job
 	// checking is set while the one goroutine that opens datasets already on
 	// disk is running.
 	checking bool
@@ -91,6 +90,19 @@ type holder struct {
 	results  chan holdResult
 	// saved is when the state file was last written.
 	saved time.Time
+}
+
+// job is one dataset's running download or opening. takenDown is set when a
+// delete or void ended it.
+type job struct {
+	cancel    context.CancelFunc
+	takenDown bool
+}
+
+func startJob(ctx context.Context, jobs map[string]*job, id string) context.Context {
+	ctx, cancel := context.WithCancel(ctx)
+	jobs[id] = &job{cancel: cancel}
+	return ctx
 }
 
 type holdKind int
@@ -126,8 +138,8 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		reported:  make(map[string]bool),
 		active:    make(map[string]int64),
 		seeding:   make(map[string]bool),
-		jobs:      make(map[string]context.CancelFunc),
-		cancelled: make(map[string]bool),
+		opens:     make(map[string]*job),
+		downloads: make(map[string]*job),
 		results:   make(chan holdResult),
 	}
 }
@@ -205,6 +217,9 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		}
 	}
 	summary, err := h.plan(ctx)
+	// The completed check counts for this pass only. By the next one a peer may
+	// have named an index that lists a dataset again.
+	h.log.checked = time.Time{}
 	if err != nil {
 		h.problem("", err)
 		return
@@ -218,7 +233,7 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	drops, dropStatus, err := h.store.LoadDrops(h.clock.Now())
 	// Seeding stops even when the drop list cannot be read.
-	h.applyOrders(ctx, drops, err != nil || dropStatus.Blocked)
+	ordersErr := h.applyOrders(ctx, drops, err != nil || dropStatus.Blocked)
 	if err != nil {
 		return HoldSummary{}, fmt.Errorf("read the local drop list: %w", err)
 	}
@@ -242,7 +257,8 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	})
 	for _, dataset := range queue {
 		// Without a drop list, a dataset the volunteer dropped could come back.
-		if dropStatus.Blocked || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
+		// Without the quarantine list, one that is still here would be fetched.
+		if dropStatus.Blocked || ordersErr != nil || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
 			break
 		}
 		if h.tried[dataset.DatasetID] < h.round {
@@ -337,7 +353,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 	if err == nil {
 		err = checkTorrent(dataset, metadata)
 	}
-	ctx, h.jobs[id] = context.WithCancel(ctx)
+	ctx = startJob(ctx, h.downloads, id)
 	h.active[id] = dataset.Size
 	h.running++
 	if err != nil {
@@ -486,7 +502,7 @@ func (h *holder) openHeld(ctx context.Context, drops map[string]struct{}) {
 	queue := slices.Concat(vouched, unchecked)
 	contexts := make([]context.Context, len(queue))
 	for i, dataset := range queue {
-		contexts[i], h.jobs[dataset.DatasetID] = context.WithCancel(ctx)
+		contexts[i] = startJob(ctx, h.opens, dataset.DatasetID)
 	}
 	go func() {
 		for i, dataset := range queue {
@@ -547,12 +563,13 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		h.saveState()
 		return
 	}
-	if cancel := h.jobs[id]; cancel != nil {
-		cancel()
-		delete(h.jobs, id)
+	jobs := h.downloads
+	if result.kind == opened {
+		jobs = h.opens
 	}
-	cancelled := h.cancelled[id]
-	delete(h.cancelled, id)
+	stopped := jobs[id].takenDown
+	jobs[id].cancel()
+	delete(jobs, id)
 	if result.seeding {
 		h.seeding[id] = true
 	}
@@ -561,7 +578,7 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	}
 	// What failed because the client is stopping, or because the dataset was
 	// taken down, did not fail.
-	failed := result.err != nil && ctx.Err() == nil && !cancelled
+	failed := result.err != nil && ctx.Err() == nil && !stopped
 	if failed {
 		h.tried[id] = h.round
 	}
@@ -575,7 +592,7 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		case failed:
 			h.problem(id, fmt.Errorf("not seeded yet: %w", result.err))
 		}
-		if cancelled {
+		if stopped {
 			h.replan(ctx)
 		}
 		return

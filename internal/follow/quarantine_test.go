@@ -567,6 +567,92 @@ func TestFollowAppliesADelete(t *testing.T) {
 	}
 }
 
+// A deleted dataset whose erase had to be skipped waits for the next completed
+// check. A download that ends in between must not erase it on the old one.
+func TestAnEraseIsNotMadeUpForBetweenChecks(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	f.delete(id)
+	v.apply(f)
+	f.clock.Advance(30 * day)
+
+	// For one check quarantine/ cannot be read. Nothing is downloaded either,
+	// because a dataset in there would look absent.
+	quarantine, aside := filepath.Join(v.dir, "quarantine"), filepath.Join(v.dir, "aside")
+	f.check(os.Rename(quarantine, aside))
+	f.check(os.WriteFile(quarantine, nil, 0o600))
+	added := f.add("data")
+	f.list(added)
+	v.apply(f)
+	if len(v.client.fetched) != 1 {
+		t.Errorf("fetched %v without knowing what is in quarantine", v.client.fetched)
+	}
+	f.check(os.Remove(quarantine))
+	f.check(os.Rename(aside, quarantine))
+
+	v.holder.replan(context.Background())
+	v.settle()
+	v.wantHeld(added.DatasetID)
+	v.wantQuarantined(id)
+	v.apply(f)
+	if v.onDisk(id) {
+		t.Error("the next completed check did not erase it")
+	}
+}
+
+// Another folder in the way stops a move, but neither the end of the quarantine
+// nor the piece check after a restore.
+func TestAFolderInTheWayOfAMove(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	deleted := f.delete(id)
+	v.apply(f)
+	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
+	f.void(deleted)
+	v.apply(f)
+	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
+	v.wantQuarantined(id)
+	// A crash just after the move must not find the old record.
+	state, err := v.store.LoadState()
+	f.check(err)
+	if record, ok := state.Dataset(id); ok {
+		t.Errorf("the state file still vouches for the dataset: %+v", record)
+	}
+
+	f.delete(id)
+	v.restart()
+	v.apply(f)
+	wantReason(t, v.reasons(EventHoldProblem), id, "not moved to quarantine")
+	f.clock.Advance(30*day - time.Second)
+	v.apply(f)
+	v.wantQuarantined(id)
+	f.clock.Advance(time.Second)
+	v.apply(f)
+	if v.onDisk(id) {
+		t.Error("a copy is still on disk after 30 days")
+	}
+}
+
+// A folder that goes missing while the client is off its guard is fetched
+// again, although the attempt to open it fails in the same pass.
+func TestAMissingFolderIsFetchedAgain(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	v.restart()
+	state, err := v.store.Rescan(f.clock.Now())
+	f.check(err)
+	v.holder.state = state
+	f.check(os.RemoveAll(filepath.Join(v.dir, id)))
+	v.apply(f)
+	v.wantHeld(id)
+}
+
 // The volunteer's own drop wins over an entry that lists the dataset again.
 func TestADroppedDatasetStaysInQuarantine(t *testing.T) {
 	f := newOrderFixture(t, 1)
