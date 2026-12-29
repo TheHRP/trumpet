@@ -39,7 +39,7 @@ There is no release yet, so the `wget` line will work only once there is one.
 | --- | --- | --- | --- |
 | `trumpet follow <feed address> --space <size>` | Partly working: keeps the index current, downloads no datasets yet | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset>` | Not built yet | Volunteer | Erases one dataset at once and never fetches it again |
-| `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>` and `--root <file>` |
+| `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>`, `--root <file>` and `--key-statement <file>` |
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from one dataset under their original names |
 | `trumpet survey <address>` | Not built yet | Anyone | Crawls the swarms and reports copies per dataset |
