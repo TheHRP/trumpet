@@ -57,6 +57,18 @@ type AppendOptions struct {
 	// operator key is never read here.
 	FeedKeyPath string
 
+	// AfterOnline, when non-nil, runs after the online append has seeded
+	// the new index and put the record, while the work-directory lock is
+	// still held and the client is still open. The long-lived CLI uses it
+	// to keep seeding and re-put items until interrupted.
+	AfterOnline func(ctx context.Context, client swarm.Client, result AppendResult) error
+
+	// Clock and RepublishInterval let a long dataset pass re-put the
+	// record before it expires. Nil uses the system clock and the
+	// approved one-hour interval.
+	Clock             Clock
+	RepublishInterval time.Duration
+
 	Now    time.Time
 	Stdout io.Writer
 	Stderr io.Writer
@@ -81,6 +93,9 @@ type DeletedDataset struct {
 	Directory      string
 	SeedingStopped bool
 	SeedingResumed bool
+	// Fingerprint describes the directory's files just before Append seeded
+	// them. It is set only with SeedingResumed.
+	Fingerprint string
 }
 
 // AppendResult is the outcome of one append.
@@ -98,9 +113,20 @@ type AppendResult struct {
 	NextRecordSeq   int64
 	RecordSequence  int64
 	RecordPut       bool
-	HeadEntryHash   string
-	SegmentsAdded   int
-	OnlinePending   bool
+	// IndexSeeded reports that the exact new index was seeded. The
+	// long-lived online loop may continue from this point even when a
+	// later record save or state write failed.
+	IndexSeeded bool
+	// SeedErrors reports that dataset stop/seed reconciliation had an
+	// error. The caller must re-run seeding rather than assume every
+	// listed dataset is served.
+	SeedErrors bool
+	// OnlineError is the error the online step returned, if any, so a
+	// long-lived caller can report it while it keeps seeding.
+	OnlineError   error
+	HeadEntryHash string
+	SegmentsAdded int
+	OnlinePending bool
 }
 
 type appendRun struct {
@@ -108,6 +134,7 @@ type appendRun struct {
 	options AppendOptions
 	work    *WorkDir
 	now     time.Time
+	stderr  io.Writer
 
 	verified  index.DirectoryVerification
 	address   keys.FeedAddress
@@ -130,6 +157,11 @@ type appendRun struct {
 	indexInfoHash    [20]byte
 	indexInfoText    string
 	nextRecord       int64
+	recordSequence   int64
+	recordPut        bool
+	indexSeeded      bool
+	seedErrors       bool
+	clock            Clock
 	state            publishState
 }
 
@@ -166,9 +198,19 @@ func Append(args ...any) (AppendResult, error) {
 		ctx:     ctx,
 		options: options,
 		now:     options.Now,
+		stderr:  options.Stderr,
+		clock:   options.Clock,
 	}
 	if run.now.IsZero() {
 		run.now = time.Now().UTC()
+	}
+	if run.stderr == nil {
+		run.stderr = io.Discard
+	} else {
+		run.stderr = &lockedWriter{w: run.stderr}
+	}
+	if run.clock == nil {
+		run.clock = systemClock{}
 	}
 	if options.WorkDir == "" {
 		return AppendResult{}, errors.New("publish: --work-dir is required")
@@ -208,14 +250,17 @@ func Append(args ...any) (AppendResult, error) {
 	if !options.NoSeed && options.FeedKeyPath == "" {
 		return AppendResult{}, errors.New("publish: --feed-key is required for an online append; use --no-seed for the offline half")
 	}
-	if !options.NoSeed && options.FeedKeyPath != "" {
+	if options.FeedKeyPath != "" {
 		feedKey, err := keys.Load(options.FeedKeyPath)
 		if err != nil {
 			return AppendResult{}, fmt.Errorf("publish: read feed key: %w", err)
 		}
-		if !bytes.Equal(feedKey.PublicKey(), verified.KeySet.FeedKey) {
+		if !options.NoSeed && !bytes.Equal(feedKey.PublicKey(), verified.KeySet.FeedKey) {
 			return AppendResult{}, errors.New("publish: --feed-key is not the current feed key")
 		}
+		// An offline append may be given the old hint key to restore
+		// root.item after a rotation, so it is not required to be the
+		// current feed key.
 		run.feedKey = feedKey
 	}
 	run.oldSegments = make([][]index.Entry, len(verified.Log.Segments))
@@ -259,15 +304,17 @@ func Append(args ...any) (AppendResult, error) {
 		IndexTorrent:    work.IndexTorrentPath(),
 		IndexInfoHash:   run.indexInfoHash,
 		IndexInfoText:   run.indexInfoText,
-		NextRecordSeq:   run.nextRecord,
+		NextRecordSeq:   reportNextRecordSequence(work, run.state.FeedKey, run.verified.Root.RootHash(), run.indexInfoText, run.nextRecord),
 		HeadEntryHash:   run.newEntries[len(run.newEntries)-1].Hash(),
 		SegmentsAdded:   len(run.newSegs),
 	}
 
 	online, err := run.online(result.IndexInfoHash)
-	result.NextRecordSeq = run.nextRecord
+	result.NextRecordSeq = reportNextRecordSequence(work, run.state.FeedKey, run.verified.Root.RootHash(), run.indexInfoText, run.nextRecord)
 	result.RecordSequence = online.sequence
 	result.RecordPut = online.put
+	result.IndexSeeded = run.indexSeeded
+	result.SeedErrors = run.seedErrors
 	result.OnlinePending = online.pending
 	stopped := make(map[string]bool, len(run.seedStops))
 	for _, stop := range run.seedStops {
@@ -283,10 +330,24 @@ func Append(args ...any) (AppendResult, error) {
 		result.SeedStops = append([]DeletedDataset(nil), run.seedStops...)
 		result.SeedResumes = append([]DeletedDataset(nil), run.seedResumes...)
 	}
-	if err != nil {
-		return result, err
+	result.OnlineError = err
+	if err == nil {
+		if !options.NoSeed && options.AfterOnline != nil {
+			if err := options.AfterOnline(run.ctx, run.client, result); err != nil {
+				return result, err
+			}
+		}
+		return result, nil
 	}
-	return result, nil
+	// Once the exact new index is seeded, a later DHT or disk error must
+	// not stop the archive from seeding it. Run the long-lived loop so the
+	// record is retried, then report the original failure when it stops.
+	if !options.NoSeed && options.AfterOnline != nil && run.indexSeeded {
+		if onlineErr := options.AfterOnline(run.ctx, run.client, result); onlineErr != nil {
+			return result, errors.Join(err, onlineErr)
+		}
+	}
+	return result, err
 }
 
 // AppendEntries is an alias for Append.
@@ -495,15 +556,26 @@ func (r *appendRun) stage() error {
 			return errors.New("publish: the verified key set names no feed key for publish state")
 		}
 	}
-	r.nextRecord, err = nextRecordSequence(r.work, feedKeyText, r.verified.Root.RootHash())
+	r.nextRecord, err = nextRecordSequence(r.work, feedKeyText, r.verified.Root.RootHash(), r.indexInfoText)
 	if err != nil {
 		return err
+	}
+	lastSequence, lastIndex, err := lastRecordForFeed(r.work, feedKeyText, r.verified.Root.RootHash())
+	if err != nil {
+		return fmt.Errorf("publish: read publish state: %w", err)
+	}
+	nextRecordIndex, err := nextRecordIndex(r.work, feedKeyText, r.verified.Root.RootHash())
+	if err != nil {
+		return fmt.Errorf("publish: read publish state: %w", err)
 	}
 	r.state = publishState{
 		Address:            addressText,
 		FeedKey:            feedKeyText,
 		IndexInfoHash:      r.indexInfoText,
 		NextRecordSequence: r.nextRecord,
+		LastRecordSequence: lastSequence,
+		LastRecordIndex:    lastIndex,
+		NextRecordIndex:    nextRecordIndex,
 	}
 	ok = true
 	return nil
@@ -567,11 +639,16 @@ func (r *appendRun) commit() error {
 			_ = os.Remove(r.work.FeedAddressPath())
 		}
 	}
-	if err := repairFeedAddress(r.work, r.state.Address); err != nil {
+	// An append never changes the feed key, so a missing root item must
+	// not block a takedown.
+	if err := warnRootItemHintUnavailable(r.stderr, writeHintRootItem(r.work, r.stderr, r.verified.Root, r.address, r.feedKey)); err != nil {
+		return err
+	}
+	if err := committedWriteError(r.stderr, repairFeedAddress(r.work, r.state.Address)); err != nil {
 		removeNewAddress()
 		return fmt.Errorf("publish: write feed address: %w", err)
 	}
-	if err := writePublishState(r.work, r.state); err != nil {
+	if err := committedWriteError(r.stderr, writePublishState(r.work, r.state)); err != nil {
 		removeNewAddress()
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
@@ -631,16 +708,26 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 		return result, nil
 	}
 	var firstErr error
+	var datasetErr error
 	remember := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	rememberDataset := func(err error) {
+		if err != nil && datasetErr == nil {
+			datasetErr = err
+		}
+		remember(err)
+	}
 	for i := range r.seedStops {
+		if err := r.ctx.Err(); err != nil {
+			return result, err
+		}
 		stop := &r.seedStops[i]
 		id, err := dataset.ParseDatasetID(stop.DatasetID)
 		if err != nil {
-			remember(fmt.Errorf("publish: delete dataset ID %q: %w", stop.DatasetID, err))
+			rememberDataset(fmt.Errorf("publish: delete dataset ID %q: %w", stop.DatasetID, err))
 			continue
 		}
 		err = client.StopSeeding([20]byte(id))
@@ -650,76 +737,190 @@ func (r *appendRun) online(infoHash [20]byte) (onlineResult, error) {
 		case errors.Is(err, swarm.ErrTorrentNotFound), errors.Is(err, swarm.ErrOffline):
 			// The archive was not seeding it from this client.
 		default:
-			remember(fmt.Errorf("publish: stop seeding dataset %s: %w", stop.DatasetID, err))
+			rememberDataset(fmt.Errorf("publish: stop seeding dataset %s: %w", stop.DatasetID, err))
 		}
 	}
+
+	// The index and the record come first. A takedown must not wait for a
+	// full pass over every dataset before followers can see it.
+	indexSeeded := false
+	if r.options.SeedIndex == nil {
+		result.pending = true
+	} else if err := r.options.SeedIndex(r.ctx, client, r.indexTorrent.Metadata, infoHash); err != nil {
+		remember(fmt.Errorf("publish: seed new index: %w", err))
+	} else {
+		indexSeeded = true
+		r.indexSeeded = true
+	}
+	// The root item and key-statement items go before the record, as in
+	// Online.Start: a record alone does not let a new client bootstrap.
+	items := r.onlineItems()
+	itemsFailed := items.putRootAndStatements(r.ctx)
+	if indexSeeded {
+		if r.options.FeedKeyPath == "" {
+			result.pending = true
+		} else if err := r.publishRecord(infoHash); err != nil {
+			remember(err)
+		}
+	}
+
+	if err := r.resumeDatasets(client, infoHash, indexSeeded, items, itemsFailed); err != nil {
+		rememberDataset(err)
+	}
+	r.seedErrors = datasetErr != nil
+	result.sequence = r.recordSequence
+	result.put = r.recordPut
+	return result, firstErr
+}
+
+// onlineItems builds the item-only view of the online half used during
+// the dataset pass. It puts root and key-statement items but never writes
+// publish-state, so it cannot race the record state.
+func (r *appendRun) onlineItems() *Online {
+	return &Online{
+		work:     r.work,
+		client:   r.client,
+		feedKey:  r.feedKey,
+		address:  r.address,
+		root:     r.verified.Root,
+		verified: r.verified,
+		clock:    r.clock,
+		stderr:   r.stderr,
+		saveItem: func(work *WorkDir, name string, item feed.Item) error {
+			return saveWorkItem(work, name, item, r.stderr)
+		},
+	}
+}
+
+// resumeDatasets seeds every listed or retired dataset the archive holds.
+// It runs after the record so a slow pass cannot delay a takedown; the
+// long-lived online loop retries failures.
+func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, indexSeeded bool, items *Online, itemsFailed bool) error {
+	var firstErr error
+	remember := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	putRecord := func() bool {
+		if !indexSeeded || r.options.FeedKeyPath == "" {
+			return false
+		}
+		if err := r.publishRecord(infoHash); err != nil {
+			fmt.Fprintf(r.stderr, "trumpet publish: re-put DHT record: %v; will retry\n", err)
+			return true
+		}
+		return false
+	}
+
+	// A dataset pass can take hours. Keep the root item, key-statement
+	// items and record fresh while it runs, not only between datasets.
+	stopTicker := startPutTicker(r.ctx, r.clock, r.options.RepublishInterval, itemsFailed || !r.recordPut, func() bool {
+		itemsFailed := items.putRootAndStatements(r.ctx)
+		return putRecord() || itemsFailed
+	})
+	defer stopTicker()
+
 	for i := range r.seedResumes {
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
 		resume := &r.seedResumes[i]
-		if err := ensureRealDir(resume.Directory, false); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				remember(fmt.Errorf("publish: inspect dataset %s: %w", resume.DatasetID, err))
-			}
-			// The archive does not hold this dataset as a real
-			// directory; there is nothing to seed.
-			continue
-		}
-		torrent, err := client.SeedNamed(r.ctx, resume.Directory, resume.Name, swarm.DefaultPieceLength)
-		if err != nil {
-			remember(fmt.Errorf("publish: resume seeding dataset %s: %w", resume.DatasetID, err))
-			continue
-		}
 		wantID, err := dataset.ParseDatasetID(resume.DatasetID)
 		if err != nil {
-			if stopErr := client.StopSeeding(torrent.InfoHash); stopErr != nil && !errors.Is(stopErr, swarm.ErrTorrentNotFound) && !errors.Is(stopErr, swarm.ErrOffline) {
-				remember(fmt.Errorf("publish: stop unexpected torrent for dataset %s: %w", resume.DatasetID, stopErr))
-			}
 			remember(fmt.Errorf("publish: resume seeding dataset %s: %w", resume.DatasetID, err))
 			continue
 		}
-		if torrent.InfoHash != [20]byte(wantID) {
-			if stopErr := client.StopSeeding(torrent.InfoHash); stopErr != nil && !errors.Is(stopErr, swarm.ErrTorrentNotFound) && !errors.Is(stopErr, swarm.ErrOffline) {
-				remember(fmt.Errorf("publish: stop unexpected torrent for dataset %s: %w", resume.DatasetID, stopErr))
+		stopWanted := func() {
+			if err := client.StopSeeding([20]byte(wantID)); err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) && !errors.Is(err, swarm.ErrOffline) {
+				remember(fmt.Errorf("publish: stop seeding dataset %s: %w", resume.DatasetID, err))
 			}
-			remember(fmt.Errorf("publish: dataset %s files no longer hash to their dataset ID", resume.DatasetID))
+		}
+		if err := ensureRealDir(resume.Directory, false); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(r.stderr, "trumpet publish: dataset %s is listed but its files are not in the work directory\n", resume.DatasetID)
+			} else {
+				remember(fmt.Errorf("publish: inspect dataset %s: %w", resume.DatasetID, err))
+			}
+			// A missing or unusable directory must not leave the old
+			// torrent advertised for this dataset.
+			stopWanted()
+			continue
+		}
+		// Take the fingerprint before the seed verifies the files, so a
+		// later edit always looks changed to the online half.
+		fingerprint, err := datasetFingerprint(resume.Directory)
+		if err != nil {
+			remember(fmt.Errorf("publish: inspect dataset %s: %w", resume.DatasetID, err))
+			stopWanted()
+			continue
+		}
+		if err := seedDataset(r.ctx, client, r.work, r.stderr, resume.DatasetID, resume.Name, resume.Directory, [20]byte(wantID)); err != nil {
+			remember(err)
+			stopWanted()
 			continue
 		}
 		resume.SeedingResumed = true
+		resume.Fingerprint = fingerprint
 	}
-	if r.options.SeedIndex == nil {
-		result.pending = true
-		return result, ErrAppendOnlinePending
-	}
-	if err := r.options.SeedIndex(r.ctx, client, r.indexTorrent.Metadata, infoHash); err != nil {
-		return result, fmt.Errorf("publish: seed new index: %w", err)
-	}
-	if r.options.FeedKeyPath == "" {
-		result.pending = true
-		return result, firstErr
-	}
-	record, err := feed.SignRecord(r.verified.Root.RootHash(), infoHash, r.nextRecord, r.feedKey)
+	// The end of a dataset can be the longest step; refresh once more
+	// before the long-lived loop takes over. Stop the ticker first so it
+	// cannot overlap this final refresh on the same item state.
+	stopTicker()
+	items.putRootAndStatements(r.ctx)
+	putRecord()
+	return firstErr
+}
+
+// publishRecord plans, reserves and puts the DHT record. It updates the
+// run's record sequence and put flag as soon as the put succeeds, so the
+// result is accurate even when a later save fails.
+func (r *appendRun) publishRecord(infoHash [20]byte) error {
+	plan, err := planRecord(r.ctx, r.client, r.work, r.state, r.verified.Root, r.feedKey, infoHash)
 	if err != nil {
-		return result, fmt.Errorf("publish: sign DHT record: %w", err)
+		return fmt.Errorf("publish: prepare DHT record: %w", err)
 	}
-	sequence := r.nextRecord
-	// Reserve the sequence before the put. A failed put may leave a gap,
-	// but a local save failure can never make the next append reuse a
-	// sequence this one already put.
-	r.nextRecord++
+	r.nextRecord = plan.sequence
+	if r.state.NextRecordSequence > r.nextRecord {
+		r.nextRecord = r.state.NextRecordSequence
+	}
+	if !plan.reuse && plan.sequence >= r.state.NextRecordSequence {
+		reserved, err := reserveRecordForPut(r.work, r.stderr, r.state, plan.sequence, dataset.FormatDatasetID(infoHash))
+		r.state = reserved
+		if err != nil {
+			return fmt.Errorf("publish: reserve DHT record sequence: %w", err)
+		}
+	}
+	if err := feed.PutRecord(r.ctx, r.client, plan.record.Item); err != nil {
+		return fmt.Errorf("publish: put DHT record: %w", err)
+	}
+	r.recordSequence = plan.sequence
+	r.recordPut = true
+	r.nextRecord = followingRecordSequence(plan.sequence)
+	if r.state.NextRecordSequence > r.nextRecord {
+		r.nextRecord = r.state.NextRecordSequence
+	}
+	if !plan.reuse || plan.save {
+		if err := saveWorkItem(r.work, recordItemFileName, plan.record.Item, r.stderr); err != nil {
+			return fmt.Errorf("publish: save DHT record: %w", err)
+		}
+	}
+	// The last successful sequence and its index are written only after
+	// the put. A failed put leaves them untouched, so the retry uses the
+	// same sequence and never lowers it.
+	r.state.IndexInfoHash = dataset.FormatDatasetID(infoHash)
+	r.state.LastRecordSequence = plan.sequence
+	r.state.LastRecordIndex = dataset.FormatDatasetID(infoHash)
+	reservedIndex := r.state.NextRecordIndex
+	reservedSequence := r.state.NextRecordSequence
 	r.state.NextRecordSequence = r.nextRecord
+	if reservedIndex == dataset.FormatDatasetID(infoHash) && reservedSequence <= plan.sequence {
+		r.state.NextRecordIndex = ""
+	}
 	if err := writePublishState(r.work, r.state); err != nil {
-		return result, fmt.Errorf("publish: reserve DHT record sequence: %w", err)
+		if warn := committedWriteError(r.stderr, err); warn != nil {
+			return fmt.Errorf("publish: write publish state: %w", warn)
+		}
 	}
-	if err := feed.PutRecord(r.ctx, client, record.Item); err != nil {
-		return result, fmt.Errorf("publish: put DHT record: %w", err)
-	}
-	result.sequence = sequence
-	result.put = true
-	recordPath, err := r.work.Resolve("dht-record.item")
-	if err != nil {
-		return result, fmt.Errorf("publish: resolve DHT record path: %w", err)
-	}
-	if err := feed.SaveRecord(recordPath, record); err != nil {
-		return result, fmt.Errorf("publish: save DHT record: %w", err)
-	}
-	return result, firstErr
+	return nil
 }
