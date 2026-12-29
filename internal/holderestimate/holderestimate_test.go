@@ -89,9 +89,10 @@ type peerList struct {
 	full      map[string]bool
 	connected []swarm.Peer
 	asked     chan string
+	err       error
 }
 
-func (p peerList) Peers([20]byte) ([]swarm.Peer, error) { return p.connected, nil }
+func (p peerList) Peers([20]byte) ([]swarm.Peer, error) { return p.connected, p.err }
 
 func (p peerList) ClaimsAll(_ context.Context, _ [20]byte, peer string, pieces int) (bool, error) {
 	if pieces != 3 {
@@ -117,45 +118,54 @@ func TestCount(t *testing.T) {
 		}
 		return addresses
 	}
-	count := func(p peerList, addresses []string, self bool) (int, error) {
-		return Count(t.Context(), p, [20]byte{1}, 2*swarm.DefaultPieceLength+1, addresses, self, make(chan struct{}, 2))
+	count := func(p peerList, addresses []string) (int, error) {
+		return Count(t.Context(), p, [20]byte{1}, 2*swarm.DefaultPieceLength+1, addresses, make(chan struct{}, 2))
 	}
 	for _, test := range []struct {
 		name      string
 		addresses []string
-		self      bool
 		want      int
 	}{
-		{"no peers", nil, false, 0},
-		{"only this client", nil, true, 1},
-		{"full-claim peers", []string{"192.0.2.1:1", "192.0.2.2:1", "[2001:db8::1]:1"}, true, 4},
-		{"two ports on one host", []string{"192.0.2.1:1", "192.0.2.1:2", "[::ffff:192.0.2.1]:1"}, false, 1},
-		{"a downloader and a silent peer", []string{"192.0.2.3:1", "192.0.2.4:1", "192.0.2.2:1"}, false, 1},
-		{"bad addresses", []string{"", "192.0.2.1", "192.0.2.1:0"}, false, 0},
-		{"the most addresses", many(MaxAddresses), false, 1},
+		{"no peers", nil, 0},
+		{"full-claim peers", []string{"192.0.2.1:1", "192.0.2.2:1", "[2001:db8::1]:1"}, 3},
+		{"two ports on one host", []string{"192.0.2.1:1", "192.0.2.1:2", "[::ffff:192.0.2.1]:1"}, 1},
+		{"a downloader and a silent peer", []string{"192.0.2.3:1", "192.0.2.4:1", "192.0.2.2:1"}, 1},
+		{"bad addresses", []string{"", "192.0.2.1", "192.0.2.1:0"}, 0},
+		{"the most addresses", many(MaxAddresses), 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got, err := count(swarmOf(), test.addresses, test.self); err != nil || got != test.want {
+			if got, err := count(swarmOf(), test.addresses); err != nil || got != test.want {
 				t.Errorf("count = %d, %v, want %d", got, err, test.want)
 			}
 		})
 	}
 
 	hostile := swarmOf()
-	if _, err := count(hostile, many(MaxAddresses+1), false); !errors.Is(err, ErrTooManyAddresses) || len(hostile.asked) != 0 {
+	if _, err := count(hostile, many(MaxAddresses+1)); !errors.Is(err, ErrTooManyAddresses) || len(hostile.asked) != 0 {
 		t.Errorf("too many addresses: %v after %d connections", err, len(hostile.asked))
 	}
 
 	// A peer already connected from another port is not dialled again. One that
 	// the DHT did not name does not count.
 	known := swarmOf(swarm.Peer{Address: "192.0.2.4:50000", ClaimsAll: true}, swarm.Peer{Address: "192.0.2.9:1", ClaimsAll: true})
-	if got, err := count(known, []string{"192.0.2.4:1"}, false); err != nil || got != 1 || len(known.asked) != 0 {
+	if got, err := count(known, []string{"192.0.2.4:1"}); err != nil || got != 1 || len(known.asked) != 0 {
 		t.Errorf("a connected holder: count = %d, %v after %d connections", got, err, len(known.asked))
+	}
+
+	// A torrent that is not open is normal. A client that is not running is not.
+	closed := swarmOf()
+	closed.err = swarm.ErrTorrentNotFound
+	if got, err := count(closed, []string{"192.0.2.1:1"}); err != nil || got != 1 {
+		t.Errorf("without the torrent open: count = %d, %v", got, err)
+	}
+	closed.err = errors.New("not running")
+	if got, err := count(closed, []string{"192.0.2.1:1"}); !errors.Is(err, closed.err) {
+		t.Errorf("a client that is not running gives %d, %v, not an error", got, err)
 	}
 
 	stopped, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := Count(stopped, swarmOf(), [20]byte{1}, 1, nil, true, nil); !errors.Is(err, context.Canceled) {
+	if _, err := Count(stopped, swarmOf(), [20]byte{1}, 1, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("a stopping client gives %v, not a count", err)
 	}
 }

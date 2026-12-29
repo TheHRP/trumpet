@@ -46,11 +46,11 @@ type Peers interface {
 	ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, pieces int) (bool, error)
 }
 
-// Count reduces the addresses of one DHT peer lookup to a number of holders:
-// the distinct IPs with a full-claim peer, plus one if this client is a holder
-// itself. size is the size in the dataset's add entry. Each connection takes a
-// place in slots, which callers may share.
-func Count(ctx context.Context, client Peers, datasetID [20]byte, size int64, addresses []string, self bool, slots chan struct{}) (int, error) {
+// Count reduces the addresses of one DHT peer lookup to a number of other
+// holders: the distinct IPs with a full-claim peer. A caller that is a holder
+// adds itself. size is the size in the dataset's add entry. Each connection
+// takes a place in slots, which callers may share.
+func Count(ctx context.Context, client Peers, datasetID [20]byte, size int64, addresses []string, slots chan struct{}) (int, error) {
 	asked := make(map[netip.AddrPort]bool)
 	for _, address := range addresses {
 		if parsed, err := netip.ParseAddrPort(address); err == nil && parsed.Port() != 0 {
@@ -62,8 +62,12 @@ func Count(ctx context.Context, client Peers, datasetID [20]byte, size int64, ad
 	}
 
 	connected := make(map[netip.Addr]bool)
-	// An error means the torrent is not open here, so no peer is connected.
-	peers, _ := client.Peers(datasetID)
+	// A torrent that is not open here has no connected peers. After any other
+	// error the client could ask no one, which must not look like no holders.
+	peers, err := client.Peers(datasetID)
+	if err != nil && !errors.Is(err, swarm.ErrTorrentNotFound) {
+		return 0, err
+	}
 	for _, peer := range peers {
 		if parsed, err := netip.ParseAddrPort(peer.Address); err == nil && peer.ClaimsAll {
 			connected[parsed.Addr().Unmap()] = true
@@ -102,9 +106,6 @@ func Count(ctx context.Context, client Peers, datasetID [20]byte, size int64, ad
 	// Peers not asked because the client is stopping are not missing holders.
 	if err := ctx.Err(); err != nil {
 		return 0, err
-	}
-	if self {
-		return len(holders) + 1, nil
 	}
 	return len(holders), nil
 }

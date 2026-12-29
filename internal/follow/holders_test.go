@@ -99,6 +99,36 @@ func TestHolderEstimateFromTheSwarm(t *testing.T) {
 	}
 }
 
+// A held dataset is not counted without this client: not while it is checked
+// after the state file was lost, and not when it was completed mid-round.
+func TestHolderSampleIncludesThisClient(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.nearClient(1, roomForAll)
+	v.follow(f.datasets)
+	f.check(os.Remove(filepath.Join(v.dir, "state")))
+	v.restart()
+	v.holder.check(t.Context(), f.datasets)
+	v.holder.swarmUpkeep(t.Context())
+	if !v.holder.checking || v.holder.sampling {
+		t.Errorf("checking = %v, sampling = %v, want no sample during the check", v.holder.checking, v.holder.sampling)
+	}
+	v.settle()
+	v.upkeep()
+	if got := v.holder.state.HolderSamples(id).Counts; !slices.Equal(got, []int{1}) {
+		t.Errorf("counts after the check = %v, want this client", got)
+	}
+
+	late := f.nearClient(100, holdSize)
+	late.follow(f.datasets)
+	late.holder.swarmUpkeep(t.Context())
+	late.holder.seeding[id] = true
+	late.settle()
+	if got := late.holder.state.HolderSamples(id).Counts; !slices.Equal(got, []int{2}) {
+		t.Errorf("counts = %v, want the first client and this one, which finished during the round", got)
+	}
+}
+
 // A DHT that does not answer is a missed slot, not a dataset without holders.
 func TestHolderLookupTimeoutIsAMissedSlot(t *testing.T) {
 	f := newHoldFixture(t, 1)

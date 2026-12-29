@@ -96,7 +96,7 @@ func (h *holder) sampleHolders(ctx context.Context) {
 	})
 	var datasets []holderestimate.Dataset
 	for id := range candidates {
-		if held, _ := h.state.Dataset(id); held.Complete && !h.seeding[id] && h.checking {
+		if _, onDisk := h.state.Dataset(id); onDisk && !h.seeding[id] && h.checking {
 			continue // about to be seeded; a count now would leave this client out
 		}
 		datasets = append(datasets, holderestimate.Dataset{
@@ -109,7 +109,7 @@ func (h *holder) sampleHolders(ctx context.Context) {
 	}
 	var jobs []holdResult
 	for _, dataset := range due[:min(len(due), samplesPerRound)] {
-		jobs = append(jobs, holdResult{kind: sampled, dataset: candidates[dataset.ID], seeding: h.seeding[dataset.ID]})
+		jobs = append(jobs, holdResult{kind: sampled, dataset: candidates[dataset.ID]})
 	}
 	h.sampling = true
 	h.running++
@@ -117,14 +117,15 @@ func (h *holder) sampleHolders(ctx context.Context) {
 		connections := make(chan struct{}, sampleConnections)
 		eachAtOnce(jobs, samplesAtOnce, func(job holdResult) {
 			job.at = h.clock.Now()
-			job.holders, job.err = h.countHolders(ctx, job.dataset, job.seeding, connections)
+			job.holders, job.err = h.countHolders(ctx, job.dataset, connections)
 			h.results <- job
 		})
 		h.results <- holdResult{kind: samplingDone}
 	}()
 }
 
-func (h *holder) countHolders(ctx context.Context, dataset index.Dataset, self bool, connections chan struct{}) (int, error) {
+// countHolders counts the other holders of a dataset.
+func (h *holder) countHolders(ctx context.Context, dataset index.Dataset, connections chan struct{}) (int, error) {
 	id := datasetInfoHash(dataset.DatasetID)
 	lookupCtx, cancel := withTimeout(ctx, h.clock, DHTTimeout, ErrDHTTimeout)
 	addresses, err := h.client.FindPeers(lookupCtx, id)
@@ -132,10 +133,12 @@ func (h *holder) countHolders(ctx context.Context, dataset index.Dataset, self b
 	if err != nil {
 		return 0, err
 	}
-	return holderestimate.Count(ctx, h.client, id, dataset.Size, addresses, self, connections)
+	return holderestimate.Count(ctx, h.client, id, dataset.Size, addresses, connections)
 }
 
-// recordSample puts one sample, or a missed one, in the state cache.
+// recordSample puts one sample, or a missed one, in the state cache. It adds
+// this client to the count here, because a download may have ended since the
+// round was planned.
 func (h *holder) recordSample(ctx context.Context, result holdResult) {
 	if result.err != nil && ctx.Err() != nil {
 		return // the client is stopping; the slot is not missed yet
@@ -144,6 +147,9 @@ func (h *holder) recordSample(ctx context.Context, result holdResult) {
 	if result.err != nil {
 		samples = holderestimate.Miss(samples, result.at)
 	} else {
+		if h.seeding[result.dataset.DatasetID] {
+			result.holders++
+		}
 		samples = holderestimate.Record(samples, result.at, result.holders)
 	}
 	if err := h.state.SetHolderSamples(samples); err != nil {

@@ -176,7 +176,7 @@ func TestHolderSamplesRecord(t *testing.T) {
 			t.Errorf("%q is written as %q, %v", test.fields, text, err)
 		}
 	}
-	for _, fields := range []string{"counts=1", "start=1", "start=x\tcounts=1", "start=1\tcounts=-1", "start=1\tcounts=1,,2", "start=1\tcounts=99999999999"} {
+	for _, fields := range []string{"counts=1", "start=1", "start=x\tcounts=1", "start=1\tcounts=-1", "start=1\tcounts=1,,2", "start=1\tcounts=2147483647", "start=1\tcounts=1,1,1,1,1,1,1,1,1"} {
 		if _, err := parseState([]byte(line(id, fields))); !errors.Is(err, ErrStateCorrupt) {
 			t.Errorf("%q gives %v", fields, err)
 		}

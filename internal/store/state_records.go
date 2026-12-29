@@ -282,6 +282,9 @@ func (s *State) Quarantines() []QuarantineState {
 	return out
 }
 
+// maxHolderCounts is the seven slots of an estimate and the one in progress.
+const maxHolderCounts = 8
+
 // HolderSamples is the root state-cache record of one dataset's holder samples.
 // Counts holds one count for each 24-hour slot in a row, from the slot that
 // begins at Start. Without counts, the slot at Start had a lookup that gave
@@ -484,7 +487,9 @@ func parseHolderSamples(record StateRecord) (HolderSamples, error) {
 	}
 	for text := range strings.SplitSeq(countsText, ",") {
 		count, err := parseDecimal(text)
-		if err != nil || count > math.MaxInt32 {
+		// The limits keep a damaged record from stopping new samples for years,
+		// and the sum of its counts inside a 32-bit int.
+		if err != nil || len(samples.Counts) == maxHolderCounts || count > math.MaxInt32/maxHolderCounts {
 			return HolderSamples{}, fmt.Errorf("invalid holder counts %q", countsText)
 		}
 		samples.Counts = append(samples.Counts, int(count))
