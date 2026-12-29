@@ -733,10 +733,11 @@ func TestOutdated(t *testing.T) {
 	o := newOrderFixture(t, 1)
 	f := o.keys
 	f.publish(f.versionDir(1), f.log(t, o.entries), 1)
-	if _, err := f.follow.CheckOnce(context.Background()); err != nil {
+	result, err := f.follow.CheckOnce(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	checks := f.follow.checks.Load()
+	checks := result.check
 	held, _ := f.follow.CurrentIndex()
 	if f.follow.outdated(held, checks, &recordMessages{}) {
 		t.Error("the held index is outdated by itself")
@@ -885,6 +886,29 @@ func TestACopyInQuarantineBesideTheActiveOne(t *testing.T) {
 		t.Errorf("the active copy is not seeded: %v", err)
 	}
 	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
+}
+
+// A file in the place of the dataset folder blocks a restore, and a download that
+// could only fail is not started.
+func TestAFileInTheWayOfARestore(t *testing.T) {
+	f := newOrderFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.apply(f)
+	deleted := f.delete(id)
+	v.apply(f)
+	file := filepath.Join(v.dir, id)
+	f.check(os.WriteFile(file, nil, 0o600))
+	f.void(deleted)
+	v.apply(f)
+	v.wantQuarantined(id)
+	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")
+	if started := v.count(EventDatasetStarted); started != 1 {
+		t.Errorf("%d downloads started, want only the first one", started)
+	}
+	f.check(os.Remove(file))
+	v.apply(f)
+	v.wantHeld(id)
 }
 
 // A folder that goes missing while the client is off its guard is fetched

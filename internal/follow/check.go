@@ -27,9 +27,10 @@ import (
 // the held index stays current and seeding continues. The returned error
 // reports why the check did not complete.
 func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
-	f.checks.Add(1)
+	check := f.checks.Add(1)
 	f.mu.Lock()
 	result, err := f.checkOnceLocked(ctx)
+	result.check = check
 	if ctx.Err() == nil {
 		// A rejected candidate has already been reported as one.
 		if err != nil && !errors.Is(err, ErrCandidateRejected) {

@@ -209,6 +209,8 @@ type Result struct {
 	Adopted         bool
 	Rejected        bool
 	Reason          error
+
+	check int64 // the number of this check, from Follower.checks
 }
 
 // FirstSeenRecorder is the durable first-seen log the one-shot path needs.

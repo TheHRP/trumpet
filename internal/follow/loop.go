@@ -25,7 +25,7 @@ func (f *Follower) Run(ctx context.Context) error {
 	defer stop()
 	hold, stopHold := f.startHold(ctx, messages)
 	defer stopHold()
-	hold(time.Time{})
+	hold(time.Time{}, 0)
 	for {
 		result, checkErr := f.CheckOnce(ctx)
 		if err := f.opts.Store.CheckPresent(); err != nil {
@@ -34,7 +34,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
-		hold(completedCheck(result, checkErr, f.heldHash()))
+		hold(completedCheck(result, checkErr, f.heldHash()), result.check)
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {
@@ -49,7 +49,7 @@ func (f *Follower) Run(ctx context.Context) error {
 				before := f.heldHash()
 				f.checkPeerRecord(ctx, messages)
 				if f.heldHash() != before {
-					hold(time.Time{})
+					hold(time.Time{}, 0)
 				}
 			case <-f.nextRetirement():
 				f.mu.Lock()

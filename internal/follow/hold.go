@@ -148,9 +148,9 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 // not hold up downloads. notify hands it the held index and the start of the
 // feed check that has just completed, or zero; stop ends it and waits for its
 // downloads to end.
-func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (notify func(checked time.Time), stop func()) {
+func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (notify func(checked time.Time, check int64), stop func()) {
 	if f.opts.Hold == nil {
-		return func(time.Time) {}, func() {}
+		return func(time.Time, int64) {}, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	h := newHolder(*f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
@@ -167,8 +167,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		defer close(done)
 		h.run(ctx, logs)
 	}()
-	notify = func(checked time.Time) {
-		checks := f.checks.Load()
+	notify = func(checked time.Time, check int64) {
 		held, ok := f.CurrentIndex()
 		if !ok {
 			return
@@ -177,7 +176,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		if !ok {
 			return
 		}
-		log.outdated = func() bool { return f.outdated(held, checks, messages) }
+		log.outdated = func() bool { return f.outdated(held, check, messages) }
 		select {
 		case logs <- log:
 		case <-ctx.Done():
@@ -190,10 +189,10 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 }
 
 // outdated reports whether the follower has moved on from held, has started
-// another feed check since the first checks ones, or knows of a newer record from
+// another feed check since the one numbered check, or knows of a newer record from
 // a peer whose index it could not get yet. Each may mean that a deleted dataset is
 // listed again. The later check hands over its own result.
-func (f *Follower) outdated(held index.DirectoryVerification, checks int64, messages *recordMessages) bool {
+func (f *Follower) outdated(held index.DirectoryVerification, check int64, messages *recordMessages) bool {
 	current, ok := f.CurrentIndex()
 	if !ok || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet) {
 		return true
@@ -201,7 +200,7 @@ func (f *Follower) outdated(held index.DirectoryVerification, checks int64, mess
 	// Last, because CurrentIndex can wait for a whole feed check, and a record
 	// can arrive meanwhile.
 	record, _ := messages.newest()
-	return record != nil || f.checks.Load() != checks
+	return record != nil || f.checks.Load() != check
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan heldLog) {

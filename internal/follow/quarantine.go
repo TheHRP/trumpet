@@ -153,6 +153,10 @@ func (h *holder) applyOrders(ctx context.Context, drops map[string]struct{}, dro
 		if active[id] {
 			// Not from this client. The active copy is seeded as usual.
 			h.problemOnce(id, errors.New("listed again, but a copy is still in quarantine, because the dataset folder exists too; that copy is left alone"))
+			if _, folder := h.state.Dataset(id); !folder {
+				// A file or a link, which a download could not replace either.
+				h.tried[id] = h.round
+			}
 			continue
 		}
 		if err := h.restore(id); err != nil {
