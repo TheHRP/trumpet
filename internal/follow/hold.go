@@ -90,10 +90,11 @@ type holder struct {
 	// drops is the local drop list as last read. Rescue (TOOT-11) must leave
 	// these datasets out, as fill does.
 	drops map[string]struct{}
-	// erased holds what a drop erased until a waiting command is told, or for
-	// dropAnswerTime.
+	// erased holds what a drop erased for dropAnswerTime, and longer while a
+	// waiting command could not be told or the erase fails.
 	erased map[string]eraseResult
-	// eraseTries counts the failed erases of each dropped dataset.
+	// eraseTries counts the failed erases of each dropped dataset, at most one
+	// per DropCheckInterval.
 	eraseTries map[string]int
 	results    chan holdResult
 	// saved is when the state file was last written.
@@ -556,7 +557,8 @@ func (h *holder) openNext(ctx context.Context) {
 		next := h.queue[0]
 		h.queue = h.queue[1:]
 		id := next.dataset.DatasetID
-		if _, dropped := h.drops[id]; dropped || h.jobs[id] != nil {
+		// A dataset whose folder went away may have been downloaded meanwhile.
+		if _, dropped := h.drops[id]; dropped || h.jobs[id] != nil || h.seeding[id] {
 			continue
 		}
 		ctx := h.startJob(ctx, id)

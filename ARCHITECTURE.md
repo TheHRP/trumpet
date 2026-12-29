@@ -284,7 +284,8 @@ The details, fixed by TOOT-53:
 - **What a drop names.** One dataset ID, in lower case; not a name, a collection or a pattern. A catalog is a dataset and can be dropped. An index cannot: the ID of an index version on disk is refused before anything is written.
 - **What it erases.** `<dataset ID>/`, `quarantine/<dataset ID>/` and `partial/<dataset ID>/`. The cached public metadata, `torrents/<dataset ID>.torrent`, stays.
 - **Data directory.** `drop` never creates one. A folder that is missing, empty or not Trumpet's is refused.
-- **An erase that fails.** The running client tries it again every second and answers with the reason after the third try. `drop` then prints it and exits with code 1. A later start of `follow`, or the same drop again, also finishes it.
+- **An erase that fails.** The running client tries it again every second, and at once when a download or piece check ends. It answers with the reason after three failed tries that are each at least a second apart. `drop` then prints it and exits with code 1. A later start of `follow`, or the same drop again, also finishes it.
+- **Overlapping drops.** The client keeps the result of an erase for 2 seconds, so every `drop` that overlaps the erase gets the same answer.
 - **A lost drop list.** With a client running, `drop` refuses, because only the lock holder may replace the list. With no client running it records the drop in a new list and leaves `drops.blocked` in place.
 - **No way back.** There is no command that takes a drop back.
 

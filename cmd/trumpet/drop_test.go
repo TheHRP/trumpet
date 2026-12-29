@@ -198,6 +198,28 @@ func TestDropWithARunningClient(t *testing.T) {
 	}
 }
 
+// A drop does not wait for the feed, which may never be found.
+func TestDropWhileFollowWaitsForItsFeed(t *testing.T) {
+	h := newFollowHarness(t, "open", testPolicy, false)
+	h.swarm.DHT.LoseAll()
+	h.during = func() {} // lets the clock run for drops
+	var code int
+	var stdout, stderr string
+	h.onWait = func(int, time.Duration) {
+		writeDropFile(t, filepath.Join(h.dataDir, dropID, "file"), 50)
+		code, stdout, stderr = runDropTest(dropID, "--data-dir", h.dataDir)
+		h.publish()
+	}
+	followCode, _, followErr := h.run("--space", "200G")
+	if followCode != 0 || h.waits != 1 || code != 0 || stderr != "" {
+		t.Fatalf("follow gave %d after %d waits and drop %d; stderr:\n%s%s", followCode, h.waits, code, followErr, stderr)
+	}
+	wantText(t, "drop's stdout", stdout, "Erased your copy of "+dropID, "50 bytes freed")
+	if _, err := os.Stat(filepath.Join(h.dataDir, dropID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the dropped dataset is still there: %v", err)
+	}
+}
+
 // A client that does not answer is not a success, and one that has gone does
 // not matter: drop then does the work itself.
 func TestDropWhenTheClientDoesNotAnswer(t *testing.T) {
@@ -236,12 +258,13 @@ func TestDropWhenTheClientDoesNotAnswer(t *testing.T) {
 	}
 
 	// An answer that comes during the last wait still counts.
+	answer := store.DropAnswer{Found: true, Freed: 7}
 	onPoll = func() {
 		requests, err := client.DropRequests()
 		if err != nil || len(requests) != 1 {
 			t.Fatalf("DropRequests = %+v, %v", requests, err)
 		}
-		if err := client.AnswerDrop(requests[0], store.DropAnswer{Found: true, Freed: 7}); err != nil {
+		if err := client.AnswerDrop(requests[0], answer); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -250,6 +273,14 @@ func TestDropWhenTheClientDoesNotAnswer(t *testing.T) {
 		t.Errorf("exit code = %d; stderr:\n%s", code, stderr)
 	}
 	wantText(t, "stdout", stdout, "7 bytes freed")
+
+	// A client that answers that it could not erase is not a success either.
+	answer = store.DropAnswer{Found: true, Freed: 7, Problem: "file in use"}
+	code, stdout, stderr = runDropTest(dropID, "--data-dir", dir)
+	if code != 1 || stdout != "" {
+		t.Errorf("exit code = %d, stdout = %q; want a failure", code, stdout)
+	}
+	wantText(t, "stderr", stderr, "is recorded", "7 bytes freed", "file in use")
 
 	waited = true
 	onPoll = func() { client.Close() }
