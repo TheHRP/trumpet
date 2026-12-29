@@ -871,3 +871,94 @@ func TestTOOT39AppendOnlineStopsSeedingAndPutsRecord(t *testing.T) {
 		t.Fatalf("record sequence = %d, want %d", record.Sequence(), result.RecordSequence)
 	}
 }
+
+func TestTOOT132OnlineAppendWithoutSeederWritesNothing(t *testing.T) {
+	id, _, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(work)
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	entryPath := filepath.Join(base, "retire.entry")
+	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	client := swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})
+	defer client.Close()
+	before := toot39SnapshotWorkTree(t, work)
+
+	options := AppendOptions{WorkDir: work, EntryPaths: []string{entryPath}, FeedKeyPath: id.keyPath, Now: testNow}
+	noClient, noSeedIndex := options, options
+	noClient.SeedIndex = toot39SeedIndex(nil)
+	noSeedIndex.Client = client
+	for name, options := range map[string]AppendOptions{"no client": noClient, "no SeedIndex": noSeedIndex} {
+		if _, err := Append(context.Background(), options); !errors.Is(err, ErrAppendOnlinePending) {
+			t.Errorf("%s: Append error = %v, want ErrAppendOnlinePending", name, err)
+		}
+		toot39AssertWorkTreeUnchanged(t, before, work)
+	}
+}
+
+// failThenCancelClient fails its first dataset stop or seed and cancels the
+// run at the same moment, as an interrupt during a failing pass would.
+type failThenCancelClient struct {
+	*swarm.FakeClient
+	cancel  context.CancelFunc
+	failure error
+}
+
+func (c *failThenCancelClient) StopSeeding([20]byte) error {
+	c.cancel()
+	return c.failure
+}
+
+func (c *failThenCancelClient) SeedTorrent(context.Context, []byte, string) (swarm.Torrent, error) {
+	c.cancel()
+	return swarm.Torrent{}, c.failure
+}
+
+func TestTOOT132InterruptDoesNotHideDatasetError(t *testing.T) {
+	for _, kind := range []index.Kind{index.KindRetire, index.KindDelete} {
+		t.Run(string(kind), func(t *testing.T) {
+			id, source, work, _ := publishForOnlineTest(t)
+			writeTestFile(t, filepath.Join(source, "new.txt"), bytes.Repeat([]byte("N"), 300), 0o644)
+			if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+				t.Fatal(err)
+			}
+			base := filepath.Dir(work)
+			head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+			if len(head.Datasets) < 2 {
+				t.Fatalf("the test needs two datasets, got %d", len(head.Datasets))
+			}
+			// A retire leaves every dataset to seed; a delete of each one
+			// leaves every dataset to stop.
+			var paths []string
+			previous := head.Head
+			for _, target := range head.Datasets {
+				entry := toot39SignOperatorEntry(t, kind, previous, target.DatasetID, id.operator)
+				path := filepath.Join(base, target.DatasetID+".entry")
+				toot39WriteEntryFile(t, path, entry)
+				paths = append(paths, path)
+				previous = entry.Hash()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			failure := errors.New("disk error")
+			client := &failThenCancelClient{
+				FakeClient: swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work}),
+				cancel:     cancel,
+				failure:    failure,
+			}
+			defer client.Close()
+			result, err := Append(ctx, AppendOptions{
+				WorkDir:     work,
+				EntryPaths:  paths,
+				Client:      client,
+				SeedIndex:   toot39SeedIndex(nil),
+				FeedKeyPath: id.keyPath,
+				Now:         testNow,
+			})
+			if !errors.Is(err, failure) || errors.Is(err, context.Canceled) {
+				t.Fatalf("Append error = %v, want only the dataset error", err)
+			}
+			if !result.SeedErrors {
+				t.Fatal("SeedErrors is not set after an interrupted dataset pass")
+			}
+		})
+	}
+}

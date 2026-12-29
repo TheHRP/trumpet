@@ -471,23 +471,14 @@ func searchResolved(catalogs []Catalog, rows []index.Dataset, pattern *regexp.Re
 		if best == nil {
 			continue
 		}
-		split := splitResult(*best)
-		if current, exists := results[key]; exists {
-			// The same add position cannot normally hold both an ordinary
-			// file and its parts. Keep a deterministic winner; later add
-			// positions were already resolved above.
-			if current.DatasetID == split.DatasetID || split.DatasetID == "" {
-				if split.Split {
-					results[key] = split
-				}
-				continue
-			}
-			if current.DatasetID < split.DatasetID {
-				results[key] = split
-			}
+		// A path can be split in one version and ordinary in another. Their
+		// manifest paths differ, so the winners above did not compare them:
+		// the later add position wins here. One dataset holding both is
+		// malformed, and the split version is the deterministic choice.
+		if current, exists := ordinary[key]; exists && current.position > best.position {
 			continue
 		}
-		results[key] = split
+		results[key] = splitResult(*best)
 	}
 
 	paths := make([]resultKey, 0, len(results))

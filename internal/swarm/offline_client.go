@@ -54,6 +54,9 @@ func (c *OfflineClient) create(ctx context.Context, dir, name string, pieceLengt
 	return torrent, err
 }
 
+// ListeningPort returns 0: an offline client has no socket.
+func (c *OfflineClient) ListeningPort() int { return 0 }
+
 // Close is a no-op: an OfflineClient holds no resources.
 func (c *OfflineClient) Close() {}
 

@@ -785,6 +785,76 @@ func TestIndexDownloadTimeoutIsNotRemembered(t *testing.T) {
 	}
 }
 
+// progressClient reports each step's completed bytes one minute apart on the
+// fake clock, then downloads for real.
+type progressClient struct {
+	swarm.FollowerClient
+	clock *fakeClock
+	steps []int64
+	// wait is the real time a timeout gets to reach the fetch, because it
+	// travels through goroutines.
+	wait time.Duration
+}
+
+func (c *progressClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
+	for _, completed := range c.steps {
+		c.clock.Advance(time.Minute)
+		progress(swarm.FetchProgress{BytesCompleted: completed, BytesTotal: DefaultMaxIndexBytes})
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(c.wait):
+	}
+	return c.FollowerClient.Fetch(ctx, infoHash, dir, files, progress)
+}
+
+func TestIndexTimeoutFollowsProgress(t *testing.T) {
+	const step = indexProgressStep
+	for _, test := range []struct {
+		name  string
+		steps []int64
+		want  error
+	}{
+		{"slow but steady", []int64{0, 0, 0, step, step, step, step, 2 * step, 2 * step, 2 * step, 2 * step, 3 * step}, nil},
+		{"no progress", []int64{0, 0, 0, 0, 0}, ErrIndexTimeout},
+		{"trickle", []int64{1, 2, 3, 4, step - 1}, ErrIndexTimeout},
+		{"same bytes again", []int64{step, 0, step, 0, step, 0}, ErrIndexTimeout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			entry := f.entry(f.root.StatementID(), 1)
+			f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+			wait := 10 * time.Second
+			if test.want == nil {
+				wait = 100 * time.Millisecond
+			}
+			f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: test.steps, wait: wait}
+			result, err := f.follow.CheckOnce(context.Background())
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if result.Adopted != (test.want == nil) {
+				t.Fatalf("adopted = %v", result.Adopted)
+			}
+		})
+	}
+}
+
+func TestOneShotFirstSeenIsWhenTheDownloadEnded(t *testing.T) {
+	f := newFixture(t)
+	entry := f.entry(f.root.StatementID(), 1)
+	f.publish(t.TempDir(), f.log(t, []index.Entry{entry}), 1)
+	f.follow.opts.Client = &progressClient{FollowerClient: f.client, clock: f.clock, steps: []int64{0, 0, 0}}
+	if _, err := f.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "out")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := f.store.FirstSeen(store.FirstSeenEntry, entry.Hash())
+	if want := f.clock.Now(); err != nil || !got.Equal(want) {
+		t.Fatalf("entry first seen at %v, %v, want %v", got, err, want)
+	}
+}
+
 func TestMetadataRefetchDoesNotDownloadPayload(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)

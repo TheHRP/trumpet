@@ -15,17 +15,24 @@ import (
 // check ends, until ctx is cancelled. A failed check is reported through
 // OnEvent and retried at the next one. Between checks it passes the DHT record
 // to and from the peers of the index swarm, and adopts a newer index one of
-// them names.
+// them names. Only a data directory that has disappeared ends the loop: Run
+// then returns store.ErrDirectoryGone, and the caller must stop the client.
 func (f *Follower) Run(ctx context.Context) error {
 	messages, stop := f.startMessages(ctx)
 	defer stop()
 	for {
 		_, _ = f.CheckOnce(ctx)
+		if err := f.opts.Store.CheckPresent(); err != nil {
+			return err
+		}
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
+			if err := f.opts.Store.CheckPresent(); err != nil {
+				return err
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

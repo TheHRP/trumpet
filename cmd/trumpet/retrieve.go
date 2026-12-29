@@ -10,7 +10,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/keys"
@@ -18,32 +20,47 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-const retrieveUsage = `usage: trumpet retrieve [--port <port>] [--list] [--overwrite] <dataset ID> <path regex> <dest folder>
+const retrieveUsage = `usage: trumpet retrieve [--port <port>] [--list] [--overwrite] [--collection <name>] [--accept-class <class>] <feed address> <path regex> <dest folder>
+       trumpet retrieve [--port <port>] [--list] [--overwrite] <dataset ID> <path regex> <dest folder>
 
-Fetch matching files of one dataset under their original names. The dataset
-ID is the 40-character lower-case hexadecimal BitTorrent v1 info hash.
+Fetch matching files under their original names. With a feed address, search
+the whole feed through its catalogs, take the latest version of each path,
+join split files, and write <dest folder>/<collection>/<original path>. With
+a dataset ID, the 40-character lower-case hexadecimal BitTorrent v1 info
+hash, search that dataset only and write <dest folder>/<original path>.
 
-The path regex uses Go's RE2 syntax and is matched against each original
-path. It is unanchored unless you anchor it with ^ or $, so 'pdf$' matches
+The path regex uses Go's RE2 syntax. It is matched against
+<collection>/<original path> for a feed, and against the original path for a
+dataset. It is unanchored unless you anchor it with ^ or $, so 'pdf$' matches
 every path ending in pdf. For example:
 
-  trumpet retrieve <dataset ID> 'xyz\.pdf$' ./out
+  trumpet retrieve <feed address> 'xyz\.pdf$' ./out
 
---list prints the matching paths and sizes without downloading the data.
+--list prints the matching paths and sizes without downloading the data. For
+a feed it also prints each file's collection and dataset ID, or one ID per
+part, separated by commas.
 --overwrite replaces an existing destination file. Without it, an existing
 file stops the retrieve.
+--collection searches one collection of the feed.
+--accept-class names the feed's class, and is needed when it is not open.
 --port chooses the BitTorrent and DHT port; 0 uses the default.
 
-The feed-address form is not implemented yet.
+Exit codes: 0 every match was retrieved and verified, 1 another failure,
+2 wrong usage, 3 no match, 4 only part of the result could be retrieved or
+searched, 5 the feed could not be verified, 130 interrupted.
 `
 
-// retrieveExitNoMatch is distinct from usage errors (2) and other failures
-// (1), so a script can tell an empty result from a broken retrieve.
-const retrieveExitNoMatch = 3
+// These are distinct from usage errors (2) and other failures (1), so a
+// script can tell an empty or partial result from a broken retrieve.
+const (
+	retrieveExitNoMatch    = 3
+	retrieveExitPartial    = 4
+	retrieveExitUnverified = 5
+)
 
 // openRetrieveClient is replaceable by tests. It returns the client and a
 // close function; the caller also removes the temporary work directory.
-var openRetrieveClient = func(dataDir string, port int) (retrieve.Client, func(), error) {
+var openRetrieveClient = func(dataDir string, port int) (swarm.FollowerClient, func(), error) {
 	client, err := swarm.NewClient(swarm.Config{DataDir: dataDir, Port: port})
 	if err != nil {
 		return nil, nil, err
@@ -64,6 +81,8 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 	port := flags.Int("port", 0, "BitTorrent and DHT port (0 uses the default)")
 	list := flags.Bool("list", false, "print matching paths and sizes without downloading data")
 	overwrite := flags.Bool("overwrite", false, "replace existing destination files")
+	collection := flags.String("collection", "", "search only this collection of the feed")
+	acceptClass := flags.String("accept-class", "", "accept a feed of this class when it is not open")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -73,19 +92,25 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 	}
 
 	target, patternText, dest := flags.Arg(0), flags.Arg(1), flags.Arg(2)
-	switch keys.ClassifyAddress(target) {
+	kind := keys.ClassifyAddress(target)
+	var id dataset.DatasetID
+	switch kind {
 	case keys.AddressKindFeedAddress:
-		fmt.Fprintln(stderr, "trumpet retrieve: the feed address form is not implemented yet")
-		return 2
 	case keys.AddressKindNeither:
-		fmt.Fprintln(stderr, "trumpet retrieve: the first argument must be a dataset ID: 40 lower-case hexadecimal characters")
+		fmt.Fprintln(stderr, "trumpet retrieve: the first argument must be a feed address or a dataset ID (40 lower-case hexadecimal characters)")
 		flags.Usage()
 		return 2
-	}
-	id, err := dataset.ParseDatasetID(target)
-	if err != nil {
-		fmt.Fprintf(stderr, "trumpet retrieve: invalid dataset ID: %v\n", err)
-		return 2
+	default:
+		if *collection != "" || *acceptClass != "" {
+			fmt.Fprintln(stderr, "trumpet retrieve: --collection and --accept-class need a feed address")
+			return 2
+		}
+		var err error
+		id, err = dataset.ParseDatasetID(target)
+		if err != nil {
+			fmt.Fprintf(stderr, "trumpet retrieve: invalid dataset ID: %v\n", err)
+			return 2
+		}
 	}
 	pattern, err := regexp.Compile(patternText)
 	if err != nil {
@@ -123,24 +148,24 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 	}
 	defer closeClient()
 
-	result, err := retrieve.Retrieve(ctx, client, id, dest, retrieve.Options{
+	options := retrieve.Options{
 		Pattern:   pattern,
 		List:      *list,
 		Overwrite: *overwrite,
 		WorkDir:   work,
 		Stderr:    stderr,
-	})
+	}
+	if kind == keys.AddressKindFeedAddress {
+		result, err := retrieve.RetrieveFeed(ctx, client, target, dest, retrieve.FeedOptions{
+			Options:     options,
+			Collection:  *collection,
+			AcceptClass: *acceptClass,
+		})
+		return reportFeedRetrieve(result, err, *list, patternText, stdout, stderr)
+	}
+	result, err := retrieve.Retrieve(ctx, client, id, dest, options)
 	if err != nil {
-		if errors.Is(err, retrieve.ErrNoMatch) {
-			fmt.Fprintf(stderr, "trumpet retrieve: no path matches %q\n", patternText)
-			return retrieveExitNoMatch
-		}
-		if errors.Is(err, context.Canceled) {
-			fmt.Fprintln(stderr, "trumpet retrieve: interrupted")
-			return 130
-		}
-		fmt.Fprintf(stderr, "trumpet retrieve: %v\n", err)
-		return 1
+		return retrieveFailure(err, patternText, stderr)
 	}
 
 	if *list {
@@ -154,4 +179,62 @@ func runRetrieve(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "wrote %d file(s)\n", len(result.Written))
 	return 0
+}
+
+// reportFeedRetrieve prints what a retrieve from a feed did, including when it
+// stopped early, and returns the exit code.
+func reportFeedRetrieve(result retrieve.FeedResult, err error, list bool, pattern string, stdout, stderr io.Writer) int {
+	if list {
+		for _, match := range result.Matches {
+			size := "unknown"
+			if match.Size >= 0 {
+				size = fmt.Sprint(match.Size)
+			}
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", oneLine(match.Path), size, oneLine(match.Collection), strings.Join(match.Datasets, ","))
+		}
+	}
+	for _, path := range result.Written {
+		fmt.Fprintln(stdout, oneLine(path))
+	}
+	for _, problem := range result.Problems {
+		fmt.Fprintf(stderr, "trumpet retrieve: %s\n", oneLine(problem))
+	}
+	if err != nil {
+		return retrieveFailure(err, pattern, stderr)
+	}
+	if !list {
+		fmt.Fprintf(stdout, "wrote %d file(s)\n", len(result.Written))
+	}
+	if len(result.Problems) != 0 {
+		return retrieveExitPartial
+	}
+	return 0
+}
+
+// oneLine shows control characters as '?', so a path from a feed cannot drive
+// the terminal or forge a line of output.
+func oneLine(text string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, text)
+}
+
+// retrieveFailure prints why a retrieve stopped and returns the exit code.
+func retrieveFailure(err error, pattern string, stderr io.Writer) int {
+	switch {
+	case errors.Is(err, retrieve.ErrNoMatch):
+		fmt.Fprintf(stderr, "trumpet retrieve: no path matches %q\n", pattern)
+		return retrieveExitNoMatch
+	case errors.Is(err, context.Canceled):
+		fmt.Fprintln(stderr, "trumpet retrieve: interrupted")
+		return 130
+	}
+	fmt.Fprintf(stderr, "trumpet retrieve: %s\n", oneLine(strings.ReplaceAll(err.Error(), "\n", "; ")))
+	if errors.Is(err, retrieve.ErrUnverifiedFeed) {
+		return retrieveExitUnverified
+	}
+	return 1
 }

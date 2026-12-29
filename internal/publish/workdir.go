@@ -209,7 +209,7 @@ func (w *WorkDir) Lock() error {
 	}
 	lock, err := w.dir.Lock()
 	if err != nil {
-		return fmt.Errorf("publish: lock work directory: %w", err)
+		return fmt.Errorf("publish: lock work directory (another publish, append, export or online seeding is running): %w", err)
 	}
 	w.lock = lock
 	return nil
@@ -349,8 +349,8 @@ func ensureManagedTempDir(root string) (string, error) {
 	info, err := os.Lstat(path)
 	switch {
 	case err == nil:
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !validManagedTempDir(path) {
-			return "", fmt.Errorf("publish: %s is not a trumpet temporary directory", path)
+		if err := validateManagedTempDir(path, info); err != nil {
+			return "", err
 		}
 		return path, nil
 	case !errors.Is(err, fs.ErrNotExist):
@@ -365,18 +365,52 @@ func ensureManagedTempDir(root string) (string, error) {
 		_ = os.RemoveAll(staging)
 		return "", err
 	}
-	if _, err := os.Lstat(path); err == nil {
+	// Flush the marker's directory entry before the rename. Without it a
+	// power loss can keep the renamed directory and lose its marker. %v
+	// drops errDirectorySync: here a failed flush means nothing was written.
+	if err := syncDirectory(staging); err != nil {
 		_ = os.RemoveAll(staging)
-		return "", fmt.Errorf("publish: %s appeared while creating it", path)
+		return "", fmt.Errorf("publish: flush %s: %v", staging, err)
+	}
+	if err := validateManagedTempDir(path, nil); err == nil {
+		// Another online writer created the shared directory while
+		// this one was staging its own. Use it.
+		_ = os.RemoveAll(staging)
+		return path, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		_ = os.RemoveAll(staging)
 		return "", err
 	}
 	if err := os.Rename(staging, path); err != nil {
+		// On some systems rename over an existing directory fails
+		// instead of replacing it. Re-check before reporting a race.
+		if validateManagedTempDir(path, nil) == nil {
+			_ = os.RemoveAll(staging)
+			return path, nil
+		}
 		_ = os.RemoveAll(staging)
 		return "", err
 	}
+	// The marked directory is in place and the next call reuses it, but the
+	// caller's own file is not written yet, so %v here too.
+	if err := syncDirectory(root); err != nil {
+		return "", fmt.Errorf("publish: flush %s: %v", root, err)
+	}
 	return path, nil
+}
+
+func validateManagedTempDir(path string, info os.FileInfo) error {
+	if info == nil {
+		var err error
+		info, err = os.Lstat(path)
+		if err != nil {
+			return err
+		}
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !validManagedTempDir(path) {
+		return fmt.Errorf("publish: %s is not a trumpet temporary directory", path)
+	}
+	return nil
 }
 
 // ManagedTempDir returns the work directory's managed temporary

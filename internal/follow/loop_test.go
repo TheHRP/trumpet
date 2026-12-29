@@ -688,6 +688,76 @@ func TestRepublishAtMostHourlyFromLastSuccess(t *testing.T) {
 	check("clock set back", 4, 4, 4)
 }
 
+func TestRepublishDuringSlowIndexDownload(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		putErr error
+		puts   []int
+		failed int
+	}{
+		// Progress comes every fourth minute, so upkeep runs at 4, 36, 68 and
+		// 100 minutes. Items put at the start are due at 68. The DHT refuses
+		// the old record at 68 and 100, and gets the new one after adoption.
+		{"puts work", nil, []int{2, 2, 4}, 0},
+		// Failing puts are tried at 68, 100 and the end, not at every step.
+		{"puts fail", errors.New("no storage node"), []int{1, 1, 1}, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t)
+			first, _, _ := f.adoptOne(t)
+			follower, client := f.restart(t)
+			mustCheck(t, follower)
+			f.publishTwo(t, first)
+			second := f.entry(first.Hash(), 2)
+			client.set(func(c *loopClient) { c.putErr = test.putErr })
+			var failed int
+			var adopted time.Time
+			follower.opts.OnEvent = func(event Event) {
+				switch event.Kind {
+				case EventUpkeepFailed:
+					failed++
+				case EventIndexAdopted:
+					adopted = event.Time
+				}
+			}
+
+			var steps []int64
+			for minute := int64(1); minute <= 125; minute++ {
+				steps = append(steps, minute/4*indexProgressStep)
+			}
+			follower.opts.Client = &progressClient{FollowerClient: client, clock: f.clock, steps: steps, wait: 100 * time.Millisecond}
+			mustCheck(t, follower)
+
+			if got := client.putCounts(); !slices.Equal(got, test.puts) || failed != test.failed {
+				t.Fatalf("puts per item = %v, failed rounds = %d, want %v and %d", got, failed, test.puts, test.failed)
+			}
+			// What the download brought is dated when it ended.
+			seen, _, err := f.store.FirstSeen(store.FirstSeenEntry, second.Hash())
+			if want := f.clock.Now(); err != nil || !seen.Equal(want) || !adopted.Equal(want) {
+				t.Fatalf("entry first seen at %v, %v, adopted at %v, want %v", seen, err, adopted, want)
+			}
+		})
+	}
+}
+
+func TestCheckTimeMovesOnAfterSlowRepair(t *testing.T) {
+	f := newFixture(t)
+	_, _, dir := f.adoptOne(t)
+	damageFile(t, filepath.Join(dir, "segments", "000001"))
+	follower, client := f.restart(t)
+	follower.opts.Client = &progressClient{FollowerClient: client, clock: f.clock, steps: []int64{0, 0, 0}}
+	var repaired time.Time
+	follower.opts.OnEvent = func(event Event) {
+		if event.Kind == EventIndexRepaired {
+			repaired = event.Time
+		}
+	}
+	mustCheck(t, follower)
+	if want := f.clock.Now(); !repaired.Equal(want) {
+		t.Fatalf("repaired at %v, want %v, when the download ended", repaired, want)
+	}
+}
+
 func TestSupersededStatementIsNotRepublished(t *testing.T) {
 	f := newFixture(t)
 	first, _, _ := f.adoptOne(t)
@@ -770,5 +840,73 @@ func TestCleanupRemovesLeftoversOnly(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(names, want) {
 		t.Fatalf("index area = %v, want %v", names, want)
+	}
+}
+
+// vanishClient deletes the data directory during or just after a download.
+type vanishClient struct {
+	*loopClient
+	duringFetch func()
+	afterFetch  func()
+}
+
+func (c *vanishClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, files []string, progress func(swarm.FetchProgress)) error {
+	if c.duringFetch == nil {
+		return c.loopClient.Fetch(ctx, infoHash, dir, files, progress)
+	}
+	c.duringFetch()
+	progress(swarm.FetchProgress{BytesTotal: 1})
+	if ctx.Err() == nil {
+		// The BitTorrent library would now recreate the folder.
+		return os.MkdirAll(dir, 0o700)
+	}
+	return ctx.Err()
+}
+
+func (c *vanishClient) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	if c.afterFetch == nil {
+		return c.loopClient.Verify(ctx, infoHash)
+	}
+	c.afterFetch()
+	return nil, errors.New("files are gone")
+}
+
+func TestRunStopsWhenTheDataDirectoryDisappears(t *testing.T) {
+	for _, when := range []string{"between checks", "during a download", "after a download"} {
+		t.Run(when, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			f := newFixture(t)
+			first, _, _ := f.adoptOne(t)
+			follower, loop := f.restart(t)
+			client := &vanishClient{loopClient: loop}
+			follower.opts.Client = client
+
+			done := make(chan error, 1)
+			go func() { done <- follower.Run(ctx) }()
+			f.clock.waitPending(t, DefaultCheckInterval)
+
+			f.publishTwo(t, first)
+			vanish := func() {
+				if err := os.RemoveAll(f.store.Root()); err != nil {
+					t.Error(err)
+				}
+			}
+			switch when {
+			case "between checks":
+				vanish()
+			case "during a download":
+				client.duringFetch = vanish
+			case "after a download":
+				client.afterFetch = vanish
+			}
+			f.clock.Advance(DefaultCheckInterval)
+			if err := <-done; !errors.Is(err, store.ErrDirectoryGone) {
+				t.Fatalf("Run returned %v, want ErrDirectoryGone", err)
+			}
+			if _, err := os.Lstat(f.store.Root()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the data directory was recreated: %v", err)
+			}
+		})
 	}
 }

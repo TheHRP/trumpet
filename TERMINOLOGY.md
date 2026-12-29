@@ -21,8 +21,9 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Feed** | One archive's signed stream of datasets. A client follows feeds. |
 | **Root statement** | The unsigned file that lists a feed's trustee keys, its operator key, its class and the hash of its content policy. A fork's root statement also names what it adopts. Its Statement ID is the hash in the feed address. |
 | **Root item** | The feed key hint's BEP 44 mutable item whose value is the exact root statement file. The address hash authenticates the root; the item's BEP 44 signature only locates it. |
+| **Ready-to-put item** | A complete signed BEP 44 mutable item in the version-1 item file: key, salt, transport sequence, bencoded value and signature. It can be put and re-put without a private key. The root item, DHT record and key-statement items all use this file form. |
 | **Feed address** | The text a volunteer obtains. It carries the root Statement ID and a feed key hint. The hash is the feed's identity and the only trust root; the hint finds the root item. |
-| **Class** | A label a feed declares in its root statement, such as `open`. `follow` refuses any class other than `open` without `--accept-class`. |
+| **Class** | A label a feed declares in its root statement, such as `open`. `follow` and `retrieve` refuse any class other than `open` without `--accept-class`. |
 | **Content policy** | The feed's written statement of what it will and will not carry. Its hash is in the root statement. |
 | **Feed key** | The online key on the archive's ingest machine. It can only append add entries and sign the DHT record. |
 | **Operator key** | The archive's offline key. It retires, deletes and voids entries, replaces the feed key, and vetoes a succession or a delayed trustee replacement. |
@@ -91,6 +92,8 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Emergency erase** | A delete co-signed by the operator key and a majority of the trustees that skips the quarantine. It counts as one only when the operator key is the root's or has been in force for 30 days on this client, and it never erases a copy another followed feed lists. Otherwise it is an ordinary delete. The exact conditions are in ARCHITECTURE.md. |
 | **Local drop** | A volunteer erasing a dataset from their own disk with `trumpet drop`, at once and for good. |
 | **Seed and leave** | The archive stopping service of a new dataset, then auditing other holders and requiring the seed-and-leave report in `trumpet publish` to show 5 verified holders from audits started after that stop before it goes offline. `survey` can display the ordinary ledger but is not that report and cannot authorize leaving. |
+| **Seed** | To hold a torrent's complete data and serve it to peers. The archive seeds every listed or retired dataset it holds and the current index; a volunteer seeds the datasets it holds. |
+| **Re-put** | To put an already signed BEP 44 item again before it expires. A re-put needs no private key and does not change the item's sequence or value. |
 | **Survey** | A read-only crawl that reports peers seen, full-claim peers, piece-checked peers and verified holders from a local audit ledger, per dataset and per split file. Anyone can run one. It never combines those evidence levels into one count. |
 | **Retrieve** | Fetching chosen files by path, under their original names, without following the feed. |
 | **One-shot check** | One bootstrap and adoption pass that returns a verified index without starting a feed loop. With no destination it adopts and seeds the verified index; with a destination it verifies there for retrieve, rebuild or survey without moving `index/current` or leaving the torrent seeding. |

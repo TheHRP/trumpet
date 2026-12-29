@@ -2,20 +2,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/publish"
+	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
 const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weight <n>]
                       [--work-dir <path>] [--feed-key <file>]
                       [--policy <file>] [--root <file>] [--key-statement <file>]...
-                      [--copy] [--no-seed]
+                      [--copy] [--no-seed] [--port <n>]
   pack new files, append signed add entries, and write the new index
   version in the archive's working directory
 
@@ -23,9 +28,29 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
   write the current head and its targets for offline operator signing
 
        trumpet publish --append <entry file>... [--work-dir <path>]
-                      [--feed-key <file>] [--no-seed]
+                      [--feed-key <file>] [--no-seed] [--port <n>]
   verify and append offline-signed retire, delete and void entries
+
+       trumpet publish --seed-only --feed-key <file> [--work-dir <path>]
+                      [--port <n>]
+  seed the existing index and datasets, and re-put the feed's DHT items
+
+       trumpet publish --repair-root-item [--work-dir <path>] --feed-key <file>
+  restore root.item with the address hint's feed key
 `
+
+// publishSignalContext returns a context cancelled by the first interrupt
+// and restores the default signal action so a second interrupt terminates
+// the process. Offline-only runs use context.Background() instead, keeping
+// the default action for the first interrupt.
+func publishSignalContext() (context.Context, func()) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
+}
 
 func runPublish(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("trumpet publish", flag.ContinueOnError)
@@ -47,15 +72,106 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	exportHead := flags.String("export-head", "", "write the head and targets for offline signing to this file")
 	copyMode := flags.Bool("copy", false, "copy bytes instead of hard-linking the originals")
 	noSeed := flags.Bool("no-seed", false, "stop after writing the index; do not seed or open the network")
+	seedOnly := flags.Bool("seed-only", false, "seed the existing index and datasets and re-put the DHT items; do not pack")
+	repairRootItem := flags.Bool("repair-root-item", false, "restore root.item with the address hint's feed key")
+	port := flags.Int("port", 0, "BitTorrent and DHT port for the online half (default 42069)")
 	positional, rest := reorderPublishArgs(args)
 	if err := flags.Parse(append(rest, positional...)); err != nil {
 		return 2
 	}
 
+	if *port < 0 || *port > 65535 {
+		fmt.Fprintf(stderr, "trumpet publish: invalid port %d\n", *port)
+		return 2
+	}
+	if *seedOnly && *noSeed {
+		fmt.Fprintln(stderr, "trumpet publish: --seed-only and --no-seed cannot be used together")
+		flags.Usage()
+		return 2
+	}
+	if *seedOnly && *appendMode {
+		fmt.Fprintln(stderr, "trumpet publish: --seed-only and --append cannot be used together")
+		flags.Usage()
+		return 2
+	}
+	if *seedOnly && *exportHead != "" {
+		fmt.Fprintln(stderr, "trumpet publish: --seed-only and --export-head cannot be used together")
+		flags.Usage()
+		return 2
+	}
 	if *exportHead != "" && *appendMode {
 		fmt.Fprintln(stderr, "trumpet publish: --export-head and --append cannot be used together")
 		flags.Usage()
 		return 2
+	}
+	if *repairRootItem {
+		invalid := ""
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "work-dir", "feed-key", "repair-root-item":
+			default:
+				invalid = f.Name
+			}
+		})
+		if invalid != "" {
+			fmt.Fprintf(stderr, "trumpet publish: --%s cannot be used with --repair-root-item\n", invalid)
+			flags.Usage()
+			return 2
+		}
+		if flags.NArg() != 0 {
+			fmt.Fprintf(stderr, "trumpet publish: --repair-root-item takes no collection directory, got %q\n", flags.Arg(0))
+			flags.Usage()
+			return 2
+		}
+		if *feedKey == "" {
+			fmt.Fprintln(stderr, "trumpet publish: --feed-key is required for --repair-root-item")
+			flags.Usage()
+			return 2
+		}
+		if err := publish.RepairRootItem(publish.RepairRootItemOptions{
+			WorkDir:     *workDir,
+			FeedKeyPath: *feedKey,
+			Stderr:      stderr,
+		}); err != nil {
+			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "root item restored")
+		return 0
+	}
+	if *seedOnly {
+		invalid := ""
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "work-dir", "feed-key", "port", "seed-only":
+			default:
+				invalid = f.Name
+			}
+		})
+		if invalid != "" {
+			fmt.Fprintf(stderr, "trumpet publish: --%s cannot be used with --seed-only\n", invalid)
+			flags.Usage()
+			return 2
+		}
+		if flags.NArg() != 0 {
+			fmt.Fprintf(stderr, "trumpet publish: --seed-only takes no collection directory, got %q\n", flags.Arg(0))
+			flags.Usage()
+			return 2
+		}
+		if *feedKey == "" {
+			fmt.Fprintln(stderr, "trumpet publish: --feed-key is required for --seed-only")
+			flags.Usage()
+			return 2
+		}
+		ctx, stop := publishSignalContext()
+		defer stop()
+		return runOnlineCommand(ctx, stdout, stderr, publish.OnlineOptions{
+			WorkDir:     *workDir,
+			FeedKeyPath: *feedKey,
+			Port:        *port,
+			Stdout:      stdout,
+			Stderr:      stderr,
+		})
 	}
 	if *exportHead != "" {
 		if flags.NArg() != 0 {
@@ -86,17 +202,71 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			flags.Usage()
 			return 2
 		}
-		result, err := publish.Append(context.Background(), publish.AppendOptions{
+		ctx := context.Background()
+		if !*noSeed {
+			var stop func()
+			ctx, stop = publishSignalContext()
+			defer stop()
+		}
+		served := false
+		reportedErr := false
+		options := publish.AppendOptions{
 			WorkDir:     *workDir,
 			EntryPaths:  entryPaths,
 			NoSeed:      *noSeed,
 			FeedKeyPath: *feedKey,
 			Stdout:      stdout,
 			Stderr:      stderr,
-		})
-		printAppendResult(stdout, result)
+		}
+		if !*noSeed {
+			options.ClientFactory = func() (swarm.Client, error) {
+				return swarm.NewClient(swarm.Config{DataDir: *workDir, Port: *port})
+			}
+			options.SeedIndex = func(ctx context.Context, client swarm.Client, metadata []byte, infoHash [20]byte) error {
+				return publish.SeedIndex(ctx, client, *workDir, metadata, infoHash)
+			}
+			options.AfterOnline = func(ctx context.Context, client swarm.Client, result publish.AppendResult) error {
+				served = true
+				printAppendResult(stdout, result)
+				if result.OnlineError != nil && !errors.Is(result.OnlineError, context.Canceled) {
+					reportedErr = true
+					fmt.Fprintf(stderr, "trumpet publish: %v\n", result.OnlineError)
+				}
+				seeded := make(map[string]string, len(result.SeedResumes))
+				for _, resume := range result.SeedResumes {
+					if resume.SeedingResumed {
+						seeded[resume.DatasetID] = resume.Fingerprint
+					}
+				}
+				if err := serveOnline(ctx, publish.OnlineOptions{
+					WorkDir:        *workDir,
+					FeedKeyPath:    *feedKey,
+					Port:           *port,
+					Client:         client,
+					AlreadyLocked:  true,
+					SkipSeed:       !result.SeedErrors,
+					SeededDatasets: seeded,
+					Stdout:         stdout,
+					Stderr:         stderr,
+				}); err != nil {
+					fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+					reportedErr = true
+					return err
+				}
+				return nil
+			}
+		}
+		result, err := publish.Append(ctx, options)
+		if !served {
+			printAppendResult(stdout, result)
+		}
 		if err != nil {
-			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			if !reportedErr && cleanStop(ctx, err) {
+				return 0
+			}
+			if !reportedErr {
+				fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			}
 			return 1
 		}
 		if result.OnlinePending {
@@ -130,7 +300,13 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		collectionName = filepath.Base(absolute)
 	}
 
-	result, err := publish.Run(context.Background(), publish.Options{
+	ctx := context.Background()
+	if !*noSeed {
+		var stop func()
+		ctx, stop = publishSignalContext()
+		defer stop()
+	}
+	result, err := publish.Run(ctx, publish.Options{
 		SourceDir:         flags.Arg(0),
 		Collection:        collectionName,
 		Weight:            *weight,
@@ -163,11 +339,45 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "next record sequence: %d\n", result.NextRecordSeq)
 
-	if !*noSeed {
-		fmt.Fprintln(stderr, "trumpet publish: seeding is not implemented yet; use --no-seed for the offline half")
+	if *noSeed {
+		return 0
+	}
+	return runOnlineCommand(ctx, stdout, stderr, publish.OnlineOptions{
+		WorkDir:     *workDir,
+		FeedKeyPath: *feedKey,
+		Port:        *port,
+		Stdout:      stdout,
+		Stderr:      stderr,
+	})
+}
+
+// runOnlineCommand runs the long-lived online half and turns a fatal setup
+// error into a non-zero exit. A clean interrupt returns 0.
+func runOnlineCommand(ctx context.Context, stdout, stderr io.Writer, options publish.OnlineOptions) int {
+	if err := serveOnline(ctx, options); err != nil {
+		fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// cleanStop reports whether err is only the interrupt of this command's own
+// context. A cancellation from anywhere else is a failure.
+func cleanStop(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
+}
+
+// serveOnline runs the online half. Only a cancelled context is a clean stop:
+// a real failure is returned even when an interrupt arrived meanwhile.
+func serveOnline(ctx context.Context, options publish.OnlineOptions) error {
+	online, err := publish.OpenOnlineContext(ctx, options)
+	if cleanStop(ctx, err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return online.Run(ctx)
 }
 
 func printAppendResult(stdout io.Writer, result publish.AppendResult) {
@@ -252,7 +462,7 @@ func publishFlagTakesValue(arg string) bool {
 		name = name[:equals]
 	}
 	switch name {
-	case "copy", "no-seed", "append", "h", "help":
+	case "copy", "no-seed", "seed-only", "repair-root-item", "append", "h", "help":
 		return false
 	}
 	return true

@@ -62,7 +62,7 @@ internal/catalog/   catalog datasets for one segment: build, confined read, and 
 internal/keys/      key pairs, private key files, signing and verification
 internal/index/     entries and the hash chain
 internal/place/     score, fill and the rescue join test
-internal/retrieve/  one dataset's files by path: metadata, manifest, path-safe restore, part join and verification
+internal/retrieve/  files by path from one dataset or a feed: catalog lookup, manifest, path-safe restore, part join and verification
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
