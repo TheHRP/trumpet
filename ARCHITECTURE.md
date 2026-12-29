@@ -715,12 +715,12 @@ The hold step is how a follower comes to hold data. It runs beside the loop, so 
 
 One download, in order:
 
-1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent whose info hash is the dataset ID, its file paths are unique and safe, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
+1. **Metadata.** `torrents/<dataset ID>.torrent` is used if it is valid, or else fetched from a peer by dataset ID. It is refused unless it is a v1 torrent with a hash for every piece, its info hash is the dataset ID, its file paths are unique and safe, and its files total no more than the size in the add entry. It is saved, and fill runs again before any file is downloaded.
 2. **Files.** They download into `partial/<dataset ID>/`. Pieces an earlier attempt left there are kept.
 3. **Check.** Every piece is checked. Bad pieces are downloaded again, once.
 4. **Move.** The folder is renamed to `<dataset ID>/`, seeded from there and recorded in `state` as complete.
 
-A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts.
+A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
 
 The hold step deletes nothing.
 

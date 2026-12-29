@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 )
 
-// CheckDatasetTorrent accepts metadata only as the BitTorrent v1 torrent whose
-// info hash is datasetID and whose file paths are unique and safe to write. It
-// returns the total size of the torrent's files.
+// CheckDatasetTorrent accepts metadata only when its info hash is datasetID and
+// its file paths are unique and safe to write. It returns the total size of the
+// torrent's files. It does not look at the piece hashes.
 func CheckDatasetTorrent(datasetID string, metadata []byte) (int64, error) {
 	if !ValidDatasetID(datasetID) {
 		return 0, invalidDatasetIDError(datasetID)
@@ -91,5 +91,10 @@ func (s *Store) ActivatePartial(datasetID string) error {
 	if err := os.Rename(from, to); err != nil {
 		return err
 	}
-	return errors.Join(syncDirectory(s.root), syncDirectory(filepath.Dir(from)))
+	// The dataset is in place now, so a failed flush is not a failed move. If a
+	// crash undoes the rename, the finished files are in partial/ again and the
+	// rescan forgets the missing dataset folder.
+	_ = syncDirectory(s.root)
+	_ = syncDirectory(filepath.Dir(from))
+	return nil
 }

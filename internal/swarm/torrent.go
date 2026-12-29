@@ -240,6 +240,17 @@ func VerifyMetadata(metadata []byte, expected [20]byte) error {
 	return nil
 }
 
+// CheckV1Metadata accepts metadata only when it is a BitTorrent v1 torrent with
+// one piece hash for every piece, so that every byte can be checked.
+func CheckV1Metadata(metadata []byte) error {
+	info, err := parseMetadata(metadata)
+	if err != nil {
+		return err
+	}
+	_, err = newTorrentLayout(info)
+	return err
+}
+
 // metadataInfoBytes returns the info dictionary bytes inside a .torrent file.
 func metadataInfoBytes(metadata []byte) ([]byte, error) {
 	mi, err := metainfo.Load(bytes.NewReader(metadata))

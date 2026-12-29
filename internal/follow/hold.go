@@ -67,7 +67,8 @@ type holder struct {
 	round int
 	tried map[string]int
 	// refused holds datasets that no retry in this process can help: a bad
-	// torrent, or a folder that failed its piece check.
+	// torrent, or a folder that failed its piece check. Fill does not see them,
+	// so they keep no space from the datasets after them.
 	refused map[string]bool
 	// reported holds problems already reported in this process.
 	reported map[string]bool
@@ -79,6 +80,8 @@ type holder struct {
 	checking bool
 	running  int
 	results  chan holdResult
+	// saved is when the state file was last written.
+	saved time.Time
 }
 
 type holdKind int
@@ -221,7 +224,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		if dropStatus.Blocked || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
 			break
 		}
-		if h.tried[dataset.DatasetID] < h.round && !h.refused[dataset.DatasetID] {
+		if h.tried[dataset.DatasetID] < h.round {
 			h.download(ctx, dataset)
 		}
 	}
@@ -241,6 +244,9 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 // because fill then sets its full size aside; any other is charged at its size
 // on disk. waiting counts the wanted datasets that do not fit.
 func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result place.FillResult, waiting int) {
+	candidates := slices.DeleteFunc(slices.Clone(h.datasets), func(dataset index.Dataset) bool {
+		return h.refused[dataset.DatasetID]
+	})
 	other := usage.Total
 	var held []place.HeldDataset
 	charge := func(id string, bytes int64) { held = append(held, place.HeldDataset{ID: id, Size: bytes}) }
@@ -264,7 +270,7 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 	for {
 		result = place.Fill(place.FillInput{
 			ClientID:     h.opts.ClientID,
-			Datasets:     h.datasets,
+			Datasets:     candidates,
 			Budget:       h.opts.Budget,
 			Reserve:      place.ReserveFor(h.opts.Budget),
 			Only:         h.opts.Only,
@@ -308,17 +314,12 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 	id := dataset.DatasetID
 	metadata, err := h.store.LoadDatasetTorrent(id)
 	if err == nil {
-		var size int64
-		size, err = store.CheckDatasetTorrent(id, metadata)
-		if err == nil && size > dataset.Size {
-			h.refuse(dataset, oversizeError(size, dataset.Size))
-			return
-		}
+		err = checkTorrent(dataset, metadata)
 	}
 	h.active[id] = dataset.Size
 	h.running++
 	if err != nil {
-		// Missing or damaged: it is a cache.
+		// Missing or bad: it is a cache.
 		go func() {
 			metadata, err := h.fetchMetadata(ctx, id)
 			h.results <- holdResult{kind: gotMetadata, dataset: dataset, metadata: metadata, err: err}
@@ -513,6 +514,7 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	if result.kind == checkingDone {
 		h.checking = false
 		h.running--
+		h.saveState()
 		return
 	}
 	if result.seeding {
@@ -561,35 +563,46 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 // saveMetadata checks and saves the metadata a peer sent, so that the next plan
 // can download the files it names.
 func (h *holder) saveMetadata(dataset index.Dataset, metadata []byte) {
-	size, err := store.CheckDatasetTorrent(dataset.DatasetID, metadata)
-	switch {
-	case err != nil:
+	if err := checkTorrent(dataset, metadata); err != nil {
 		h.refuse(dataset, err)
-	case size > dataset.Size:
-		h.refuse(dataset, oversizeError(size, dataset.Size))
-	default:
-		if err := h.store.SaveDatasetTorrent(dataset.DatasetID, metadata); err != nil {
-			h.tried[dataset.DatasetID] = h.round
-			h.emit(datasetEvent(EventDatasetStalled, dataset, err))
-		}
+	} else if err := h.store.SaveDatasetTorrent(dataset.DatasetID, metadata); err != nil {
+		h.tried[dataset.DatasetID] = h.round
+		h.emit(datasetEvent(EventDatasetStalled, dataset, err))
 	}
 }
 
-func oversizeError(size, listed int64) error {
-	return fmt.Errorf("its torrent holds %d bytes, more than the %d in its add entry", size, listed)
+// checkTorrent refuses metadata that must not be downloaded for dataset.
+func checkTorrent(dataset index.Dataset, metadata []byte) error {
+	size, err := store.CheckDatasetTorrent(dataset.DatasetID, metadata)
+	if err != nil {
+		return err
+	}
+	if size > dataset.Size {
+		return fmt.Errorf("its torrent holds %d bytes, more than the %d in its add entry", size, dataset.Size)
+	}
+	return swarm.CheckV1Metadata(metadata)
 }
 
-// record writes a dataset's piece-check result to the state cache.
+// record puts a dataset's piece-check result in the state cache. While many
+// datasets are being checked it writes the file at most once a minute: every
+// write holds all the records, and a crash costs only the checks since the last.
 func (h *holder) record(id string, complete bool) {
 	bytes, err := h.store.DatasetDiskUse(id)
 	if err == nil {
 		err = h.state.SetDataset(store.DatasetState{ID: id, Bytes: bytes, Complete: complete, LastCheck: h.clock.Now()})
 	}
-	if err == nil {
-		err = h.store.SaveState(h.state)
-	}
 	if err != nil {
-		h.problem(id, fmt.Errorf("save the state file: %w", err))
+		h.problem(id, fmt.Errorf("record the dataset: %w", err))
+	}
+	if !h.checking || h.clock.Now().Sub(h.saved) >= time.Minute {
+		h.saveState()
+	}
+}
+
+func (h *holder) saveState() {
+	h.saved = h.clock.Now()
+	if err := h.store.SaveState(h.state); err != nil {
+		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
 }
 

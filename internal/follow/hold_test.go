@@ -392,6 +392,21 @@ func TestHoldRefusesABadTorrent(t *testing.T) {
 	}
 }
 
+// A refused dataset is no candidate, so it keeps no space from the next ones.
+func TestHoldFillsTheSpaceOfARefusedDataset(t *testing.T) {
+	f := newHoldFixture(t, 4)
+	v := f.volunteer(1, roomForTwo)
+	ranked := f.ranked(v.opts.ClientID)
+	for i := range f.datasets {
+		if f.datasets[i].DatasetID == ranked[0] {
+			f.datasets[i].Size--
+		}
+	}
+	v.follow(f.datasets)
+	v.wantHeld(ranked[1:3]...)
+	wantReason(t, v.reasons(EventHoldProblem), ranked[0], "more than the")
+}
+
 func TestHoldResumesAfterARestart(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID
