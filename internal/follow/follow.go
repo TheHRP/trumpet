@@ -159,6 +159,9 @@ const (
 	// EventDatasetStalled means a download ended early. The dataset stays
 	// wanted and is tried again after the next check.
 	EventDatasetStalled EventKind = "dataset-stalled"
+	// EventDatasetErased means a local drop erased a dataset. Bytes is what
+	// that freed on disk.
+	EventDatasetErased EventKind = "dataset-erased"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
 	EventHoldProblem EventKind = "hold-problem"
@@ -167,7 +170,8 @@ const (
 )
 
 // Event is one callback report. It is data; the caller decides what to print.
-// DatasetID, Name and Bytes are set on the dataset events, from the add entry.
+// DatasetID, Name and Bytes are set on the dataset events, from the add entry;
+// EventDatasetErased has no Name.
 type Event struct {
 	Kind      EventKind
 	Time      time.Time
@@ -251,7 +255,7 @@ type Options struct {
 	// DefaultMaxIndexBytes; a negative value disables the limit.
 	MaxIndexBytes int64
 	// OnEvent receives every Event when non-nil. This package never prints.
-	// With Hold set, Run may call it from two goroutines at once.
+	// With Hold set, Run and WatchDrops may call it from two goroutines at once.
 	OnEvent func(Event)
 	// Hold makes Run download and seed datasets. Nil keeps the index only.
 	Hold *HoldOptions

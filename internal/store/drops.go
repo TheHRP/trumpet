@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -73,6 +75,12 @@ func (s *Store) readDropsLocked() (map[string]struct{}, bool, bool, error) {
 		return dropped, false, false, err
 	}
 	contents, err := os.ReadFile(path)
+	// A second process may be appending a drop right now, and a read can catch
+	// half of its line. Only a line that stays torn is a loss.
+	for try := 0; try < 5 && err == nil && !strings.HasSuffix(string(contents), "\n"); try++ {
+		time.Sleep(10 * time.Millisecond)
+		contents, err = os.ReadFile(path)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return dropped, false, false, nil
 	}
@@ -136,6 +144,9 @@ func (s *Store) RecordDrop(datasetID string, now ...time.Time) error {
 	defer s.mu.Unlock()
 
 	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if err := s.refuseIndexLocked(datasetID); err != nil {
 		return err
 	}
 	if _, err := s.ensureDurableLocked(clock); err != nil {
@@ -219,4 +230,42 @@ func (s *Store) DropsBlocked(now time.Time) (bool, error) {
 // RecordLocalDrop is an alias for RecordDrop.
 func (s *Store) RecordLocalDrop(datasetID string, now ...time.Time) error {
 	return s.RecordDrop(datasetID, now...)
+}
+
+// ErrIndexDrop means the ID given to a local drop names a followed feed's
+// index, which every follower always holds.
+var ErrIndexDrop = errors.New("this is a feed's index, not a dataset; the index cannot be dropped")
+
+func (s *Store) refuseIndexLocked(id string) error {
+	feeds, err := os.ReadDir(filepath.Join(s.root, "feeds"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, feed := range feeds {
+		if _, err := os.Lstat(filepath.Join(s.root, indexVersionRelative(feed.Name(), id))); err == nil {
+			return fmt.Errorf("%s: %w", id, ErrIndexDrop)
+		}
+	}
+	return nil
+}
+
+// DroppedOnDisk returns the datasets in drops that still have files here, in
+// order: the erase after their drop has not happened yet, or failed.
+func (s *Store) DroppedOnDisk(drops map[string]struct{}) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for id := range drops {
+		if slices.ContainsFunc(datasetCopies(id), func(folder string) bool {
+			_, err := os.Lstat(filepath.Join(s.root, folder))
+			return err == nil
+		}) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
 }
