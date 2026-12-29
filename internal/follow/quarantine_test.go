@@ -781,7 +781,7 @@ func TestOutdated(t *testing.T) {
 	if !f.follow.outdated(held, checks, &recordMessages{}) {
 		t.Error("a later check does not count")
 	}
-	checks = f.follow.checks.Load()
+	checks = f.follow.checks
 	held.Log.Head = "older"
 	if !f.follow.outdated(held, checks, &recordMessages{}) {
 		t.Error("a newer held index does not count")

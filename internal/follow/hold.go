@@ -212,18 +212,14 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 // a peer whose index it could not get yet. Each may mean that a deleted dataset is
 // listed again. The later check hands over its own result.
 func (f *Follower) outdated(held index.DirectoryVerification, check int64, messages *recordMessages) bool {
-	// The record is read before and after the index. Before, because an adoption
-	// settles it. After, because CurrentIndex can wait for a whole feed check, and
-	// a record can arrive meanwhile.
-	if record, _ := messages.newest(); record != nil {
-		return true
-	}
-	current, ok := f.CurrentIndex()
-	if !ok || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet) {
-		return true
-	}
+	// An index is adopted, and its record settled, under this lock, so nothing
+	// can change between the reads.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current := f.currentHeld()
 	record, _ := messages.newest()
-	return record != nil || f.checks.Load() != check
+	return current == nil || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet) ||
+		record != nil || f.checks != check
 }
 
 func (h *holder) run(ctx context.Context, logs <-chan heldLog) {

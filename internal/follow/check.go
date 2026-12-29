@@ -28,7 +28,8 @@ import (
 // reports why the check did not complete.
 func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 	f.mu.Lock()
-	check := f.checks.Add(1) // under mu, so that the numbers follow the order of the checks
+	f.checks++
+	check := f.checks
 	result, err := f.checkOnceLocked(ctx)
 	result.check = check
 	if ctx.Err() == nil {

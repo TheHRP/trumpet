@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/feed"
@@ -285,11 +284,9 @@ type Follower struct {
 	address      keys.FeedAddress
 	storeAddress string
 
-	// checks counts the feed checks started. It is read without mu.
-	checks atomic.Int64
-
 	mu     sync.Mutex
 	loaded bool
+	checks int64 // the number of feed checks started
 
 	eventMu sync.Mutex
 	events  []Event
