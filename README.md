@@ -6,7 +6,14 @@
 
 Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload.
 
-**Status: design stage. Nothing here runs yet.** This repository holds the design. The code comes next.
+**Status: partly built, no release yet.** Checked on 2026-12-29:
+
+- An archive can create its keys, publish a directory as a signed feed, and seed it.
+- Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
+- A volunteer can store and seed a share of a feed with `trumpet follow`. It does not act on deletes, repair damaged datasets, audit, rescue or evict yet, so a full client takes no new datasets.
+- `trumpet drop` and `trumpet survey` are not built yet.
+
+To try it, install Go 1.26 or later, clone this repository and run `make build`. That writes the binary `trumpet` in the repository folder.
 
 ## The idea
 
@@ -26,15 +33,20 @@ wget <release URL>/trumpet && chmod +x trumpet
 ./trumpet follow <feed address> --space 200G
 ```
 
-| Command | Who runs it | What it does |
-| --- | --- | --- |
-| `trumpet follow <address> --space 200G` | Volunteer | Stores and seeds a share of the feed |
-| `trumpet drop <dataset>` | Volunteer | Erases one dataset at once and never fetches it again |
-| `trumpet publish <dir>` | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds |
-| `trumpet retrieve <feed address or dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from a feed, or from one dataset, under their original names |
-| `trumpet survey <address>` | Anyone | Crawls the swarms and reports copies per dataset |
-| `trumpet rebuild <address> <dir>` | Anyone | Restores every file to its original name |
-| `trumpet keys` | Archive, trustees | Creates keys and signs statements offline |
+There is no release yet, so the `wget` line will work only once there is one.
+
+| Command | Status | Who runs it | What it does |
+| --- | --- | --- | --- |
+| `trumpet follow <feed address> --space <size>` | Partly working: stores and seeds datasets, no deletes, repairs, rescue or eviction yet | Volunteer | Stores and seeds a share of the feed |
+| `trumpet drop <dataset>` | Not built yet | Volunteer | Erases one dataset at once and never fetches it again |
+| `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>`, `--root <file>` and `--key-statement <file>` |
+| `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |
+| `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from one dataset under their original names |
+| `trumpet survey <address>` | Not built yet | Anyone | Crawls the swarms and reports copies per dataset |
+| `trumpet rebuild <feed address> <dir>` | Working | Anyone | Restores every file to its original name, from the swarm or from datasets already on disk |
+| `trumpet keys <command>` | Working | Archive, trustees | Creates keys and signs statements and operator entries offline |
+
+The table shows the required arguments. Run `trumpet follow`, `publish`, `retrieve`, `rebuild` or `keys` with nothing after it to print every form and flag.
 
 ## Design goals
 
@@ -49,7 +61,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 - You seed from your own IP address, which every peer can see. Trumpet does not hide it.
 - You carry the responsibility for what the feeds you follow list. Each feed declares a class and a content policy, and `follow` shows both before it starts.
-- You can drop any dataset at once with `trumpet drop`, with no one's permission.
+- Once `trumpet drop` is built, you can drop any dataset at once with it, with no one's permission.
 
 ## Documents
 

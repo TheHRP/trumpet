@@ -30,12 +30,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildPiArgs,
   buildReviewPrompt,
+  LOCAL_MAX_DIFF_BYTES,
+  LOCAL_MAX_REVIEW_CHUNKS,
   LOCAL_MAX_STDOUT_BYTES,
+  LOCAL_MERGED_REVIEW_LIMITS,
   LOCAL_MODEL_MAX_OUTPUT_TOKENS,
+  LOCAL_REVIEW_CONCURRENCY,
   LOCAL_REVIEW_IDLE_TIMEOUT_MS,
   LOCAL_REVIEW_TIMEOUT_MS,
-  MAX_DIFF_BYTES,
-  MAX_REVIEW_CHUNKS,
   MODEL,
   PI_VERSION,
   PINNED_PI_CLI,
@@ -567,7 +569,7 @@ function authHint(env) {
 
 function modelFailureHint() {
   return [
-    "No review was produced. This is not an authentication diagnosis.",
+    "This model call produced no review. This is not an authentication diagnosis.",
     "Check the Pi/Bedrock error above for model access, quota, or service health, then re-run.",
     "Use KEEP_REVIEW_TEMP=1 make review to inspect Pi's raw JSON output.",
   ].join("\n");
@@ -586,7 +588,7 @@ function limitHint(kind) {
     : "the model's output-token/JSON-stream limit or the 20,000-character review cap";
   return [
     `The review exceeded ${what}. This is an oversized-review failure, not an authentication failure.`,
-    "Re-run with a smaller change or lower MAX_DIFF_BYTES in review-config.mjs. MAX_REVIEW_CHUNKS controls coverage, not chunk size; any hard limit is reported in Not checked.",
+    "Re-run with a smaller change or lower LOCAL_MAX_DIFF_BYTES in review-config.mjs. LOCAL_MAX_REVIEW_CHUNKS controls coverage, not chunk size; any hard limit is reported in Not checked.",
   ].join("\n");
 }
 
@@ -601,12 +603,13 @@ export function classifyPiRun(run) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   let temp;
   let agentTemp;
-  let activeChild;
+  const activeChildren = new Set();
   const cleanup = () => {
     for (const directory of [temp, agentTemp]) {
       if (!directory) continue;
       try {
-        rmSync(directory, { recursive: true, force: true });
+        // A Pi that was just killed can still finish one write, so retry.
+        rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       } catch {
         console.error(
           `warning: could not remove temporary review directory ${directory}; delete it manually.`,
@@ -617,7 +620,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const signalNumbers = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
   const signalHandlers = Object.entries(signalNumbers).map(([signal, number]) => {
     const handler = () => {
-      if (activeChild) killChild(activeChild);
+      for (const child of activeChildren) killChild(child);
       cleanup();
       process.exit(128 + number);
     };
@@ -658,9 +661,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       mergeBase,
       diffFile,
       untrackedCount,
+      { maxBytes: LOCAL_MAX_DIFF_BYTES, maxChunks: LOCAL_MAX_REVIEW_CHUNKS },
     );
-    const diffTruncated = prepared.hardLimited ||
-      prepared.chunks.some((chunk) => chunk.truncated);
 
     const headDir = join(temp, "head");
     copyTrackedWorktree(root, headDir);
@@ -709,18 +711,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     console.error(`review model: ${MODEL}, Ponytail ${PONYTAIL_VERSION}, read/search-only tools`);
     if (prepared.chunks.length > 1) {
       console.error(
-        `review chunks: ${prepared.chunks.length} model call(s) of at most ${MAX_DIFF_BYTES / 1024} KiB each.`,
+        `review chunks: ${prepared.chunks.length} model call(s) of at most ${LOCAL_MAX_DIFF_BYTES / 1024} KiB each, up to ${LOCAL_REVIEW_CONCURRENCY} at once.`,
       );
     }
     if (prepared.hardLimited) {
       const omittedFiles = prepared.omittedFiles.slice(0, 10).join(", ");
       console.error(
-        `note: the diff needs ${prepared.totalChunks} chunks; the hard limit is ${MAX_REVIEW_CHUNKS}. ` +
+        `note: the diff needs ${prepared.totalChunks} chunks; the hard limit is ${LOCAL_MAX_REVIEW_CHUNKS}. ` +
           `${prepared.omittedChunks} chunk(s) are not reviewed` +
           `${omittedFiles ? `: ${omittedFiles}${prepared.omittedFiles.length > 10 ? ", ..." : ""}` : ""}.`,
       );
-    } else if (diffTruncated) {
-      console.error(`note: diff truncated at ${MAX_DIFF_BYTES / 1024} KiB; the reviewer was asked to inspect the rest.`);
     }
     if (untrackedCount > 0) {
       console.error(
@@ -730,20 +730,21 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     console.error("running local review (this can take a few minutes)...\n");
 
     const started = Date.now();
+    // Both are indexed by chunk, so the output order never depends on timing.
     const reviews = [];
-    const reviewNotes = [];
+    const failures = [];
+    const gaps = [];
     if (prepared.hardLimited) {
-      reviewNotes.push(
-        `the ${MAX_REVIEW_CHUNKS}-chunk review limit was reached; ${prepared.omittedChunks} later chunk(s)` +
+      gaps.push(
+        `the ${LOCAL_MAX_REVIEW_CHUNKS}-chunk review limit was reached; ${prepared.omittedChunks} later chunk(s)` +
           `${prepared.omittedFiles.length > 0 ? ` with unreviewed content in ${prepared.omittedFiles.slice(0, 20).join(", ")}` : ""}` +
           " were not reviewed.",
       );
     }
     let estimatedCostUsd = 0;
-    let partialNote = null;
 
-    for (const chunk of prepared.chunks) {
-      try {
+    const reviewChunk = async (chunk) => {
+      const chunkStarted = Date.now();
       const chunkLabel = chunk.count > 1
         ? ` (chunk ${chunk.index + 1}/${chunk.count})`
         : "";
@@ -762,6 +763,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const args = buildPiArgs({ agentDir, prompt });
 
       let run;
+      let child;
       try {
         run = await runPiProcess({
           command: runtime.command,
@@ -771,8 +773,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           timeoutMs: LOCAL_REVIEW_TIMEOUT_MS,
           idleTimeoutMs: LOCAL_REVIEW_IDLE_TIMEOUT_MS,
           maxStdoutBytes: LOCAL_MAX_STDOUT_BYTES,
-          onChild: (child) => {
-            activeChild = child;
+          onChild: (spawned) => {
+            if (spawned) activeChildren.add(child = spawned);
+            else activeChildren.delete(child);
           },
         });
       } catch (error) {
@@ -796,8 +799,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
             : `Pi review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes${chunkLabel}. `) +
             describePiProgress(run.stdout),
           run.stalled
-            ? "No review was produced. Either the request died or the model was thinking for unusually long; re-run, and if it repeats raise LOCAL_REVIEW_IDLE_TIMEOUT_MS in review-config.mjs."
-            : "No review was produced. Pi was still sending events; re-run with a smaller diff or a larger LOCAL_REVIEW_TIMEOUT_MS in review-config.mjs.",
+            ? "This model call produced no review. Either the request died or the model was thinking for unusually long; re-run, and if it repeats raise LOCAL_REVIEW_IDLE_TIMEOUT_MS in review-config.mjs."
+            : "This model call produced no review. Pi was still sending events; re-run with a smaller diff or a larger LOCAL_REVIEW_TIMEOUT_MS in review-config.mjs.",
           "timeout",
         );
       }
@@ -868,24 +871,75 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         );
       }
 
-      reviews.push({ text: sanitized.text, chunk: chunk.index });
-      estimatedCostUsd += estimateCostUsd(parsed.usage);
-      } catch (error) {
-        if (reviews.length === 0 ||
-            !(error instanceof ReviewSetupError) ||
-            error.kind === "credential_guard") {
-          throw error;
-        }
-        console.error(error.message);
-        partialNote = `chunk ${chunk.index + 1} of ${chunk.count} failed (${error.kind}); later chunks were not reviewed.`;
-        break;
+      // Merging rejects all reviews when one cannot be parsed, so find that out
+      // here, where it costs only this chunk.
+      const mergeable = aggregateReviewTexts([sanitized.text]);
+      if (!mergeable.ok) {
+        throw new ReviewSetupError(
+          `review output was rejected (${mergeable.reason}: ${mergeable.detail})${chunkLabel}`,
+          malformedHint(),
+          mergeable.reason,
+        );
       }
-    }
 
-    if (partialNote) reviewNotes.push(partialNote);
-    const aggregated = aggregateReviewTexts(reviews, {
-      notes: reviewNotes,
-      hardLimited: prepared.hardLimited,
+      const costUsd = estimateCostUsd(parsed.usage);
+      estimatedCostUsd += costUsd;
+      reviews[chunk.index] = { text: sanitized.text, chunk: chunk.index };
+      if (chunk.count > 1) {
+        console.error(
+          `finished chunk ${chunk.index + 1}/${chunk.count} in ` +
+            `${((Date.now() - chunkStarted) / 1000).toFixed(1)}s, $${costUsd.toFixed(4)}`,
+        );
+      }
+    };
+
+    // A failed chunk costs only itself. Anything that is not a plain review
+    // failure, and credential material in a review, stops the whole run.
+    let fatal = null;
+    const queue = [...prepared.chunks];
+    const worker = async () => {
+      while (!fatal && queue.length > 0) {
+        const chunk = queue.shift();
+        try {
+          await reviewChunk(chunk);
+        } catch (error) {
+          if (fatal) return;
+          if (!(error instanceof ReviewSetupError) || error.kind === "credential_guard") {
+            fatal = error;
+            for (const child of activeChildren) killChild(child);
+            return;
+          }
+          failures[chunk.index] = { chunk, error };
+          if (error.kind === "auth" || error.kind === "runtime") {
+            // Every chunk shares the login and the runtime, so start no more.
+            // The running ones may still finish.
+            for (const waiting of queue.splice(0)) {
+              failures[waiting.index] = { chunk: waiting, error };
+            }
+          }
+          if (chunk.count > 1) {
+            console.error([error.message, error.hint].filter(Boolean).join("\n"));
+          }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: LOCAL_REVIEW_CONCURRENCY }, worker));
+    if (fatal) throw fatal;
+
+    // flat() drops the holes left by chunks with no entry.
+    const completed = reviews.flat();
+    const failed = failures.flat();
+    if (completed.length === 0) throw failed[0].error;
+    const aggregated = aggregateReviewTexts(completed, {
+      ...LOCAL_MERGED_REVIEW_LIMITS,
+      gaps: gaps.concat(failed.map(({ chunk, error }) => {
+        // Bound the names so they cannot fill the review; stderr has them all.
+        const names = chunk.files.join(", ");
+        const max = Math.floor(16_000 / failed.length);
+        return `chunk ${chunk.index + 1} of ${chunk.count} failed (${error.kind}) and was not reviewed` +
+          `${names ? `: ${names.length > max ? `${names.slice(0, max)}...` : names}` : ""}.`;
+      })),
+      hardLimited: prepared.hardLimited || failed.length > 0,
     });
     if (!aggregated.ok) {
       const kind = aggregated.reason === "output_limit" ? "output_limit" : "malformed";
@@ -895,7 +949,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         kind,
       );
     }
-    const sanitized = sanitizeReviewText(aggregated.text, secrets);
+    const sanitized = sanitizeReviewText(aggregated.text, secrets, LOCAL_MERGED_REVIEW_LIMITS);
     if (!sanitized.ok) {
       throw new ReviewSetupError(
         `aggregated review output was rejected (${sanitized.reason}: ${sanitized.detail})`,
@@ -908,9 +962,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     console.log(sanitized.text);
     console.error(
       `\nreview completed in ${(durationMs / 1000).toFixed(1)}s ` +
-        `across ${reviews.length} of ${prepared.chunks.length} chunk(s), ` +
+        `across ${completed.length} of ${prepared.chunks.length} chunk(s), ` +
         `estimated model cost $${estimatedCostUsd.toFixed(4)}.` +
-        `${partialNote ? ` Partial review: ${partialNote}` : ""}`,
+        `${failed.length > 0 ? ` Partial review: chunk(s) ${failed.map(({ chunk }) => chunk.index + 1).join(", ")} failed.` : ""}`,
     );
     return 0;
   } catch (error) {

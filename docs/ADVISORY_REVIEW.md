@@ -96,8 +96,8 @@ with the developer's permissions, so review only checkouts and files you trust.
 The runner limits Pi to read/search tools, gives it a temporary snapshot of
 tracked working-tree files instead of the live checkout, keeps relative
 symlinks inside that snapshot, and rejects output that contains known
-credential material. SIGINT and SIGTERM kill the reviewer and remove both
-temporary directories.
+credential material. SIGINT and SIGTERM kill every running reviewer and remove
+both temporary directories.
 
 The reviewer runs with the same vendored Ponytail prompt, review contract,
 `us.amazon.ergo-1.0` model, thinking setting and `read,grep,find,ls` allowlist
@@ -107,14 +107,38 @@ working directory, and untracked files are not visible to it. The runner uses
 the same output parser, sanitizer and cost calculation as the PR path. It
 prints diagnostics and cost to stderr, and the review itself to stdout.
 
-Large diffs are split at file boundaries into deterministic chunks of at most
-256 KiB. A file too large for one chunk is split with its header repeated on
-every piece. At most four chunks (1 MiB total) are reviewed; the hard limit is
-named in the review's `Not checked` line and on stderr, with the affected
-files. Each chunk gets its own model call, and findings are merged by path and
-line, renumbered, and capped at 12 before the single review is printed or
-posted. Local timeouts apply per chunk; the CI review budget covers all chunks
-together. A local review also stops when Pi sends no event for five minutes, and
+Large diffs are split at file boundaries into deterministic chunks. A file too
+large for one chunk is split with its header repeated on every piece. Each
+chunk gets its own model call, and findings are merged by path and line and
+renumbered into a single review. The limits differ:
+
+| Limit | `make review` | CI |
+| --- | ---: | ---: |
+| Chunk size | 48 KiB | 256 KiB |
+| Chunks reviewed | 48 | 4 |
+| Chunks running at once | 8 | 1 |
+| Time | 30 minutes per chunk | 10 minutes for all chunks |
+| Findings in the merged review | 200 | 12 |
+| Merged review | 60,000 characters | 20,000 characters |
+
+The 48 local chunks cover any diff that fits in CI's 1 MiB. Anything past the
+chunk limit is named in the review's `Not checked` line and on stderr, with the
+affected files. When the findings do not fit in the merged review, the least
+severe are left out and `Not checked` says how many.
+
+A local chunk that fails costs only itself: the others are kept, and `Not
+checked` names the failed chunk, its files and the kind of failure. The reason
+is on stderr. After a failed login or a Pi that cannot start, no waiting chunk
+is started. There is no review only when every chunk fails, or when a chunk's
+output contains credential material, which stops the run. Findings are
+printed by severity and then in diff order; when a chunk finishes makes no
+difference.
+
+Each chunk's reviewer can read the whole tree but is asked to review only its
+own part of the diff, so smaller chunks make it easier to miss a problem that
+shows only when two parts of the change are read together.
+
+A local review also stops a chunk when Pi sends no event for five minutes, and
 either local timeout reports how far Pi got.
 
 A successful review exits 0 whether or not it has findings: it is advisory.
@@ -337,6 +361,11 @@ chunk, the review comment to 20,000 characters, and all chunks together to 10
 minutes. Later chunks beyond the hard limit are named but not reviewed. It
 does not set a hard AWS spend cap; use an AWS Budgets alert for the account or
 role if needed.
+
+A local review of a large diff costs more, because every chunk is a separate
+review. Pull request 73 (325 KB, 8 chunks at once) took 20 min 44 s and about
+$11.28 on 2026-12-29. Single chunks took between 3 and 21 minutes and cost
+$0.59 to $2.98. The printed cost leaves out chunks that failed.
 
 Measured on the source pipeline on 2026-12-20 with Pi 1.10.0 and Ergo (details
 in [advisory-review-verification.md](advisory-review-verification.md)); these

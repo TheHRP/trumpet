@@ -236,15 +236,21 @@ func (r *feedRun) search(ctx context.Context, state index.LogState) ([]catalog.S
 			r.problem("dataset %s (%s) could not be searched, so a match or a later version in it may be missing: %v", row.Name, row.DatasetID, err)
 			continue
 		}
-		catalogs = append(catalogs, catalog.Catalog{Segment: row.AddSegment, Datasets: []catalog.Dataset{{
-			DatasetID:  row.DatasetID,
-			Name:       row.Name,
-			Collection: row.Collection,
-			Manifest:   read.manifest,
-			Wholes:     read.wholes,
-		}}})
+		catalogs = append(catalogs, ownListing(row, read.manifest, read.wholes))
 	}
 	return catalog.Search(catalogs, usable, r.opts.Pattern)
+}
+
+// ownListing gives a dataset's own manifest and wholes file the form of a
+// catalog, so it can be searched.
+func ownListing(row index.Dataset, manifest, wholes []dataset.Entry) catalog.Catalog {
+	return catalog.Catalog{Segment: row.AddSegment, Datasets: []catalog.Dataset{{
+		DatasetID:  row.DatasetID,
+		Name:       row.Name,
+		Collection: row.Collection,
+		Manifest:   manifest,
+		Wholes:     wholes,
+	}}}
 }
 
 // readCatalog fetches one whole catalog and joins it to the log's dataset IDs.
@@ -455,7 +461,7 @@ func (r *feedRun) writePlan(root *os.Root, plan feedPlan, final finalFile) error
 			return sourceError(number, len(plan.datasets), id, err)
 		}
 	}
-	return writeOne(root, r.work, final, r.opts.Overwrite)
+	return writeOne(root, r.work, r.work, final, r.opts.Overwrite)
 }
 
 // dataset returns one dataset's stored-file sizes and, with withManifest, its

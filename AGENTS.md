@@ -2,7 +2,7 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a scaffold: the binary builds, `trumpet keys new` is implemented, and every other command still prints its usage.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild` and `keys` work, `follow` stores and seeds datasets but does not evict yet, and `drop` and `survey` are not built. There is no release yet.
 
 ## Stack
 
@@ -28,7 +28,7 @@ A new cross-cutting choice gets a new numbered note there, in the same change.
 4. **Trust keys only.** Every instruction the client acts on must verify back to the feed address. Never trust a hostname, a peer's word or an unsigned file. For Trombone, a worker acts only on instructions from the conductor machine its person accepted, whose key must be on the key list signed by that conductor's family key, and only for task types its person allowed. Trumpet code never acts on a Trombone key. ([0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md))
 5. **Destructive actions are slow; protective actions are immediate.** Signed deletes quarantine for 30 days. Freezes apply at once. Do not add a faster way to erase data, other than the emergency erase and the local drop already in the design. This protects archive data. Trombone's own inputs, results and job folders are not archive data: a job folder is erased when its job ends, and a conductor's person may erase the rest at once. ([0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md))
 6. **Eviction needs the client's own evidence.** Counts from the DHT or from other peers may delay a rescue. They must never cause an eviction.
-7. **Stay inside the data directory.** The client writes and deletes only inside its own folder, and refuses a non-empty folder it did not create. Private-key output is the first explicit exception: `trumpet keys` writes to the file the user names, and `internal/keys` removes only that same new file when its write fails. Retrieve output is the second explicit exception: `trumpet retrieve` creates the destination folder the user names, writes only inside it through confined paths, never replaces an existing file unless `--overwrite` is given, and keeps its temporary folder inside that destination. Each Trombone process follows the same rule with its own data directory, and a job is given only its job folder to write in, which is in memory when the worker is sandboxed. Two exceptions, for output: the identity commands write only to the file the user names, like `trumpet keys`, and a conductor's export writes only to the folder the user names, through confined paths, never replacing an existing file. A worker may also create, write and remove the operating system's own control files and directories for a job's sandbox, such as its cgroup, but only the ones it made; that is never a place to keep data. ([0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md))
+7. **Stay inside the data directory.** The client writes and deletes only inside its own folder, and refuses a non-empty folder it did not create. Private-key output is the first explicit exception: `trumpet keys` writes to the file the user names, and `internal/keys` removes only that same new file when its write fails. Retrieve and rebuild output is the second explicit exception: `trumpet retrieve` and `trumpet rebuild` create the destination folder the user names, write only inside it through confined paths, never replace an existing file unless `--overwrite` is given, and keep their temporary folder inside that destination. While it joins a split file, `rebuild` also removes the part files there that it has verified. Each Trombone process follows the same rule with its own data directory, and a job is given only its job folder to write in, which is in memory when the worker is sandboxed. Two exceptions, for output: the identity commands write only to the file the user names, like `trumpet keys`, and a conductor's export writes only to the folder the user names, through confined paths, never replacing an existing file. A worker may also create, write and remove the operating system's own control files and directories for a job's sandbox, such as its cgroup, but only the ones it made; that is never a place to keep data. ([0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md))
 8. **Recovery works with stock tools.** Datasets are plain BitTorrent v1 torrents, manifests are `sha256sum` format, and split files join with `cat`. Do not introduce a container or archive format.
 9. **Formats are versioned.** Readers ignore fields they do not know.
 10. **Do not invent formats silently.** ARCHITECTURE.md has a "Not yet specified" list. Propose a format there, in the same change, before or with the code that uses it.
@@ -43,6 +43,14 @@ make build    # CGO_ENABLED=0 go build -o trumpet ./cmd/trumpet
 make cross    # compile every target in ARCHITECTURE.md
 ```
 
+These are not part of `make check`:
+
+```
+make review BASE=origin/main  # local advisory review; needs Node and Bedrock access
+make network-test             # tests that use the public DHT or a stock BitTorrent client
+make bench                    # index scale benchmarks
+```
+
 The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before calling a change done.
 
 - Placement, scoring, eviction and timer logic are pure functions of their inputs. Test them with fixed client IDs and dataset IDs.
@@ -54,21 +62,23 @@ The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before cal
 These exist today:
 
 ```
-cmd/trumpet/        the one binary: follow, drop, publish, retrieve, survey, rebuild, keys
+cmd/trumpet/        the one binary: follow, publish, retrieve, rebuild and keys; drop and survey are not built
 internal/archive/fs/  confined destructive operations for the archive work directory
-internal/publish/   the archive work directory and the offline publish pipeline
+internal/publish/   the archive work directory, the offline publish pipeline, and online seeding and DHT puts
 internal/dataset/   manifests, wholes files, split parts, packing, and path-safe recovery
 internal/catalog/   catalog datasets for one segment: build, confined read, and log-order path search
 internal/keys/      key pairs, private key files, signing and verification
-internal/index/     entries and the hash chain
-internal/place/     score, fill and the rescue join test
-internal/retrieve/  files by path from one dataset or a feed: catalog lookup, manifest, path-safe restore, part join and verification
+internal/index/     entries, the hash chain, and the index directory: build, verify and append-only check
+internal/place/     score, fill, staging, eviction and the rescue join test
+internal/retrieve/  files by path from one dataset or a feed, and rebuild of a whole feed: catalog lookup, manifest, path-safe restore, part join and verification
 internal/store/     data directory, state caches, durable records, marker, lock, confined paths, delete, disk use
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
 internal/audit/     one block audit against one holder, with no state between calls
-internal/feed/      DHT record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
+internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
 internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads and seeds datasets
+docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
 docs/decisions/     one short note per cross-cutting choice
+scripts/            recover.sh, which restores a feed with stock tools only
 .github/workflows/  CI and advisory Ergo/Ponytail review
 .github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests
 test/advisory-review/  model-backed review fixtures (run only on request)

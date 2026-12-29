@@ -181,14 +181,20 @@ function clip(text, max) {
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
 
-function uniqueNotes(notes) {
-  return [...new Set(
+// Share a fixed number of characters between chunks, so that many chunks cannot
+// push the merged text over the review limit. Up to 12 chunks get the full max.
+function share(total, count, max) {
+  return Math.min(max, Math.floor(total / count));
+}
+
+function uniqueNotes(notes, maxNotes) {
+  const kept = [...new Set(
     notes
       .filter(Boolean)
       .map((note) => note.trim())
-      .filter(Boolean)
-      .map((note) => clip(note, 500)),
-  )].slice(0, 8);
+      .filter(Boolean),
+  )].slice(0, maxNotes);
+  return kept.map((note) => clip(note, share(12_000, kept.length, 500)));
 }
 
 function mergedPreamble(parsed, hardLimited) {
@@ -199,7 +205,7 @@ function mergedPreamble(parsed, hardLimited) {
   const clauses = parsed
     .map((review) => review.preamble)
     .filter(Boolean)
-    .map((text) => clip(text, 350));
+    .map((text) => clip(text, share(6000, parsed.length, 350)));
   const summary = clauses.length > 0
     ? clauses.join("; ")
     : "The change was reviewed in deterministic chunks";
@@ -215,7 +221,7 @@ function mergedChecked(parsed, hardLimited) {
   const checked = parsed
     .map((review) => review.checked.join(" ").replace(/\s+/g, " ").trim())
     .filter(Boolean)
-    .map((text) => clip(text, 1000))
+    .map((text) => clip(text, share(12_000, parsed.length, 1000)))
     .join("; ");
   if (!checked) {
     return `Looks good. Ship. Checked ${parsed.length} deterministic diff chunk(s); no findings remained after merging.`;
@@ -228,9 +234,16 @@ function mergedChecked(parsed, hardLimited) {
  * Merge one or more contract-valid reviews into one contract-valid review.
  * Findings are deduplicated only across chunks (by path, line, and title or
  * body), renumbered, and capped; chunk preambles, verdicts and Not checked
- * lines never stack up in the comment.
+ * lines never stack up in the comment. `gaps` are notes about chunks with no
+ * review: they come first in Not checked and are never clipped or dropped.
  */
-export function aggregateReviewTexts(reviews, { notes = [], hardLimited = false } = {}) {
+export function aggregateReviewTexts(reviews, {
+  notes = [],
+  gaps = [],
+  hardLimited = false,
+  maxChars = MAX_REVIEW_CHARS,
+  maxFindings = MAX_FINDINGS,
+} = {}) {
   const parsed = reviews
     .filter(Boolean)
     .map((review, index) => {
@@ -265,14 +278,14 @@ export function aggregateReviewTexts(reviews, { notes = [], hardLimited = false 
 
   // A single reviewed chunk is already contract-valid; preserve its summary,
   // checked text and findings unless a hard-limit note must be added.
-  if (parsed.length === 1 && notes.length === 0 && !hardLimited) {
+  if (parsed.length === 1 && notes.length === 0 && gaps.length === 0 && !hardLimited) {
     return { ok: true, text: parsed[0].text };
   }
 
   const baseNotes = uniqueNotes([
     ...notes,
     ...parsed.flatMap((review) => review.notChecked),
-  ]);
+  ], Math.max(8, notes.length + parsed.length));
 
   const render = (selected) => {
     const omitted = ordered.length - selected.length;
@@ -300,12 +313,10 @@ export function aggregateReviewTexts(reviews, { notes = [], hardLimited = false 
       output.push(mergedChecked(parsed, hardLimited));
     }
 
-    const notChecked = uniqueNotes([
-      ...baseNotes,
-      omitted > 0
-        ? `${omitted} additional finding(s) were omitted by the review size/finding limit.`
-        : "",
-    ]);
+    const notChecked = [...gaps, ...baseNotes];
+    if (omitted > 0) {
+      notChecked.push(`${omitted} additional finding(s) were omitted by the review size/finding limit.`);
+    }
     if (notChecked.length > 0) {
       output.push(`Not checked: ${notChecked.join(" ")}`);
     }
@@ -314,25 +325,25 @@ export function aggregateReviewTexts(reviews, { notes = [], hardLimited = false 
 
   if (ordered.length === 0) {
     const text = render([]);
-    if (text.length <= MAX_REVIEW_CHARS) return { ok: true, text };
+    if (text.length <= maxChars) return { ok: true, text };
     return {
       ok: false,
       reason: "output_limit",
-      detail: "merged clean review exceeds the 20,000-character review limit",
+      detail: `merged clean review exceeds the ${maxChars.toLocaleString("en-US")}-character review limit`,
     };
   }
 
-  let selected = ordered.slice(0, MAX_FINDINGS);
+  let selected = ordered.slice(0, maxFindings);
   while (selected.length > 0) {
     const text = render(selected);
-    if (text.length <= MAX_REVIEW_CHARS) return { ok: true, text };
+    if (text.length <= maxChars) return { ok: true, text };
     selected = selected.slice(0, -1);
   }
 
   return {
     ok: false,
     reason: "output_limit",
-    detail: "merged findings exceed the 20,000-character review limit",
+    detail: `merged findings exceed the ${maxChars.toLocaleString("en-US")}-character review limit`,
   };
 }
 

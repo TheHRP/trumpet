@@ -166,3 +166,60 @@ func TestStatementItemsRejectBadValue(t *testing.T) {
 		t.Fatalf("PutStatementItem error = %v, want ErrInvalidStatementValue", err)
 	}
 }
+
+// Five trustee signatures do not fit in one item. Each signer's item keeps
+// its own line and the lowest other keys that fit, and together they carry
+// every signature.
+func TestSignStatementItemPacksSignatures(t *testing.T) {
+	var signers []keys.Key
+	for i := byte(1); i <= 5; i++ {
+		key, err := keys.NewFromSeed(bytes.Repeat([]byte{i}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signers = append(signers, key)
+	}
+	root := keys.StatementID([]byte("root"))
+	statement, err := keys.NewOperatorKeyStatement(root, 1, root, signers[0].PublicKey(), keys.Activation("immediate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range signers {
+		statement = statement.AddSignature(key)
+	}
+	carried := make(map[string]bool)
+	for _, key := range signers {
+		item, err := SignStatementItem(statement, key, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !item.Verify() || len(item.Value) > swarm.MaxValueSize {
+			t.Fatalf("item does not verify or is too big: %d bytes", len(item.Value))
+		}
+		file, err := ParseStatementValue(item.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packed, err := keys.ParseStatement(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if packed.StatementID() != statement.StatementID() || len(packed.Signatures) != 4 {
+			t.Fatalf("item holds %d signatures of %s", len(packed.Signatures), packed.StatementID())
+		}
+		own := false
+		for i, signature := range packed.Signatures {
+			if i > 0 && bytes.Compare(packed.Signatures[i-1].Signer, signature.Signer) >= 0 {
+				t.Fatal("signature lines are not in ascending key order")
+			}
+			own = own || bytes.Equal(signature.Signer, key.PublicKey())
+			carried[string(signature.Signer)] = true
+		}
+		if !own {
+			t.Fatal("item lacks its own signer's line")
+		}
+	}
+	if len(carried) != 5 || len(statement.Signatures) != 5 {
+		t.Fatalf("items carry %d signers, want 5", len(carried))
+	}
+}

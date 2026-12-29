@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/anacrolix/dht/v2"
 	"github.com/anacrolix/dht/v2/bep44"
 	"github.com/anacrolix/dht/v2/exts/getput"
+	"github.com/anacrolix/dht/v2/krpc"
 	peer_store "github.com/anacrolix/dht/v2/peer-store"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
@@ -1116,7 +1118,30 @@ func (r *Real) PutMutable(ctx context.Context, publicKey [32]byte, salt []byte, 
 		Sig:  signature,
 	}
 	_, err := putBEP44(ctx, target, r.server, salt, func(int64) bep44.Put { return p })
+	if sequenceRefused(err) {
+		return fmt.Errorf("%w: %w", ErrSequenceNotNewer, err)
+	}
 	return err
+}
+
+// sequenceRefused reports whether a put that no storage node accepted was
+// refused by at least one of them for its sequence number. The library joins
+// one error per node. One refusal is enough, because the other nodes may
+// only have timed out. The put still failed, so callers must not count it as
+// one that succeeded.
+func sequenceRefused(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		return slices.ContainsFunc(joined.Unwrap(), sequenceRefused)
+	}
+	// A remote node's refusal is a pointer; the library's own store, which it
+	// checks before it sends, returns a value.
+	var remote *krpc.Error
+	if errors.As(err, &remote) {
+		return remote.Code == krpc.ErrorCodeSequenceNumberLessThanCurrent
+	}
+	var local krpc.Error
+	return errors.As(err, &local) && local.Code == krpc.ErrorCodeSequenceNumberLessThanCurrent
 }
 
 // GetMutable returns the highest-sequence mutable item stored for publicKey

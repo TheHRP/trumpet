@@ -6,7 +6,7 @@
 // matching paths. Every output is written through a root confined to the destination folder and is
 // checked against the SHA-256 recorded in the dataset's manifest or wholes
 // file. RetrieveFeed finds the datasets through the feed's verified index and
-// catalogs first.
+// catalogs first. Rebuild restores every file of a feed.
 package retrieve
 
 import (
@@ -60,8 +60,8 @@ type Options struct {
 	// WorkDir is a temporary directory inside the destination. Fetch writes
 	// transient files there; the caller removes it when retrieve returns.
 	WorkDir string
-	// Stderr receives reports about split files whose parts are in other
-	// datasets. Nil discards them.
+	// Stderr receives a feed's class, content policy and catalog problems.
+	// Nil discards them. Retrieve, the dataset ID form, writes nothing to it.
 	Stderr io.Writer
 }
 
@@ -72,7 +72,9 @@ type Match struct {
 }
 
 // Result describes a retrieve. Matches is filled for --list and for a
-// normal retrieve; Written lists the paths actually written.
+// normal retrieve; Written lists the paths actually written. NeedsFeed lists
+// the split files whose other parts are in other datasets. The paths are as
+// the manifest has them, so escape them before showing them.
 type Result struct {
 	Matches   []Match
 	Written   []string
@@ -166,15 +168,10 @@ func Retrieve(ctx context.Context, client Client, id dataset.DatasetID, dest str
 	}
 
 	for _, final := range finals {
-		if err := writeOne(root, workAbs, final, opts.Overwrite); err != nil {
+		if err := writeOne(root, workAbs, workAbs, final, opts.Overwrite); err != nil {
 			return result, err
 		}
 		result.Written = append(result.Written, final.path)
-	}
-	if opts.Stderr != nil {
-		for _, original := range needsFeed {
-			fmt.Fprintf(opts.Stderr, "%s: some parts are in other datasets; the full file needs the feed form\n", original)
-		}
 	}
 	return result, nil
 }
@@ -232,10 +229,16 @@ func readSizes(ctx context.Context, client Client, id dataset.DatasetID) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("retrieve: fetch metadata for dataset %s: %w", id, err)
 	}
-	if err := dataset.CheckTorrent(metadata.Metadata, id); err != nil {
+	return storedSizes(metadata.Metadata, id)
+}
+
+// storedSizes checks torrent metadata against the dataset ID and returns the
+// size of every stored file.
+func storedSizes(metadata []byte, id dataset.DatasetID) (map[string]int64, error) {
+	if err := dataset.CheckTorrent(metadata, id); err != nil {
 		return nil, fmt.Errorf("retrieve: dataset metadata: %w", err)
 	}
-	info, err := swarm.ReadMetadata(metadata.Metadata)
+	info, err := swarm.ReadMetadata(metadata)
 	if err != nil {
 		return nil, fmt.Errorf("retrieve: read dataset metadata: %w", err)
 	}
@@ -533,18 +536,18 @@ func checkExisting(root *os.Root, files []finalFile, overwrite bool) error {
 }
 
 // writeOne stages one output in the work directory, verifies its SHA-256,
-// then installs it under its original name. A failed verification removes
-// the staged file before any destination file is touched.
-func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) error {
-	staged, err := os.CreateTemp(workDir, ".retrieve-out-*")
-	if err != nil {
-		return fmt.Errorf("retrieve: create temporary output for %q: %w", file.path, err)
-	}
-	stagedName := staged.Name()
+// then installs it under its original name. The file's sources are relative to
+// sourceDir. A failed verification removes the staged file before any
+// destination file is touched.
+func writeOne(root *os.Root, sourceDir, workDir string, file finalFile, overwrite bool) error {
+	stagedName := filepath.Join(workDir, ".retrieve-out")
 	stagedRel, err := filepath.Rel(root.Name(), stagedName)
 	if err != nil {
-		_ = staged.Close()
 		return fmt.Errorf("retrieve: temporary output path for %q: %w", file.path, err)
+	}
+	staged, err := root.OpenFile(stagedRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("retrieve: create temporary output for %q: %w", file.path, err)
 	}
 	keep := false
 	defer func() {
@@ -557,7 +560,7 @@ func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) err
 	hash := sha256.New()
 	writer := io.MultiWriter(staged, hash)
 	for i, source := range file.sources {
-		sourcePath := filepath.Join(workDir, filepath.FromSlash(source))
+		sourcePath := filepath.Join(sourceDir, filepath.FromSlash(source))
 		input, err := os.Open(sourcePath)
 		if err != nil {
 			return fmt.Errorf("retrieve: open fetched file for %q: %w", file.path, err)
@@ -608,8 +611,14 @@ func writeOne(root *os.Root, workDir string, file finalFile, overwrite bool) err
 		return nil
 	}
 
-	// O_EXCL is the no-overwrite guarantee: it also covers a file created
-	// after the preflight check.
+	// A hard link never replaces a file and needs no second copy of the data.
+	if err := root.Link(stagedRel, file.rel); err == nil {
+		return nil
+	}
+
+	// The filesystem has no hard links, or the file exists. O_EXCL is the
+	// no-overwrite guarantee: it also covers a file created after the
+	// preflight check.
 	output, err := root.OpenFile(file.rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {

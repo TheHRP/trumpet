@@ -1,10 +1,12 @@
 package feed
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 
 	"github.com/TheHRP/trumpet/internal/keys"
@@ -33,6 +35,84 @@ func ParseStatementValue(value []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: trailing bytes after the statement", ErrInvalidStatementValue)
 	}
 	return append([]byte(nil), statement...), nil
+}
+
+// NextStatementSequence returns the transport sequence of a signer's next
+// key-statement item for one target: max(previous + 1, now). previous is the
+// greatest sequence that signer has emitted for the target, or 0 for the
+// first, and now is Unix seconds.
+func NextStatementSequence(previous, now int64) (int64, error) {
+	if previous < 0 || previous == maxSequence {
+		return 0, fmt.Errorf("feed: no transport sequence follows %d", previous)
+	}
+	return max(previous+1, now), nil
+}
+
+// SignStatementItem builds and signs the key-statement item that puts
+// statement under key. key must already be one of the statement's valid
+// signers. Invalid signature lines are left out and the rest are sorted by
+// signer. When the file does not fit in one item, key's own line is kept and
+// then as many others as fit, in ascending key order. It opens no connection.
+func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (Item, error) {
+	if sequence < 1 {
+		return Item{}, fmt.Errorf("feed: transport sequence %d is outside 1..%d", sequence, maxSequence)
+	}
+	rootBytes, err := decodeItemBase32Size(statement.Feed, 32)
+	if err != nil {
+		return Item{}, fmt.Errorf("feed: statement feed: %w", err)
+	}
+	salt, err := StatementSalt([32]byte(rootBytes), statement.Kind)
+	if err != nil {
+		return Item{}, err
+	}
+
+	public := key.PublicKey()
+	body := statement.SignedBytes()
+	var own, others []keys.Signature
+	seen := make(map[string]bool)
+	for _, signature := range statement.Signatures {
+		if signature.Err != nil || seen[string(signature.Signer)] || !keys.Verify(signature.Signer, body, signature.Bytes) {
+			continue
+		}
+		seen[string(signature.Signer)] = true
+		if bytes.Equal(signature.Signer, public) {
+			own = append(own, signature)
+		} else {
+			others = append(others, signature)
+		}
+	}
+	if len(own) == 0 {
+		return Item{}, ErrNotSigner
+	}
+	bySigner := func(s []keys.Signature) func(i, j int) bool {
+		return func(i, j int) bool { return bytes.Compare(s[i].Signer, s[j].Signer) < 0 }
+	}
+	sort.Slice(others, bySigner(others))
+
+	// Count up, so a file with many signature lines costs only the few
+	// encodings that fit.
+	var value []byte
+	for count := 0; count <= len(others); count++ {
+		lines := append(append([]keys.Signature(nil), own...), others[:count]...)
+		sort.Slice(lines, bySigner(lines))
+		statement.Signatures = lines
+		file := statement.Encode()
+		if file == nil {
+			return Item{}, errors.New("feed: statement cannot be encoded")
+		}
+		larger := EncodeStatementValue(file)
+		if len(larger) > swarm.MaxValueSize {
+			break
+		}
+		value = larger
+	}
+	if value == nil {
+		return Item{}, swarm.ErrValueTooBig
+	}
+	item := Item{Salt: salt, Sequence: sequence, Value: value}
+	copy(item.Key[:], public)
+	copy(item.Signature[:], key.Sign(swarm.SigningBytes(salt, sequence, value)))
+	return item, nil
 }
 
 // PutStatementItem puts a ready-made key-statement item. It needs no private

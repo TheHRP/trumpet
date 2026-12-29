@@ -199,7 +199,7 @@ These are **recommended, not required**. Publication does not wait for them: the
 
 If the first model is published before these land, the archive has no way to ask clients to delete it yet. A kill switch is not a substitute: an emergency erase also needs the trustee signatures and client support.
 
-`follow` is not implemented either. Until volunteers can run it, the archive's machine may hold the only copy and must keep seeding.
+`follow` can store and seed datasets, but there is no release yet. Until volunteers run it, the archive's machine may hold the only copy and must keep seeding.
 
 ## Worked plan
 
@@ -243,7 +243,7 @@ Expect these datasets, because files are packed in path order and each part stan
 
 **7. Get the go-ahead.** The maintainer approves this model in writing, having seen the license, `SOURCE.md` and the dataset list.
 
-**8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT.
+**8. Publish. Blocked on TOOT-38.** Seed the datasets and put the feed's records in the DHT. First, on the offline machine, run `trumpet keys item --key operator.key --in key-statement-1.txt --out items/key-statement-1.dht-item` and copy that file into `model-feed-work/dht-items/`. Without it, nobody can find the feed from its address.
 
 **9. Prove it from outside. Blocked on TOOT-63.** On another machine, with only the feed address, retrieve `r1/` and the highest-numbered `r1-docs` folder, if any, let the parts join, check `SHA256SUMS`, build the engine and load the model. Then repeat the recovery with a stock BitTorrent client, `cat` and `sha256sum`. A stock client cannot read a feed address, so give it the index's info hash from the first run. Announce the feed only after both work.
 

@@ -639,9 +639,12 @@ func (r *appendRun) commit() error {
 			_ = os.Remove(r.work.FeedAddressPath())
 		}
 	}
-	// An append never changes the feed key, so a missing root item must
-	// not block a takedown.
-	if err := warnRootItemHintUnavailable(r.stderr, writeHintRootItem(r.work, r.stderr, r.verified.Root, r.address, r.feedKey)); err != nil {
+	// An append never changes the feed key, so a missing root item, or a
+	// valid one that cannot be flushed, must not block a takedown.
+	err = writeHintRootItem(r.work, r.stderr, r.verified.Root, r.address, r.feedKey)
+	if errors.Is(err, errRootItemNotFlushed) {
+		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; %s is valid but may not survive a power loss\n", err, rootItemFileName)
+	} else if err := warnRootItemHintUnavailable(r.stderr, err); err != nil {
 		return err
 	}
 	if err := committedWriteError(r.stderr, repairFeedAddress(r.work, r.state.Address)); err != nil {
@@ -886,7 +889,8 @@ func (r *appendRun) resumeDatasets(client swarm.Client, infoHash [20]byte, index
 // run's record sequence and put flag as soon as the put succeeds, so the
 // result is accurate even when a later save fails.
 func (r *appendRun) publishRecord(infoHash [20]byte) error {
-	plan, err := planRecord(r.ctx, r.client, r.work, r.state, r.verified.Root, r.feedKey, infoHash)
+	dht := timedDHT{DHT: r.client, clock: r.clock}
+	plan, err := planRecord(r.ctx, dht, r.work, r.state, r.verified.Root, r.feedKey, infoHash)
 	if err != nil {
 		return fmt.Errorf("publish: prepare DHT record: %w", err)
 	}
@@ -901,7 +905,7 @@ func (r *appendRun) publishRecord(infoHash [20]byte) error {
 			return fmt.Errorf("publish: reserve DHT record sequence: %w", err)
 		}
 	}
-	if err := feed.PutRecord(r.ctx, r.client, plan.record.Item); err != nil {
+	if err := feed.PutRecord(r.ctx, dht, plan.record.Item); err != nil {
 		return fmt.Errorf("publish: put DHT record: %w", err)
 	}
 	r.recordSequence = plan.sequence
