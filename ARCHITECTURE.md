@@ -230,9 +230,10 @@ trumpet-state 1
 
 Each following line is one record: a record type, an optional key, then tab-separated `name=value` fields. IDs are lowercase hex, integers are decimal, and values contain no whitespace. `<entry hash>` and `<statement hash>` are the hashes defined by the entry and statement formats, written as lowercase hex; those byte layouts belong to TOOT-25 and TOOT-19. Blank lines are ignored. A later duplicate of a record replaces the earlier one. Writers sort records by type and key. These are the records defined now:
 
-| File | Record | Fields | Meaning, all rebuildable |
+| File | Record | Fields | Meaning; rebuildable unless it says otherwise |
 | --- | --- | --- | --- |
 | root `state` | `dataset <dataset ID>` | `bytes=<n>`, `complete=yes` or `no`, `last-check=<unix seconds>` | Presence and size of an active dataset, and when its pieces last passed a full check. `bytes` is logical file size, which is physical size while hard links are out of scope |
+| root `state` | `holders <dataset ID>` | `start=<unix seconds>`, `counts=<n>,<n>,...` | Holder samples of one candidate: one count for each 24-hour slot in a row, from the slot that begins at `start`, at most eight. Empty `counts` means that the slot at `start` had a lookup that gave no count. Not rebuildable: if lost, there is no estimate until seven new slots have passed |
 | per-feed `state` | `index <index info hash>` | `sequence=<n>`, `checked=<unix seconds>` | Last verified index and when it was checked |
 | per-feed `state` | `record` | `key=<feed key>`, `sequence=<n>`, `fetched=<unix seconds>` | Last verified DHT record for that feed key |
 | per-feed `state` | `budget` | `bytes=<n>` | The `--space` of the last `follow` that passed the class gate. A record only: `follow` never reads a budget from here |
@@ -711,7 +712,8 @@ The hold step is how a follower comes to hold data. It runs beside the loop, so 
 1. The first run [rescans](#rescan-question-9) the data directory.
 2. Every dataset in a dataset folder that the log shows as `listed`, and that was not dropped, is seeded, wanted or not. The rescan's rules decide whether its pieces are checked first. A dataset on disk that is not in the log, or not `listed`, is reported once and left alone. So is a dataset folder that is or holds a link, and one whose piece check fails: this build does not repair it yet.
 3. [Fill](#3a-what-fill-reports-alongside-wanted) runs with what is on disk now. The datasets in "to fetch now" are downloaded in score order, 4 at once. Fill runs again each time a download ends, so each choice uses the real disk use. While the drop list is lost, no download starts.
-4. A summary is reported: datasets held, bytes used of the budget, and wanted datasets waiting for space.
+4. A summary is reported: datasets held, bytes used of the budget, wanted datasets waiting for space, candidates with a holder estimate, and how many of those are below the rescue floor.
+5. After every run, and once a minute, [announces and holder samples](#announces-and-holder-samples) that are due are started.
 
 One download, in order:
 
@@ -723,6 +725,16 @@ One download, in order:
 A download that gets no new verified data for 5 minutes, or whose metadata does not arrive in 5 minutes, stops and gives its place to another. This is not an error. The dataset stays wanted, its partial files stay, and it is tried again after the next check, behind the datasets that have not been tried as recently. A refused torrent or a dataset that failed its check on disk is reported and not tried again until the client restarts. Until then fill leaves it out of the candidates, so it keeps no space from the datasets that score after it.
 
 The hold step deletes nothing.
+
+#### Announces and holder samples
+
+**Announces.** The hold step announces each dataset it holds in full, and has checked and is seeding, to the DHT every 15 minutes, because DHT nodes commonly forget a peer after 30. At most 16 announces run at once, each bounded at 60 seconds. A failed one is reported as `upkeep-failed` and waits for its next turn. The times are kept in memory only, so a restart announces everything again. The hold step never announces a dataset it holds only partly.
+
+The BitTorrent library also announces, on its own timer, every torrent it has open, and that includes a dataset that is still downloading. This lets a holder behind a home router find and dial a downloader it could not otherwise meet. It cannot raise a holder count, because a sample counts only peers that claim every piece, but such an address does take one of a sample's 64 places.
+
+**Holder samples.** `internal/holderestimate` implements [questions 1 to 3](#holder-counts-rescue-audits-and-eviction) of the holder count rules, and the hold step runs its plan. One round a minute starts at most 60 lookups, 4 samples at once, with at most 32 peer connections between them. Datasets in a daily sequence go first, then the weekly ones, each in order of `u`. At most a seventh of the far datasets, rounded up, get a weekly sample in any 24 hours, so a new client's first lookups spread over a week. A held dataset that is still waiting to be seeded after a restart is not sampled until it is, so that this client does not leave itself out.
+
+A lookup that no DHT node answers is a missed slot, like one that times out. It is never a count of zero, so a client that is offline does not see every dataset as rare.
 
 #### Startup and recovery
 
@@ -1760,7 +1772,7 @@ For one holder sample, the client proceeds as follows.
 1. It performs one DHT `get_peers` lookup for the dataset ID. The lookup supplies `IP:port` addresses only.
 2. It removes its own peer ID and its own listening address. It uses an already connected BitTorrent peer's piece state when available; otherwise it opens a transient connection and performs the ordinary BitTorrent handshake and bitfield exchange. It does not need to become interested or unchoked to read a bitfield.
 3. A peer counts only if the handshake is for this dataset and the piece set assembled from its bitfield and any `have` messages in the observation window contains every piece. A peer that sends `HaveNone`, leaves the set incomplete, provides no usable set, or fails the connection does not count. This is still a claim, not an audit. The expected piece count is `ceil(size / 4 MiB)`, where `size` is the add entry's exact stored-torrent byte count; the fixed dataset layout uses 4 MiB pieces, so the sampler does not download the torrent metadata.
-4. Distinct addresses with the same IP count once, so two ports on one host are one holder. The client's own local complete, self-verified and currently seeding dataset adds one. A partial, quarantined or not-yet-verified local dataset adds zero.
+4. Distinct addresses with the same IP count once, so two ports on one host are one holder. A connected full-claim peer at that IP counts whichever port it used, because a peer that dialled this client shows a port the DHT does not know. The client's own local complete, self-verified and currently seeding dataset adds one. A partial, quarantined or not-yet-verified local dataset adds zero.
 5. After local deduplication, at most 64 distinct addresses may remain. If more than 64 remain, the sample is unknown and occupies no slot; this can delay a rescue in a very large swarm, but it prevents a hostile response from forcing unbounded connections. Otherwise the client inspects every address, so the observation is exact within the full-claim model. A lookup with zero peers is a successful observation with the local contribution only.
 
 The 64-address bound limits a hostile DHT response's connection cost. It does not make a full piece set trustworthy. A peer may claim pieces and still not serve them; only an audit tests that.
@@ -1778,13 +1790,13 @@ For 1,000 candidates with a typical small swarm, the accepted full-claim rule ca
 
 Sample exactly the candidate set that fill can hold: listed datasets that pass `--only` and `--skip`, minus the local-drop list. Catalogs are included when they are candidates. The index itself is not sampled. TOOT-25 defines listed as the status produced by an effective add; a retired, deleted or voided dataset is not a candidate. This proposal needs only a function `isCandidate(dataset)`.
 
-A slot is 24 hours. Every dataset's first successful sample starts slot zero for that dataset, so slots are elapsed-time slots, not UTC calendar days. A sample belongs to the slot in which its lookup starts. There are no holder-lookup retries: a lookup that has not completed within 60 seconds is a missed slot. A near-ramp dataset's next scheduled sample is the next day; a far-ramp dataset waits for its next weekly sample.
+A slot is 24 hours. Every dataset's first successful sample starts slot zero for that dataset, so slots are elapsed-time slots, not UTC calendar days. A sample belongs to the slot in which its lookup starts. There are no holder-lookup retries: a lookup that fails, that no DHT node answers or that has not completed within 60 seconds is a missed slot. So is a sample with too many addresses. A near-ramp dataset's next scheduled sample is the next day; a far-ramp dataset waits for its next weekly sample.
 
 The schedule is:
 
 - **Near-ramp datasets:** when `u <= 0.10`, sample once in every slot.
 - **Far-ramp datasets:** when `u > 0.10`, sample once every seven slots.
-- **Low observation:** if any far-dataset sample has a count below 3, start a new daily slot sequence at that sample. That sample is slot zero. The next six samples are due one per day; the old weekly samples do not fill the new window.
+- **Low observation:** if any far-dataset sample has a count below 3, start a new daily slot sequence at that sample. That sample is slot zero. The next six samples are due one per day; the old weekly samples do not fill the new window. A low sample inside a daily sequence asks for the six slots after it in the same way, and the sequence goes on.
 - **Active rescue:** sample every slot, regardless of `u`, so the end of the rescue can be observed.
 - **A missed slot:** the next successful sample starts a new sequence. No sample is carried across the gap and no zero is written.
 
@@ -1803,7 +1815,7 @@ The exact expression is `N_near + (N - N_near) / 7`. If every far dataset observ
 
 **Proposed answer: use the arithmetic mean of seven consecutive successful daily observations, with no interpolation and no rescue before seven days of this client's own observations.**
 
-For slots 0 through 6, let `h_i` be the number of holders observed in slot `i`: other full-claiming peers after IP deduplication, plus one if this client was itself a complete, self-verified, seeding holder at the start of that slot. The seven-slot estimate is:
+For slots 0 through 6, let `h_i` be the number of holders observed in slot `i`: other full-claiming peers after IP deduplication, plus one if this client was itself a complete, self-verified, seeding holder when that slot's sample was taken. The seven-slot estimate is:
 
 ```text
 H7 = (h0 + h1 + h2 + h3 + h4 + h5 + h6) / 7
@@ -1814,7 +1826,7 @@ The integer sum is the test; implementations do not need a floating-point averag
 
 A missed slot means there is no estimate at all, not an `h = 0`, not the previous value and not an average over only the slots that happened. The next successful sample starts a new seven-slot sequence. This is stricter than dropping missing values from the denominator and prevents a part-time client from turning a few lucky observations into a rescue. A client that has run for less than seven days can conclude nothing about the floor and cannot rescue. The same rule applies after a restart: observations do not have to be durable, but seven new consecutive slots do.
 
-This client counts itself when, and only when, it is a full holder. Thus two other holders plus this client make `h = 3`; two other holders and a still-downloading local client make `h = 2`. A rescue join does not instantly end the low estimate: the new local copy contributes only from the first slot after it is complete and seeding, and old low slots leave the window one at a time.
+This client counts itself when, and only when, it is a full holder. Thus two other holders plus this client make `h = 3`; two other holders and a still-downloading local client make `h = 2`. A rescue join does not instantly end the low estimate: the new local copy contributes only from the first sample after it is complete and seeding, and old low slots leave the window one at a time.
 
 #### 4. Rescue timing (question 4 — answered)
 
@@ -2143,6 +2155,9 @@ Every number used above is collected here. “Existing” means it was already i
 | Holder lookup retries | 0 | A failed lookup is a missed slot; new |
 | Holder/audit DHT lookup timeout | 60 seconds | After that the lookup is failed; new |
 | Addresses inspected per holder sample | 64 | Connection bound; new |
+| Holder sample rounds | 1 a minute, at most 60 lookups | Lookup rate; new |
+| Holder samples at once | 4, with 32 peer connections | Connection bound; new |
+| Held dataset announce interval | 15 minutes, 16 at once | Keeps this client in the lookups of others; new |
 | Rescue ramp | 1% of `u` per day | Day `n` joins at `u <= n/100`; existing |
 | Last ramp day | 100 | All `u` values included by day 100; derived from the 1% ramp |
 | Audit block | 16 KiB (16,384 bytes), or the exact short final block | One random block compared with the local copy; existing, with tail coverage made exact |
@@ -3259,6 +3274,9 @@ Every number below is a first guess to be tuned against a real swarm.
 | Holder lookup retries | 0 |
 | Holder/audit/survey DHT lookup timeout | 60 seconds |
 | Addresses inspected per holder sample or survey dataset | 64 |
+| Holder sample rounds | 1 a minute, at most 60 lookups each |
+| Holder samples at once | 4, with at most 32 peer connections between them |
+| Held dataset announce interval | 15 minutes, at most 16 at once |
 | Rescue ramp | 1% of possible `u` values per day; all values by day 100 |
 | Verified holders needed to evict | 5 other verified holders in distinct network groups, all audited after the victim stopped serving and still younger than seven days |
 | Verified-holder audit validity | 7 days |
@@ -3307,7 +3325,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 - Trombone's workstream file, conductor's log records, key-label file, worker's local history, link messages, task specification and check verdict. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) fixes what they hold and the rules around them. Their versioned byte layouts are proposed here before any Trombone code uses them. `trumpet` never reads or writes them.
 - What a `private` feed still needs before code: the part-size arithmetic for encrypted split files, the private fields of the publish `state` cache, and the command flags, including the offline commands that make a history envelope, sign a `group` entry and rebuild a lost cache. [Decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-and-reader-keys.md) defines the encrypted dataset, the key envelope and its place in the index torrent.
 - The erase confirmation and its index-swarm message `tr_erase_confirmation`. [Decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md) proposes the exact bytes. Still missing are the changes to the data directory's layout and loss tables, the layout of the shun file, how a collector stores confirmations, and the command names and flags.
-- The state-cache record layouts for holder observations, verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-57, TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
+- The state-cache record layouts for verified-holder ledgers, rescue epochs, eviction-credit epochs and the random final-check retry times. Placement defines their logical contents and loss behaviour. TOOT-56, TOOT-58, TOOT-60 and TOOT-61 must propose the versioned records here before coding them. A stop episode itself need not survive a restart. Before the eviction ledger write, a restart resumes serving and requires a new stop-and-check before erasure; after the write, the committed erase completes without serving first.
 
 ## Open questions
 
