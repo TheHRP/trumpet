@@ -127,8 +127,12 @@ func (f *Follower) startHold(ctx context.Context) (notify, stop func()) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	h := newHolder(*f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
-		f.emit(event)
-		f.flushEvents()
+		// Not through the loop's queue: that one waits for a check to let go
+		// of the follower's lock, so that OnEvent may call the follower.
+		if f.opts.OnEvent != nil {
+			event.Time = f.now()
+			f.opts.OnEvent(event)
+		}
 	})
 	logs := make(chan []index.Dataset)
 	done := make(chan struct{})
