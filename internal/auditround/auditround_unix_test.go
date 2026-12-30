@@ -1,6 +1,6 @@
 //go:build !windows
 
-package follow
+package auditround
 
 import (
 	"errors"
@@ -18,7 +18,7 @@ func TestFIFOInPlaceOfAFileDoesNotBlock(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "file"), 0o600); err != nil {
 		t.Skip(err)
 	}
-	root, err := openFolder(dir)
+	root, err := OpenFolder(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

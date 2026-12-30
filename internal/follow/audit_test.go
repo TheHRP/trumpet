@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -414,31 +413,18 @@ func TestOwnAddressCountsWhenTheClientStops(t *testing.T) {
 	f.check(err)
 	local, err := v.holder.openLocal(id)
 	f.check(err)
-	defer local.root.Close()
+	defer local.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	v.holder.client = stoppingClient{v.client, cancel}
+	v.holder.auditor.Client = stoppingClient{v.client, cancel}
 	for _, address := range own {
 		if peer := netip.MustParseAddrPort(address); peer.Addr() == netip.MustParseAddr("45.33.1.1") {
-			if result, err := v.holder.auditPeer(ctx, local, peer); err != nil || !errors.Is(result.Err, swarm.ErrOwnAddress) {
+			if result, err := v.holder.auditor.Audit(ctx, local, peer); err != nil || !errors.Is(result.Err, swarm.ErrOwnAddress) {
 				t.Errorf("got %+v, %v, want ErrOwnAddress as the result", result, err)
 			}
 			return
 		}
 	}
 	t.Fatalf("the client's own address is not in %v", own)
-}
-
-func TestLinkedFolderIsNotOpened(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlinks need a privilege on Windows")
-	}
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(t.TempDir(), link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openFolder(link); !errors.Is(err, store.ErrOutside) {
-		t.Errorf("got %v, want ErrOutside", err)
-	}
 }
 
 func TestFolderGoneDuringARoundMayBeFetchedAgain(t *testing.T) {
@@ -741,37 +727,6 @@ func TestFailedSaveIsRepeated(t *testing.T) {
 				t.Error("the old record still vouches for the damaged copy")
 			}
 		})
-	}
-}
-
-func TestLastBlocksAreForgottenOneAtATime(t *testing.T) {
-	f := newHoldFixture(t, 1)
-	id := f.datasets[0].DatasetID
-	f.peer("45.33.1.1", swarm.FakeBlockHonest)
-	v := f.volunteer(1, roomForAll)
-	v.follow(f.datasets)
-	for port := range maxLastBlocks {
-		v.holder.lastBlock[auditedPeer{peer: netip.AddrPortFrom(netip.MustParseAddr("45.33.2.1"), uint16(port))}] = audit.Block{}
-	}
-	v.audit()
-	v.wantVerified(id, 1)
-	if got := len(v.holder.lastBlock); got != maxLastBlocks {
-		t.Errorf("%d blocks remembered, want %d", got, maxLastBlocks)
-	}
-}
-
-func TestFileInPlaceOfAFolderIsDamage(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "ab"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	root, err := openFolder(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	if err := copyFilePart(io.Discard, root, "ab/file", 0, 1); !errors.Is(err, swarm.ErrPieceMismatch) {
-		t.Errorf("got %v, want ErrPieceMismatch", err)
 	}
 }
 

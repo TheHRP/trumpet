@@ -111,7 +111,8 @@ type Client interface {
 	// file list and piece hashes before selecting any file.
 	FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, error)
 
-	// StopSeeding stops uploading the torrent but keeps its files.
+	// StopSeeding stops uploading the torrent, answers to audits included, and
+	// closes its connections. It keeps its files, and the torrent stays open.
 	StopSeeding(infoHash [20]byte) error
 
 	// Remove stops the torrent and deletes its files from the directory it

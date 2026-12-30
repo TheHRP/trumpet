@@ -383,6 +383,18 @@ func (s *State) KeepRescues(keep func(datasetID string) bool) (removed bool) {
 	return removed
 }
 
+// SetLeaveRetry records the earliest time of the archive's next leaving attempt.
+func (s *State) SetLeaveRetry(at time.Time) error {
+	return s.putKnown("leave-retry", "", []StateField{{Name: "time", Value: formatUnix(at)}})
+}
+
+// LeaveRetry returns the time that SetLeaveRetry recorded, or the zero time.
+func (s *State) LeaveRetry() time.Time {
+	record, _ := s.Record("leave-retry", "")
+	at, _ := auditTime(record, "time")
+	return at
+}
+
 // SetFollowChoices records the budget and the collection filters of the last
 // follow that passed the class gate. It replaces the earlier filters as a
 // whole and keeps unknown fields on every record that stays.
@@ -429,7 +441,7 @@ func validateKnownRecord(record StateRecord) error {
 	case "audit-own":
 		_, err := parseAuditOwn(record)
 		return err
-	case "audit-clock":
+	case "audit-clock", "leave-retry":
 		_, err := auditTime(record, "time")
 		return err
 	case "holders":

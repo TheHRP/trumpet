@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
+	"github.com/TheHRP/trumpet/internal/auditround"
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
@@ -148,10 +149,9 @@ type holder struct {
 	// through every record.
 	auditsForgotten bool
 	// auditing is set while the one goroutine that runs an audit round is
-	// running. That goroutine alone uses lastBlock, the block each peer was last
-	// asked for.
+	// running. That goroutine alone uses auditor.
 	auditing     bool
-	lastBlock    map[auditedPeer]audit.Block
+	auditor      auditround.Runner
 	ownAddresses func() ([]netip.Addr, error)
 }
 
@@ -214,8 +214,8 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		eraseTries: make(map[string]int),
 		results:    make(chan holdResult),
 
-		lastBlock:    make(map[auditedPeer]audit.Block),
-		ownAddresses: localAddresses,
+		auditor:      auditround.Runner{Clock: clock},
+		ownAddresses: auditround.LocalAddresses,
 	}
 }
 
@@ -480,7 +480,7 @@ func (h *holder) repairedSize(dataset index.Dataset, bytes int64) int64 {
 	if err != nil {
 		return atLeast // a repair refuses such a folder
 	}
-	root, err := openFolder(dir)
+	root, err := auditround.OpenFolder(dir)
 	if err != nil {
 		return atLeast
 	}

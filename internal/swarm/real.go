@@ -617,13 +617,15 @@ func (r *Real) FetchMetadata(ctx context.Context, infoHash [20]byte) (Torrent, e
 	return result, nil
 }
 
-// StopSeeding stops uploading a torrent but keeps its files.
+// StopSeeding stops uploading a torrent and closes its connections, but keeps
+// its files. A peer that connects again stays choked.
 func (r *Real) StopSeeding(infoHash [20]byte) error {
 	tr, err := r.torrentFor(infoHash)
 	if err != nil {
 		return err
 	}
 	tr.DisallowDataUpload()
+	tr.SetMaxEstablishedConns(tr.SetMaxEstablishedConns(0))
 	return nil
 }
 

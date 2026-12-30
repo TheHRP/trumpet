@@ -2,7 +2,7 @@
 
 This file is for any coding agent working in this repository, whatever model it runs on.
 
-Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish`, `retrieve`, `rebuild`, `keys` and `drop` work, `follow` stores and seeds datasets, joins rescues and applies retire, delete and void, but does not evict yet, and `survey` is not built. There is no release yet.
+Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload. The repository holds the design and a partly built binary: `publish` (with the seed-and-leave report), `retrieve`, `rebuild`, `keys` and `drop` work, `follow` stores and seeds datasets, joins rescues and applies retire, delete and void, but does not evict yet, and `survey` is not built. There is no release yet.
 
 ## Stack
 
@@ -64,7 +64,7 @@ These exist today:
 ```
 cmd/trumpet/        the one binary: follow, drop, publish, retrieve, rebuild and keys; survey is not built
 internal/archive/fs/  confined destructive operations for the archive work directory
-internal/publish/   the archive work directory, the offline publish pipeline, and online seeding and DHT puts
+internal/publish/   the archive work directory, the offline publish pipeline, online seeding and DHT puts, and the seed-and-leave report with its final stop-and-check
 internal/dataset/   manifests, wholes files, split parts, packing, and path-safe recovery
 internal/catalog/   catalog datasets for one segment: build, confined read, and log-order path search
 internal/keys/      key pairs, private key files, signing and verification
@@ -75,6 +75,7 @@ internal/store/     data directory, state caches, durable records, marker, lock,
 internal/swarm/     BEP 44 items and BitTorrent clients, torrents, peer lookups, one-block requests and extension messages behind interfaces, with real and fake implementations
 internal/holderestimate/  holder samples, the seven-day estimate and the sampling plan; never imported by eviction code
 internal/audit/     one block audit against one holder; the verified-holder ledger, its count and the audit schedule, as plain data and pure functions
+internal/auditround/  runs one audit round over the swarm, for follow and publish: peer lookup, block choice and the check against the local copy
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
 internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads, seeds and announces datasets, samples their holders, joins rescues, audits other holders, and applies local drops, retire, delete and void
 docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices

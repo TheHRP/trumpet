@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/index"
@@ -138,8 +140,12 @@ type OnlineOptions struct {
 
 	Clock             Clock
 	RepublishInterval time.Duration
-	Stdout            io.Writer
-	Stderr            io.Writer
+	// LeaveThreshold is how many verified holders every dataset needs before
+	// the archive can leave. Zero means DefaultLeaveThreshold. An audit round
+	// looks for audit.PriorityTarget, so it cannot be higher.
+	LeaveThreshold int
+	Stdout         io.Writer
+	Stderr         io.Writer
 
 	// AlreadyLocked means the caller holds the work-directory writer lock
 	// for the whole lifetime of this online run. It is used by the online
@@ -158,6 +164,9 @@ type OnlineOptions struct {
 	// saveItem is a test seam for the atomic item-file write. Nil uses
 	// saveWorkItem.
 	saveItem func(work *WorkDir, name string, item feed.Item) error
+	// ownAddresses is a test seam for this computer's addresses. Nil reads the
+	// interfaces.
+	ownAddresses func() ([]netip.Addr, error)
 }
 
 // Online is one running archive seeding client: dataset and index seeding,
@@ -197,6 +206,7 @@ type Online struct {
 	lastStatus         string
 	saveItem           func(work *WorkDir, name string, item feed.Item) error
 	closed             bool
+	leave              *seedAndLeave
 }
 
 // OpenOnline opens the work directory, verifies its index and prepares the
@@ -216,6 +226,9 @@ func OpenOnlineContext(ctx context.Context, options OnlineOptions) (*Online, err
 	}
 	if options.FeedKeyPath == "" {
 		return nil, errors.New("publish: --feed-key is required")
+	}
+	if options.LeaveThreshold < 0 || options.LeaveThreshold > audit.PriorityTarget {
+		return nil, fmt.Errorf("publish: the seed-and-leave threshold %d is not in 1..%d", options.LeaveThreshold, audit.PriorityTarget)
 	}
 	clock := options.Clock
 	if clock == nil {
@@ -285,34 +298,9 @@ func OpenOnlineContext(ctx context.Context, options OnlineOptions) (*Online, err
 // or malformed publish-state is a cache miss: the index and the durable
 // feed-address copy supply the facts needed to rebuild it.
 func (o *Online) loadIdentity(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	rootBytes, err := readFileIfRegular(filepath.Join(o.work.IndexDir(), index.IndexRootFile))
-	if err != nil {
-		return fmt.Errorf("publish: read existing root statement: %w", err)
-	}
-	root, err := keys.ParseRootStatement(rootBytes)
-	if err != nil {
-		return fmt.Errorf("publish: parse existing root statement: %w", err)
-	}
-	address, err := requireDurableFeedAddress(o.work, root.RootHash())
+	root, address, verified, err := readVerifiedIndex(ctx, o.work, o.clock.Now)
 	if err != nil {
 		return err
-	}
-	indexInfo, err := os.Lstat(o.work.IndexDir())
-	if err != nil {
-		return fmt.Errorf("publish: inspect existing index: %w", err)
-	}
-	if !indexInfo.IsDir() || indexInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("publish: %s is not a real directory", o.work.IndexDir())
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	verified, err := index.VerifyDirectory(address, o.work.IndexDir(), o.clock.Now())
-	if err != nil {
-		return fmt.Errorf("publish: existing index directory does not verify: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -369,6 +357,38 @@ func (o *Online) loadIdentity(ctx context.Context) error {
 	o.indexInfo = info.InfoHash
 	o.indexText = text
 	return nil
+}
+
+// readVerifiedIndex reads the work directory's feed address and verifies its index.
+// It writes nothing.
+func readVerifiedIndex(ctx context.Context, work *WorkDir, now func() time.Time) (root keys.RootStatement, address keys.FeedAddress, verified index.DirectoryVerification, err error) {
+	if err = ctx.Err(); err != nil {
+		return root, address, verified, err
+	}
+	rootBytes, err := readFileIfRegular(filepath.Join(work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return root, address, verified, fmt.Errorf("publish: read existing root statement: %w", err)
+	}
+	if root, err = keys.ParseRootStatement(rootBytes); err != nil {
+		return root, address, verified, fmt.Errorf("publish: parse existing root statement: %w", err)
+	}
+	if address, err = requireDurableFeedAddress(work, root.RootHash()); err != nil {
+		return root, address, verified, err
+	}
+	indexInfo, err := os.Lstat(work.IndexDir())
+	if err != nil {
+		return root, address, verified, fmt.Errorf("publish: inspect existing index: %w", err)
+	}
+	if !indexInfo.IsDir() || indexInfo.Mode()&os.ModeSymlink != 0 {
+		return root, address, verified, fmt.Errorf("publish: %s is not a real directory", work.IndexDir())
+	}
+	if err = ctx.Err(); err != nil {
+		return root, address, verified, err
+	}
+	if verified, err = index.VerifyDirectory(address, work.IndexDir(), now()); err != nil {
+		return root, address, verified, fmt.Errorf("publish: existing index directory does not verify: %w", err)
+	}
+	return root, address, verified, nil
 }
 
 // Start opens the swarm client, seeds every dataset the index lists and the
@@ -459,25 +479,41 @@ func (o *Online) Run(ctx context.Context) error {
 	return o.Wait(ctx)
 }
 
-// Wait runs the re-put loop after Start. It returns nil when ctx is done.
+// Wait runs the re-put loop after Start, and beside it audits the other holders
+// of the datasets for the seed-and-leave report. It returns nil when ctx is done.
 func (o *Online) Wait(ctx context.Context) error {
+	if err := o.openLeave(); err != nil {
+		return err
+	}
+	look := o.clock.NewTicker(leaveLookInterval)
+	defer look.Stop()
+	put := o.clock.NewTicker(putWait(o.options.RepublishInterval, o.putFailed))
+	defer func() { put.Stop() }()
+	o.leaveStep(ctx)
 	for {
-		ticker := o.clock.NewTicker(putWait(o.options.RepublishInterval, o.putFailed))
 		select {
 		case <-ctx.Done():
-			ticker.Stop()
+			if o.leave.running {
+				o.finishRound(ctx, <-o.leave.rounds)
+			}
 			return nil
-		case <-ticker.C():
-			ticker.Stop()
+		case <-look.C():
+			o.leaveStep(ctx)
+		case round := <-o.leave.rounds:
+			o.finishRound(ctx, round)
+		case <-put.C():
+			put.Stop()
 			o.republish(ctx)
 			// Reconciliation can re-hash many restored datasets. Keep
 			// the items fresh during that pass too.
 			_ = o.withRepublishTicker(ctx, func() error {
+				o.checkStopped(ctx)
 				o.reconcileDatasets(ctx)
 				return nil
 			})
 			o.republish(ctx)
 			o.printStatus()
+			put = o.clock.NewTicker(putWait(o.options.RepublishInterval, o.putFailed))
 		}
 	}
 }
@@ -656,6 +692,9 @@ func (o *Online) seedDatasets(ctx context.Context) (int, error) {
 	for _, resume := range resumes {
 		if err := ctx.Err(); err != nil {
 			return seeded, err
+		}
+		if o.stopped(resume.DatasetID) {
+			continue
 		}
 		want, err := parseDatasetID(resume.DatasetID)
 		if err != nil {
