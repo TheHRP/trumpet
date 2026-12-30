@@ -352,6 +352,9 @@ type Rescue struct {
 
 // SetRescue adds or replaces a dataset's rescue.
 func (s *State) SetRescue(rescue Rescue) error {
+	if rescue.Joined < 0 || int(rescue.Joined) >= len(rescueJoinNames) {
+		return fmt.Errorf("store: invalid rescue join %d", rescue.Joined)
+	}
 	return s.putKnown("rescue", rescue.DatasetID, []StateField{
 		{Name: "start", Value: formatUnix(rescue.Start)},
 		{Name: "joined", Value: rescueJoinNames[rescue.Joined]},
@@ -579,6 +582,8 @@ func parseRescue(record StateRecord) (Rescue, error) {
 	rescue := Rescue{DatasetID: record.Key, Joined: RescueJoin(joined)}
 	if start != 0 {
 		rescue.Start = timeFromUnix(start)
+	} else if rescue.Joined != RescueJoining {
+		return Rescue{}, errors.New("a rescue that is over has no download to complete")
 	}
 	return rescue, nil
 }

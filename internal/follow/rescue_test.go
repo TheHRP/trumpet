@@ -337,3 +337,36 @@ func TestRescueIsPausedWithoutRoom(t *testing.T) {
 	v.follow(f.datasets)
 	v.wantHeld(append(f.ranked(v.opts.ClientID)[:2], id)...)
 }
+
+// The room of a paused rescue is not free before its download has ended.
+func TestPausedRescueKeepsItsRoom(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 4)
+	id := f.datasets[0].DatasetID
+	v := f.rescuer(id, 0, 0.01, roomForRescue)
+	v.live(6, f.datasets)
+	v.client.cut = 1
+	v.live(1, f.datasets)
+	v.client.cut, v.client.hang = 0, true
+	// A second rescue. It is too large for fill, but it would fit in what the
+	// first one has not used yet.
+	other := slices.DeleteFunc(f.ranked(v.opts.ClientID)[2:], func(ranked string) bool { return ranked == id })[0]
+	datasets := slices.Clone(f.datasets)
+	for i := range datasets {
+		if datasets[i].DatasetID == other {
+			datasets[i].Size = 8_700
+		}
+	}
+	f.check(v.holder.state.SetRescue(store.Rescue{DatasetID: other, Joined: store.RescueJoining}))
+	v.holder.check(t.Context(), heldLog{datasets: datasets})
+	v.holder.opts.Budget = 32_500
+	v.holder.check(t.Context(), heldLog{datasets: datasets})
+	wantReason(t, v.reasons(EventHoldProblem), id, "paused")
+	if _, running := v.holder.active[id]; !running {
+		t.Fatal("the paused download has ended already")
+	}
+	if _, running := v.holder.active[other]; running {
+		t.Error("the other rescue uses the room of the paused one")
+	}
+	v.settle()
+}

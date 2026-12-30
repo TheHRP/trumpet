@@ -89,12 +89,15 @@ func (h *holder) rescues(usage store.DiskUsage, fill place.FillResult, drops map
 		room -= dataset.Size
 		planned[dataset.DatasetID] = true
 	}
+	// A paused download holds its room until its job has ended, so nothing below
+	// may use it.
+	short := -room
 	for _, r := range slices.Backward(joining) {
-		if id := r.dataset.DatasetID; room < 0 && r.record.Joined == store.RescueJoining && h.active[id] > 0 && !h.damaged[id] {
+		if id := r.dataset.DatasetID; short > 0 && r.record.Joined == store.RescueJoining && h.active[id] > 0 && !h.damaged[id] {
 			// Its partial files stay. finish plans again when the job has ended.
 			h.takenDown[id] = true
 			h.jobs[id]()
-			room += max(0, h.active[id]-usage.Partials[id])
+			short -= max(0, h.active[id]-usage.Partials[id])
 			h.problemOnce(id, errors.New("this rescue is paused, because the budget has no room for the rest of it"))
 		}
 	}

@@ -220,9 +220,14 @@ func TestRescueRecord(t *testing.T) {
 			t.Errorf("records left: %+v", written.Records())
 		}
 	}
-	for _, fields := range []string{"start=1", "joined=no", "start=x\tjoined=no", "start=1\tjoined=maybe"} {
+	for _, fields := range []string{"start=1", "joined=no", "start=x\tjoined=no", "start=1\tjoined=maybe", "start=0\tjoined=no", "start=0\tjoined=done"} {
 		if _, err := parseState([]byte(line(fields))); !errors.Is(err, ErrStateCorrupt) {
 			t.Errorf("%q gives %v", fields, err)
+		}
+	}
+	for _, joined := range []RescueJoin{-1, 3} {
+		if err := NewState().SetRescue(Rescue{id, start, joined}); err == nil {
+			t.Errorf("SetRescue takes the join value %d", joined)
 		}
 	}
 }
