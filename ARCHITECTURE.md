@@ -72,7 +72,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 | `trumpet publish --export-head <file> [--work-dir <path>]` | Archive | Exports the head, operator key and targets for offline signing; reads no private key and opens no network connection |
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Anyone | Finds matching files anywhere in the feed through its catalogs, takes the latest version of each and joins split files across datasets |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Anyone | Fetches matching files from one dataset under their original names, joining split parts that are all in the dataset |
-| `trumpet survey <address>` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
+| `trumpet survey <address> [--format text\|tsv] [--collection <name>]... [--piece-check] [--data-dir <dir>] [--accept-class <class>] [--all] [--lookups-per-second <n>] [--connections <n>] [--checkpoint <path> \| --resume <path>]` | Anyone | Crawls the swarms and reports peer claims, optional piece checks and local verified holders per dataset and split file |
 | `trumpet rebuild [--from <folder> [--offline]] [--collection <name>]... [--overwrite] [--accept-class <class>] [--port <port>] <feed address> <dir>` | Anyone | Restores every file of a feed to `<dir>/<collection>/<original path>`, from the swarm or from datasets already on disk |
 | `trumpet keys` | Archive, trustees | Creates keys and root statements, creates and co-signs key statements, and inspects them offline (`keys new`, `keys root`, `keys statement`, `keys sign`, `keys show`); writes ready-to-put key-statement items (`keys item`); signs operator entries (`keys entry`). [Commands](#commands) lists the ones for a lost or stolen key |
 
@@ -2623,7 +2623,7 @@ retrieved or searched, 5 the feed could not be verified, 130 interrupted. Codes
 
 ## Survey
 
-This is the TOOT-66 design proposal. It is not settled until this pull request is approved and merged. Questions 1 and 2 need the maintainer's explicit written answer; the recommended answers are used below so that the whole report can be reviewed. The other questions have proposed answers.
+This is the TOOT-66 design, which the maintainer merged on 2026-12-21, and TOOT-67 implements it with the recommended answer to every question. The rules that TOOT-67 added where the design was silent are in [What the implementation adds](#what-the-implementation-adds).
 
 `trumpet survey <address>` is a read-only availability report for one feed. It verifies the feed address, DHT record and index exactly as the other one-shot commands do. It then inspects the dataset swarms and prints the evidence it actually obtained. It does not follow the feed, store a dataset as a holder, announce a dataset, refresh an audit ledger, or make a placement, rescue, eviction or seed-and-leave decision. Transient metadata and optional piece-check pieces go into a temporary folder and are removed afterwards. The report is on stdout; progress and warnings are on stderr.
 
@@ -2643,7 +2643,7 @@ A survey prints four evidence levels for each dataset. It never adds them togeth
 
 Unknown is not zero. A failed or timed-out lookup makes the peer and claim fields unknown. A successful lookup that returns no addresses makes them zero. More than 64 addresses makes the claim and piece-check fields unknown, as question 1 explains. An empty field in TSV means that no number is available; text uses `?` for unknown and `-` for not measured or not covered by a ledger. Zero is printed only when the measurement ran and found nothing.
 
-### 1. What a surveyor without the data can verify (question 1 — maintainer decision required)
+### 1. What a surveyor without the data can verify (question 1)
 
 **Recommendation: use (b) by default, and (c) with `--piece-check`.** A raw DHT peer count is always shown as `peers`, but it is not an availability estimate.
 
@@ -2657,7 +2657,7 @@ A piece check tests one piece per full-claim peer, so it costs about 4 MiB per p
 
 The rejected cheap alternative is (a), using only the DHT peer count. It cannot distinguish a holder from a downloader or a fake announcement. Option (c) is rejected as the default because a feed-wide survey would download gigabytes or terabytes from volunteers. Both remain visible as separate columns rather than being blended into an unexplained score.
 
-### 2. What a local audit ledger adds (question 2 — maintainer decision required)
+### 2. What a local audit ledger adds (question 2)
 
 **Recommendation: `--data-dir <dir>` adds a read-only `verified_holders` column from the audit ledger already in that directory.** The directory may be the archive's work directory or a volunteer's data directory. The surveyor queries the ledger's existing logical state; it does not run a new block audit, re-check the local copy, refresh a pass, create a ledger record, take the follow lock or write any file. It reads a consistent snapshot. If the ledger cannot be read consistently, the column is unknown and survey says so.
 
@@ -2720,7 +2720,7 @@ Thus a default 10,000-dataset crawl with five peers per dataset takes roughly 1 
 
 `--collection <name>`, repeatable, bounds the work and the summary scope. There is no hidden random sample. Work order is deterministic: collection and torrent name, with catalog work ordered by index position. Connections are made only to addresses returned for those datasets; survey does no network scanning, sends no DHT announcements, and uploads nothing.
 
-`--checkpoint <path>` writes a checkpoint atomically after every completed dataset. `--resume <path>` continues one. The checkpoint records the feed address, verified index info hash, scope and relevant options, completed rows, the random source state needed for piece checks, and the start time. Resume requires every one of those to match and appends new rows to the same snapshot; a mismatch is an error, never a mixed report. Without a checkpoint, an interrupted crawl has no final table. On completion the checkpoint is kept as a record but is not needed by the report.
+`--checkpoint <path>` records every dataset in a new file as soon as it is complete. `--resume <path>` continues one. The checkpoint records the feed address, verified index info hash, scope and relevant options, completed rows, the random source state needed for piece checks, and the start time. Resume requires every one of those to match and appends new rows to the same snapshot; a mismatch is an error, never a mixed report. Without a checkpoint, an interrupted crawl has no final table. On completion the checkpoint is kept as a record but is not needed by the report.
 
 Exit status is 0 when a crawl completes, whatever the numbers are. A non-zero status means the feed could not be verified, the class gate refused the crawl, the checkpoint could not be used, or the crawl could not run or finish. Datasets with unknown measurements do not make a completed crawl fail.
 
@@ -2741,7 +2741,7 @@ The text form has one section per collection and these columns:
 DATASET  PEERS  PEER_GRP  FULL  FULL_GRP  [CHECKED  CHECKED_GRP]  [VERIFIED]
 ```
 
-`CHECKED` and `CHECKED_GRP` appear only with `--piece-check`; `VERIFIED` appears only with `--data-dir`. The legend above each table names the columns in words. Split files have their own section with `FILE`, `PARTS`, the same evidence columns, and the minimum rule from question 5. All split files are listed.
+`CHECKED` and `CHECKED_GRP` appear only with `--piece-check`; `VERIFIED` appears only with `--data-dir`. A legend names the columns in words. It goes to stderr, so that stdout is exactly the report. Split files have their own section with `FILE`, `PARTS`, the same evidence columns, and the minimum rule from question 5. All split files are listed.
 
 Every collection summary and the feed summary uses `full_groups`, the default claim-based evidence, and prints:
 
@@ -2844,6 +2844,24 @@ collection	demo			active											2	4	5	0
 feed				active											2	4	6	0
 feed_files				active											1	1	1	0
 ```
+
+### What the implementation adds
+
+- **One port per IP.** When a lookup returns several ports of one IP, the surveyor asks the lowest one only. A holder behind another port of that IP is then missed, never counted twice.
+- **Metadata.** The 30-second metadata limit applies to each peer asked. Peers are asked one after another until one gives metadata that matches the dataset ID.
+- **Several files at one path.** The later-wins rule picks the version, as in `retrieve`. When no readable catalog covers some listed dataset, that dataset could hold a later version or a missing part. Then every split file it could change is unknown.
+- **`complete`.** The TSV value is `no`, and the text summary says so, when some listed dataset has no readable catalog. Split files can then be missing from the report. It says nothing about unknown numbers in the rows that are there.
+- **Order.** Collections are in name order, with `catalog` last. Under `--all`, retired datasets come before deleted ones.
+- **Escaping.** In TSV, a `path` and the `local_ledger` value write a backslash as `\\` and every ASCII control byte as `\x` and two lowercase hexadecimal digits. No value can then end a field or a line. Other bytes are unchanged.
+- **Read-only peer.** The surveyor uses any free port, so it runs beside `follow`. It announces no torrent, asks the router for no port mapping, and uploads no torrent data, not even the index it fetched. For its lookups it runs an ordinary DHT node, which other nodes can query until the survey ends.
+
+The checkpoint is a tab-separated text file. Its first line is `trumpet-survey-checkpoint`, a tab and the format number `1`. `meta` lines follow with the keys `feed`, `index`, `class`, `scope`, `piece_check`, `seed` and `started`. `seed` is 64 hexadecimal digits, and the piece asked of a peer is a function of it, the dataset ID and the peer's IP, so it is the whole random state. A header line then names the columns, and one line per completed dataset follows:
+
+```text
+record  dataset_id  peers  peer_groups  full  full_groups  piece_checked  piece_checked_groups
+```
+
+Each line starts with `dataset`, and an empty field is an unknown number. A line is appended and synced to disk before its dataset counts as completed. A last line without a line break was cut short by a crash; resume drops it and measures that dataset again. `--checkpoint` refuses a file that exists. `--resume` refuses another format number, a dataset that is not in the survey, or a `feed`, `index`, `class`, `scope` or `piece_check` that differs, and changes nothing in a file it refuses. Verified holders are not in the checkpoint: they are read from the ledger when the report is made.
 
 ## Compromise and fork
 
@@ -3434,7 +3452,6 @@ These are decided in principle but have no exact format. Do not invent one silen
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
 - TOOT-46: the root-item bootstrap added here re-opens TOOT-19 question 4 and TOOT-35's root-item answer. The format, lookup order and failure behaviour need the maintainer's written approval on the pull request before merge, like the design tickets they amend.
-- TOOT-66: the `survey` evidence levels, output, snapshot rule and cost limits are proposed above. Questions 1 and 2 (full-claim and piece-check evidence for a non-holder, and the local verified-holder column) need the maintainer's explicit written answer on the pull request. The other questions have proposed answers. No survey number is a rescue, eviction or seed-and-leave input.
 - TOOT-54: holder counts, rescue timing, the audit exchange and the eviction allowance are proposed above. The maintainer answered the four decision questions in the ticket thread: question 1 uses full-claim holder counting for accuracy; question 4 accepts the rescue epoch rule; question 5 lets rescue use the reserve but never directly evict a fill dataset; question 9 accepts accumulated credit and the large-batch exception. The exact `u` boundary and reserve rule are settled by TOOT-43; listed/retired status and the retired-data allowance boundary are defined by TOOT-25 and take effect when that proposal is approved. The pull request still needs the maintainer's written approval before merge. Nothing in the proposal permits a DHT count or an unaudited peer claim to cause an eviction.
 - Tested: [anacrolix/dht](https://pkg.go.dev/github.com/anacrolix/dht/v2) v2.25.0 handles BEP 44 mutable and immutable items in a static `CGO_ENABLED=0` build, including salted items, sequence updates, keyless re-puts and the 1000-byte bencoded limit. [Decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md) accepts the library; Trumpet does not carry its own DHT client.
 - Tested: [anacrolix/torrent](https://pkg.go.dev/github.com/anacrolix/torrent) v1.62.0 passes the eleven BitTorrent checks in [decision 0006](docs/decisions/0006-anacrolix-torrent-for-the-bittorrent-protocol.md) in loopback tests with `CGO_ENABLED=0`. Two caveats matter to the design: a one-block audit request uses the public lower-level `peer_protocol` package on a dedicated connection because `PeerConn` has no block-request API, and default file storage writes an embedded bbolt completion file, so Trumpet must use part-file/in-memory completion or make a later decision to allow it.
