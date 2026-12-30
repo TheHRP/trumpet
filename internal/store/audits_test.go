@@ -151,6 +151,7 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit-pass " + id + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1\trenewed=0",
 		"audit-own 45.33.1.0/24",
 		"audit-clock\ttime=1",
+		"leave-retry\ttime=1",
 	}
 	if _, err := parseState([]byte(stateHeader + "\n" + strings.Join(good, "\n") + "\n")); err != nil {
 		t.Fatal(err)
@@ -172,9 +173,30 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit-own",
 		"audit-clock",
 		"audit-clock\ttime=-1",
+		"leave-retry",
+		"leave-retry\ttime=-1",
 	} {
 		if _, err := parseState([]byte(stateHeader + "\n" + line + "\n")); err == nil {
 			t.Errorf("accepted %q", line)
 		}
+	}
+}
+
+func TestLeaveRetryIsKept(t *testing.T) {
+	state := NewState()
+	if got := state.LeaveRetry(); !got.IsZero() {
+		t.Errorf("a new state has retry time %v", got)
+	}
+	want := time.Unix(1800000000, 0)
+	if err := state.SetLeaveRetry(want); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := state.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := NewState()
+	if err := read.UnmarshalText(contents); err != nil || !read.LeaveRetry().Equal(want) {
+		t.Errorf("read back %v, %v, want %v", read.LeaveRetry(), err, want)
 	}
 }

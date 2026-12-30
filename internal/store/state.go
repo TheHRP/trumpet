@@ -308,6 +308,16 @@ func (s *State) MarshalText() ([]byte, error) {
 	return marshalState(s)
 }
 
+// UnmarshalText replaces s with the records of a state file's bytes. The archive's
+// work directory keeps a file in the same format. An error leaves s unchanged.
+func (s *State) UnmarshalText(contents []byte) error {
+	state, err := parseState(contents)
+	if err == nil {
+		*s = *state
+	}
+	return err
+}
+
 func marshalState(state *State) ([]byte, error) {
 	if state == nil {
 		return nil, errors.New("store: nil state")

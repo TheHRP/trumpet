@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,8 +80,24 @@ func TestPublishSeedOnlyTakesNoDirectoryAndNeedsAFeedKey(t *testing.T) {
 	}
 }
 
+func TestPublishStatus(t *testing.T) {
+	base := t.TempDir()
+	id := toot39IdentityFor(t, base)
+	source, work := filepath.Join(base, "source"), filepath.Join(base, "work")
+	toot39WriteFile(t, filepath.Join(source, "a.txt"), []byte("a"), 0o644)
+	toot39Publish(t, source, work, id)
+	if code, _, stderr := toot39Run(t, "publish", "--status", "--work-dir", work); code != 2 || !strings.Contains(stderr, "--status needs --seed-only") {
+		t.Errorf("--status alone: exit %d, %s", code, stderr)
+	}
+	code, stdout, stderr := toot39Run(t, "publish", "--seed-only", "--status", "--work-dir", work)
+	if code != 0 || !strings.Contains(stdout, "demo-000001: 0 of 5 verified holders (not audited yet)") ||
+		!strings.Contains(stdout, "0 of 2 datasets have 5 verified holders") || strings.Contains(stdout, "can stop") {
+		t.Errorf("status: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+}
+
 func TestReorderPublishArgsModeFlagsAreBoolean(t *testing.T) {
-	for _, mode := range []string{"--seed-only", "--repair-root-item"} {
+	for _, mode := range []string{"--seed-only", "--status", "--repair-root-item"} {
 		args := []string{mode, "--work-dir", "work", "--feed-key", "feed.key"}
 		positional, flags := reorderPublishArgs(args)
 		if len(positional) != 0 || !slices.Equal(flags, args) {

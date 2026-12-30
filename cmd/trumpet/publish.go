@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/publish"
@@ -33,7 +34,12 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
 
        trumpet publish --seed-only --feed-key <file> [--work-dir <path>]
                       [--port <n>]
-  seed the existing index and datasets, and re-put the feed's DHT items
+  seed the existing index and datasets, re-put the feed's DHT items, and
+  report when every dataset has enough verified holders to stop seeding
+
+       trumpet publish --seed-only --status [--work-dir <path>]
+  print the verified holders of each dataset once, also while another
+  process is seeding
 
        trumpet publish --repair-root-item [--work-dir <path>] --feed-key <file>
   restore root.item with the address hint's feed key
@@ -73,6 +79,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	copyMode := flags.Bool("copy", false, "copy bytes instead of hard-linking the originals")
 	noSeed := flags.Bool("no-seed", false, "stop after writing the index; do not seed or open the network")
 	seedOnly := flags.Bool("seed-only", false, "seed the existing index and datasets and re-put the DHT items; do not pack")
+	status := flags.Bool("status", false, "with --seed-only: print the verified holders of each dataset once and exit")
 	repairRootItem := flags.Bool("repair-root-item", false, "restore root.item with the address hint's feed key")
 	port := flags.Int("port", 0, "BitTorrent and DHT port for the online half (default 42069)")
 	positional, rest := reorderPublishArgs(args)
@@ -82,6 +89,11 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 
 	if *port < 0 || *port > 65535 {
 		fmt.Fprintf(stderr, "trumpet publish: invalid port %d\n", *port)
+		return 2
+	}
+	if *status && !*seedOnly {
+		fmt.Fprintln(stderr, "trumpet publish: --status needs --seed-only")
+		flags.Usage()
 		return 2
 	}
 	if *seedOnly && *noSeed {
@@ -143,7 +155,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		invalid := ""
 		flags.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "work-dir", "feed-key", "port", "seed-only":
+			case "work-dir", "feed-key", "port", "seed-only", "status":
 			default:
 				invalid = f.Name
 			}
@@ -157,6 +169,13 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "trumpet publish: --seed-only takes no collection directory, got %q\n", flags.Arg(0))
 			flags.Usage()
 			return 2
+		}
+		if *status {
+			if err := publish.PrintLeaveStatus(*workDir, time.Now, stdout, stderr); err != nil {
+				fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+				return 1
+			}
+			return 0
 		}
 		if *feedKey == "" {
 			fmt.Fprintln(stderr, "trumpet publish: --feed-key is required for --seed-only")
@@ -462,7 +481,7 @@ func publishFlagTakesValue(arg string) bool {
 		name = name[:equals]
 	}
 	switch name {
-	case "copy", "no-seed", "seed-only", "repair-root-item", "append", "h", "help":
+	case "copy", "no-seed", "seed-only", "status", "repair-root-item", "append", "h", "help":
 		return false
 	}
 	return true

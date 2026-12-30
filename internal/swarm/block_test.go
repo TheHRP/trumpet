@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -121,6 +122,64 @@ func TestRealRequestBlockFromOnePeer(t *testing.T) {
 
 	if _, err := b.RequestBlock(ctx, seededA.InfoHash, peer, 3, 0, 1); !errors.Is(err, ErrInvalidBlock) {
 		t.Fatalf("out-of-range error = %v, want ErrInvalidBlock", err)
+	}
+}
+
+// The archive's last check depends on this: a peer that is connected when the
+// torrent stops, or connects later, gets nothing until it is resumed.
+func TestRealStoppedTorrentAnswersNoAudit(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	holderDir, askerDir := t.TempDir(), t.TempDir()
+	holder, asker := newTestReal(t, holderDir, nil), newTestReal(t, askerDir, nil)
+	folder := filepath.Join(holderDir, "payload")
+	writeFakeFile(t, folder, "data.bin", fakeTestBytes(realTestPieceLength*2+321, 24))
+	torrent, err := holder.Seed(ctx, folder, realTestPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := realPeerAddr(t, holder)
+	ask := func(wait time.Duration) error {
+		ctx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		_, err := asker.RequestBlock(ctx, torrent.InfoHash, peer, 0, 0, 100)
+		return err
+	}
+	writeFakeFile(t, filepath.Join(askerDir, "payload"), "data.bin", fakeTestBytes(realTestPieceLength*2+321, 24))
+	if _, err := asker.Seed(ctx, filepath.Join(askerDir, "payload"), realTestPieceLength); err != nil {
+		t.Fatal(err)
+	}
+	if err := ask(20 * time.Second); err != nil {
+		t.Fatalf("before the stop: %v", err)
+	}
+
+	// A connection that stays open, as a downloader's does.
+	tr, err := holder.torrentFor(torrent.InfoHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addRealPeer(t, asker, torrent.InfoHash, peer)
+	for len(tr.PeerConns()) == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("no connection to close")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	open := tr.PeerConns()[0]
+	if err := holder.StopSeeding(torrent.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(tr.PeerConns(), open) {
+		t.Error("the stop left a connection open")
+	}
+	if err := ask(3 * time.Second); err == nil {
+		t.Error("a stopped torrent answered an audit")
+	}
+	if _, err := holder.ResumeSeeding(ctx, torrent.Metadata, folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := ask(20 * time.Second); err != nil {
+		t.Errorf("after the resume: %v", err)
 	}
 }
 

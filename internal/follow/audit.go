@@ -1,50 +1,20 @@
 package follow
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha1"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"math/rand/v2"
-	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
+	"github.com/TheHRP/trumpet/internal/auditround"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/place"
-	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
-
-// maxLastBlocks bounds the memory of which block each peer was asked for. When it
-// is full, a new peer takes the place of any other.
-const maxLastBlocks = 10_000
-
-// auditedPeer names one peer of one dataset.
-type auditedPeer struct {
-	datasetID [20]byte
-	peer      netip.AddrPort
-}
-
-// localAddresses returns the addresses of this computer's interfaces.
-func localAddresses() ([]netip.Addr, error) {
-	addresses, err := net.InterfaceAddrs()
-	var own []netip.Addr
-	for _, address := range addresses {
-		if prefix, err := netip.ParsePrefix(address.String()); err == nil {
-			own = append(own, prefix.Addr())
-		}
-	}
-	return own, err
-}
 
 // held returns the complete datasets of this feed that are not deleted or
 // voided, with their scores. A retired dataset counts: it leaves only by the
@@ -132,79 +102,11 @@ func (h *holder) auditRound(ctx context.Context, round audit.Round) error {
 	if err != nil {
 		return err
 	}
-	defer local.root.Close()
-	ask := func(peers []netip.AddrPort) error {
-		for _, peer := range peers {
-			if round.Done() {
-				break
-			}
-			result, err := h.auditPeer(ctx, local, peer)
-			if err != nil {
-				return err
-			}
-			round.Took(peer, result.Outcome)
-			h.results <- holdResult{kind: audited, audit: result}
-		}
-		return nil
-	}
-	if err := ask(round.Refresh); err != nil || !round.LookUp() {
-		return err
-	}
-	lookup, cancel := withTimeout(ctx, h.clock, audit.LookupTimeout, ErrDHTTimeout)
-	addresses, err := h.client.FindPeers(lookup, round.DatasetID)
-	cancel(nil)
-	if err != nil {
-		return nil // The round has no peers. The next one looks again.
-	}
-	return ask(round.Choose(addresses, rand.Shuffle))
-}
-
-// auditPeer audits one peer, and once more after RetryDelay if it gave no
-// answer.
-func (h *holder) auditPeer(ctx context.Context, local *localCopy, peer netip.AddrPort) (audit.Result, error) {
-	auditor := audit.New(h.client, nil, h.clock.Now)
-	key := auditedPeer{local.info.InfoHash, peer}
-	request := audit.Request{
-		Peer: peer.String(), DatasetID: local.info.InfoHash,
-		Size: local.size, PieceLength: local.info.PieceLength, Local: local,
-	}
-	for retried := false; ; retried = true {
-		request.PreviousBlock = nil
-		if block, ok := h.lastBlock[key]; ok {
-			request.PreviousBlock = &block
-		}
-		result, err := auditor.Audit(ctx, request)
-		if errors.Is(err, audit.ErrNoAlternativeBlock) {
-			// The dataset is one block, so there is nothing else to ask for.
-			request.PreviousBlock = nil
-			result, err = auditor.Audit(ctx, request)
-		}
-		switch {
-		case err == nil && result.Outcome == audit.LocalCopyUnusable:
-			return result, result.Err
-		case err == nil && (result.Outcome != audit.NoAnswer || errors.Is(result.Err, swarm.ErrOwnAddress)):
-			// An answer counts, also when the client is stopping.
-		case ctx.Err() != nil:
-			return result, ctx.Err()
-		case err != nil:
-			return result, err
-		}
-		if _, known := h.lastBlock[key]; !known && len(h.lastBlock) >= maxLastBlocks {
-			for other := range h.lastBlock {
-				delete(h.lastBlock, other)
-				break
-			}
-		}
-		h.lastBlock[key] = result.Block
-		if result.Outcome != audit.NoAnswer || errors.Is(result.Err, swarm.ErrOwnAddress) || retried {
-			return result, nil
-		}
-		select {
-		case <-h.clock.After(audit.RetryDelay):
-		case <-ctx.Done():
-			return result, ctx.Err()
-		}
-	}
+	defer local.Close()
+	h.auditor.Client = h.client
+	return h.auditor.Run(ctx, &round, local, func(result audit.Result) {
+		h.results <- holdResult{kind: audited, audit: result}
+	})
 }
 
 // finishAudit takes one audit result, or the end of a round.
@@ -290,122 +192,11 @@ func (h *holder) saveLedger() bool {
 	return h.saveState()
 }
 
-// localCopy reads blocks of a dataset this client holds complete.
-type localCopy struct {
-	root *os.Root
-	info swarm.MetadataInfo
-	size int64
-}
-
-func (h *holder) openLocal(datasetID [20]byte) (*localCopy, error) {
-	id := infoHashText(datasetID)
-	dir, err := h.store.PlainDatasetDir(id)
+// openLocal opens a dataset that this client holds complete, to compare with.
+func (h *holder) openLocal(datasetID [20]byte) (*auditround.Copy, error) {
+	dir, err := h.store.PlainDatasetDir(infoHashText(datasetID))
 	if err != nil {
 		return nil, err
 	}
-	// From the open torrent, because the file in torrents/ is a cache.
-	torrent, found, err := h.client.Metadata(datasetID)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, swarm.ErrTorrentNotFound
-	}
-	local := new(localCopy)
-	if local.info, err = swarm.ReadMetadata(torrent.Metadata); err != nil {
-		return nil, err
-	}
-	if local.info.InfoHash != datasetID {
-		return nil, swarm.ErrInfoHashMismatch
-	}
-	if local.root, err = openFolder(dir); err != nil {
-		return nil, err
-	}
-	for _, size := range local.info.FileSizes {
-		local.size += size
-	}
-	return local, nil
-}
-
-// openFolder opens a dataset folder for a whole round, so that a link put in its
-// place later leads nowhere. It refuses one put there since the folder was
-// checked.
-func openFolder(dir string) (*os.Root, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	opened, openedErr := root.Stat(".")
-	named, namedErr := os.Lstat(dir)
-	err = errors.Join(openedErr, namedErr)
-	if err == nil && !os.SameFile(opened, named) {
-		err = fmt.Errorf("%w: %s is a link", store.ErrOutside, dir)
-	}
-	if err != nil {
-		root.Close()
-		return nil, err
-	}
-	return root, nil
-}
-
-// Complete is true: only a complete, verified dataset gets an audit round.
-func (c *localCopy) Complete() bool { return true }
-
-// ReadBlock reads part of a piece from the files it covers.
-func (c *localCopy) ReadBlock(piece, begin, length int) ([]byte, error) {
-	var block bytes.Buffer
-	err := c.copyTo(&block, int64(piece)*c.info.PieceLength+int64(begin), int64(length))
-	return block.Bytes(), err
-}
-
-// CheckBlock hashes the piece that holds the block.
-func (c *localCopy) CheckBlock(piece, _, _ int) error {
-	start := int64(piece) * c.info.PieceLength
-	hash := sha1.New()
-	if err := c.copyTo(hash, start, min(c.info.PieceLength, c.size-start)); err != nil {
-		return err
-	}
-	if !bytes.Equal(hash.Sum(nil), c.info.PieceHashes[piece*sha1.Size:][:sha1.Size]) {
-		return fmt.Errorf("%w: piece %d", swarm.ErrPieceMismatch, piece)
-	}
-	return nil
-}
-
-// copyTo writes length bytes of the dataset, starting at from, to w.
-func (c *localCopy) copyTo(w io.Writer, from, length int64) error {
-	for i, name := range c.info.Files {
-		size := c.info.FileSizes[i]
-		if from >= size {
-			from -= size
-			continue
-		}
-		part := min(length, size-from)
-		if err := copyFilePart(w, c.root, name, from, part); err != nil {
-			return err
-		}
-		if length -= part; length == 0 {
-			return nil
-		}
-		from = 0
-	}
-	return io.ErrUnexpectedEOF
-}
-
-// copyFilePart returns ErrPieceMismatch for a file that is missing, too short or
-// not a file.
-// Any other error may pass, and does not show that the copy is damaged.
-func copyFilePart(w io.Writer, root *os.Root, name string, from, length int64) error {
-	// O_NONBLOCK keeps a FIFO put in the file's place from blocking the open.
-	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err == nil {
-		defer file.Close()
-		if info, err := file.Stat(); err == nil && !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s is not a file", swarm.ErrPieceMismatch, name)
-		}
-		_, err = io.CopyN(w, io.NewSectionReader(file, from, length), length)
-	}
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, io.EOF) {
-		return fmt.Errorf("%w: read %s: %w", swarm.ErrPieceMismatch, name, err)
-	}
-	return err
+	return auditround.OpenCopy(h.client, datasetID, dir)
 }

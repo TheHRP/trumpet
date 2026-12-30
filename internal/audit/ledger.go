@@ -84,6 +84,14 @@ func (l *Ledger) Clone() *Ledger {
 	}
 }
 
+// Fresh returns a ledger without audit results that knows the same own groups. A
+// stop-and-check starts with one, because no earlier pass counts for it.
+func (l *Ledger) Fresh() *Ledger {
+	fresh := NewLedger(nil, nil)
+	fresh.own, fresh.learned, fresh.seen = maps.Clone(l.own), maps.Clone(l.learned), l.seen
+	return fresh
+}
+
 func (l *Ledger) add(group netip.Prefix, pass PassRecord) {
 	l.passes[passKey{pass.DatasetID, group}] = pass
 	if pass.Time.After(l.seen) {
@@ -226,6 +234,20 @@ func (l *Ledger) VerifiedHolders(datasetID [20]byte, now time.Time) (count Verif
 	l.See(now)
 	_, covered = l.tallies[datasetID]
 	return countVerifiedHolders(l.Passes(), l.unknownOwn(), datasetID, now, Validity), covered
+}
+
+// AllVerifiedHolders is VerifiedHolders for every dataset the ledger covers.
+func (l *Ledger) AllVerifiedHolders(now time.Time) map[[20]byte]VerifiedHolderCount {
+	l.See(now)
+	passes := make(map[[20]byte][]PassRecord)
+	for key, pass := range l.passes {
+		passes[key.datasetID] = append(passes[key.datasetID], pass)
+	}
+	counts := make(map[[20]byte]VerifiedHolderCount, len(l.tallies))
+	for id := range l.tallies {
+		counts[id] = countVerifiedHolders(passes[id], l.unknownOwn(), id, now, Validity)
+	}
+	return counts
 }
 
 // ownUnknown says of which address families this client's own public group is
