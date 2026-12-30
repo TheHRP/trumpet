@@ -181,7 +181,7 @@ func (h *holder) takeDown(dataset index.Dataset, active bool) error {
 			moveErr = fmt.Errorf("not seeded, but not moved to quarantine: %w", err)
 		} else {
 			// Not saved for each one: a rescan forgets a folder that has moved.
-			h.state.RemoveRecord("dataset", id)
+			h.forget(id)
 		}
 	}
 	action, until, err := h.decide(dataset)
@@ -248,7 +248,7 @@ func (h *holder) erase(dataset index.Dataset) error {
 	if err != nil {
 		return fmt.Errorf("erase after quarantine: %w", err)
 	}
-	h.state.RemoveRecord("dataset", dataset.DatasetID)
+	h.forget(dataset.DatasetID)
 	delete(h.refused, dataset.DatasetID)
 	event := datasetEvent(EventDatasetErased, dataset, nil)
 	event.Bytes, event.Reason = freed, "its quarantine ended"
@@ -260,7 +260,7 @@ func (h *holder) erase(dataset index.Dataset) error {
 // every piece is checked before it is seeded. The state file must have lost its
 // old record first: after a crash that would vouch for the files unread.
 func (h *holder) restore(id string) error {
-	h.state.RemoveRecord("dataset", id)
+	h.forget(id)
 	if err := h.store.SaveState(h.state); err != nil {
 		return err
 	}

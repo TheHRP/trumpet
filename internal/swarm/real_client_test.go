@@ -406,6 +406,68 @@ func TestRealVerifyFindsAndRepairsCorruption(t *testing.T) {
 	}
 }
 
+// TestRealRepairsAHeldFolderInPlace covers the follower's repair: a check finds
+// the bad piece, the torrent is closed, and a new Fetch into the same folder
+// downloads that piece only. The library leaves finished files read-only.
+func TestRealRepairsAHeldFolderInPlace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sourceRoot, dataDir := t.TempDir(), t.TempDir()
+	seeder, client := newTestReal(t, sourceRoot, nil), newTestReal(t, dataDir, nil)
+	source, dir := filepath.Join(sourceRoot, "payload"), filepath.Join(dataDir, "held")
+	data := fakeTestBytes(4*realTestPieceLength, 1)
+	writeFakeFile(t, source, "a.bin", data)
+	writeFakeFile(t, source, "d/b.bin", fakeTestBytes(2*realTestPieceLength, 2))
+	seeded, err := seeder.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetchReal(t, ctx, client, seeded.InfoHash, dir, nil, seeder); err != nil {
+		t.Fatal(err)
+	}
+	// As the follower does. A torrent that has just downloaded still wants every
+	// piece, so it could replace the bad one before it is closed.
+	if err := client.Release(seeded.InfoHash, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResumeSeeding(ctx, seeded.Metadata, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	file := filepath.Join(dir, "a.bin")
+	bad := bytes.Clone(data)
+	bad[realTestPieceLength] ^= 0xff
+	if err := errors.Join(os.Chmod(file, 0o600), os.WriteFile(file, bad, 0o600), os.Chmod(file, 0o400)); err != nil {
+		t.Fatal(err)
+	}
+	if failed, err := client.Verify(ctx, seeded.InfoHash); err != nil || len(failed) != 1 || failed[0] != 1 {
+		t.Fatalf("Verify = %v, %v, want piece 1", failed, err)
+	}
+	if err := client.Release(seeded.InfoHash, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := fetchReal(t, ctx, client, seeded.InfoHash, dir, nil, seeder); err != nil {
+		t.Fatal(err)
+	}
+	tr, _ := client.torrent.Torrent(metainfo.Hash(seeded.InfoHash))
+	stats := tr.Stats()
+	if got := stats.BytesReadUsefulData.Int64(); got != realTestPieceLength {
+		t.Errorf("the repair read %d bytes, want one piece of %d", got, realTestPieceLength)
+	}
+	if failed, err := client.Verify(ctx, seeded.InfoHash); err != nil || len(failed) != 0 {
+		t.Fatalf("Verify after the repair = %v, %v", failed, err)
+	}
+	if err := client.Release(seeded.InfoHash, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ResumeSeeding(ctx, seeded.Metadata, dir); err != nil {
+		t.Fatalf("ResumeSeeding: %v", err)
+	}
+	if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("the file was not restored: %v", err)
+	}
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	for range 20 {

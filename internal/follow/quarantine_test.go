@@ -853,6 +853,7 @@ func TestAFolderInTheWayOfAMove(t *testing.T) {
 	deleted := f.delete(id)
 	v.apply(f)
 	f.check(os.Mkdir(filepath.Join(v.dir, id), 0o700))
+	f.check(f.source.StopSeeding(datasetInfoHash(id))) // or the folder in the way would be repaired
 	f.void(deleted)
 	v.apply(f)
 	wantReason(t, v.reasons(EventHoldProblem), id, "still in quarantine")

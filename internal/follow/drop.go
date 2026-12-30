@@ -102,7 +102,7 @@ func (h *holder) eraseDropped(id string) {
 	} else {
 		answer.Problem, answer.at = "", now
 		delete(h.eraseTries, id)
-		if h.state != nil && h.state.RemoveRecord("dataset", id) {
+		if h.state != nil && h.forget(id) {
 			h.saveState()
 		}
 		h.emit(Event{Kind: EventDatasetErased, DatasetID: id, Bytes: answer.Freed})

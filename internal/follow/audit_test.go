@@ -194,12 +194,39 @@ func TestDamagedLocalCopyIsNotBlamedOnThePeer(t *testing.T) {
 				f.check(damage(filepath.Join(v.dir, id, name), size))
 			}
 			v.holder.checking = true // other datasets are still being opened
+			// Damage takes the dataset out of service at once, before any repair.
+			reported, emit := false, v.holder.emit
+			v.holder.emit = func(event Event) {
+				emit(event)
+				if reported || event.DatasetID != id {
+					return
+				}
+				reported = true
+				if name == "linked" {
+					return // refused first, then taken out of service
+				}
+				if v.holder.seeding[id] || v.stateComplete(id) {
+					t.Error("the damaged dataset is still held when it is reported")
+				}
+			}
 			v.audit()
 			v.wantVerified(id, 0)
 			if got := v.tally(id); got.Failed != 0 || got.Passed != 0 {
 				t.Errorf("tally = %+v, want nothing against the peer", got)
 			}
-			wantReason(t, v.reasons(EventHoldProblem), id, "left alone and not seeded")
+			switch name {
+			case "linked":
+				wantReason(t, v.reasons(EventHoldProblem), id, "left alone and not seeded")
+			case "folder": // only the volunteer can clear the way
+				wantReason(t, v.reasons(EventDatasetDamaged), id, "could not be repaired yet")
+			default: // repaired from the peer
+				wantReason(t, v.reasons(EventDatasetDamaged), id, "failed its piece check")
+				v.holder.checking = false
+				v.follow(f.datasets)
+				v.holder.saveState()
+				v.wantHeld(id)
+				return
+			}
 			if v.holder.seeding[id] {
 				t.Error("the damaged dataset is still seeded")
 			}
@@ -401,9 +428,12 @@ func TestDamageFoundBeforeADeleteWasUndoneCounts(t *testing.T) {
 	v.holder.takenDown[id] = true
 	v.holder.finishAudit(context.Background(), holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: swarm.ErrPieceMismatch})
 	v.settle()
-	if record, _ := v.holder.state.Dataset(id); v.holder.seeding[id] || record.Complete {
-		t.Errorf("seeding %v, recorded as %+v", v.holder.seeding[id], record)
+	wantReason(t, v.reasons(EventDatasetDamaged), id, "failed its piece check")
+	// The files are good, so the repair only has to check them.
+	if got := v.reasons(EventDatasetRepaired); len(got) != 1 {
+		t.Errorf("repaired %q, want one report", got)
 	}
+	v.wantHeld(id)
 }
 
 // The erase of a dropped dataset may fail, so the damage must be on record.

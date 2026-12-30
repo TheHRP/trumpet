@@ -243,20 +243,19 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	case hopeless(err):
 		h.withdraw(result.dataset, fmt.Errorf("left alone and not seeded: %w", err))
 	case damage:
-		h.damaged(result.dataset)
+		dataset := result.dataset
+		if listed, known := h.byID()[id]; known {
+			dataset = listed
+		}
+		h.damage(dataset)
 	default:
 		h.problemOnce(id, fmt.Errorf("not audited: %w", err))
 	}
 	h.applyDrops(ctx)
-	if stopped {
+	if stopped || h.damaged[id] {
 		h.replan(ctx)
 	}
 	h.startAudits(ctx)
-}
-
-// damaged takes a dataset whose copy failed a piece check out of service.
-func (h *holder) damaged(dataset index.Dataset) {
-	h.withdraw(dataset, errors.New("the copy on disk is damaged; left alone and not seeded"))
 }
 
 // withdraw refuses a dataset and takes it out of service.

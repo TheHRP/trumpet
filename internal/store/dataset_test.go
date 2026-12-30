@@ -74,6 +74,9 @@ func TestActivatePartial(t *testing.T) {
 	if err := s.ActivatePartial(id); err == nil {
 		t.Error("a missing partial download was activated")
 	}
+	if err := s.SyncDataset(id); err == nil {
+		t.Error("a missing dataset folder was flushed")
+	}
 	write := func() {
 		t.Helper()
 		if err := errors.Join(os.MkdirAll(partial, 0o700), os.WriteFile(filepath.Join(partial, "a"), []byte("data"), 0o600)); err != nil {
@@ -89,6 +92,9 @@ func TestActivatePartial(t *testing.T) {
 	}
 	if usage, err := s.DiskUsage(); err != nil || usage.Datasets[id] != 4 || len(usage.Partials) != 0 {
 		t.Errorf("disk use after = %+v, %v", usage, err)
+	}
+	if err := s.SyncDataset(id); err != nil {
+		t.Errorf("SyncDataset: %v", err)
 	}
 	write()
 	if err := s.ActivatePartial(id); err == nil {

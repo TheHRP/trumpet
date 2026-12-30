@@ -114,6 +114,9 @@ type holdClient struct {
 	// trustPartial makes the first Fetch succeed with the files as they are,
 	// like the real client with files at their final names.
 	trustPartial bool
+	// verifying runs in the middle of each piece check, and verifyErr fails it.
+	verifying func()
+	verifyErr error
 	// hangLookups makes FindPeers wait for its context.
 	hangLookups bool
 	// onAnnounce gets the ID of every announced dataset.
@@ -183,6 +186,12 @@ func (c *holdClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 }
 
 func (c *holdClient) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
+	if c.verifying != nil {
+		c.verifying()
+	}
+	if c.verifyErr != nil {
+		return nil, c.verifyErr
+	}
 	bad, err := c.FakeClient.Verify(ctx, infoHash)
 	if errors.Is(err, swarm.ErrTorrentNotFound) {
 		return []int{0}, nil // after trustPartial, the fake has not opened it
@@ -609,13 +618,14 @@ func TestHoldLeavesOtherDatasetsOnDiskAlone(t *testing.T) {
 	}
 	problems := v.reasons(EventHoldProblem)
 	wantReason(t, problems, unlisted, "not in this feed's index")
-	wantReason(t, problems, damaged, "damaged")
-	if len(problems) != 2 {
+	if len(problems) != 1 {
 		t.Errorf("each problem must be reported once: %q", problems)
 	}
 	usage, err := v.store.DiskUsage()
 	f.check(err)
-	if len(usage.Datasets) != 3 || len(v.client.fetched) != 0 || v.summary().Held != 1 {
+	// The damaged one is listed, so it is repaired; the other is not held.
+	wantReason(t, v.reasons(EventDatasetDamaged), damaged, "piece check")
+	if len(usage.Datasets) != 3 || !slices.Equal(v.client.fetched, []string{damaged}) || v.summary().Held != 2 {
 		t.Errorf("disk use = %+v, fetched = %v, summary = %+v", usage, v.client.fetched, v.summary())
 	}
 }

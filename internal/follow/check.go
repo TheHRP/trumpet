@@ -50,6 +50,20 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	now := f.now()
 	result := Result{Address: f.address, RootID: f.address.RootStatementID(), RootStatementID: f.address.RootStatementID(), FeedID: f.address.RootStatementID(), Now: now}
 	var checkErr error
+	if elapsed := now.Sub(f.heldChecked); f.hasHeld && f.seeded && (elapsed < 0 || elapsed >= SelfCheckCycle) {
+		// The index is served meanwhile, also after an error that proves nothing.
+		switch err := f.verifyPieces(ctx, f.heldInfoHash); {
+		case err == nil:
+			f.heldChecked = f.now().Round(0)
+			f.emit(Event{Kind: EventIndexChecked, InfoHash: f.heldInfoHash})
+		case errors.Is(err, swarm.ErrPieceMismatch):
+			f.invalidateHeld() // the load below repairs it
+		case errors.Is(err, swarm.ErrTorrentNotFound):
+			f.seeded = false // opened again below, which reads every piece
+		default:
+			checkErr = errors.Join(checkErr, fmt.Errorf("check the held index: %w", err))
+		}
+	}
 	if f.hasHeld && !f.seeded {
 		if err := f.ensureSeeding(ctx); errors.Is(err, ErrHeldIndexDamaged) {
 			// Only proven damage gives up the held index. The load below

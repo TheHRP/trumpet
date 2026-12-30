@@ -183,6 +183,19 @@ func (s *Store) ActivatePartial(datasetID string) error {
 	return nil
 }
 
+// SyncDataset flushes a dataset folder that was repaired in place. Like a move,
+// a repair must be on disk before state vouches for it by name and size alone.
+func (s *Store) SyncDataset(datasetID string) error {
+	dir, err := s.PlainDatasetDir(datasetID)
+	if err == nil {
+		err = syncTree(dir)
+	}
+	if err != nil {
+		return fmt.Errorf("store: flush dataset %s: %w", datasetID, err)
+	}
+	return nil
+}
+
 // syncTree flushes every folder and regular file below root. Windows flushes a
 // file only through a handle that can write, which a finished, read-only file
 // does not give; there the swarm client's own flush has to do.

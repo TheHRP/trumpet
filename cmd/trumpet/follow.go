@@ -29,6 +29,7 @@ const followUsage = `usage: trumpet follow <feed address> --space <size> [--only
 
 Follow a feed: verify it, show its class and content policy, then keep its
 index current and store and seed a share of its datasets until interrupted.
+Every stored piece is checked again about every 30 days, and damage is repaired.
 A dataset the feed's operator deletes is no longer seeded. It is erased at the
 first complete feed check at least 30 days after this client first saw the
 delete. This build never evicts: when the budget is full it takes no new dataset.
@@ -411,6 +412,14 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "dataset completed: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
 	case follow.EventDatasetStalled:
 		fmt.Fprintf(stdout, "dataset stalled: %s; trying again after the next check: %s\n", event.DatasetID, reason)
+	case follow.EventDatasetChecked:
+		fmt.Fprintf(stdout, "dataset checked: %s (%s, %d bytes): every piece is good\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventDatasetDamaged:
+		fmt.Fprintf(stderr, "trumpet follow: warning: dataset damaged: %s (%s, %d bytes): %s\n", event.DatasetID, printable(event.Name), event.Bytes, reason)
+	case follow.EventDatasetRepaired:
+		fmt.Fprintf(stdout, "dataset repaired: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
+	case follow.EventIndexChecked:
+		fmt.Fprintf(stdout, "index checked: %x: every piece is good\n", event.InfoHash)
 	case follow.EventDatasetQuarantined:
 		fmt.Fprintf(stdout, "dataset stopped: %s (%s): %s; seeding stopped; it stays on disk and is erased at the first complete feed check after %s\n",
 			event.DatasetID, printable(event.Name), reason, event.Until.UTC().Format("2006-01-02 15:04 UTC"))
