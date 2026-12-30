@@ -600,6 +600,44 @@ func TestAuditsOfADatasetThatIsGoneAreForgotten(t *testing.T) {
 	}
 }
 
+// The folder can go while a round is running, so a result can come after it.
+func TestLateResultOfADatasetThatIsGoneIsNotRecorded(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	late := holdResult{kind: audited, audit: audit.Result{
+		Outcome: audit.Pass, Peer: "45.33.2.1:1", DatasetID: datasetInfoHash(id), Time: f.clock.Now(),
+	}}
+	v.holder.finishAudit(context.Background(), late)
+	v.wantVerified(id, 2)
+	v.holder.forget(id)
+	v.holder.finishAudit(context.Background(), late)
+	if ledger := v.holder.ledger; len(ledger.Tallies()) != 0 || len(ledger.Passes()) != 0 {
+		t.Errorf("tallies %+v, passes %+v, want none", ledger.Tallies(), ledger.Passes())
+	}
+}
+
+// After a crash in the middle, the restored folder would vouch for old audits.
+func TestRestoreForgetsTheAuditsFirst(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	if err := v.holder.restore(id); err == nil {
+		t.Fatal("restored a dataset that is not in quarantine")
+	}
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if got := saved.AuditLedger().Tallies(); len(got) != 0 {
+		t.Errorf("saved tallies = %+v, want none", got)
+	}
+}
+
 // steppingClock moves on by half an hour at every reading.
 type steppingClock struct {
 	*fakeClock

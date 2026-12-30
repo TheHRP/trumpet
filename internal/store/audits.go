@@ -39,6 +39,9 @@ func (s *State) AuditLedger() *audit.Ledger {
 			seen, _ = auditTime(record, "time")
 		}
 	}
+	if seen.IsZero() {
+		passes = nil // Their age is unknown if the clock was set back.
+	}
 	ledger := audit.NewLedger(passes, tallies)
 	ledger.See(seen)
 	for _, group := range own {

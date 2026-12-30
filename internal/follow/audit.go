@@ -214,7 +214,8 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 			if peer, err := netip.ParseAddrPort(result.audit.Peer); err == nil {
 				h.ledger.LearnOwn(peer.Addr())
 			}
-		} else {
+		} else if _, here := h.state.Dataset(infoHashText(result.audit.DatasetID)); here {
+			// Not after its folder has gone, or the ledger would cover it again.
 			h.ledger.Record(result.audit)
 		}
 		h.saveLedger()

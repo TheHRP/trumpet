@@ -1121,18 +1121,23 @@ func (h *holder) record(id string, complete bool) {
 
 func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
-	if h.auditsForgotten {
-		h.auditsForgotten = false
-		if err := h.state.SetAuditLedger(h.ledger); err != nil {
-			h.problem("", fmt.Errorf("forget the audits: %w", err))
-		}
-	}
-	err := h.store.SaveState(h.state)
+	err := h.writeState()
 	h.unsaved = err != nil
 	if h.unsaved {
 		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
 	return !h.unsaved
+}
+
+// writeState writes the state file, without the audits of forgotten datasets.
+func (h *holder) writeState() error {
+	if h.auditsForgotten {
+		if err := h.state.SetAuditLedger(h.ledger); err != nil {
+			return fmt.Errorf("forget the audits: %w", err)
+		}
+		h.auditsForgotten = false
+	}
+	return h.store.SaveState(h.state)
 }
 
 // saveAgain repeats a save that failed. Until one succeeds, the old state file

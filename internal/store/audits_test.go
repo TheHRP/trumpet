@@ -104,12 +104,22 @@ func TestAuditLedgerSurvivesARestart(t *testing.T) {
 	}
 
 	// A pass without its dataset's tally is not evidence.
-	lone, err := parseState([]byte(stateHeader + "\naudit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\trenewed=0\n"))
+	lone, err := parseState([]byte(stateHeader + "\naudit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\trenewed=0\naudit-clock\ttime=1800000000\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if count, covered := lone.AuditLedger().VerifiedHolders(held, now); count.Int() != 0 || covered {
 		t.Errorf("a pass alone gives %d verified holders, covered %v", count.Int(), covered)
+	}
+
+	// Without the clock reading, a pass has no known age. The tally stays.
+	unclocked, err := parseState([]byte(stateHeader + "\naudit " + held.String() + "\tpassed=1\tfailed=0\tno-answer=0\tpriority=0\tbackground=0\n" +
+		"audit-pass " + held.String() + "/45.33.1.0/24\tpeer=45.33.1.1:1\ttime=1800000000\trenewed=0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := unclocked.AuditLedger(); len(got.Passes()) != 0 || len(got.Tallies()) != 1 {
+		t.Errorf("without a clock reading: passes %+v, tallies %+v", got.Passes(), got.Tallies())
 	}
 
 	// An empty ledger replaces every audit record.
