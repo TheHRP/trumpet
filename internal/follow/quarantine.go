@@ -261,7 +261,7 @@ func (h *holder) erase(dataset index.Dataset) error {
 // old record first: after a crash that would vouch for the files unread.
 func (h *holder) restore(id string) error {
 	h.forget(id)
-	if err := h.store.SaveState(h.state); err != nil {
+	if err := h.writeState(); err != nil {
 		return err
 	}
 	if err := h.store.RestoreDataset(id); err != nil {

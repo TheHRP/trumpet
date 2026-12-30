@@ -15,7 +15,13 @@ var (
 	datasetD    = [20]byte{0xd}
 )
 
-func newTestLedger() *Ledger { return NewLedger(nil, nil) }
+// newTestLedger returns a ledger of a client that knows its public groups.
+func newTestLedger() *Ledger {
+	l := NewLedger(nil, nil)
+	l.AddOwn(netip.MustParseAddr("8.8.8.8"))
+	l.AddOwn(netip.MustParseAddr("2a00::1"))
+	return l
+}
 
 func (l *Ledger) put(peer string, outcome Outcome, at time.Time) {
 	l.Record(Result{Outcome: outcome, Peer: peer, DatasetID: datasetD, Time: at})
@@ -55,6 +61,57 @@ func TestCountGroups(t *testing.T) {
 	}
 }
 
+// The client is behind a router, so a neighbour in its own group can pass.
+func TestCountWhileTheOwnGroupIsUnknown(t *testing.T) {
+	l := NewLedger(nil, nil)
+	l.want(t, ledgerStart, 0)
+	l.put("45.33.1.2:1", Pass, ledgerStart) // the neighbour
+	l.want(t, ledgerStart, 0)
+	for n := 2; n <= 5; n++ {
+		l.put(fmt.Sprintf("45.33.%d.1:1", n), Pass, ledgerStart)
+	}
+	l.want(t, ledgerStart, 4)
+	l.put("45.33.6.1:1", Pass, ledgerStart)
+	l.want(t, ledgerStart, 5)
+	// Loopback and private addresses say nothing about the public one.
+	l.AddOwn(netip.MustParseAddr("127.0.0.1"))
+	l.AddOwn(netip.MustParseAddr("192.168.1.2"))
+	l.want(t, ledgerStart, 5)
+
+	// Its group goes, and nothing is taken off any more.
+	l.LearnOwn(netip.MustParseAddr("45.33.1.1"))
+	l.want(t, ledgerStart, 5)
+	l.put("45.33.7.1:1", Pass, ledgerStart)
+	l.want(t, ledgerStart, 6)
+}
+
+// A client can have a public group of each family, and a neighbour in each.
+func TestCountWhileOneFamilyIsUnknown(t *testing.T) {
+	passed := []string{"45.33.1.2:1", "45.33.2.1:1", "45.33.3.1:1", "[2600:1::2]:1", "[2600:2::1]:1"}
+	for name, tc := range map[string]struct {
+		own  []string
+		want int
+	}{
+		"neither known": {nil, 3},
+		"IPv4 known":    {[]string{"45.33.1.1"}, 3},
+		"IPv6 known":    {[]string{"2600:1::1"}, 3},
+		"both known":    {[]string{"45.33.1.1", "2600:1::1"}, 3},
+		// Known, and no neighbour passed.
+		"elsewhere": {[]string{"8.8.8.8", "2a00::1"}, 5},
+	} {
+		l := NewLedger(nil, nil)
+		for _, address := range tc.own {
+			l.AddOwn(netip.MustParseAddr(address))
+		}
+		for _, peer := range passed {
+			l.put(peer, Pass, ledgerStart)
+		}
+		if got, _ := l.VerifiedHolders(datasetD, ledgerStart); got.Int() != tc.want {
+			t.Errorf("%s: %d verified holders, want %d", name, got.Int(), tc.want)
+		}
+	}
+}
+
 func TestCountOtherDataset(t *testing.T) {
 	l := newTestLedger()
 	l.put("45.33.1.1:1", Pass, ledgerStart)
@@ -74,12 +131,74 @@ func TestCountWindow(t *testing.T) {
 	l.want(t, ledgerStart.Add(8*day), 0)
 	// A clock that was set back does not make a pass last longer.
 	l.want(t, ledgerStart.Add(-time.Second), 0)
-	if got := countVerifiedHolders(l.Passes(), datasetD, ledgerStart.Add(day), day); got.Int() != 0 {
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	if got := countVerifiedHolders(l.Passes(), nil, datasetD, ledgerStart.Add(day), day); got.Int() != 0 {
 		t.Errorf("a one-day window counts a pass one day old")
 	}
 	// A later pass in the group renews it.
 	l.put("45.33.1.2:1", Pass, ledgerStart.Add(6*day))
 	l.want(t, ledgerStart.Add(12*day), 1)
+}
+
+func TestClockSetBackDoesNotLengthenAPass(t *testing.T) {
+	// A pass that has expired stays expired.
+	l := newTestLedger()
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	l.want(t, ledgerStart.Add(8*day), 0)
+	l.want(t, ledgerStart.Add(6*day), 0)
+
+	// One that has not keeps its age: four days here, so it has three left.
+	l = newTestLedger()
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	l.want(t, ledgerStart.Add(4*day), 1)
+	if !l.See(ledgerStart.Add(day)) {
+		t.Error("the pass moved, and the ledger need not be saved")
+	}
+	l.want(t, ledgerStart.Add(4*day-time.Second), 1)
+	l.want(t, ledgerStart.Add(4*day), 0)
+
+	// The clock is set back before anything has read it since the pass.
+	l = newTestLedger()
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	l.want(t, ledgerStart.Add(-30*day), 1)
+	l.want(t, ledgerStart.Add(-23*day), 0)
+
+	// A clock that is not set says nothing, and near 1970 a pass may have no time.
+	l = newTestLedger()
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	l.want(t, time.Time{}, 0)
+	l.want(t, ledgerStart.Add(day), 1)
+	l.want(t, time.Unix(3600, 0), 0)
+}
+
+func TestSeeSavesOnceAnHour(t *testing.T) {
+	l := newTestLedger()
+	if l.See(ledgerStart) || l.See(ledgerStart.Add(day)) {
+		t.Error("a ledger without passes is saved for the time alone")
+	}
+	hour := ledgerStart.Add(2 * day).Truncate(time.Hour)
+	l.put("45.33.1.1:1", Pass, hour)
+	for minute := 1; minute <= 120; minute++ {
+		if got, want := l.See(hour.Add(time.Duration(minute)*time.Minute)), minute%60 == 0; got != want {
+			t.Errorf("minute %d: save = %v, want %v", minute, got, want)
+		}
+	}
+}
+
+func TestForgetLeavesOtherDatasets(t *testing.T) {
+	l := newTestLedger()
+	other := [20]byte{1}
+	l.put("45.33.1.1:1", Pass, ledgerStart)
+	l.Record(Result{Outcome: Pass, Peer: "45.33.1.1:1", DatasetID: other, Time: ledgerStart})
+	if !l.Forget(datasetD) || l.Forget(datasetD) {
+		t.Error("Forget does not report what it removed")
+	}
+	if _, covered := l.VerifiedHolders(datasetD, ledgerStart); covered || len(l.Passes()) != 1 {
+		t.Errorf("covered %v, passes %v", covered, l.Passes())
+	}
+	if count, covered := l.VerifiedHolders(other, ledgerStart); count.Int() != 1 || !covered {
+		t.Errorf("the other dataset has %d verified holders, covered %v", count.Int(), covered)
+	}
 }
 
 func TestFailRemovesThePass(t *testing.T) {
@@ -154,6 +273,7 @@ func TestReloadedPassNeedsAPortAndATime(t *testing.T) {
 	} {
 		pass := PassRecord{DatasetID: id, Peer: netip.MustParseAddrPort(tc.peer), Time: tc.time}
 		l := NewLedger([]PassRecord{pass}, map[[20]byte]Tally{id: {}})
+		l.AddOwn(netip.MustParseAddr("8.8.8.8"))
 		if got, _ := l.VerifiedHolders(id, ledgerStart); got.Int() != tc.want || len(l.Passes()) != tc.want {
 			t.Errorf("a saved pass from %s at %v counts %d, want %d", tc.peer, tc.time, got.Int(), tc.want)
 		}

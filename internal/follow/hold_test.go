@@ -63,16 +63,21 @@ func (f *holdFixture) check(err error) {
 // into the other.
 func (f *holdFixture) add(collection string) index.Dataset {
 	f.t.Helper()
+	return f.addSized(collection, holdSize)
+}
+
+func (f *holdFixture) addSized(collection string, size int) index.Dataset {
+	f.t.Helper()
 	name := fmt.Sprintf("%s-%06d", collection, len(f.datasets)+1)
 	dir := filepath.Join(f.root, name)
-	data := bytes.Repeat([]byte(name+"\n"), holdSize)[:holdSize]
+	data := bytes.Repeat([]byte(name+"\n"), size)[:size]
 	f.check(os.MkdirAll(filepath.Join(dir, "ab"), 0o700))
 	f.check(os.WriteFile(filepath.Join(dir, "manifest"), data[:700], 0o600))
 	f.check(os.WriteFile(filepath.Join(dir, "ab", "file"), data[700:], 0o600))
 	torrent, err := f.source.Seed(context.Background(), dir, holdPiece)
 	f.check(err)
 	added := index.Dataset{
-		DatasetID: dataset.FormatDatasetID(torrent.InfoHash), Name: name, Size: holdSize,
+		DatasetID: dataset.FormatDatasetID(torrent.InfoHash), Name: name, Size: int64(size),
 		Collection: collection, Weight: 1, Status: index.StatusListed,
 	}
 	f.datasets = append(f.datasets, added)
@@ -262,7 +267,16 @@ func (v *volunteer) start() {
 		v.events = append(v.events, event)
 		v.checkBudget()
 	})
-	v.holder.ownAddresses = func() ([]netip.Addr, error) { return nil, nil }
+	v.holder.ownAddresses = ownAddresses("8.8.8.8", "2a00::1")
+}
+
+// ownAddresses stands in for this computer's interfaces.
+func ownAddresses(addresses ...string) func() ([]netip.Addr, error) {
+	var own []netip.Addr
+	for _, address := range addresses {
+		own = append(own, netip.MustParseAddr(address))
+	}
+	return func() ([]netip.Addr, error) { return own, nil }
 }
 
 func (v *volunteer) stop() {

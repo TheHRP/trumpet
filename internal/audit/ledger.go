@@ -45,6 +45,8 @@ type Ledger struct {
 	// those of them that only an audit could show. They are saved: after a
 	// restart, a neighbour in one could count until an audit shows it again.
 	own, learned map[netip.Prefix]bool
+	// seen is the latest clock reading. No pass is later.
+	seen time.Time
 }
 
 type passKey struct {
@@ -67,11 +69,66 @@ func NewLedger(passes []PassRecord, tallies map[[20]byte]Tally) *Ledger {
 		_, covered := tallies[pass.DatasetID]
 		if group, ok := Group(pass.Peer.Addr()); ok && covered && pass.Peer.Port() != 0 && clockSet(pass.Time) {
 			pass.Time = wholeSeconds(pass.Time)
-			l.passes[passKey{pass.DatasetID, group}] = pass
+			l.add(group, pass)
 		}
 	}
 	maps.Copy(l.tallies, tallies)
 	return l
+}
+
+// Clone returns a copy that shares nothing with l.
+func (l *Ledger) Clone() *Ledger {
+	return &Ledger{
+		passes: maps.Clone(l.passes), tallies: maps.Clone(l.tallies),
+		own: maps.Clone(l.own), learned: maps.Clone(l.learned), seen: l.seen,
+	}
+}
+
+func (l *Ledger) add(group netip.Prefix, pass PassRecord) {
+	l.passes[passKey{pass.DatasetID, group}] = pass
+	if pass.Time.After(l.seen) {
+		l.seen = pass.Time
+	}
+}
+
+// See tells the ledger the time, and forgets the passes that have expired. When
+// the clock was set back, every pass moves back with it and so keeps the age it
+// had: a clock change cannot make a pass last longer. It reports whether the
+// ledger should be saved: a pass changed, or another hour began while it has any.
+func (l *Ledger) See(now time.Time) (changed bool) {
+	if !clockSet(now) {
+		return false
+	}
+	now = wholeSeconds(now)
+	back := l.seen.Sub(now)
+	changed = len(l.passes) > 0 && (back > 0 || !now.Truncate(time.Hour).Equal(l.seen.Truncate(time.Hour)))
+	l.seen = now
+	for key, pass := range l.passes {
+		if back > 0 {
+			pass.Time = pass.Time.Add(-back)
+			if !pass.Renewed.IsZero() {
+				pass.Renewed = pass.Renewed.Add(-back)
+			}
+			l.passes[key] = pass
+		}
+		if now.Sub(pass.Time) >= Validity || !clockSet(pass.Time) {
+			delete(l.passes, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// Seen returns the latest clock reading, or the zero time.
+func (l *Ledger) Seen() time.Time { return l.seen }
+
+// Forget removes everything about a dataset that this client no longer has. It
+// reports whether there was anything.
+func (l *Ledger) Forget(datasetID [20]byte) bool {
+	_, covered := l.tallies[datasetID]
+	delete(l.tallies, datasetID)
+	maps.DeleteFunc(l.passes, func(key passKey, _ PassRecord) bool { return key.datasetID == datasetID })
+	return covered
 }
 
 // Passes returns the ledger's passes, by dataset ID and then peer.
@@ -128,7 +185,7 @@ func (l *Ledger) Record(result Result) {
 			return
 		}
 		tally.Passed++
-		l.passes[key] = PassRecord{DatasetID: result.DatasetID, Peer: peer, Time: wholeSeconds(result.Time)}
+		l.add(group, PassRecord{DatasetID: result.DatasetID, Peer: peer, Time: wholeSeconds(result.Time)})
 	case Fail:
 		tally.Failed++
 		delete(l.passes, key)
@@ -158,23 +215,47 @@ func (l *Ledger) Start(round Round, now time.Time) {
 			l.passes[key] = pass
 		}
 	}
-	maps.DeleteFunc(l.passes, func(_ passKey, pass PassRecord) bool { return now.Sub(pass.Time) >= Validity })
+	l.See(now)
 }
 
 // VerifiedHolders returns the dataset's verified holders now. covered is false
 // when this client has started no audit round for the dataset, or has lost the
-// record of it: the count is then zero because nothing is known.
+// record of it: the count is then zero because nothing is known. While this
+// client's own public group is unknown, the count is one lower.
 func (l *Ledger) VerifiedHolders(datasetID [20]byte, now time.Time) (count VerifiedHolderCount, covered bool) {
+	l.See(now)
 	_, covered = l.tallies[datasetID]
-	return countVerifiedHolders(l.Passes(), datasetID, now, Validity), covered
+	return countVerifiedHolders(l.Passes(), l.unknownOwn(), datasetID, now, Validity), covered
+}
+
+// ownUnknown says of which address families this client's own public group is
+// unknown. IPv4 is true, IPv6 is false.
+type ownUnknown map[bool]bool
+
+func (l *Ledger) unknownOwn() ownUnknown {
+	unknown := ownUnknown{true: true, false: true}
+	for group := range l.own {
+		delete(unknown, group.Addr().Is4())
+	}
+	return unknown
+}
+
+// counts reports whether one more group that passed raises the count. The first
+// of a family whose own group is unknown does not, because it may be the
+// client's own: that is what subtracts one.
+func (u ownUnknown) counts(group netip.Prefix) bool {
+	family := group.Addr().Is4()
+	first := u[family]
+	delete(u, family)
+	return !first
 }
 
 // countVerifiedHolders counts the network groups that passed one of this
 // client's audits of the dataset less than window ago. Passes are its only
 // evidence: no DHT result and no peer's claim is an input. A pass in the future
-// does not count until the clock reaches it, so setting the clock back cannot
-// make a pass last longer. The ledger holds no pass from the client's own group.
-func countVerifiedHolders(passes []PassRecord, datasetID [20]byte, now time.Time, window time.Duration) VerifiedHolderCount {
+// does not count. The ledger holds no pass from an own group that is known, and
+// unknown takes one off for each family in which it is not.
+func countVerifiedHolders(passes []PassRecord, unknown ownUnknown, datasetID [20]byte, now time.Time, window time.Duration) VerifiedHolderCount {
 	groups := make(map[netip.Prefix]bool)
 	for _, pass := range passes {
 		if pass.DatasetID != datasetID || !younger(pass.Time, now, window) {
@@ -184,7 +265,13 @@ func countVerifiedHolders(passes []PassRecord, datasetID [20]byte, now time.Time
 			groups[group] = true
 		}
 	}
-	return newVerifiedHolderCount(len(groups))
+	n := 0
+	for group := range groups {
+		if unknown.counts(group) {
+			n++
+		}
+	}
+	return newVerifiedHolderCount(n)
 }
 
 // younger reports whether t is in the past, or now, and less than age ago. The

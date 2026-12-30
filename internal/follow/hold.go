@@ -143,6 +143,10 @@ type holder struct {
 
 	// ledger holds this client's audit results. It is loaded with state.
 	ledger *audit.Ledger
+	// auditsForgotten is set while state still has audit records of datasets that
+	// are gone. The next save removes them all at once, because each removal goes
+	// through every record.
+	auditsForgotten bool
 	// auditing is set while the one goroutine that runs an audit round is
 	// running. That goroutine alone uses lastBlock, the block each peer was last
 	// asked for.
@@ -329,9 +333,10 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		h.problem("", err)
 		return
 	}
-	if held := h.held(); len(held) > 0 && h.leaveOutOwn() {
+	now := h.clock.Now()
+	if held := h.held(); len(held) > 0 && h.updateLedger(now) {
 		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
-		count, covered := h.ledger.VerifiedHolders(worst, h.clock.Now())
+		count, covered := h.ledger.VerifiedHolders(worst, now)
 		summary.WorstHeld, summary.VerifiedHolders, summary.Audited = infoHashText(worst), count.Int(), covered
 	}
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
@@ -1028,10 +1033,13 @@ func (h *holder) damage(dataset index.Dataset) {
 	h.emit(datasetEvent(EventDatasetDamaged, dataset, errors.New(reason)))
 }
 
-// forget removes what is known about the copy in a dataset folder that is gone.
+// forget removes what is known about the copy in a dataset folder that is gone,
+// and the audits of its other holders, as a rescan does.
 func (h *holder) forget(id string) bool {
 	delete(h.damaged, id)
-	return h.state.RemoveRecord("dataset", id)
+	audits := h.ledger.Forget(datasetInfoHash(id))
+	h.auditsForgotten = h.auditsForgotten || audits
+	return h.state.RemoveRecord("dataset", id) || audits
 }
 
 // saveMetadata checks and saves the metadata a peer sent, so that the next plan
@@ -1113,12 +1121,23 @@ func (h *holder) record(id string, complete bool) {
 
 func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
-	err := h.store.SaveState(h.state)
+	err := h.writeState()
 	h.unsaved = err != nil
 	if h.unsaved {
 		h.problem("", fmt.Errorf("save the state file: %w", err))
 	}
 	return !h.unsaved
+}
+
+// writeState writes the state file, without the audits of forgotten datasets.
+func (h *holder) writeState() error {
+	if h.auditsForgotten {
+		if err := h.state.SetAuditLedger(h.ledger); err != nil {
+			return fmt.Errorf("forget the audits: %w", err)
+		}
+		h.auditsForgotten = false
+	}
+	return h.store.SaveState(h.state)
 }
 
 // saveAgain repeats a save that failed. Until one succeeds, the old state file

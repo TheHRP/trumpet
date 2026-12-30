@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ func (s *State) AuditLedger() *audit.Ledger {
 	var passes []audit.PassRecord
 	tallies := make(map[[20]byte]audit.Tally)
 	var own []netip.Prefix
+	var seen time.Time
 	for _, record := range s.Records() {
 		switch record.Type {
 		case "audit":
@@ -33,9 +35,15 @@ func (s *State) AuditLedger() *audit.Ledger {
 			if group, err := parseAuditOwn(record); err == nil {
 				own = append(own, group)
 			}
+		case "audit-clock":
+			seen, _ = auditTime(record, "time")
 		}
 	}
+	if seen.IsZero() {
+		passes = nil // Their age is unknown if the clock was set back.
+	}
 	ledger := audit.NewLedger(passes, tallies)
+	ledger.See(seen)
 	for _, group := range own {
 		ledger.LearnOwn(group.Addr())
 	}
@@ -80,8 +88,14 @@ func (s *State) SetAuditLedger(ledger *audit.Ledger) error {
 			return err
 		}
 	}
+	if seen := ledger.Seen(); !seen.IsZero() {
+		kept[""] = true
+		if err := s.putKnown("audit-clock", "", []StateField{{Name: "time", Value: formatUnix(seen)}}); err != nil {
+			return err
+		}
+	}
 	for _, record := range s.Records() {
-		if (record.Type == "audit" || record.Type == "audit-pass" || record.Type == "audit-own") && !kept[record.Key] {
+		if slices.Contains([]string{"audit", "audit-pass", "audit-own", "audit-clock"}, record.Type) && !kept[record.Key] {
 			s.RemoveRecord(record.Type, record.Key)
 		}
 	}
