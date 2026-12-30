@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/catalog"
@@ -332,30 +333,34 @@ func TestFeedJoinsPartsFromThreeDatasets(t *testing.T) {
 }
 
 func TestFeedMissingPartWritesNothingForThatFile(t *testing.T) {
-	f := newFeedFixture(t, "open")
-	f.publish("demo", map[string]string{"a.txt": "fine"})
-	parts := f.publish("demo", map[string]string{"big.bin": bigFile})
-	want := map[string]string{"demo/a.txt": "fine"}
+	// In the bubble the clock moves only while every goroutine is blocked, so
+	// the timeout ends the hung dataset and never one on a busy machine.
+	synctest.Test(t, func(t *testing.T) {
+		f := newFeedFixture(t, "open")
+		f.publish("demo", map[string]string{"a.txt": "fine"})
+		parts := f.publish("demo", map[string]string{"big.bin": bigFile})
+		want := map[string]string{"demo/a.txt": "fine"}
 
-	hung := f.retrieve(`.`, func(o *FeedOptions, c *feedClient) {
-		o.StallTimeout = 50 * time.Millisecond
-		c.hang = parts[1].ID
+		hung := f.retrieve(`.`, func(o *FeedOptions, c *feedClient) {
+			o.StallTimeout = 50 * time.Millisecond
+			c.hang = parts[1].ID
+		})
+		hung.wantFiles(t, want)
+		hung.wantProblem(t, "demo/big.bin", "part 2 of 3", parts[1].ID, ErrStalled.Error())
+
+		f.stop(parts[1].ID)
+		stopped := f.retrieve(`.`)
+		stopped.wantFiles(t, want)
+		stopped.wantProblem(t, "demo/big.bin", "part 2 of 3", parts[1].ID)
+		if files := stopped.client.files[parts[0].ID]; !slices.Equal(files, []string{"manifest", "wholes"}) {
+			t.Errorf("downloaded data for a file that could not be completed: %v", files)
+		}
+
+		f.operate(index.NewDelete, parts[1].ID)
+		deleted := f.retrieve(`.`)
+		deleted.wantFiles(t, want)
+		deleted.wantProblem(t, "demo/big.bin", "part 2 of 3 is missing")
 	})
-	hung.wantFiles(t, want)
-	hung.wantProblem(t, "demo/big.bin", "part 2 of 3", parts[1].ID, ErrStalled.Error())
-
-	f.stop(parts[1].ID)
-	stopped := f.retrieve(`.`)
-	stopped.wantFiles(t, want)
-	stopped.wantProblem(t, "demo/big.bin", "part 2 of 3", parts[1].ID)
-	if files := stopped.client.files[parts[0].ID]; !slices.Equal(files, []string{"manifest", "wholes"}) {
-		t.Errorf("downloaded data for a file that could not be completed: %v", files)
-	}
-
-	f.operate(index.NewDelete, parts[1].ID)
-	deleted := f.retrieve(`.`)
-	deleted.wantFiles(t, want)
-	deleted.wantProblem(t, "demo/big.bin", "part 2 of 3 is missing")
 }
 
 func TestFeedCollections(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/catalog"
@@ -421,13 +422,17 @@ func TestRebuildFinishesAKilledJoin(t *testing.T) {
 
 // A dataset that stops sending is reported and does not block the rest.
 func TestRebuildReportsAStalledDataset(t *testing.T) {
-	f := newFeedFixture(t, "open")
-	f.publish("demo", map[string]string{"a.txt": "a"})
-	stalled := f.publish("demo", map[string]string{"b.txt": "b"})[0]
-	f.rebuild(t.TempDir(), func(o *RebuildOptions, c *feedClient) {
-		o.StallTimeout = 50 * time.Millisecond
-		c.hang = stalled.ID
-	}).want(t, 1, 0, "demo/b.txt: dataset "+stalled.ID)
+	// In the bubble the clock moves only while every goroutine is blocked, so
+	// the timeout ends the hung dataset and never one on a busy machine.
+	synctest.Test(t, func(t *testing.T) {
+		f := newFeedFixture(t, "open")
+		f.publish("demo", map[string]string{"a.txt": "a"})
+		stalled := f.publish("demo", map[string]string{"b.txt": "b"})[0]
+		f.rebuild(t.TempDir(), func(o *RebuildOptions, c *feedClient) {
+			o.StallTimeout = 50 * time.Millisecond
+			c.hang = stalled.ID
+		}).want(t, 1, 0, "demo/b.txt: dataset "+stalled.ID)
+	})
 }
 
 // On a filesystem that ignores case, --overwrite must not replace one file of
