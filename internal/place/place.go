@@ -7,7 +7,7 @@
 // pure: it has no state, clock, randomness or I/O, and the client ID is
 // always a parameter, so calls are safe from several goroutines.
 //
-// Rescue timing and eviction belong to later tickets. Fill reports held but
+// DecideRescue says when a client joins a rescue. Fill reports held but
 // unwanted datasets and datasets waiting for eviction; it never erases,
 // downloads, stops seeding or decides an eviction.
 package place

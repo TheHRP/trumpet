@@ -431,11 +431,14 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		} else {
 			fmt.Fprintf(stdout, "dataset erased: %s (%s): %s; %d bytes freed\n", event.DatasetID, printable(event.Name), reason, event.Bytes)
 		}
+	case follow.EventRescueJoined:
+		fmt.Fprintf(stdout, "rescue: dataset %s seen with %.2g holders; joining\n", event.DatasetID, event.Holders)
 	case follow.EventHoldSummary:
 		// Written at once: the feed loop reports events at the same time.
-		line := fmt.Sprintf("datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d",
+		line := fmt.Sprintf("datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d; rescues not this client's turn yet: %d, without room: %d",
 			event.Hold.Held, event.Hold.Used, event.Hold.Budget, event.Hold.Waiting,
-			event.Hold.Estimated, holderestimate.Floor, event.Hold.BelowFloor)
+			event.Hold.Estimated, holderestimate.Floor, event.Hold.BelowFloor,
+			event.Hold.RescuesLater, event.Hold.RescuesNoRoom)
 		if event.Hold.WorstHeld != "" {
 			count := "unknown"
 			if event.Hold.Audited {

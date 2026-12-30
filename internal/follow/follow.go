@@ -181,6 +181,9 @@ const (
 	// EventDatasetErased means a dataset was erased: for a local drop, or, with
 	// a Reason, at the end of its quarantine. Bytes is what that freed on disk.
 	EventDatasetErased EventKind = "dataset-erased"
+	// EventRescueJoined means this client starts to download a rescue. Holders
+	// is its holder estimate.
+	EventRescueJoined EventKind = "rescue-joined"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
 	EventHoldProblem EventKind = "hold-problem"
@@ -200,6 +203,7 @@ type Event struct {
 	Name      string
 	Bytes     int64
 	Until     time.Time
+	Holders   float64
 	Hold      HoldSummary
 	Reason    string
 	Err       error

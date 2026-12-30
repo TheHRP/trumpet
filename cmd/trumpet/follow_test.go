@@ -416,7 +416,7 @@ func TestFollowOpenFeed(t *testing.T) {
 		`"trumpet drop <dataset>" removes any dataset`,
 		"following the feed with a budget of 200000000000 bytes",
 		"datasets held: 0; using ",
-		" of 200000000000 bytes; datasets waiting for space: 0; with a holder estimate: 0, below 3 holders: 0\n",
+		" of 200000000000 bytes; datasets waiting for space: 0; with a holder estimate: 0, below 3 holders: 0; rescues not this client's turn yet: 0, without room: 0\n",
 		"stopped",
 	)
 	if h.port != 4300 {
@@ -743,7 +743,7 @@ func TestFollowSummaryNamesTheWorstHeld(t *testing.T) {
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
 	hold.VerifiedHolders, hold.Audited = 4, true
 	printFollowEvent(follow.Event{Kind: follow.EventHoldSummary, Hold: hold}, &stdout, &stderr)
-	const line = "datasets held: 2; using 30 of 100 bytes; datasets waiting for space: 1; with a holder estimate: 0, below 3 holders: 0"
+	const line = "datasets held: 2; using 30 of 100 bytes; datasets waiting for space: 1; with a holder estimate: 0, below 3 holders: 0; rescues not this client's turn yet: 0, without room: 0"
 	if want := line + "\n" + line + "; verified holders of the worst-scoring dataset held, abc: unknown\n" + line + "; verified holders of the worst-scoring dataset held, abc: 4\n"; stdout.String() != want || stderr.Len() != 0 {
 		t.Errorf("stdout = %q, want %q; stderr = %q", stdout.String(), want, stderr.String())
 	}
