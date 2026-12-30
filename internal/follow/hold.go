@@ -740,8 +740,10 @@ func (h *holder) selfCheck(ctx context.Context) {
 	}
 	h.clockSeen = now
 	var held []selfChecked
+	forgot := false
 	for _, dataset := range h.state.Datasets() {
 		if dataset.LastCheck.After(now) {
+			forgot = true
 			// From before the clock was set back. Forgotten, or it would look
 			// true again once the clock gets there.
 			dataset.LastCheck = time.Time{}
@@ -753,6 +755,9 @@ func (h *holder) selfCheck(ctx context.Context) {
 		if dataset.Complete && h.seeding[dataset.ID] && h.tried[dataset.ID] != h.round && !dropped && h.jobs[dataset.ID] == nil {
 			held = append(held, selfChecked{dataset.ID, dataset.LastCheck})
 		}
+	}
+	if forgot {
+		h.saveState()
 	}
 	id, due := nextSelfCheck(held, h.started, now, SelfCheckCycle)
 	if id == "" || due.After(now) {

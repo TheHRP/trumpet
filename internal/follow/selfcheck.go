@@ -25,7 +25,9 @@ type selfChecked struct {
 // is pure. The dataset with the earliest deadline goes first, and it is due
 // early enough for all of them to meet their deadlines one step apart, a step
 // being the cycle divided by the number of datasets. So datasets that arrived
-// together spread out, and a new one never delays the others.
+// together spread out, and a new one never delays the others. A client that is
+// behind, because it was off, does not catch up at once: from the latest check
+// on, it goes only as fast as the deadlines need.
 //
 // A deadline is one cycle after the last check. A dataset with no usable time,
 // or already overdue at started, when this process began, gets a place in the
@@ -44,11 +46,15 @@ func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Durati
 	step := cycle / time.Duration(len(held))
 	var places []place
 	var unknown []selfChecked
-	done := 0 // checked since started, so their places are used
+	var latest time.Time // the latest check of all
+	done := 0            // checked since started, so their places are used
 	for _, dataset := range held {
 		// A time in the future proves nothing: the clock was set back.
 		if dataset.last.After(now) {
 			dataset.last = time.Time{}
+		}
+		if dataset.last.After(latest) {
+			latest = dataset.last
 		}
 		if dataset.last.Before(started.Add(-cycle)) {
 			unknown = append(unknown, dataset)
@@ -69,10 +75,15 @@ func nextSelfCheck(held []selfChecked, started, now time.Time, cycle time.Durati
 		return cmp.Or(a.deadline.Compare(b.deadline), cmp.Compare(a.id, b.id))
 	})
 	due = places[0].deadline
+	pace := due.Sub(latest)
 	for i, place := range places {
 		if start := place.deadline.Add(-time.Duration(i) * step); start.Before(due) {
 			due = start
 		}
+		pace = min(pace, place.deadline.Sub(latest)/time.Duration(i+1))
+	}
+	if paced := latest.Add(pace); paced.After(due) {
+		due = paced
 	}
 	return places[0].id, due
 }

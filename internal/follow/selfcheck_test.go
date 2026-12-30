@@ -93,6 +93,47 @@ func TestSelfCheckTakesANeverCheckedDatasetFirst(t *testing.T) {
 	}
 }
 
+// A client that was off for half a cycle meets its deadlines without catching up
+// in one go.
+func TestSelfCheckCatchesUpSlowly(t *testing.T) {
+	var held []selfChecked
+	for n := range 20 {
+		held = append(held, selfChecked{fmt.Sprintf("%02d", n), selfCheckStart.Add(-15 * day)})
+	}
+	perDay := make(map[int]int)
+	checks := runSelfChecks(held, selfCheckStart, selfCheckStart.Add(15*day+time.Second))
+	for id, times := range checks {
+		if len(times) != 1 {
+			t.Errorf("dataset %s was checked at %v, want once", id, times)
+		}
+		perDay[int(times[0].Sub(selfCheckStart)/day)]++
+	}
+	if len(checks) != 20 || perDay[0] == 0 {
+		t.Errorf("%d datasets checked before the deadline, %d on the first day; want 20, and one at once", len(checks), perDay[0])
+	}
+	for number, count := range perDay {
+		if count > 2 {
+			t.Errorf("%d checks on day %d, want at most 2", count, number)
+		}
+	}
+}
+
+// A last check from after the clock was set back is forgotten on disk too, or a
+// restart would believe it once the clock gets there.
+func TestHoldForgetsAFutureCheckOnDisk(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	f.clock.Advance(-60 * day)
+	v.client.verifyErr = errors.New("too many open files")
+	v.follow(f.datasets)
+	state, err := v.store.LoadState()
+	f.check(err)
+	if record, _ := state.Dataset(f.datasets[0].DatasetID); record.LastCheck.After(f.clock.Now()) {
+		t.Errorf("the saved last check is still %v", record.LastCheck)
+	}
+}
+
 // A client that runs for a moment once in a while still reaches every dataset.
 func TestSelfCheckReachesEveryDatasetInShortRuns(t *testing.T) {
 	var held []selfChecked
