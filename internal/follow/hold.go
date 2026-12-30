@@ -143,6 +143,10 @@ type holder struct {
 
 	// ledger holds this client's audit results. It is loaded with state.
 	ledger *audit.Ledger
+	// auditsForgotten is set while state still has audit records of datasets that
+	// are gone. The next save removes them all at once, because each removal goes
+	// through every record.
+	auditsForgotten bool
 	// auditing is set while the one goroutine that runs an audit round is
 	// running. That goroutine alone uses lastBlock, the block each peer was last
 	// asked for.
@@ -329,9 +333,10 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		h.problem("", err)
 		return
 	}
-	if held := h.held(); len(held) > 0 && h.updateLedger() {
+	now := h.clock.Now()
+	if held := h.held(); len(held) > 0 && h.updateLedger(now) {
 		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
-		count, covered := h.ledger.VerifiedHolders(worst, h.clock.Now())
+		count, covered := h.ledger.VerifiedHolders(worst, now)
 		summary.WorstHeld, summary.VerifiedHolders, summary.Audited = infoHashText(worst), count.Int(), covered
 	}
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
@@ -1033,11 +1038,7 @@ func (h *holder) damage(dataset index.Dataset) {
 func (h *holder) forget(id string) bool {
 	delete(h.damaged, id)
 	audits := h.ledger.Forget(datasetInfoHash(id))
-	if audits {
-		if err := h.state.SetAuditLedger(h.ledger); err != nil {
-			h.problem(id, fmt.Errorf("forget the audits: %w", err))
-		}
-	}
+	h.auditsForgotten = h.auditsForgotten || audits
 	return h.state.RemoveRecord("dataset", id) || audits
 }
 
@@ -1120,6 +1121,12 @@ func (h *holder) record(id string, complete bool) {
 
 func (h *holder) saveState() bool {
 	h.saved = h.clock.Now()
+	if h.auditsForgotten {
+		h.auditsForgotten = false
+		if err := h.state.SetAuditLedger(h.ledger); err != nil {
+			h.problem("", fmt.Errorf("forget the audits: %w", err))
+		}
+	}
 	err := h.store.SaveState(h.state)
 	h.unsaved = err != nil
 	if h.unsaved {

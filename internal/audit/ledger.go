@@ -106,6 +106,9 @@ func (l *Ledger) See(now time.Time) (changed bool) {
 	for key, pass := range l.passes {
 		if back > 0 {
 			pass.Time = pass.Time.Add(-back)
+			if !pass.Renewed.IsZero() {
+				pass.Renewed = pass.Renewed.Add(-back)
+			}
 			l.passes[key] = pass
 		}
 		if now.Sub(pass.Time) >= Validity || !clockSet(pass.Time) {

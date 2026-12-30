@@ -299,6 +299,22 @@ func TestScheduleAimsHigherWhileTheOwnGroupIsUnknown(t *testing.T) {
 	}
 }
 
+// A pass gets one renewal, also when the clock is set back after it.
+func TestClockSetBackGivesNoSecondRenewal(t *testing.T) {
+	m := newScheduleModel(1, 0)
+	m.ledger.Record(Result{Peer: "45.33.1.1:1", DatasetID: modelID(0), Outcome: Pass, Time: ledgerStart})
+	m.answer = func([20]byte, netip.AddrPort, time.Time) Outcome { return NoAnswer }
+	asked := 0
+	m.asked = func(Round, netip.AddrPort, time.Time) { asked++ }
+	m.tick(ledgerStart.Add(RefreshAge))
+	back := ledgerStart.Add(day)
+	m.ledger.See(back)
+	m.tick(back.Add(time.Hour))
+	if got := m.count(0, back.Add(time.Hour)); asked != 1 || got != 1 {
+		t.Errorf("the peer was asked %d times and counts %d, want once each", asked, got)
+	}
+}
+
 func TestRenewalsDoNotPutOffTheTopUp(t *testing.T) {
 	m := newScheduleModel(1, 0)
 	for n, hour := range []int{5, 10, 15, 20} {

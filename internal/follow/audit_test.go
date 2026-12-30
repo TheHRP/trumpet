@@ -551,7 +551,7 @@ func TestFailedSaveDoesNotSkipTheRound(t *testing.T) {
 	v.follow(f.datasets)
 	v.audit()
 	f.clock.Advance(audit.RefreshAge)
-	v.holder.updateLedger() // so that the round's start is the next save
+	v.holder.updateLedger(f.clock.Now()) // so that the round's start is the next save
 	before := v.tally(id)
 
 	state := filepath.Join(v.dir, "state")
@@ -596,6 +596,43 @@ func TestAuditsOfADatasetThatIsGoneAreForgotten(t *testing.T) {
 	for _, ledger := range []*audit.Ledger{v.holder.ledger, saved.AuditLedger()} {
 		if passes := ledger.Passes(); len(ledger.Tallies()) != 1 || len(passes) != 1 || passes[0].DatasetID != datasetInfoHash(kept) {
 			t.Errorf("tallies %+v, passes %+v, want only those of %s", ledger.Tallies(), passes, kept)
+		}
+	}
+}
+
+// steppingClock moves on by half an hour at every reading.
+type steppingClock struct {
+	*fakeClock
+	readings int
+}
+
+func (c *steppingClock) Now() time.Time {
+	c.readings++
+	return c.fakeClock.Now().Add(time.Duration(c.readings) * 30 * time.Minute)
+}
+
+// The ledger may not move on after the save, or a restart would not know it.
+func TestSavedLedgerHasTheLatestReading(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	f.clock.Advance(24 * time.Hour)
+	v.holder.clock = &steppingClock{fakeClock: f.clock}
+	for name, step := range map[string]func(){
+		"summary": func() { v.follow(f.datasets) },
+		"round":   func() { v.audit() },
+	} {
+		for range 3 {
+			step()
+			saved, err := v.store.LoadState()
+			f.check(err)
+			// Within the hour, a reading that changes no pass is not saved.
+			seen, kept := v.holder.ledger.Seen().Truncate(time.Hour), saved.AuditLedger().Seen().Truncate(time.Hour)
+			if !seen.Equal(kept) {
+				t.Errorf("%s: the ledger has seen %v, but %v is saved", name, seen, kept)
+			}
 		}
 	}
 }

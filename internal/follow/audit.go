@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
+	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
@@ -64,10 +65,11 @@ func (h *holder) held() []audit.Held {
 }
 
 // updateLedger tells the ledger the time and this computer's own addresses,
-// before anything reads it. It reports false when the addresses are unknown: a
+// before anything reads it. The reader must use the same now: a later one could
+// change the ledger again, and that would not be saved. It reports false when the addresses are unknown: a
 // peer in one of those network groups could then count as another holder.
-func (h *holder) updateLedger() bool {
-	changed := h.ledger.See(h.clock.Now())
+func (h *holder) updateLedger(now time.Time) bool {
+	changed := h.ledger.See(now)
 	own, err := h.ownAddresses()
 	for _, address := range own {
 		changed = h.ledger.AddOwn(address) || changed
@@ -87,8 +89,9 @@ func (h *holder) startAudits(ctx context.Context) {
 	if h.auditing || h.state == nil || ctx.Err() != nil {
 		return
 	}
+	now := h.clock.Now()
 	// After a failed save, the loop repeats it before it looks for a round again.
-	if !h.updateLedger() || h.unsaved {
+	if !h.updateLedger(now) || h.unsaved {
 		return
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
@@ -96,7 +99,6 @@ func (h *holder) startAudits(ctx context.Context) {
 		_, dropped := h.drops[id]
 		return dropped || !h.seeding[id] || h.refused[id] || h.jobs[id] != nil
 	})
-	now := h.clock.Now()
 	round, due := audit.NextRound(held, h.ledger, now)
 	if !due {
 		return
