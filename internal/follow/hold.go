@@ -329,7 +329,7 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		h.problem("", err)
 		return
 	}
-	if held := h.held(); len(held) > 0 && h.leaveOutOwn() {
+	if held := h.held(); len(held) > 0 && h.updateLedger() {
 		worst := slices.MinFunc(held, audit.WorstFirst).DatasetID
 		count, covered := h.ledger.VerifiedHolders(worst, h.clock.Now())
 		summary.WorstHeld, summary.VerifiedHolders, summary.Audited = infoHashText(worst), count.Int(), covered
@@ -1028,10 +1028,17 @@ func (h *holder) damage(dataset index.Dataset) {
 	h.emit(datasetEvent(EventDatasetDamaged, dataset, errors.New(reason)))
 }
 
-// forget removes what is known about the copy in a dataset folder that is gone.
+// forget removes what is known about the copy in a dataset folder that is gone,
+// and the audits of its other holders, as a rescan does.
 func (h *holder) forget(id string) bool {
 	delete(h.damaged, id)
-	return h.state.RemoveRecord("dataset", id)
+	audits := h.ledger.Forget(datasetInfoHash(id))
+	if audits {
+		if err := h.state.SetAuditLedger(h.ledger); err != nil {
+			h.problem(id, fmt.Errorf("forget the audits: %w", err))
+		}
+	}
+	return h.state.RemoveRecord("dataset", id) || audits
 }
 
 // saveMetadata checks and saves the metadata a peer sent, so that the next plan

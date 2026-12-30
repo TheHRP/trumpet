@@ -12,7 +12,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Volunteer** | A person who runs the Trumpet client and donates disk space. |
 | **Follower** | A client that follows a given feed. |
 | **Holder** | A client that holds a given dataset in full. |
-| **Verified holder** | Another holder that this client has audited itself in the last 7 days. Counted once per IPv4 /24 or IPv6 /32; this client's own group and non-public addresses do not count. |
+| **Verified holder** | Another holder that this client has audited itself in the last 7 days. Counted once per IPv4 /24 or IPv6 /32; this client's own group and non-public addresses do not count. While that own group is unknown, the count is one lower. |
 
 ## Keys and trust
 

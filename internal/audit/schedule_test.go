@@ -212,39 +212,90 @@ func TestFutureRoundTimeDoesNotHideAnEarlierOne(t *testing.T) {
 }
 
 func TestFailedRefreshLooksForOthersAtOnce(t *testing.T) {
-	m := newScheduleModel(1, 50)
-	m.tick(ledgerStart)
-	gone := m.ledger.Passes()[0].Peer
-	m.answer = func(_ [20]byte, peer netip.AddrPort, _ time.Time) Outcome {
-		if peer == gone {
-			return NoAnswer
+	for outcome, left := range map[Outcome]int{NoAnswer: 1, Fail: 0} { // of the old pass, until day 7
+		t.Run(outcome.String(), func(t *testing.T) {
+			m := newScheduleModel(1, 50)
+			m.tick(ledgerStart)
+			gone := m.ledger.Passes()[0].Peer
+			m.answer = func(_ [20]byte, peer netip.AddrPort, _ time.Time) Outcome {
+				if peer == gone {
+					return outcome
+				}
+				return Pass
+			}
+			if rounds := m.tick(ledgerStart.Add(6*day - time.Second)); len(rounds) != 0 {
+				t.Fatalf("a round ran before the refresh was due: %+v", rounds)
+			}
+			asked := 0
+			m.asked = func(_ Round, peer netip.AddrPort, _ time.Time) {
+				if peer == gone {
+					asked++
+				}
+			}
+			now := ledgerStart.Add(6 * day)
+			// No top-up is due, so only the failed refresh can ask for the lookup.
+			m.ledger.Start(Round{DatasetID: modelID(0)}, now.Add(-time.Hour))
+			if rounds := m.tick(now); len(rounds) != 1 || len(rounds[0].Refresh) != 6 || m.lookups != 2 {
+				t.Fatalf("rounds = %+v after %d lookups", rounds, m.lookups)
+			}
+			if asked != 1 {
+				t.Errorf("the peer was asked %d times in one round", asked)
+			}
+			if got, want := m.count(0, now), 6+left; got != want {
+				t.Errorf("count at day 6 = %d, want %d", got, want)
+			}
+			if got := m.count(0, ledgerStart.Add(7*day)); got != 6 {
+				t.Errorf("count at day 7 = %d, want 6", got)
+			}
+		})
+	}
+}
+
+// One pass is taken off the count, so a round goes on to one group more, and all
+// of them are renewed together.
+func TestScheduleAimsHigherWhileTheOwnGroupIsUnknown(t *testing.T) {
+	m := newScheduleModel(9, 50)
+	m.ledger = NewLedger(nil, nil)
+	for _, now := range []time.Time{ledgerStart, ledgerStart.Add(RefreshAge)} {
+		renewals := 0
+		if now.After(ledgerStart) {
+			renewals = PriorityTarget + 1
+			// No top-up is due, so the renewals alone have to reach the target.
+			for n := 1; n < len(m.held); n++ {
+				m.ledger.Start(Round{DatasetID: modelID(n)}, now.Add(-time.Hour))
+			}
 		}
-		return Pass
-	}
-	if rounds := m.tick(ledgerStart.Add(6*day - time.Second)); len(rounds) != 0 {
-		t.Fatalf("a round ran before the refresh was due: %+v", rounds)
-	}
-	asked := 0
-	m.asked = func(_ Round, peer netip.AddrPort, _ time.Time) {
-		if peer == gone {
-			asked++
+		rounds := m.tick(now)
+		if len(rounds) != PriorityDatasets+1 {
+			t.Errorf("%d rounds, want one for each dataset", len(rounds))
+		}
+		for _, round := range rounds {
+			if !round.Background && len(round.Refresh) != renewals {
+				t.Errorf("a round renews %d passes, want %d", len(round.Refresh), renewals)
+			}
+		}
+		passes := make(map[[20]byte]int)
+		for _, pass := range m.ledger.Passes() {
+			if pass.Time.Equal(now) {
+				passes[pass.DatasetID]++
+			}
+		}
+		for n := range m.held {
+			passed, count := PriorityTarget+1, PriorityTarget
+			if n == 0 { // a background round ends at one pass
+				passed, count = 1, 0
+			}
+			if passes[modelID(n)] != passed {
+				t.Errorf("dataset %d has %d fresh passes, want %d", n, passes[modelID(n)], passed)
+			}
+			if now.Equal(ledgerStart) && m.count(n, now) != count {
+				t.Errorf("dataset %d has %d verified holders, want %d", n, m.count(n, now), count)
+			}
 		}
 	}
-	now := ledgerStart.Add(6 * day)
-	// No top-up is due, so only the failed refresh can ask for the lookup.
-	m.ledger.Start(Round{DatasetID: modelID(0)}, now.Add(-time.Hour))
-	if rounds := m.tick(now); len(rounds) != 1 || len(rounds[0].Refresh) != 6 || m.lookups != 2 {
-		t.Fatalf("rounds = %+v after %d lookups", rounds, m.lookups)
-	}
-	if asked != 1 {
-		t.Errorf("the silent peer was asked %d times in one round", asked)
-	}
-	// Its old pass lasts to day 7.
-	if got := m.count(0, now); got != 7 {
-		t.Errorf("count at day 6 = %d, want 7", got)
-	}
-	if got := m.count(0, ledgerStart.Add(7*day)); got != 6 {
-		t.Errorf("count at day 7 = %d, want 6", got)
+	m.ledger.LearnOwn(netip.MustParseAddr("45.99.1.1"))
+	if rounds := m.tick(ledgerStart.Add(RefreshAge + PriorityInterval)); len(rounds) != 1 || !rounds[0].Background {
+		t.Errorf("rounds = %+v, want only a background round once the group is known", rounds)
 	}
 }
 
@@ -348,5 +399,15 @@ func TestChooseLeavesGroupsAlone(t *testing.T) {
 	}
 	if len(got) != 2 || !groups[netip.MustParsePrefix("45.33.2.0/24")] || !groups[netip.MustParsePrefix("2600:1::/32")] {
 		t.Errorf("chose %v", got)
+	}
+}
+
+// With a fixed order, a few dead addresses could keep the others from being asked.
+func TestChooseUsesTheShuffle(t *testing.T) {
+	round := Round{peers: 1, skip: make(map[netip.Prefix]bool)}
+	addresses := []string{"45.33.1.1:1", "45.33.2.1:1"}
+	got := round.Choose(addresses, func(n int, swap func(i, j int)) { swap(0, n-1) })
+	if want := []netip.AddrPort{netip.MustParseAddrPort("45.33.2.1:1")}; !slices.Equal(got, want) {
+		t.Errorf("chose %v, want %v", got, want)
 	}
 }

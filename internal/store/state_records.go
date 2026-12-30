@@ -429,6 +429,9 @@ func validateKnownRecord(record StateRecord) error {
 	case "audit-own":
 		_, err := parseAuditOwn(record)
 		return err
+	case "audit-clock":
+		_, err := auditTime(record, "time")
+		return err
 	case "holders":
 		_, err := parseHolderSamples(record)
 		return err

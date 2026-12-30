@@ -15,7 +15,8 @@ const (
 	// ready for an eviction, besides the pending victims.
 	PriorityDatasets = 8
 	// PriorityTarget is the verified holders sought for each of them: the five
-	// an eviction needs and one spare.
+	// an eviction needs and one spare. The count leaves one group out while this
+	// client's own is unknown, so a round then goes on to one group more.
 	PriorityTarget = 6
 	// PriorityInterval is the wait between two rounds that look for more.
 	PriorityInterval = 6 * time.Hour
@@ -65,6 +66,9 @@ type Round struct {
 	// skip holds the groups not to ask: this client's own, those with a pass
 	// that need not be renewed yet, and those this round has asked.
 	skip map[netip.Prefix]bool
+	// unknown says which passes will not count. Nil in a background round, which
+	// one pass ends.
+	unknown ownUnknown
 }
 
 // NextRound returns the round to run now, or false when none is due. It keeps
@@ -114,7 +118,7 @@ func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
 }
 
 func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) {
-	round := Round{DatasetID: datasetID, need: PriorityTarget, peers: PriorityPeers, skip: l.settled(datasetID, now)}
+	round := Round{DatasetID: datasetID, need: PriorityTarget, peers: PriorityPeers, skip: l.settled(datasetID, now), unknown: l.unknownOwn()}
 	last := l.tallies[datasetID].Priority
 	var old []PassRecord
 	newlyOld := false
@@ -123,7 +127,7 @@ func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) 
 			continue
 		}
 		if younger(pass.Time, now, RefreshAge) {
-			round.need--
+			round.passed(pass.Peer)
 		} else if pass.Renewed.IsZero() || pass.Renewed.After(now) {
 			// Once per pass. If it fails, the top-up rounds take over.
 			old = append(old, pass)
@@ -136,14 +140,20 @@ func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) 
 	// No more than the round needs, so that each is asked and places are left for
 	// peers from a lookup. The first to expire go first.
 	slices.SortStableFunc(old, func(a, b PassRecord) int { return a.Time.Compare(b.Time) })
-	for _, pass := range old[:min(len(old), round.need)] {
+	all := round // as if every renewal passes
+	all.unknown = maps.Clone(round.unknown)
+	for _, pass := range old {
+		if all.need <= 0 {
+			break
+		}
 		round.Refresh = append(round.Refresh, pass.Peer)
+		all.passed(pass.Peer)
 	}
 	round.topUp = !younger(last, now, PriorityInterval)
 	// Every round starts the wait for the next one again. So renewals that cannot
 	// reach the target alone wait for the next top-up, and so do those that the
 	// last round left over.
-	return round, round.topUp || newlyOld && round.need == len(round.Refresh)
+	return round, round.topUp || newlyOld && all.need <= 0
 }
 
 // settled returns the groups a round for the dataset leaves alone from the start.
@@ -185,9 +195,15 @@ func (r *Round) Took(peer netip.AddrPort, outcome Outcome) {
 	}
 	r.peers--
 	if outcome == Pass {
-		r.need--
+		r.passed(peer)
 	} else {
 		r.topUp = true
+	}
+}
+
+func (r *Round) passed(peer netip.AddrPort) {
+	if group, ok := Group(peer.Addr()); ok && r.unknown.counts(group) {
+		r.need--
 	}
 }
 

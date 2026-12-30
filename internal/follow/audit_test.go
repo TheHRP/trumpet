@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -148,6 +150,7 @@ func TestFollowerDoesNotCountItself(t *testing.T) {
 	f := newHoldFixture(t, 1)
 	id := f.datasets[0].DatasetID
 	v := f.volunteer(1, roomForAll)
+	v.holder.ownAddresses = ownAddresses("192.168.1.2")
 	v.follow(f.datasets)
 	// The client's own public address comes back from the DHT.
 	v.client.SetIP("45.33.1.1")
@@ -156,8 +159,9 @@ func TestFollowerDoesNotCountItself(t *testing.T) {
 	v.wantVerified(id, 0)
 
 	// From now on its whole network group is known to be its own, also after a
-	// restart.
+	// restart. So nothing is taken off the count.
 	v.restart()
+	v.holder.ownAddresses = ownAddresses("192.168.1.2")
 	v.follow(f.datasets)
 	neighbour := f.peer("45.33.1.2", swarm.FakeBlockHonest)
 	f.peer("45.33.2.1", swarm.FakeBlockHonest)
@@ -166,6 +170,42 @@ func TestFollowerDoesNotCountItself(t *testing.T) {
 	v.wantVerified(id, 1)
 	if got := neighbour.BlockRequests(); len(got) != 0 {
 		t.Errorf("a peer in the client's own group was asked %d times", len(got))
+	}
+}
+
+// Until the client knows its public address, one group that passed may be its own.
+func TestCountIsOneLowerWhileTheAddressIsUnknown(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	for n := range 6 {
+		f.peer(fmt.Sprintf("45.33.%d.1", n), swarm.FakeBlockHonest)
+	}
+	v := f.volunteer(1, roomForAll)
+	v.holder.ownAddresses = ownAddresses("192.168.1.2")
+	v.follow(f.datasets)
+	v.audit()
+	v.wantVerified(id, 5)
+	v.follow(f.datasets)
+	if got := v.summary(); got.VerifiedHolders != 5 {
+		t.Errorf("summary = %+v, want 5 verified holders", got)
+	}
+}
+
+// No other block exists, so the same one is asked for again.
+func TestDatasetOfOneBlockIsAudited(t *testing.T) {
+	f := newHoldFixture(t, 0)
+	id := f.addSized("data", holdPiece).DatasetID
+	peer := f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	f.clock.Advance(audit.RefreshAge)
+	v.audit()
+	f.clock.Advance(2 * 24 * time.Hour)
+	v.wantVerified(id, 1)
+	block := swarm.BlockRequest{InfoHash: datasetInfoHash(id), Length: holdPiece}
+	if got := peer.BlockRequests(); !slices.Equal(got, []swarm.BlockRequest{block, block}) {
+		t.Errorf("requests = %+v, want the only block twice", got)
 	}
 }
 
@@ -501,6 +541,84 @@ func TestRecordAfterAFailedSaveIsNotPutOff(t *testing.T) {
 	}
 }
 
+// A round whose start could not be saved runs as soon as a save succeeds, with the
+// renewals it had.
+func TestFailedSaveDoesNotSkipTheRound(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	peer := f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	f.clock.Advance(audit.RefreshAge)
+	v.holder.updateLedger() // so that the round's start is the next save
+	before := v.tally(id)
+
+	state := filepath.Join(v.dir, "state")
+	f.check(os.Rename(state, state+".kept"))
+	f.check(os.MkdirAll(filepath.Join(state, "x"), 0o700))
+	for range 2 {
+		v.audit()
+	}
+	if got := v.tally(id); got != before || !v.holder.ledger.Passes()[0].Renewed.IsZero() {
+		t.Errorf("tally = %+v, passes %+v, want no round on record", got, v.holder.ledger.Passes())
+	}
+	if got := v.reasons(EventHoldProblem); len(got) != 1 {
+		t.Errorf("problems = %q, want one: no round is tried while a save is due", got)
+	}
+	f.check(os.RemoveAll(state))
+	f.check(os.Rename(state+".kept", state))
+	v.holder.saveAgain()
+	saved, err := v.store.LoadState()
+	f.check(err)
+	if got := saved.AuditLedger().Tallies()[datasetInfoHash(id)]; got != before {
+		t.Errorf("saved tally = %+v, want %+v", got, before)
+	}
+	v.audit()
+	if got := len(peer.BlockRequests()); got != 2 {
+		t.Errorf("%d requests, want the renewal as the second", got)
+	}
+}
+
+func TestAuditsOfADatasetThatIsGoneAreForgotten(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	gone, kept := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	v.requestDrop(gone)
+	v.holder.applyDrops(context.Background())
+	v.settle()
+	v.wantVerified(kept, 1)
+	saved, err := v.store.LoadState()
+	f.check(err)
+	for _, ledger := range []*audit.Ledger{v.holder.ledger, saved.AuditLedger()} {
+		if passes := ledger.Passes(); len(ledger.Tallies()) != 1 || len(passes) != 1 || passes[0].DatasetID != datasetInfoHash(kept) {
+			t.Errorf("tallies %+v, passes %+v, want only those of %s", ledger.Tallies(), passes, kept)
+		}
+	}
+}
+
+// The clock is set back while the client is off.
+func TestClockSetBackAcrossARestart(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	f.peer("45.33.1.1", swarm.FakeBlockHonest)
+	v := f.volunteer(1, roomForAll)
+	v.follow(f.datasets)
+	v.audit()
+	f.clock.Advance(4 * 24 * time.Hour)
+	v.follow(f.datasets)
+	v.stop()
+	f.clock.Advance(-3 * 24 * time.Hour)
+	v.start()
+	v.follow(f.datasets)
+	v.wantVerified(id, 1)
+	f.clock.Advance(3 * 24 * time.Hour)
+	v.wantVerified(id, 0)
+}
+
 // No later record has to come: the loop itself repeats a failed save.
 func TestFailedSaveIsRepeated(t *testing.T) {
 	for _, when := range []string{"every minute", "when the client stops"} {
@@ -623,7 +741,7 @@ func TestAuditsNeedTheOwnAddresses(t *testing.T) {
 
 	// The client moved into the network of the holder that passed.
 	v.restart()
-	v.holder.ownAddresses = func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("45.33.1.9")}, nil }
+	v.holder.ownAddresses = ownAddresses("45.33.1.9")
 	v.follow(f.datasets) // fetches the metadata again
 	v.follow(f.datasets)
 	saved, err := v.store.LoadState()

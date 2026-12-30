@@ -63,23 +63,22 @@ func (h *holder) held() []audit.Held {
 	return held
 }
 
-// leaveOutOwn takes this computer's own network groups out of the ledger. It
-// reports false when the addresses are unknown: a peer in one of those groups
-// could then count as another holder.
-func (h *holder) leaveOutOwn() bool {
+// updateLedger tells the ledger the time and this computer's own addresses,
+// before anything reads it. It reports false when the addresses are unknown: a
+// peer in one of those network groups could then count as another holder.
+func (h *holder) updateLedger() bool {
+	changed := h.ledger.See(h.clock.Now())
 	own, err := h.ownAddresses()
-	if err != nil {
-		h.problemOnce("", fmt.Errorf("no audits while this computer's addresses are unknown: %w", err))
-		return false
-	}
-	removed := false
 	for _, address := range own {
-		removed = h.ledger.AddOwn(address) || removed
+		changed = h.ledger.AddOwn(address) || changed
 	}
-	if removed {
+	if changed {
 		h.saveLedger()
 	}
-	return true
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("no audits while this computer's addresses are unknown: %w", err))
+	}
+	return err == nil
 }
 
 // startAudits starts the audit round that is due, if there is one. Rounds run
@@ -88,7 +87,8 @@ func (h *holder) startAudits(ctx context.Context) {
 	if h.auditing || h.state == nil || ctx.Err() != nil {
 		return
 	}
-	if !h.leaveOutOwn() {
+	// After a failed save, the loop repeats it before it looks for a round again.
+	if !h.updateLedger() || h.unsaved {
 		return
 	}
 	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
@@ -102,9 +102,14 @@ func (h *holder) startAudits(ctx context.Context) {
 		return
 	}
 	// Saved before the first audit, so a client that keeps restarting does not
-	// audit more often.
+	// audit more often. A round whose start is not saved has not started.
+	before := h.ledger.Clone()
 	h.ledger.Start(round, now)
 	if !h.saveLedger() {
+		h.ledger = before
+		if err := h.state.SetAuditLedger(before); err != nil {
+			h.problem("", fmt.Errorf("record the audits: %w", err))
+		}
 		return
 	}
 	h.auditing = true
