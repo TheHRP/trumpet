@@ -111,11 +111,11 @@ func runSurvey(args []string, stdout, stderr io.Writer) int {
 	}
 	opts.Collections = collections
 
-	work, err := os.MkdirTemp("", "trumpet-survey-")
+	work, removeWork, err := temporaryFolder(os.TempDir(), "trumpet-survey-")
 	if err != nil {
-		return fail(1, "create a temporary folder: %v", err)
+		return fail(1, "%v", err)
 	}
-	defer os.RemoveAll(work)
+	defer removeWork()
 	opts.WorkDir = work
 	ctx, stop := retrieveSignalContext()
 	defer stop()

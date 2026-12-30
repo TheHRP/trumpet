@@ -1,0 +1,104 @@
+package swarm
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/anacrolix/torrent"
+)
+
+// The asking client never opens the torrent: it gets the metadata and one piece
+// from the peer it names.
+func TestRealMetadataAndPieceFromOnePeer(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	dir := t.TempDir()
+	holder, asker := newTestReal(t, dir, nil), newTestReal(t, t.TempDir(), nil)
+	// A short last piece, and pieces of more blocks than are asked for at once.
+	const pieceLength = 1 << 20
+	data := fakeTestBytes(pieceLength+20_000, 24)
+	writeFakeFile(t, filepath.Join(dir, "payload"), "data.bin", data)
+	// Many names make metadata of more than one 16 KiB part.
+	for i := range 400 {
+		writeFakeFile(t, filepath.Join(dir, "payload"), "empty-"+string(bytes.Repeat([]byte{'a' + byte(i%26)}, 40))+string(rune('A'+i/26)), nil)
+	}
+	seeded, err := holder.Seed(ctx, filepath.Join(dir, "payload"), pieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := realPeerAddr(t, holder)
+	metadata, err := asker.PeerMetadata(ctx, seeded.InfoHash, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metadata) <= requestBlockLength {
+		t.Fatalf("the metadata has %d bytes; the test needs more than one part", len(metadata))
+	}
+	if err := VerifyMetadata(metadata, seeded.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	for index, want := range [][]byte{data[:pieceLength], data[pieceLength:]} {
+		piece, err := asker.RequestPiece(ctx, metadata, peer, index)
+		if err != nil || !bytes.Equal(piece, want) {
+			t.Errorf("piece %d: %d bytes, %v", index, len(piece), err)
+		}
+	}
+	if _, err := asker.RequestPiece(ctx, metadata, peer, 2); !errors.Is(err, ErrInvalidBlock) {
+		t.Errorf("a piece out of range: %v", err)
+	}
+	if _, err := asker.PeerMetadata(ctx, [20]byte{1}, peer); err == nil {
+		t.Error("metadata for a torrent the peer does not have")
+	}
+	if _, open := asker.torrent.Torrent(seeded.InfoHash); open {
+		t.Error("asking opened the torrent, so the client could announce it")
+	}
+}
+
+func TestReadOnlyClient(t *testing.T) {
+	var got torrent.ClientConfig
+	client, err := newRealClient(Config{DataDir: t.TempDir(), ReadOnly: true, Loopback: true}, func(cfg *torrent.ClientConfig) { got = *cfg })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if got.PeriodicallyAnnounceTorrentsToDht || got.Seed || !got.NoUpload || !got.NoDefaultPortForwarding {
+		t.Errorf("a read-only client announces %v, seeds %v, uploads %v, maps ports %v", got.PeriodicallyAnnounceTorrentsToDht, got.Seed, !got.NoUpload, !got.NoDefaultPortForwarding)
+	}
+	if port := client.ListeningPort(); port == 0 || port == DefaultPort {
+		t.Errorf("port %d, want any free port but the default", port)
+	}
+}
+
+func TestWriteFilesAsksOnlyForNeededPieces(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeFile(t, filepath.Join(dir, "payload"), "a", fakeTestBytes(150, 1))
+	writeFakeFile(t, filepath.Join(dir, "payload"), "b", fakeTestBytes(30, 2))
+	writeFakeFile(t, filepath.Join(dir, "payload"), "c", nil)
+	built, info, err := buildTorrent(filepath.Join(dir, "payload"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, err := newTorrentLayout(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []int
+	out := t.TempDir()
+	if err := WriteFiles(built.Metadata, out, []string{"b", "c"}, func(index int) ([]byte, error) {
+		asked = append(asked, index)
+		return readPiece(layout, filepath.Join(dir, "payload"), index)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || asked[0] != 1 {
+		t.Errorf("asked for pieces %v, want only 1", asked)
+	}
+	for name, want := range map[string][]byte{"b": fakeTestBytes(30, 2), "c": {}} {
+		if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: %d bytes, %v", name, len(got), err)
+		}
+	}
+}

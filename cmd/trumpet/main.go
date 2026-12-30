@@ -40,7 +40,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSurvey(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usage)
-		fmt.Fprintf(stderr, "\ntrumpet: %q is not implemented yet\n", args[0])
+		fmt.Fprintf(stderr, "\ntrumpet: unknown command %q\n", args[0])
 		return 2
 	}
 }

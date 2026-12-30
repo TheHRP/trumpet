@@ -2802,7 +2802,7 @@ demo-000001       8         5     6         4        5            4         3
 demo-000002       5         3     3         2        2            2         1
 demo-000003       4         3     3         3        3            3         2
 demo-000004       0         0     0         0        0            0         0
-demo-000005       7         6     6         6        6            5         4
+demo-000005       7         6     6         6        5            5         4
 
 SPLIT FILES (availability is the minimum over the part datasets)
 FILE    PARTS  PEERS  PEER_GRP  FULL  FULL_GRP  CHECKED  CHECKED_GRP  VERIFIED
