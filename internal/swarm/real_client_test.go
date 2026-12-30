@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -530,10 +531,13 @@ func TestRealFindPeersAndAnnounce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The DHT send limiter is process-wide and drops a reply when it has no
+	// token, for example just after another test. Wait for a token instead.
 	bootstrap, err := dht.NewServer(&dht.ServerConfig{
-		Conn:       conn,
-		NoSecurity: true,
-		PeerStore:  &peer_store.InMemory{},
+		Conn:        conn,
+		NoSecurity:  true,
+		WaitToReply: true,
+		PeerStore:   &peer_store.InMemory{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -543,6 +547,7 @@ func TestRealFindPeersAndAnnounce(t *testing.T) {
 	tune := func(cfg *torrent.ClientConfig) {
 		cfg.ConfigureAnacrolixDhtServer = func(serverConfig *dht.ServerConfig) {
 			serverConfig.NoSecurity = true
+			serverConfig.WaitToReply = true
 		}
 		cfg.DhtStartingNodes = func(string) dht.StartingNodesGetter {
 			return func() ([]dht.Addr, error) {
@@ -561,53 +566,30 @@ func TestRealFindPeersAndAnnounce(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	wantA := fmt.Sprintf("127.0.0.1:%d", a.torrent.LocalPort())
-	wantB := fmt.Sprintf("127.0.0.1:%d", b.torrent.LocalPort())
-	deadline := time.Now().Add(45 * time.Second)
-	for {
-		if err := a.Announce(ctx, seeded.InfoHash); err != nil {
-			t.Fatalf("announce: %v", err)
-		}
-		addresses, err := b.FindPeers(ctx, seeded.InfoHash)
-		if err != nil {
-			t.Fatalf("find peers: %v", err)
-		}
-		found := false
-		for _, address := range addresses {
-			if address == wantA {
-				found = true
-			}
-		}
-		if found {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("find peers never returned %s; last addresses %v", wantA, addresses)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	announceUntilFound(t, a, b, seeded.InfoHash)
+	announceUntilFound(t, b, a, seeded.InfoHash)
+}
 
-	if err := b.Announce(ctx, seeded.InfoHash); err != nil {
-		t.Fatalf("announce B: %v", err)
-	}
-	deadline = time.Now().Add(45 * time.Second)
+// announceUntilFound announces infoHash from one client until the other finds
+// it. A busy machine can lose any datagram, so each round announces again: one
+// lost announce would otherwise never be found, however long the finder looks.
+func announceUntilFound(t *testing.T, announcer, finder *Real, infoHash [20]byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	want := fmt.Sprintf("127.0.0.1:%d", announcer.torrent.LocalPort())
 	for {
-		addresses, err := a.FindPeers(ctx, seeded.InfoHash)
-		if err != nil {
-			t.Fatalf("find peers from A: %v", err)
+		if err := announcer.Announce(ctx, infoHash); err != nil {
+			t.Fatalf("announce %s: %v", want, err)
 		}
-		found := false
-		for _, address := range addresses {
-			if address == wantB {
-				found = true
-			}
+		addresses, err := finder.FindPeers(ctx, infoHash)
+		if err != nil && !errors.Is(err, ErrNoDHTAnswer) {
+			t.Fatalf("find peers, looking for %s: %v", want, err)
 		}
-		if found {
-			break
+		if slices.Contains(addresses, want) {
+			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("A never found B at %s; last addresses %v", wantB, addresses)
-		}
+		t.Logf("%s not found yet: addresses %v, error %v", want, addresses, err)
 		time.Sleep(100 * time.Millisecond)
 	}
 }
