@@ -784,6 +784,7 @@ func TestSurveyRefusals(t *testing.T) {
 	for _, args := range [][]string{
 		{"--format", "json"}, {"--connections", "0"}, {"--lookups-per-second", "-1"}, {"another"},
 		{"--checkpoint", "a", "--resume", "b"}, {"--collection", "a/b"},
+		{"--checkpoint", ""}, {"--resume", ""}, {"--data-dir", ""},
 	} {
 		if code, stdout, stderr := f.survey(args...); code != 2 || stdout != "" || stderr == "" {
 			t.Errorf("%v: exit code %d, stdout %q, stderr %q", args, code, stdout, stderr)

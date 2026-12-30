@@ -143,6 +143,7 @@ type crawl struct {
 // catalogSource is what measuring a catalog dataset learnt about fetching it.
 type catalogSource struct {
 	peers    []netip.AddrPort
+	full     bool // peers holds only full-claim peers
 	metadata []byte
 }
 
@@ -183,8 +184,10 @@ func Crawl(ctx context.Context, client Client, feed follow.Result, opts Options)
 		return nil, err
 	}
 	report.Started = c.clock.Now()
-	if _, err := io.ReadFull(opts.Random, c.seed[:]); err != nil {
-		return nil, fmt.Errorf("choose a random seed: %w", err)
+	if opts.Resume == "" { // a checkpoint has the seed of its survey
+		if _, err := io.ReadFull(opts.Random, c.seed[:]); err != nil {
+			return nil, fmt.Errorf("choose a random seed: %w", err)
+		}
 	}
 	check, err := c.openCheckpoint(report)
 	if err != nil {
@@ -275,13 +278,10 @@ func (c *crawl) measure(ctx context.Context, row Dataset) (Evidence, error) {
 		return evidence, fmt.Errorf("the lookup gave %d peers, and at most %d are inspected", len(peers), maxPeers)
 	}
 
-	pieces := int((row.Size + swarm.DefaultPieceLength - 1) / swarm.DefaultPieceLength)
-	full := c.askAll(ctx, peers, func(peer netip.AddrPort) bool {
-		all, err := c.client.ClaimsAll(ctx, id.InfoHash(), peer.String(), pieces)
-		return err == nil && all
-	})
+	pieces := pieceCount(row.Size)
+	full := c.fullClaims(ctx, id, pieces, peers)
 	evidence.set(Full, full)
-	source.peers = full // RequestPiece gets nothing from any other peer
+	source.peers, source.full = full, true
 	defer func() { c.keepSource(row, source) }()
 	if !c.opts.PieceCheck {
 		return evidence, nil
@@ -299,6 +299,18 @@ func (c *crawl) measure(ctx context.Context, row Dataset) (Evidence, error) {
 		return err == nil
 	}))
 	return evidence, nil
+}
+
+func pieceCount(size int64) int {
+	return int((size + swarm.DefaultPieceLength - 1) / swarm.DefaultPieceLength)
+}
+
+// fullClaims returns the peers that claim every piece now.
+func (c *crawl) fullClaims(ctx context.Context, id dataset.DatasetID, pieces int, peers []netip.AddrPort) []netip.AddrPort {
+	return c.askAll(ctx, peers, func(peer netip.AddrPort) bool {
+		all, err := c.client.ClaimsAll(ctx, id.InfoHash(), peer.String(), pieces)
+		return err == nil && all
+	})
 }
 
 func (c *crawl) keepSource(row Dataset, source catalogSource) {

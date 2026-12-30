@@ -212,9 +212,9 @@ func (e *peerExchange) readPiece(index int, size int64) ([]byte, error) {
 		case pp.Reject:
 			return nil, errors.New("the peer rejected the request")
 		case pp.Piece:
-			// Compared as 64 bits: a large offset is negative as a 32-bit int.
-			begin := int64(msg.Begin)
-			if int64(msg.Index) != int64(index) || begin%requestBlockLength != 0 || begin/requestBlockLength >= int64(asked) {
+			// Unsigned, because a large offset is negative as a 32-bit int.
+			begin := msg.Begin.Uint64()
+			if msg.Index.Uint64() != uint64(index) || begin%requestBlockLength != 0 || begin/requestBlockLength >= uint64(asked) {
 				continue
 			}
 			i := int(begin / requestBlockLength)
@@ -332,6 +332,9 @@ func (c *FakeClient) RequestPiece(ctx context.Context, metadata []byte, peer str
 	target, err := c.askPeer(ctx, infoHash, peer)
 	if err != nil {
 		return nil, err
+	}
+	if full, err := c.ClaimsAll(ctx, infoHash, peer, len(layout.pieces)); err != nil || !full {
+		return nil, errors.Join(ErrPeerLacksPiece, err)
 	}
 	target.mu.Lock()
 	target.blockRequests = append(target.blockRequests, BlockRequest{InfoHash: infoHash, Index: index, Length: int(size)})

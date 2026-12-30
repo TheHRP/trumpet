@@ -138,6 +138,10 @@ func (c *crawl) readCatalog(ctx context.Context, row index.Dataset, selected map
 		}
 		source.peers = source.peers[:min(len(source.peers), maxPeers)]
 	}
+	if !source.full {
+		// Pieces come from full-claim peers only.
+		source.peers = c.fullClaims(ctx, id, pieceCount(row.Size), source.peers)
+	}
 	if source.metadata == nil {
 		if source.metadata, err = c.metadata(ctx, id, row.Size, source.peers); err != nil {
 			return catalog.Catalog{}, err

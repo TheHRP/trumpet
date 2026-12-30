@@ -3,12 +3,14 @@ package swarm
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
@@ -97,6 +99,36 @@ func TestPeerExchangeIgnoresStrayMessages(t *testing.T) {
 	).readPiece(5, 4)
 	if string(piece) != "data" || err != nil {
 		t.Errorf("piece %q, %v", piece, err)
+	}
+}
+
+// A survey needs the index, so a client that uploads nothing must still download.
+func TestReadOnlyClientDownloadsAndServesNothing(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+	seedDir, dir := t.TempDir(), t.TempDir()
+	seeder, other := newTestReal(t, seedDir, nil), newTestReal(t, t.TempDir(), nil)
+	reader, err := newRealClient(Config{DataDir: dir, ReadOnly: true, Loopback: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	data := fakeTestBytes(3*realTestPieceLength+100, 7)
+	writeFakeFile(t, filepath.Join(seedDir, "payload"), "a.bin", data)
+	seeded, err := seeder.Seed(ctx, filepath.Join(seedDir, "payload"), realTestPieceLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetchReal(t, ctx, reader, seeded.InfoHash, filepath.Join(dir, "got"), nil, seeder); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "got", "a.bin")); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("downloaded %d bytes, %v", len(got), err)
+	}
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if _, err := other.RequestPiece(short, seeded.Metadata, realPeerAddr(t, reader), 0); err == nil {
+		t.Error("the read-only client served a piece")
 	}
 }
 

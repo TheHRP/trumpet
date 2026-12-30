@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/TheHRP/trumpet/internal/catalog"
 	"github.com/TheHRP/trumpet/internal/follow"
@@ -97,6 +99,17 @@ func runSurvey(args []string, stdout, stderr io.Writer) int {
 	}
 	if opts.LookupsPerSecond < 1 || opts.Connections < 1 {
 		return fail(2, "--lookups-per-second and --connections must be at least 1")
+	}
+	// An empty path is a mistake, such as an unset shell variable. It must not
+	// quietly start another survey than the one asked for.
+	empty := ""
+	flags.Visit(func(f *flag.Flag) {
+		if slices.Contains([]string{"checkpoint", "resume", "data-dir"}, f.Name) && f.Value.String() == "" {
+			empty = f.Name
+		}
+	})
+	if empty != "" {
+		return fail(2, "--%s needs a path", empty)
 	}
 	if opts.Checkpoint != "" && opts.Resume != "" {
 		return fail(2, "give --checkpoint or --resume, not both")
