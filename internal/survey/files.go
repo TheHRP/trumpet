@@ -23,7 +23,8 @@ var everyPath = regexp.MustCompile("")
 
 // addSplitFiles lists every split file of the surveyed collections, each with
 // the minimum of the evidence for the datasets that hold its parts. The catalogs
-// say which those are.
+// say which those are. A file with no part in a listed dataset was withdrawn from
+// the feed whole, so it gets no row, as its datasets get none.
 func (c *crawl) addSplitFiles(ctx context.Context, report *Report) error {
 	evidence := make(map[string]Evidence)
 	position := make(map[string]int)

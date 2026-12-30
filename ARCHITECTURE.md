@@ -2849,6 +2849,8 @@ feed_files				active											1	1	1	0
 
 - **One port per IP.** When a lookup returns several ports of one IP, the surveyor asks the lowest one only. A holder behind another port of that IP is then missed, never counted twice.
 - **Metadata.** The 30-second metadata limit applies to each peer asked. Peers are asked one after another until one gives metadata that matches the dataset ID.
+- **Withdrawn files.** A split file whose parts are all in retired or deleted datasets has no row and no place in a summary, like those datasets (question 8). A file with some parts still in listed datasets has a row of zeros, because it cannot be completed.
+- **Catalog data comes from full-claim peers.** A peer that shows an incomplete piece set is not asked for catalog pieces.
 - **Several files at one path.** The later-wins rule picks the version, as in `retrieve`. When no readable catalog covers some listed dataset, that dataset could hold a later version or a missing part. Then every split file it could change is unknown.
 - **`complete`.** The TSV value is `no`, and the text summary says so, when some listed dataset has no readable catalog. Split files can then be missing from the report. It says nothing about unknown numbers in the rows that are there.
 - **Order.** Collections are in name order, with `catalog` last. Under `--all`, retired datasets come before deleted ones.
@@ -2861,7 +2863,7 @@ The checkpoint is a tab-separated text file. Its first line is `trumpet-survey-c
 record  dataset_id  peers  peer_groups  full  full_groups  piece_checked  piece_checked_groups
 ```
 
-Each line starts with `dataset`, and an empty field is an unknown number. A line is appended and synced to disk before its dataset counts as completed. A last line without a line break was cut short by a crash; resume drops it and measures that dataset again. `--checkpoint` refuses a file that exists. `--resume` refuses another format number, a dataset that is not in the survey, or a `feed`, `index`, `class`, `scope` or `piece_check` that differs, and changes nothing in a file it refuses. Verified holders are not in the checkpoint: they are read from the ledger when the report is made.
+Each line starts with `dataset`, and an empty field is an unknown number. A line is appended and synced to disk before its dataset counts as completed. A last line without a line break was cut short by a crash; resume drops it and measures that dataset again. `--checkpoint` refuses a file that exists. `--resume` refuses another format number, a missing column header, a dataset that is not in the survey, or a `feed`, `index`, `class`, `scope` or `piece_check` that differs, and changes nothing in a file it refuses. Verified holders are not in the checkpoint: they are read from the ledger when the report is made.
 
 ## Compromise and fork
 

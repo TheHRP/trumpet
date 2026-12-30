@@ -152,6 +152,10 @@ func (c *crawl) resume(file *os.File, report *Report) error {
 			return fmt.Errorf("its %s is %q, and this survey's is %q; start a new survey", want[0], printable(got), want[1])
 		}
 	}
+	// Without its header, the lines this run appends could not be read again.
+	if len(header) < len(checkpointColumns) || !slices.Equal(header[:len(checkpointColumns)], checkpointColumns) {
+		return errors.New("its column header is missing or not the one of version 1")
+	}
 	seed, err := hex.DecodeString(meta["seed"])
 	if err != nil || len(seed) != len(c.seed) {
 		return errors.New("it has no valid seed")

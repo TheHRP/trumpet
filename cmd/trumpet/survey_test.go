@@ -653,6 +653,18 @@ func TestSurveyScope(t *testing.T) {
 	if summary := strings.Index(report, "\nSUMMARY"); summary < 0 || retired < summary || deleted < retired {
 		t.Errorf("the inactive datasets do not follow the summary:\n%s", report)
 	}
+
+	// With its other part retired too, the file is out of the feed.
+	f.operate(index.NewRetire, "demo-000003")
+	tsv = f.must("--format", "tsv")
+	for _, row := range parseTSV(t, tsv) {
+		if row["record"] == "file" && row["collection"] == "demo" {
+			t.Errorf("a file with no part in the feed: %v", row)
+		}
+	}
+	if row := find(t, tsv, "feed_files"); row["total"] != "1" || row["below_3"] != "0" {
+		t.Errorf("summary of split files: %v", row)
+	}
 }
 
 func TestSurveySplitFilesWithoutEveryCatalog(t *testing.T) {
@@ -723,6 +735,10 @@ func TestSurveyResume(t *testing.T) {
 	if finished == 0 || finished == 6 {
 		t.Fatalf("%d finished datasets in the checkpoint; the test needs some, but not all:\n%s", finished, saved)
 	}
+	// A crash while the file was made can cut the column header short.
+	before, _, _ := strings.Cut(string(saved), "dataset_id")
+	headless := path + "-headless"
+	f.check(os.WriteFile(headless, []byte(before), 0o600))
 	// A crash can cut the last line short.
 	torn := append(slices.Clone(saved), "dataset\t0123"...)
 	f.check(os.WriteFile(path, torn, 0o600))
@@ -733,6 +749,7 @@ func TestSurveyResume(t *testing.T) {
 		args("--resume", path, "--collection", "demo"),
 		args("--resume", path, "--all"),
 		args("--resume", path+"-missing"),
+		args("--resume", headless),
 	} {
 		if code, stdout, _ := f.survey(refused...); code != 1 || stdout != "" || len(f.lookups) != 0 {
 			t.Errorf("%v: exit code %d, %d lookups, stdout %q", refused, code, len(f.lookups), stdout)

@@ -1,13 +1,18 @@
 package swarm
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
+	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
 // The asking client never opens the torrent: it gets the metadata and one piece
@@ -54,6 +59,44 @@ func TestRealMetadataAndPieceFromOnePeer(t *testing.T) {
 	}
 	if _, open := asker.torrent.Torrent(seeded.InfoHash); open {
 		t.Error("asking opened the torrent, so the client could announce it")
+	}
+}
+
+// A peer can send messages nobody asked for. They end no exchange, and an offset
+// that is negative as a 32-bit int must not crash one.
+func TestPeerExchangeIgnoresStrayMessages(t *testing.T) {
+	exchange := func(messages ...pp.Message) *peerExchange {
+		ours, theirs := net.Pipe()
+		t.Cleanup(func() { ours.Close(); theirs.Close() })
+		go io.Copy(io.Discard, theirs)
+		go func() {
+			for _, msg := range messages {
+				if writePeerMessage(theirs, msg) != nil {
+					return
+				}
+			}
+		}()
+		return &peerExchange{conn: ours, decoder: &pp.Decoder{R: bufio.NewReader(ours), MaxLength: maxPeerMessageLength}}
+	}
+	extended := func(id pp.ExtensionNumber, value any, data string) pp.Message {
+		return pp.Message{Type: pp.Extended, ExtendedID: id, ExtendedPayload: append(bencode.MustMarshal(value), data...)}
+	}
+	info, err := exchange(
+		extended(pp.HandshakeExtendedID, pp.ExtendedHandshakeMessage{
+			M: map[pp.ExtensionName]pp.ExtensionNumber{pp.ExtensionNameMetadata: 3}, MetadataSize: 4,
+		}, ""),
+		extended(ownMetadataID, pp.ExtendedMetadataRequestMsg{Type: pp.RequestMetadataExtensionMsgType}, ""),
+		extended(ownMetadataID, pp.ExtendedMetadataRequestMsg{Type: pp.DataMetadataExtensionMsgType, TotalSize: 4}, "info"),
+	).readInfo()
+	if string(info) != "info" || err != nil {
+		t.Errorf("metadata %q, %v", info, err)
+	}
+	piece, err := exchange(
+		pp.Message{Type: pp.Piece, Index: 5, Begin: 0xffffc000, Piece: []byte("data")},
+		pp.Message{Type: pp.Piece, Index: 5, Begin: 0, Piece: []byte("data")},
+	).readPiece(5, 4)
+	if string(piece) != "data" || err != nil {
+		t.Errorf("piece %q, %v", piece, err)
 	}
 }
 

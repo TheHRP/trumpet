@@ -108,10 +108,12 @@ func (e *peerExchange) readInfo() ([]byte, error) {
 			if err := unmarshalPrefix(msg.ExtendedPayload, &answer); err != nil {
 				return nil, err
 			}
-			if answer.Type != pp.DataMetadataExtensionMsgType {
+			if answer.Type == pp.RejectMetadataExtensionMsgType {
 				return nil, errors.New("the peer refused to send its metadata")
 			}
-			if answer.Piece < 0 || answer.Piece >= len(got) || got[answer.Piece] {
+			// A peer may also ask this client for the metadata.
+			if answer.Type != pp.DataMetadataExtensionMsgType ||
+				answer.Piece < 0 || answer.Piece >= len(got) || got[answer.Piece] {
 				continue
 			}
 			target := info[answer.Piece*requestBlockLength:]
@@ -210,8 +212,13 @@ func (e *peerExchange) readPiece(index int, size int64) ([]byte, error) {
 		case pp.Reject:
 			return nil, errors.New("the peer rejected the request")
 		case pp.Piece:
-			i := int(msg.Begin) / requestBlockLength
-			if int(msg.Index) != index || int(msg.Begin)%requestBlockLength != 0 || i >= asked || got[i] {
+			// Compared as 64 bits: a large offset is negative as a 32-bit int.
+			begin := int64(msg.Begin)
+			if int64(msg.Index) != int64(index) || begin%requestBlockLength != 0 || begin/requestBlockLength >= int64(asked) {
+				continue
+			}
+			i := int(begin / requestBlockLength)
+			if got[i] {
 				continue
 			}
 			if len(msg.Piece) != len(block(i)) {
@@ -255,7 +262,7 @@ func (l *torrentLayout) pieceSize(index int) (int64, error) {
 }
 
 // WriteFiles writes the named files of a torrent into dir, which the caller
-// owns. It calls piece for each piece the files need, in order; piece returns
+// owns and which holds no other version of them. It calls piece for each piece the files need, in order; piece returns
 // bytes that match their hash, as RequestPiece does. A piece can also bring
 // bytes of a neighbouring file.
 func WriteFiles(metadata []byte, dir string, files []string, piece func(index int) ([]byte, error)) error {

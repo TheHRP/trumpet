@@ -281,7 +281,7 @@ func (c *crawl) measure(ctx context.Context, row Dataset) (Evidence, error) {
 		return err == nil && all
 	})
 	evidence.set(Full, full)
-	source.peers = full
+	source.peers = full // RequestPiece gets nothing from any other peer
 	defer func() { c.keepSource(row, source) }()
 	if !c.opts.PieceCheck {
 		return evidence, nil
@@ -373,7 +373,10 @@ func (c *crawl) metadata(ctx context.Context, id dataset.DatasetID, size int64, 
 			continue
 		}
 		// The ID fixes these bytes, so another peer cannot have better ones.
-		return metadata, checkMetadata(metadata, size)
+		if err := checkMetadata(metadata, size); err != nil {
+			return nil, err
+		}
+		return metadata, nil
 	}
 	return nil, last
 }
