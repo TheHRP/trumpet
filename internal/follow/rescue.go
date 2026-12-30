@@ -84,7 +84,8 @@ func (h *holder) rescues(usage store.DiskUsage, fill place.FillResult, drops map
 
 	// Fill has charged every byte on disk and every running download in full.
 	room := fill.FreeNow + fill.Reserve
-	planned := make(map[string]bool)
+	// The staged replacement has its room already, and evict downloads it.
+	planned := map[string]bool{h.state.Replacement(h.feed): true}
 	for _, dataset := range fill.ToFetchNow {
 		room -= dataset.Size
 		planned[dataset.DatasetID] = true

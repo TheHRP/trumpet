@@ -401,17 +401,9 @@ func (o *Online) checkNext(ctx context.Context, held heldDatasets, now time.Time
 		o.failAttempt(ctx, fmt.Sprintf("stop serving dataset %s: %v", next, err))
 		return
 	}
-	// A new ledger, so that the round asks for everything again.
-	round, due := audit.NextRound([]audit.Held{{DatasetID: next.id}}, a.ledger.Fresh(), now)
+	round, due := l.ledger.StopCheckRound(next.id, now)
 	if !due {
 		return // the clock is not set
-	}
-	// The holders known from earlier audits are asked first. They only nominate:
-	// the check counts their new answers.
-	known := slices.DeleteFunc(l.ledger.Passes(), func(pass audit.PassRecord) bool { return pass.DatasetID != next.id })
-	slices.SortStableFunc(known, func(a, b audit.PassRecord) int { return b.Time.Compare(a.Time) })
-	for _, pass := range known {
-		round.Refresh = append(round.Refresh, pass.Peer)
 	}
 	o.startRound(ctx, round, *next, a)
 }

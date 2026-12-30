@@ -127,6 +127,12 @@ type holdClient struct {
 	// holders replaces the DHT's answer for a dataset by this many full-claim
 	// peers.
 	holders map[string]int
+	// onBlock runs before each block request this client sends, and unanswered
+	// counts the requests in a row that a peer has not answered.
+	onBlock    func(id, peer string)
+	unanswered map[string]int
+	// releaseErr fails Release.
+	releaseErr error
 	// onAnnounce gets the ID of every announced dataset.
 	onAnnounce chan string
 
@@ -160,6 +166,29 @@ func (c *holdClient) ClaimsAll(ctx context.Context, infoHash [20]byte, peer stri
 		return true, nil
 	}
 	return c.FakeClient.ClaimsAll(ctx, infoHash, peer, pieces)
+}
+
+func (c *holdClient) RequestBlock(ctx context.Context, infoHash [20]byte, peer string, index, begin, length int) ([]byte, error) {
+	id := dataset.FormatDatasetID(infoHash)
+	if c.onBlock != nil {
+		c.onBlock(id, peer)
+	}
+	block, err := c.FakeClient.RequestBlock(ctx, infoHash, peer, index, begin, length)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		delete(c.unanswered, id+peer)
+	} else {
+		c.unanswered[id+peer]++
+	}
+	return block, err
+}
+
+func (c *holdClient) Release(infoHash [20]byte, dir string) error {
+	if c.releaseErr != nil {
+		return c.releaseErr
+	}
+	return c.FakeClient.Release(infoHash, dir)
 }
 
 func (c *holdClient) Announce(ctx context.Context, infoHash [20]byte) error {
@@ -238,6 +267,8 @@ type volunteer struct {
 	client *holdClient
 	holder *holder
 	events []Event
+	// unlistable means that a folder's permissions keep it from being measured.
+	unlistable bool
 }
 
 func (f *holdFixture) volunteer(id byte, budget int64) *volunteer {
@@ -261,9 +292,9 @@ func (v *volunteer) start() {
 	_, err = data.LoadDurable(v.f.clock.Now())
 	v.f.check(err)
 	port := 43002 + int(v.opts.ClientID[0])
-	v.client = &holdClient{v: v, announces: make(map[string]int), FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
+	v.client = &holdClient{v: v, announces: make(map[string]int), unanswered: make(map[string]int), FakeClient: v.f.swarm.NewClient(swarm.FakeClientConfig{DataDir: data.Root(), Port: port, IP: "10.0.0.2"})}
 	v.events = nil
-	v.holder = newHolder(v.opts, data, v.client, v.f.clock, func(event Event) {
+	v.holder = newHolder("feed", v.opts, data, v.client, v.f.clock, func(event Event) {
 		v.events = append(v.events, event)
 		v.checkBudget()
 	})
@@ -291,6 +322,9 @@ func (v *volunteer) restart() {
 }
 
 func (v *volunteer) checkBudget() {
+	if v.unlistable {
+		return
+	}
 	usage, err := v.store.DiskUsage()
 	if err != nil {
 		v.f.t.Error(err)
@@ -310,6 +344,7 @@ func (v *volunteer) follow(datasets []index.Dataset) {
 func (v *volunteer) settle() {
 	for v.holder.running > 0 {
 		v.holder.finish(context.Background(), <-v.holder.results)
+		v.checkBudget()
 	}
 }
 
@@ -632,8 +667,8 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			v.holder.log.datasets, v.holder.active = test.datasets, test.active
 			result, waiting := v.holder.fill(test.usage, nil)
-			if got := idsOf(result.ToFetchNow); !slices.Equal(got, test.fetch) || waiting != test.waiting {
-				t.Errorf("fetch %v with %d waiting, want %v with %d", got, waiting, test.fetch, test.waiting)
+			if got := idsOf(result.ToFetchNow); !slices.Equal(got, test.fetch) || len(waiting) != test.waiting {
+				t.Errorf("fetch %v with %d waiting, want %v with %d", got, len(waiting), test.fetch, test.waiting)
 			}
 		})
 	}

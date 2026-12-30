@@ -77,8 +77,11 @@ type HoldSummary struct {
 // reads held datasets again on the self-check cycle and repairs what is damaged.
 // One goroutine owns its fields. Downloads, piece checks and audits run in
 // goroutines of their own and report on results. It deletes files only for a
-// local drop and, in erase, at the end of a quarantine.
+// local drop, in erase at the end of a quarantine, in finishEvictions for an
+// eviction, and in releaseReplacement for a partial download.
 type holder struct {
+	// feed is the feed address, which names this feed's evictions.
+	feed   string
 	opts   HoldOptions
 	store  *store.Store
 	client swarm.FollowerClient
@@ -153,6 +156,17 @@ type holder struct {
 	auditing     bool
 	auditor      auditround.Runner
 	ownAddresses func() ([]netip.Addr, error)
+
+	// victims holds the datasets chosen for the next eviction, so that their
+	// holders are audited first.
+	victims map[string]bool
+	// stopped is the stop-and-check in progress, or nil. Its dataset is not served.
+	stopped *stopCheck
+	// batch is the eviction batch in progress, or nil.
+	batch *evictionBatch
+	// evicting holds the victims whose eviction is in the ledger and whose erase is
+	// not complete. They are never served.
+	evicting map[string]bool
 }
 
 type holdKind int
@@ -165,8 +179,9 @@ const (
 	announced                     // a round of announces ended
 	sampled                       // one holder sample ended
 	samplingDone
-	audited   // one peer of an audit round has its result
-	roundDone // an audit round ended
+	audited     // one peer of an audit round has its result
+	roundDone   // an audit round ended
+	stopChecked // the audits of a stop-and-check ended
 )
 
 type queuedOpen struct {
@@ -184,13 +199,14 @@ type holdResult struct {
 	damaged bool
 	seeding bool
 	audit   audit.Result
+	audits  []audit.Result
 	err     error
 	// at is when a sample's lookup started, and holders is its count.
 	at      time.Time
 	holders int
 }
 
-func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
+func newHolder(feed string, opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
 	if opts.MaxDownloads <= 0 {
 		opts.MaxDownloads = DefaultMaxDownloads
 	}
@@ -198,7 +214,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		opts.Quarantine = DefaultQuarantine
 	}
 	return &holder{
-		opts: opts, store: data, client: client, clock: clock, emit: emit,
+		feed: feed, opts: opts, store: data, client: client, clock: clock, emit: emit,
 		tried:      make(map[string]int),
 		refused:    make(map[string]bool),
 		damaged:    make(map[string]bool),
@@ -212,6 +228,7 @@ func newHolder(opts HoldOptions, data *store.Store, client swarm.FollowerClient,
 		announced:  make(map[string]time.Time),
 		erased:     make(map[string]eraseResult),
 		eraseTries: make(map[string]int),
+		evicting:   make(map[string]bool),
 		results:    make(chan holdResult),
 
 		auditor:      auditround.Runner{Clock: clock},
@@ -228,7 +245,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		return func(time.Time, int64) {}, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	h := newHolder(*f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
+	h := newHolder(f.opts.Address, *f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
 		// Not through the loop's queue: that one waits for a check to let go
 		// of the follower's lock, so that OnEvent may call the follower.
 		if f.opts.OnEvent != nil {
@@ -321,6 +338,12 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		}
 		h.state = state
 		h.ledger = state.AuditLedger()
+		// Before anything is served: a crash may have cut the erase of a victim
+		// short, and its eviction is already counted.
+		if !h.finishEvictions() {
+			h.state = nil
+			return
+		}
 		for _, warning := range state.Report.Warnings {
 			h.problem("", errors.New(warning))
 		}
@@ -347,6 +370,9 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 // starts what it selects, up to the download limit. It runs again whenever a
 // download changes the disk.
 func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
+	if len(h.evicting) > 0 {
+		h.finishEvictions()
+	}
 	drops, dropStatus, err := h.store.LoadDrops(h.clock.Now())
 	if err == nil {
 		h.drops = drops
@@ -362,6 +388,12 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	}
 	h.openHeld(ctx, usage)
 	result, waiting := h.fill(usage, drops)
+	if h.releaseReplacement(usage, result) {
+		if usage, err = h.store.DiskUsage(); err != nil {
+			return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
+		}
+		result, waiting = h.fill(usage, drops)
+	}
 	h.wanted = make(map[string]bool)
 	for _, id := range result.WantedIDs {
 		h.wanted[id] = true
@@ -370,11 +402,25 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		h.problemOnce("", errors.New(warning))
 	}
 
-	summary := HoldSummary{Used: usage.Total, Budget: h.opts.Budget, Waiting: waiting}
+	summary := HoldSummary{Used: usage.Total, Budget: h.opts.Budget, Waiting: len(waiting)}
 	fetch, rescued := result.ToFetchNow, make(map[string]rescue)
+	free := result.FreeNow
+	for _, dataset := range fetch {
+		free -= dataset.Size
+	}
 	for _, r := range h.rescues(usage, result, drops, &summary) {
 		fetch = append(fetch, r.dataset)
 		rescued[r.dataset.DatasetID] = r
+		free -= max(0, r.dataset.Size-usage.Partials[r.dataset.DatasetID])
+	}
+	if !dropStatus.Blocked && ordersErr == nil {
+		waiting = slices.DeleteFunc(waiting, func(dataset index.Dataset) bool {
+			_, joins := rescued[dataset.DatasetID]
+			return joins
+		})
+		if replacement, ok := h.evict(ctx, usage, result, waiting, free); ok {
+			fetch = append(fetch, replacement)
+		}
 	}
 	// Everything in fetch fits together, so the order decides only who goes
 	// first: score order and then the rescues, but a dataset that got nowhere in
@@ -396,7 +442,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		if dropStatus.Blocked || ordersErr != nil || ctx.Err() != nil || len(h.active) >= h.opts.MaxDownloads {
 			break
 		}
-		if h.tried[dataset.DatasetID] < h.round && h.jobs[dataset.DatasetID] == nil {
+		if h.tried[dataset.DatasetID] < h.round && h.jobs[dataset.DatasetID] == nil && !h.evicting[dataset.DatasetID] {
 			if r, ok := rescued[dataset.DatasetID]; ok {
 				h.join(r)
 			}
@@ -501,26 +547,27 @@ func (h *holder) repairedSize(dataset index.Dataset, bytes int64) int64 {
 
 // fill calls place.Fill with every byte in the data directory charged once: a
 // dataset folder at its size on disk, or at its size after a repair when it is
-// not complete, and a running download at its full size. An
+// not complete, and a running download or a staged replacement at its full size. An
 // idle partial download costs nothing extra when it is to be fetched now,
 // because fill then sets its full size aside; any other is charged at its size
-// on disk. waiting counts the wanted datasets that do not fit.
-func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result place.FillResult, waiting int) {
+// on disk. waiting holds the wanted datasets that do not fit.
+func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result place.FillResult, waiting []index.Dataset) {
 	candidates := slices.DeleteFunc(slices.Clone(h.log.datasets), func(dataset index.Dataset) bool {
 		return h.refused[dataset.DatasetID]
 	})
 	other := usage.Total
 	listed := h.byID()
+	active := h.downloading(usage, listed)
 	var held []place.HeldDataset
 	charge := func(id string, bytes int64) { held = append(held, place.HeldDataset{ID: id, Size: bytes}) }
 	for id, bytes := range usage.Datasets {
 		other -= bytes
 		if folder, known := h.state.Dataset(id); known && !folder.Complete && !h.refused[id] {
-			bytes = max(h.repairedSize(listed[id], bytes), h.active[id])
+			bytes = max(h.repairedSize(listed[id], bytes), active[id])
 		}
 		charge(id, bytes)
 	}
-	for id, bytes := range h.active {
+	for id, bytes := range active {
 		if _, moved := usage.Datasets[id]; !moved {
 			charge(id, bytes)
 		}
@@ -528,7 +575,7 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 	idle := make(map[string]int64)
 	for id, bytes := range usage.Partials {
 		other -= bytes
-		if _, running := h.active[id]; !running || h.damaged[id] {
+		if _, running := active[id]; !running || h.damaged[id] {
 			idle[id] = bytes
 		}
 	}
@@ -559,15 +606,15 @@ func (h *holder) fill(usage store.DiskUsage, drops map[string]struct{}) (result 
 		}
 		clear(idle)
 		for id, bytes := range usage.Partials {
-			if _, running := h.active[id]; (!running || h.damaged[id]) && !charged[id] {
+			if _, running := active[id]; (!running || h.damaged[id]) && !charged[id] {
 				idle[id] = bytes
 			}
 		}
 	}
-	waiting = len(result.WaitingForEviction)
-	for _, id := range result.WantedIDs {
-		if charged[id] {
-			waiting++
+	waiting = slices.Clone(result.WaitingForEviction)
+	for _, dataset := range result.Wanted {
+		if charged[dataset.DatasetID] {
+			waiting = append(waiting, dataset)
 		}
 	}
 	return result, waiting
@@ -827,6 +874,7 @@ func (h *holder) openHeld(ctx context.Context, usage store.DiskUsage) {
 		dataset, known := log[folder.ID]
 		_, dropped := h.drops[folder.ID]
 		switch {
+		case h.evicting[folder.ID] || h.stopped != nil && h.stopped.dataset.DatasetID == folder.ID:
 		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped || h.jobs[folder.ID] != nil:
 		case !known:
 			h.problemOnce(folder.ID, errors.New("on disk, but not in this feed's index; left alone and not seeded"))
@@ -919,6 +967,9 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	switch result.kind {
 	case audited, roundDone:
 		h.finishAudit(ctx, result)
+		return
+	case stopChecked:
+		h.finishStopCheck(ctx, result)
 		return
 	case announced:
 		h.announcing = false
@@ -1039,6 +1090,7 @@ func (h *holder) forget(id string) bool {
 	delete(h.damaged, id)
 	audits := h.ledger.Forget(datasetInfoHash(id))
 	h.auditsForgotten = h.auditsForgotten || audits
+	h.state.RemoveRecord("eviction-retry", id)
 	return h.state.RemoveRecord("dataset", id) || audits
 }
 

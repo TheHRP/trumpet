@@ -10,7 +10,7 @@ Trumpet is one program that lets volunteers store an archive's data with no serv
 
 - An archive can create its keys, publish a directory as a signed feed, and seed it.
 - Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
-- A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine, audits other holders, checks every stored piece about every 30 days and repairs damage. It joins rescues of datasets with too few holders while it has space. It does not evict yet, so a full client takes no new datasets.
+- A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine, audits other holders, checks every stored piece about every 30 days and repairs damage. It joins rescues of datasets with too few holders while it has space. When it is full, it takes a better-scoring new dataset by evicting its worst one, after a final check that five others hold that.
 - A volunteer can erase any dataset from their own disk with `trumpet drop`.
 - `trumpet survey` is not built yet.
 
@@ -38,7 +38,7 @@ There is no release yet, so the `wget` line will work only once there is one.
 
 | Command | Status | Who runs it | What it does |
 | --- | --- | --- | --- |
-| `trumpet follow <feed address> --space <size>` | Partly working: stores, seeds, checks and repairs datasets, obeys signed deletes, audits other holders and joins rescues, no eviction yet | Volunteer | Stores and seeds a share of the feed |
+| `trumpet follow <feed address> --space <size>` | Partly working: stores, seeds, checks and repairs datasets, obeys signed deletes, audits other holders, joins rescues and evicts | Volunteer | Stores and seeds a share of the feed |
 | `trumpet drop <dataset ID>` | Working | Volunteer | Erases one dataset at once and never fetches it again |
 | `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>`, `--root <file>` and `--key-statement <file>` |
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |

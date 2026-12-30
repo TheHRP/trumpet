@@ -748,3 +748,12 @@ func TestFollowSummaryNamesTheWorstHeld(t *testing.T) {
 		t.Errorf("stdout = %q, want %q; stderr = %q", stdout.String(), want, stderr.String())
 	}
 }
+
+func TestFollowReportsEvictions(t *testing.T) {
+	var stdout, stderr strings.Builder
+	printFollowEvent(follow.Event{Kind: follow.EventEviction, DatasetID: "abc", Reason: "replaced dataset abc"}, &stdout, &stderr)
+	printFollowEvent(follow.Event{Kind: follow.EventEvictionWaits, DatasetID: "abc", Reason: "dataset abc stays"}, &stdout, &stderr)
+	if want := "eviction: replaced dataset abc\neviction waits: dataset abc stays\n"; stdout.String() != want || stderr.Len() != 0 {
+		t.Errorf("stdout = %q, want %q; stderr = %q", stdout.String(), want, stderr.String())
+	}
+}

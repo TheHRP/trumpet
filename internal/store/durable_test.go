@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -447,5 +448,74 @@ func TestEvictionLossNeverShortensExistingBlock(t *testing.T) {
 	}
 	if !status.BlockedUntil.Equal(longer) {
 		t.Fatalf("blocked until = %v, want existing longer block %v", status.BlockedUntil, longer)
+	}
+}
+
+// An eviction in the ledger stays unfinished until its erase is recorded, also
+// across a reopen, and the second line counts no bytes.
+func TestUnfinishedEvictions(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	first, second := strings.Repeat("4", 40), strings.Repeat("5", 40)
+	want := func(ids ...string) []Eviction {
+		t.Helper()
+		unfinished, err := s.UnfinishedEvictions(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, eviction := range unfinished {
+			got = append(got, eviction.DatasetID)
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("unfinished evictions = %v, want %v", got, ids)
+		}
+		return unfinished
+	}
+	want()
+	for _, id := range []string{first, second} {
+		if err := s.RecordEviction("feed", id, 100, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.FinishEviction(want(first, second)[0], now); err != nil {
+		t.Fatal(err)
+	}
+	want(second)
+	if total, err := s.EvictedBytesLast7Days("feed", now); err != nil || total != 200 {
+		t.Errorf("total = %d, %v, want 200", total, err)
+	}
+	// The same dataset, downloaded and evicted again.
+	if err := s.RecordEviction("feed", first, 100, now); err != nil {
+		t.Fatal(err)
+	}
+	want(second, first)
+}
+
+func TestBlockEvictionsKeepsALongerBlock(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	long := now.Add(48 * time.Hour)
+	for _, until := range []time.Time{long, now.Add(time.Hour)} {
+		if err := s.BlockEvictions(until, now); err != nil {
+			t.Fatal(err)
+		}
+		if blocked, got, err := s.EvictionBlocked(now); err != nil || !blocked || !got.Equal(long) {
+			t.Errorf("blocked = %v until %v, %v, want until %v", blocked, got, err, long)
+		}
 	}
 }

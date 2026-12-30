@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -152,6 +153,9 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit-own 45.33.1.0/24",
 		"audit-clock\ttime=1",
 		"leave-retry\ttime=1",
+		"eviction-retry " + id + "\ttime=1",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0",
+		"eviction-replacement feed\tdataset=" + id,
 	}
 	if _, err := parseState([]byte(stateHeader + "\n" + strings.Join(good, "\n") + "\n")); err != nil {
 		t.Fatal(err)
@@ -175,6 +179,13 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit-clock\ttime=-1",
 		"leave-retry",
 		"leave-retry\ttime=-1",
+		"eviction-retry x\ttime=1",
+		"eviction-retry " + id,
+		"eviction-credit feed\tstart=1\tbudget=1",
+		"eviction-credit feed\tstart=1\tbudget=-1\tentries=0",
+		"eviction-credit feed\tbudget=1\tentries=0",
+		"eviction-replacement feed",
+		"eviction-replacement feed\tdataset=x",
 	} {
 		if _, err := parseState([]byte(stateHeader + "\n" + line + "\n")); err == nil {
 			t.Errorf("accepted %q", line)
@@ -198,5 +209,33 @@ func TestLeaveRetryIsKept(t *testing.T) {
 	read := NewState()
 	if err := read.UnmarshalText(contents); err != nil || !read.LeaveRetry().Equal(want) {
 		t.Errorf("read back %v, %v, want %v", read.LeaveRetry(), err, want)
+	}
+}
+
+func TestEvictionRecordsAreKept(t *testing.T) {
+	id := strings.Repeat("a", 40)
+	at := time.Unix(1800000000, 0)
+	credit := EvictionCredit{Start: at, Budget: 1000, Entries: 3}
+	state := NewState()
+	if _, known := state.EvictionCredit("feed"); known || state.Replacement("feed") != "" || !state.EvictionRetry(id).IsZero() {
+		t.Error("a new state has eviction records")
+	}
+	if err := errors.Join(state.SetEvictionCredit("feed", credit), state.SetReplacement("feed", id), state.SetEvictionRetry(id, at)); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := state.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := NewState()
+	if err := read.UnmarshalText(contents); err != nil {
+		t.Fatal(err)
+	}
+	got, known := read.EvictionCredit("feed")
+	if !known || got != credit || read.Replacement("feed") != id || !read.EvictionRetry(id).Equal(at) {
+		t.Errorf("read back %+v, %q, %v", got, read.Replacement("feed"), read.EvictionRetry(id))
+	}
+	if err := read.SetReplacement("feed", ""); err != nil || read.Replacement("feed") != "" {
+		t.Errorf("the replacement is still recorded: %v", err)
 	}
 }

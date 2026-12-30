@@ -111,3 +111,27 @@ func writeTestFile(t *testing.T, path string, size int) {
 		t.Fatal(err)
 	}
 }
+
+func TestDiscardPartialKeepsTheDataset(t *testing.T) {
+	s := openTestStore(t)
+	id := strings.Repeat("a", 40)
+	for _, dir := range []string{id, filepath.Join("partial", id)} {
+		if err := os.MkdirAll(filepath.Join(s.Root(), dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // a second call finds nothing to remove
+		if err := s.DiscardPartial(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "partial", id)); !os.IsNotExist(err) {
+		t.Errorf("the partial download is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), id)); err != nil {
+		t.Errorf("the dataset folder is gone: %v", err)
+	}
+	if err := s.DiscardPartial("../" + id); err == nil {
+		t.Error("accepted a path")
+	}
+}

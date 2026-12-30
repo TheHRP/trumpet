@@ -117,6 +117,20 @@ func NextRound(held []Held, ledger *Ledger, now time.Time) (Round, bool) {
 	}, true
 }
 
+// StopCheckRound returns the round of a stop-and-check that starts now, just after
+// this client stopped serving the dataset. No earlier pass counts for it. The peers
+// known from earlier audits are asked first, but they only nominate: the check
+// counts their new answers. It returns false when the clock is not set.
+func (l *Ledger) StopCheckRound(datasetID [20]byte, now time.Time) (Round, bool) {
+	round, due := NextRound([]Held{{DatasetID: datasetID}}, l.Fresh(), now)
+	known := slices.DeleteFunc(l.Passes(), func(pass PassRecord) bool { return pass.DatasetID != datasetID })
+	slices.SortStableFunc(known, func(a, b PassRecord) int { return b.Time.Compare(a.Time) })
+	for _, pass := range known {
+		round.Refresh = append(round.Refresh, pass.Peer)
+	}
+	return round, due
+}
+
 func (l *Ledger) priorityRound(datasetID [20]byte, now time.Time) (Round, bool) {
 	round := Round{DatasetID: datasetID, need: PriorityTarget, peers: PriorityPeers, skip: l.settled(datasetID, now), unknown: l.unknownOwn()}
 	last := l.tallies[datasetID].Priority

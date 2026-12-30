@@ -12,8 +12,7 @@ import (
 //
 // The ID is validated before a path is built. A dataset path that is itself a
 // symbolic link is refused, and RemoveAll never follows links inside the
-// folder. Later quarantine, eviction and emergency-erase work calls the store
-// rather than removing files itself.
+// folder. An eviction uses it.
 func (s *Store) DeleteDataset(datasetID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -25,6 +24,22 @@ func (s *Store) DeleteDataset(datasetID string) error {
 		return invalidDatasetIDError(datasetID)
 	}
 	_, _, err := s.deleteFolderLocked(datasetID)
+	return err
+}
+
+// DiscardPartial removes a dataset's partial download. A partial download is not
+// a copy, so this needs no eviction.
+func (s *Store) DiscardPartial(datasetID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !ValidDatasetID(datasetID) {
+		return invalidDatasetIDError(datasetID)
+	}
+	_, _, err := s.deleteFolderLocked(filepath.Join("partial", datasetID))
 	return err
 }
 

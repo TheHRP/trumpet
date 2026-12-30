@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,6 +59,9 @@ type Eviction struct {
 	Feed      string
 	DatasetID string
 	Bytes     int64
+	// Erased marks the entry that says the erase of the dataset's last eviction
+	// is complete. Its Bytes are zero.
+	Erased bool
 }
 
 // EvictionStatus reports the durable ledger's usability and any
@@ -246,13 +250,67 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 			Feed:      feed,
 			DatasetID: datasetID,
 			Bytes:     bytes,
+			Erased:    slices.Contains(fields, evictionErased),
 		})
 	}
 	return entries, status, nil
 }
 
-// RecordEviction appends one ordinary eviction to the durable ledger.
+// evictionErased marks the entry that ends an eviction.
+var evictionErased = StateField{Name: "erased", Value: "yes"}
+
+// RecordEviction appends one ordinary eviction to the durable ledger. From then
+// on it is committed: UnfinishedEvictions names it until FinishEviction.
 func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Time) error {
+	return s.appendEviction(feed, datasetID, bytes, now, "")
+}
+
+// FinishEviction records that the files of a committed eviction are gone. It
+// counts no bytes. Without it, a restart could not tell an erase that a crash cut
+// short from a copy that was downloaded again later.
+func (s *Store) FinishEviction(eviction Eviction, now time.Time) error {
+	return s.appendEviction(eviction.Feed, eviction.DatasetID, 0, now, "\t"+evictionErased.Name+"="+evictionErased.Value)
+}
+
+// UnfinishedEvictions returns the evictions, of any feed, that are in the ledger
+// but whose erase is not known to be complete.
+func (s *Store) UnfinishedEvictions(now time.Time) ([]Eviction, error) {
+	entries, _, err := s.LoadEvictions(now)
+	if err != nil {
+		return nil, err
+	}
+	var unfinished []Eviction
+	for _, entry := range entries {
+		unfinished = slices.DeleteFunc(unfinished, func(e Eviction) bool { return e.DatasetID == entry.DatasetID })
+		if !entry.Erased {
+			unfinished = append(unfinished, entry)
+		}
+	}
+	return unfinished, nil
+}
+
+// BlockEvictions disables automatic eviction until at least the given time. An
+// earlier block that lasts longer stays in force.
+func (s *Store) BlockEvictions(until, now time.Time) error {
+	seconds, ok := unixSeconds(until)
+	if !ok {
+		return errors.New("store: eviction block is outside the supported Unix-second range")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return err
+	}
+	if _, _, err := s.loadEvictionsLocked(now); err != nil {
+		return err
+	}
+	return s.appendLineLocked("evictions", fmt.Sprintf("blocked-until=%d", seconds))
+}
+
+func (s *Store) appendEviction(feed, datasetID string, bytes int64, now time.Time, extra string) error {
 	if !validPathComponent(feed) {
 		return fmt.Errorf("%w: invalid feed address", ErrInvalidPath)
 	}
@@ -280,7 +338,7 @@ func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Tim
 	if err != nil {
 		return err
 	}
-	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes)
+	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes) + extra
 	return s.appendLineLocked("evictions", line)
 }
 
