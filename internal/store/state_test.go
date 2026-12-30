@@ -192,3 +192,37 @@ func TestHolderSamplesRecord(t *testing.T) {
 		t.Errorf("records left: %+v", state.Records())
 	}
 }
+
+func TestRescueRecord(t *testing.T) {
+	id := strings.Repeat("a", 40)
+	line := func(fields string) string { return stateHeader + "\nrescue " + id + "\t" + fields + "\n" }
+	start := time.Unix(1800000000, 0)
+	for fields, want := range map[string]Rescue{
+		"start=1800000000\tjoined=no":   {id, start, RescueNotJoined},
+		"start=1800000000\tjoined=done": {id, start, RescueDone},
+		"start=0\tjoined=yes":           {id, time.Time{}, RescueJoining},
+	} {
+		state, err := parseState([]byte(line(fields)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := state.Rescue(id); got != want {
+			t.Errorf("%q reads as %+v, want %+v", fields, got, want)
+		}
+		written := NewState()
+		if err := written.SetRescue(want); err != nil {
+			t.Fatal(err)
+		}
+		if text, err := written.MarshalText(); err != nil || string(text) != line(fields) {
+			t.Errorf("%+v is written as %q, %v", want, text, err)
+		}
+		if written.KeepRescues(func(string) bool { return true }) || !written.KeepRescues(func(string) bool { return false }) || len(written.Records()) != 0 {
+			t.Errorf("records left: %+v", written.Records())
+		}
+	}
+	for _, fields := range []string{"start=1", "joined=no", "start=x\tjoined=no", "start=1\tjoined=maybe"} {
+		if _, err := parseState([]byte(line(fields))); !errors.Is(err, ErrStateCorrupt) {
+			t.Errorf("%q gives %v", fields, err)
+		}
+	}
+}

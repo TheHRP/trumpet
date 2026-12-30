@@ -119,6 +119,9 @@ type holdClient struct {
 	verifyErr error
 	// hangLookups makes FindPeers wait for its context.
 	hangLookups bool
+	// holders replaces the DHT's answer for a dataset by this many full-claim
+	// peers.
+	holders map[string]int
 	// onAnnounce gets the ID of every announced dataset.
 	onAnnounce chan string
 
@@ -137,7 +140,21 @@ func (c *holdClient) FindPeers(ctx context.Context, infoHash [20]byte) ([]string
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	if n, ok := c.holders[dataset.FormatDatasetID(infoHash)]; ok {
+		addresses := make([]string, n)
+		for i := range addresses {
+			addresses[i] = fmt.Sprintf("192.0.2.%d:1", i+1)
+		}
+		return addresses, nil
+	}
 	return c.FakeClient.FindPeers(ctx, infoHash)
+}
+
+func (c *holdClient) ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, pieces int) (bool, error) {
+	if strings.HasPrefix(peer, "192.0.2.") {
+		return true, nil
+	}
+	return c.FakeClient.ClaimsAll(ctx, infoHash, peer, pieces)
 }
 
 func (c *holdClient) Announce(ctx context.Context, infoHash [20]byte) error {
@@ -220,7 +237,12 @@ type volunteer struct {
 
 func (f *holdFixture) volunteer(id byte, budget int64) *volunteer {
 	f.t.Helper()
-	v := &volunteer{f: f, dir: filepath.Join(f.t.TempDir(), "data"), opts: HoldOptions{ClientID: place.ClientID{id}, Budget: budget}}
+	return f.volunteerWithID(place.ClientID{id}, budget)
+}
+
+func (f *holdFixture) volunteerWithID(id place.ClientID, budget int64) *volunteer {
+	f.t.Helper()
+	v := &volunteer{f: f, dir: filepath.Join(f.t.TempDir(), "data"), opts: HoldOptions{ClientID: id, Budget: budget}}
 	v.start()
 	f.t.Cleanup(v.stop)
 	return v

@@ -327,6 +327,59 @@ func (s *State) KeepHolderSamples(keep func(datasetID string) bool) {
 	}
 }
 
+// RescueJoin says how far this client has come with a rescue.
+type RescueJoin int
+
+const (
+	RescueNotJoined RescueJoin = iota
+	// RescueJoining means the download has begun and has to be completed.
+	RescueJoining
+	// RescueDone means this client held the dataset when its turn came or after
+	// it. It does not join the same rescue again.
+	RescueDone
+)
+
+var rescueJoinNames = []string{"no", "yes", "done"}
+
+// Rescue is the root state-cache record of one dataset's rescue. Start is when
+// day 1 began. It is zero when the rescue is over and only the download that it
+// began is left.
+type Rescue struct {
+	DatasetID string
+	Start     time.Time
+	Joined    RescueJoin
+}
+
+// SetRescue adds or replaces a dataset's rescue.
+func (s *State) SetRescue(rescue Rescue) error {
+	return s.putKnown("rescue", rescue.DatasetID, []StateField{
+		{Name: "start", Value: formatUnix(rescue.Start)},
+		{Name: "joined", Value: rescueJoinNames[rescue.Joined]},
+	})
+}
+
+// Rescue returns a dataset's rescue. Without one, only DatasetID is set.
+func (s *State) Rescue(datasetID string) Rescue {
+	if record, ok := s.Record("rescue", datasetID); ok {
+		if rescue, err := parseRescue(record); err == nil {
+			return rescue
+		}
+	}
+	return Rescue{DatasetID: datasetID}
+}
+
+// KeepRescues removes the rescue of every dataset that keep refuses, and
+// reports whether there was one.
+func (s *State) KeepRescues(keep func(datasetID string) bool) (removed bool) {
+	for id := range s.records {
+		if id.typeName == "rescue" && !keep(id.key) {
+			delete(s.records, id)
+			removed = true
+		}
+	}
+	return removed
+}
+
 // SetFollowChoices records the budget and the collection filters of the last
 // follow that passed the class gate. It replaces the earlier filters as a
 // whole and keeps unknown fields on every record that stays.
@@ -375,6 +428,9 @@ func validateKnownRecord(record StateRecord) error {
 		return err
 	case "holders":
 		_, err := parseHolderSamples(record)
+		return err
+	case "rescue":
+		_, err := parseRescue(record)
 		return err
 	default:
 		return nil
@@ -504,6 +560,27 @@ func parseHolderSamples(record StateRecord) (HolderSamples, error) {
 		samples.Counts = append(samples.Counts, int(count))
 	}
 	return samples, nil
+}
+
+func parseRescue(record StateRecord) (Rescue, error) {
+	if !ValidDatasetID(record.Key) {
+		return Rescue{}, fmt.Errorf("invalid dataset ID %q", record.Key)
+	}
+	startText, _ := fieldValue(record.Fields, "start")
+	start, err := parseDecimal(startText)
+	if err != nil {
+		return Rescue{}, fmt.Errorf("invalid rescue start %q", startText)
+	}
+	joinedText, _ := fieldValue(record.Fields, "joined")
+	joined := slices.Index(rescueJoinNames, joinedText)
+	if joined < 0 {
+		return Rescue{}, fmt.Errorf("invalid joined value %q", joinedText)
+	}
+	rescue := Rescue{DatasetID: record.Key, Joined: RescueJoin(joined)}
+	if start != 0 {
+		rescue.Start = timeFromUnix(start)
+	}
+	return rescue, nil
 }
 
 func strconvParseUint(value string) (uint64, error) {

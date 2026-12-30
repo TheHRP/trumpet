@@ -155,6 +155,7 @@ func Miss(samples store.HolderSamples, at time.Time) store.HolderSamples {
 type Estimate struct {
 	sum   int
 	known bool
+	ended time.Time
 }
 
 // Of returns the estimate at the given time: the mean of the last seven slots
@@ -164,7 +165,10 @@ func Of(samples store.HolderSamples, now time.Time) Estimate {
 	if !ok || slot < Window || slot > len(samples.Counts) {
 		return Estimate{}
 	}
-	return Estimate{sum: sum(samples.Counts[slot-Window : slot]), known: true}
+	return Estimate{
+		sum: sum(samples.Counts[slot-Window : slot]), known: true,
+		ended: samples.Start.Add(time.Duration(slot) * Slot),
+	}
 }
 
 // Known reports whether there are enough observations.
@@ -172,6 +176,10 @@ func (e Estimate) Known() bool { return e.known }
 
 // Mean returns the average number of holders, or 0 when it is not known.
 func (e Estimate) Mean() float64 { return float64(e.sum) / Window }
+
+// Ended returns when the last of the seven slots ended, or zero when the
+// estimate is not known.
+func (e Estimate) Ended() time.Time { return e.ended }
 
 // BelowFloor reports whether the dataset is known to have too few holders.
 func (e Estimate) BelowFloor() bool { return e.known && e.sum < Floor*Window }

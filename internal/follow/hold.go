@@ -58,6 +58,9 @@ type HoldSummary struct {
 	// Estimated is the number of candidates with a holder estimate, and
 	// BelowFloor how many of those have too few holders.
 	Estimated, BelowFloor int
+	// RescuesLater is the number of rescues that this client neither holds nor
+	// may join yet, and RescuesNoRoom of those it would join if they fitted.
+	RescuesLater, RescuesNoRoom int
 	// WorstHeld is the ID of the worst-scoring held dataset, and
 	// VerifiedHolders is how many verified holders it has. WorstHeld is empty
 	// when nothing is held, or this computer's own addresses are unknown.
@@ -115,11 +118,11 @@ type holder struct {
 	started, clockSeen time.Time
 	// jobs stops the running download, opening or audit round of a dataset.
 	jobs map[string]context.CancelFunc
-	// takenDown holds the datasets whose running job a delete or void has ended.
+	// takenDown holds the datasets whose running job a delete, a void or the
+	// pause of a rescue has ended.
 	takenDown map[string]bool
 	running   int
-	// drops is the local drop list as last read. Rescue (TOOT-11) must leave
-	// these datasets out, as fill does.
+	// drops is the local drop list as last read.
 	drops map[string]struct{}
 	// erased holds what a drop erased for dropAnswerTime, and longer while a
 	// waiting command could not be told or the erase fails.
@@ -362,11 +365,17 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 		h.problemOnce("", errors.New(warning))
 	}
 
-	// Everything in ToFetchNow fits together, so the order decides only who
-	// goes first: score order, but a dataset that got nowhere in an earlier
-	// check waits behind the rest. Otherwise a few datasets with no holder
-	// could keep every place for ever.
-	h.leastTriedFirst(result.ToFetchNow)
+	summary := HoldSummary{Used: usage.Total, Budget: h.opts.Budget, Waiting: waiting}
+	fetch, rescued := result.ToFetchNow, make(map[string]rescue)
+	for _, r := range h.rescues(usage, result, drops, &summary) {
+		fetch = append(fetch, r.dataset)
+		rescued[r.dataset.DatasetID] = r
+	}
+	// Everything in fetch fits together, so the order decides only who goes
+	// first: score order and then the rescues, but a dataset that got nowhere in
+	// an earlier check waits behind the rest. Otherwise a few datasets with no
+	// holder could keep every place for ever.
+	h.leastTriedFirst(fetch)
 	// Repairs go before downloads, or new datasets could hold them back for
 	// ever. They leave one place, so that they cannot do the same.
 	repairs, places := h.repairs(usage, drops), max(1, h.opts.MaxDownloads-1)
@@ -375,7 +384,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 			places--
 		}
 	}
-	queue := slices.Concat(repairs[:min(len(repairs), max(0, places))], result.ToFetchNow)
+	queue := slices.Concat(repairs[:min(len(repairs), max(0, places))], fetch)
 	for _, dataset := range queue {
 		// Without a drop list, a dataset the volunteer dropped could come back.
 		// Without the quarantine list, one that is still here would be fetched.
@@ -383,22 +392,16 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 			break
 		}
 		if h.tried[dataset.DatasetID] < h.round && h.jobs[dataset.DatasetID] == nil {
+			if r, ok := rescued[dataset.DatasetID]; ok {
+				h.join(r)
+			}
 			h.download(ctx, dataset)
 		}
 	}
 
-	summary := HoldSummary{Used: usage.Total, Budget: h.opts.Budget, Waiting: waiting}
 	for _, dataset := range h.state.Datasets() {
 		if dataset.Complete {
 			summary.Held++
-		}
-	}
-	for id := range h.candidates(drops) {
-		if estimate := h.holderEstimate(id); estimate.Known() {
-			summary.Estimated++
-			if estimate.BelowFloor() {
-				summary.BelowFloor++
-			}
 		}
 	}
 	return summary, nil
