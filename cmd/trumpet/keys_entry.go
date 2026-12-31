@@ -211,7 +211,7 @@ func loadEntrySigner(headPath, keyPath string, previousPaths []string, stderr io
 			}
 		}
 		if previous.Kind == index.KindDelete {
-			// An emergency-erase delete also carries three trustee
+			// An emergency-erase delete also carries trustee
 			// signatures. The offline command cannot check the trustee
 			// set from the handoff; append does that against the key
 			// history.
@@ -342,7 +342,9 @@ func showIndexEntry(entry index.Entry, stdout io.Writer) int {
 		case index.KindAdd, index.KindRetire, index.KindVoid:
 			valid = signers == 1
 		case index.KindDelete:
-			valid = signers == 1 || signers == 4
+			// A co-signed delete has the operator and at least 2 trustees, the
+			// majority of the smallest set. This file alone does not say how many there are.
+			valid = signers == 1 || signers >= 3
 		}
 		switch {
 		case valid:

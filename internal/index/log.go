@@ -142,6 +142,9 @@ type Log struct {
 	Err          error
 
 	locations []entryLocation
+	// startsAtEntry means StartingHash is an entry of an older stretch of the
+	// same log, as after a fork's cutoff, and not a root Statement ID.
+	startsAtEntry bool
 }
 
 // VerifiedLog is an alias for Log.
@@ -681,7 +684,7 @@ func positionFeedKeysForLog(log *Log, set keys.KeySet) ([]logPositionedFeedKey, 
 			position = 0
 		case i == 0 && sequence == 1 && anchor != log.StartingHash:
 			return invalidAnchor("sequence 1 must be anchored at the root Statement ID")
-		case anchor == log.StartingHash && sequence < 2:
+		case anchor == log.StartingHash && (sequence < 2 || log.startsAtEntry):
 			position = 0
 		case anchor == log.StartingHash:
 			return invalidAnchor("a replacement feed key must be anchored at an entry, not the root Statement ID")
@@ -747,7 +750,7 @@ func entryAuthorizationIgnoredReason(entry Entry, position int, terms []logPosit
 		if deleteSignersAuthorizedForLog(signers, operator, trustees) {
 			return ""
 		}
-		return fmt.Sprintf("delete: not authorised: requires one operator signature or an operator and three trustee signatures, got %d valid signer(s)", len(signers))
+		return fmt.Sprintf("delete: not authorised: requires one operator signature or that and signatures by at least %d trustees, got %d valid signer(s)", len(trustees)/2+1, len(signers))
 
 	default:
 		return fmt.Sprintf("not authorised: unknown entry kind %q", entry.RawKind)
@@ -767,8 +770,8 @@ func feedKeyAtLogPosition(terms []logPositionedFeedKey, position int) ed25519.Pu
 
 // DeleteSignersAuthorized reports whether signers are the authorized
 // ordinary-delete set (the operator alone) or the emergency-erase set (the
-// operator and three distinct current trustees). It does not decide which
-// entries are otherwise valid.
+// operator and at least a majority of the current trustees). It does not
+// decide which entries are otherwise valid.
 func DeleteSignersAuthorized(signers []ed25519.PublicKey, operator ed25519.PublicKey, trustees []ed25519.PublicKey) bool {
 	return deleteSignersAuthorizedForLog(signers, operator, trustees)
 }
@@ -791,10 +794,6 @@ func deleteSignersAuthorizedForLog(signers []ed25519.PublicKey, operator ed25519
 	if len(signers) == 1 {
 		return publicKeyBytesEqual(signers[0], operator)
 	}
-	if len(signers) != 4 {
-		return false
-	}
-
 	allowed := make(map[string]bool, 1+len(trustees))
 	allowed[string(operator)] = true
 	for _, trustee := range trustees {
@@ -814,7 +813,7 @@ func deleteSignersAuthorizedForLog(signers []ed25519.PublicKey, operator ed25519
 			trusteeCount++
 		}
 	}
-	return hasOperator && trusteeCount == 3
+	return hasOperator && trusteeCount >= len(trustees)/2+1
 }
 
 func publicKeyBytesEqual(a, b ed25519.PublicKey) bool {

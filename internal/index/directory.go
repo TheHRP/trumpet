@@ -417,6 +417,8 @@ type directoryWriteRequest struct {
 	entries          []Entry
 	segments         [][]Entry
 	numberedSegments []numberedLogSegment
+	// adopted is what a fork's first version carries from the old feed.
+	adopted []AdoptedFeed
 }
 
 type numberedLogSegment struct {
@@ -445,7 +447,8 @@ type directoryVerifyRequest struct {
 //   - the key statements, as []keys.Statement, []keys.ObservedStatement or
 //     individual statements;
 //   - the content policy bytes (or text);
-//   - a Log, []Entry or [][]Entry for the log.
+//   - a Log, []Entry or [][]Entry for the log;
+//   - for the first version of a fork, the []AdoptedFeed its root names.
 //
 // Existing segment and key-statement files are never opened for writing. A
 // new version that would change one is refused with ErrDirectoryConflict.
@@ -704,6 +707,14 @@ func directoryPayloadNames(root *os.Root) (map[string]bool, error) {
 		}
 	}
 
+	feeds, err := existingAdoptedFeeds(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range adoptedPaths(feeds) {
+		expected[name] = true
+	}
+
 	segments := make(map[int]bool)
 	if ok, err := rootDirectory(root, IndexSegmentsDirectory); err != nil {
 		return nil, err
@@ -829,6 +840,16 @@ func ValidateDirectoryFileOrderStructure(dir string, order []string) error {
 	if expected[IndexPolicyFile] {
 		if position >= len(order) || order[position] != IndexPolicyFile {
 			return fmt.Errorf("index: file order does not put %s after %s", IndexPolicyFile, IndexRootFile)
+		}
+		position++
+	}
+	feeds, err := existingAdoptedFeeds(root)
+	if err != nil {
+		return err
+	}
+	for _, name := range adoptedPaths(feeds) {
+		if position >= len(order) || order[position] != name {
+			return fmt.Errorf("index: file order does not put %s in its place after %s", name, IndexPolicyFile)
 		}
 		position++
 	}
@@ -1202,7 +1223,11 @@ func verifyDirectory(req directoryVerifyRequest) (DirectoryVerification, error) 
 	result.PolicyString = string(policy)
 
 	// Steps 1 and 2 are done. Only now is any other file parsed.
-	layoutIgnored := readDirectoryLayoutIgnored(root)
+	feeds, adoptedIgnored, err := readAdoptedFeeds(root, parsedRoot)
+	if err != nil {
+		return result, directoryStepError(DirectoryStepKeyStatements, "read "+IndexAdoptedDirectory, err)
+	}
+	layoutIgnored := append(readDirectoryLayoutIgnored(root, parsedRoot.IsFork()), adoptedIgnored...)
 	ignored, keyStatements, observed, statementPaths, err := readDirectoryKeyStatements(root, req)
 	if err != nil {
 		return result, err
@@ -1243,7 +1268,7 @@ func verifyDirectory(req directoryVerifyRequest) (DirectoryVerification, error) 
 
 	// Step 4: read the segment directory without following any path out of
 	// the index directory, then authorize the entries with the resolved keys.
-	log, segmentIgnored, err := readDirectoryLog(root, parsedRoot.StatementID())
+	log, segmentIgnored, err := readDirectoryLog(root, logStart(parsedRoot, feeds))
 	allIgnoredFiles := append(layoutIgnored, ignored...)
 	result.IgnoredFiles = append(result.IgnoredFiles, ignoredFilePaths(allIgnoredFiles)...)
 	result.IgnoredPaths = append(result.IgnoredPaths, ignoredFilePaths(allIgnoredFiles)...)
@@ -1266,7 +1291,12 @@ func verifyDirectory(req directoryVerifyRequest) (DirectoryVerification, error) 
 	if err != nil {
 		return result, directoryStepError(DirectoryStepLog, "read segments", err)
 	}
-	if err := authorizeLogEntries(&log, keySet); err != nil {
+	if parsedRoot.IsFork() {
+		err = authorizeForkLog(&log, parsedRoot, keySet, feeds, req.now)
+	} else {
+		err = authorizeLogEntries(&log, keySet)
+	}
+	if err != nil {
 		return result, directoryStepError(DirectoryStepLog, "authorize log", err)
 	}
 	log.Err = nil
@@ -1312,7 +1342,7 @@ func ignoredDetails(files []IgnoredFile) []IgnoredFile {
 
 // readDirectoryLayoutIgnored reports files outside the version-1 layout at
 // the top level and in the padding directory. It never opens an unknown file.
-func readDirectoryLayoutIgnored(root *os.Root) []IgnoredFile {
+func readDirectoryLayoutIgnored(root *os.Root, fork bool) []IgnoredFile {
 	var ignored []IgnoredFile
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
@@ -1322,6 +1352,10 @@ func readDirectoryLayoutIgnored(root *os.Root) []IgnoredFile {
 		switch entry.Name() {
 		case IndexRootFile, IndexPolicyFile, IndexSegmentsDirectory, IndexKeyStatementsDirectory, IndexPaddingDirectory:
 			continue
+		case IndexAdoptedDirectory:
+			if fork {
+				continue
+			}
 		}
 		ignored = append(ignored, IgnoredFile{
 			Path:   entry.Name(),
@@ -1669,8 +1703,20 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 	if err != nil {
 		return result, err
 	}
+	if firstVersion {
+		fork := req.root
+		for _, feed := range req.adopted {
+			if err := checkAdoptedFeed(fork, feed); err != nil {
+				return result, err
+			}
+			fork = feed.Root
+		}
+		if fork.IsFork() {
+			return result, fmt.Errorf("%w: a fork's first version needs the feed %s", ErrAdoption, fork.Adoption.Feed)
+		}
+	}
 
-	newSegments, err := planNewSegments(req, existing, rootID)
+	newSegments, err := planNewSegments(req, existing, logStart(req.root, req.adopted))
 	if err != nil {
 		return result, err
 	}
@@ -1705,6 +1751,7 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 
 	oldOrder := existing.fileOrder()
 	var block []newFile
+	var adopted []adoptedFile
 	blockBytes := 0
 	if firstVersion {
 		block = append(block,
@@ -1712,6 +1759,11 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 			newFile{path: IndexPolicyFile, data: req.policy},
 		)
 		blockBytes += len(req.rootBytes) + len(req.policy)
+		adopted = adoptedFiles(req.adopted)
+		for _, file := range adopted {
+			block = append(block, newFile{path: file.path, data: file.data})
+			blockBytes += len(file.data)
+		}
 	}
 	for _, file := range newFiles {
 		block = append(block, file)
@@ -1746,6 +1798,11 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 	if err := root.MkdirAll(IndexPaddingDirectory, 0o755); err != nil {
 		return result, err
 	}
+	for _, file := range adopted {
+		if err := root.MkdirAll(path.Dir(file.path), 0o755); err != nil {
+			return result, err
+		}
+	}
 
 	for _, file := range block {
 		if err := createDirectoryFile(root, file.path, file.data); err != nil {
@@ -1775,6 +1832,9 @@ type existingDirectory struct {
 	statementPaths  []string
 	statementCount  int
 	paddingVersions []existingPadding
+	// adoptedPaths is a fork's adopted folder, in its order in the first
+	// version block.
+	adoptedPaths []string
 }
 
 type existingPadding struct {
@@ -1797,6 +1857,12 @@ func inspectDirectoryForWrite(root *os.Root) (existingDirectory, error) {
 	if err != nil {
 		return existing, err
 	}
+
+	feeds, err := existingAdoptedFeeds(root)
+	if err != nil {
+		return existing, err
+	}
+	existing.adoptedPaths = adoptedPaths(feeds)
 
 	if ok, err := rootDirectory(root, IndexSegmentsDirectory); err != nil {
 		return existing, err
@@ -1937,6 +2003,7 @@ func (existing existingDirectory) legacyFileOrder() []string {
 		if existing.hasPolicy {
 			order = append(order, IndexPolicyFile)
 		}
+		order = append(order, existing.adoptedPaths...)
 		addSegments(1, last.segments)
 		addStatements(0, last.statements)
 		sort.Slice(block, func(i, j int) bool { return pathLess(block[i], block[j]) })
@@ -1985,6 +2052,7 @@ func (existing existingDirectory) fileOrderWith(statementPaths []string, less fu
 			if existing.hasPolicy {
 				order = append(order, IndexPolicyFile)
 			}
+			order = append(order, existing.adoptedPaths...)
 		}
 		var block []string
 		for number := previousSegments + 1; number <= version.segments; number++ {
@@ -2267,6 +2335,8 @@ func parseDirectoryWriteArgs(args []any) (directoryWriteRequest, error) {
 					entries: append([]Entry(nil), entries...),
 				})
 			}
+		case []AdoptedFeed:
+			req.adopted = value
 		case []LogSegment:
 			for i, segment := range value {
 				number := segment.Number

@@ -121,6 +121,8 @@ type publishRun struct {
 	address   keys.FeedAddress
 	feedKey   keys.Key
 
+	// adopted is set only by Fork, for the first version of a fork.
+	adopted      []index.AdoptedFeed
 	existing     *index.DirectoryVerification
 	existingSegs [][]index.Entry
 	oldHead      string
@@ -549,6 +551,9 @@ func checkPolicy(root keys.RootStatement, policy []byte) error {
 
 func (r *publishRun) verifyExisting() error {
 	if r.first {
+		if r.root.IsFork() {
+			return errors.New("publish: the root statement is a fork's; start its work directory with `trumpet publish --fork <old index directory>` first")
+		}
 		r.oldHead = r.root.StatementID()
 		r.nextSeq = map[string]int{r.options.Collection: 1, catalog.Collection: 1}
 		return r.resolveKeys(nil)
@@ -965,7 +970,7 @@ func (r *publishRun) finish() (Result, error) {
 		}
 	}
 
-	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.statements, r.policy, allSegments)
+	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.statements, r.policy, allSegments, r.adopted)
 	if err != nil {
 		return result, fmt.Errorf("publish: write new index directory: %w", err)
 	}

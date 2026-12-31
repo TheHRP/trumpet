@@ -14,6 +14,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/publish"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -24,6 +25,13 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
                       [--copy] [--no-seed] [--port <n>]
   pack new files, append signed add entries, and write the new index
   version in the archive's working directory
+
+       trumpet publish --fork <old index directory> --root <file>
+                      --policy <file> --key-statement <file>...
+                      --feed-key <file> [--work-dir <path>] [--no-seed]
+                      [--port <n>]
+  start a fork: a new feed that adopts the old feed's log up to the cutoff
+  in the root statement, and list the later orders it leaves out
 
        trumpet publish --export-head <file> [--work-dir <path>]
   write the current head and its targets for offline operator signing
@@ -84,6 +92,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	var keyStatements repeatedFlag
 	flags.Var(&keyStatements, "key-statement", "pre-signed key statement file; may be repeated")
 	appendMode := flags.Bool("append", false, "append offline-signed entry files")
+	fork := flags.String("fork", "", "start a fork from this verified index directory of the old feed")
 	exportHead := flags.String("export-head", "", "write the head and targets for offline signing to this file")
 	copyMode := flags.Bool("copy", false, "copy bytes instead of hard-linking the originals")
 	noSeed := flags.Bool("no-seed", false, "stop after writing the index; do not seed or open the network")
@@ -200,6 +209,17 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			Stdout:      stdout,
 			Stderr:      stderr,
 		})
+	}
+	if *fork != "" {
+		return runPublishFork(flags, publish.ForkOptions{
+			OldIndexDir:       *fork,
+			WorkDir:           *workDir,
+			FeedKeyPath:       *feedKey,
+			RootPath:          *root,
+			PolicyPath:        *policy,
+			KeyStatementPaths: keyStatements,
+			Stderr:            stderr,
+		}, *noSeed, *port, stdout, stderr)
 	}
 	if *exportHead != "" {
 		if flags.NArg() != 0 {
@@ -379,6 +399,102 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		Stdout:      stdout,
 		Stderr:      stderr,
 	})
+}
+
+// runPublishFork starts a fork's work directory, says what it leaves out, and
+// then goes online like a first publish.
+func runPublishFork(flags *flag.FlagSet, options publish.ForkOptions, noSeed bool, port int, stdout, stderr io.Writer) int {
+	invalid := ""
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "fork", "work-dir", "feed-key", "root", "policy", "key-statement", "no-seed", "port":
+		default:
+			invalid = f.Name
+		}
+	})
+	if invalid != "" {
+		fmt.Fprintf(stderr, "trumpet publish: --%s cannot be used with --fork\n", invalid)
+		flags.Usage()
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(stderr, "trumpet publish: --fork takes no collection directory, got %q; publish it afterwards\n", flags.Arg(0))
+		flags.Usage()
+		return 2
+	}
+	ctx := context.Background()
+	if !noSeed {
+		var stop func()
+		ctx, stop = publishSignalContext()
+		defer stop()
+	}
+	result, err := publish.Fork(ctx, options)
+	if err != nil {
+		fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "fork of %s at entry %d\n", result.OldFeed, result.Adopted)
+	fmt.Fprintf(stdout, "feed address: %s\n", result.Address)
+	printForkLeftOut(stdout, result.Left, result.State)
+	fmt.Fprintf(stdout, "index info hash: %s\n", result.IndexInfoText)
+	fmt.Fprintf(stdout, "next record sequence: %d\n", result.NextRecordSeq)
+	if noSeed {
+		return 0
+	}
+	return runOnlineCommand(ctx, stdout, stderr, publish.OnlineOptions{
+		WorkDir:     options.WorkDir,
+		FeedKeyPath: options.FeedKeyPath,
+		Port:        port,
+		Stdout:      stdout,
+		Stderr:      stderr,
+	})
+}
+
+// printForkLeftOut lists the old feed's orders after the cutoff, so that the
+// fork's operator can sign the wanted ones again.
+func printForkLeftOut(stdout io.Writer, left []index.LogEntry, state index.LogState) {
+	fmt.Fprintf(stdout, "old entries after the cutoff, not adopted: %d\n", len(left))
+	orders := 0
+	for _, entry := range left {
+		switch entry.Entry.Kind {
+		case index.KindRetire, index.KindDelete, index.KindVoid:
+		default:
+			continue
+		}
+		if orders == 0 {
+			fmt.Fprintln(stdout, "orders among them; sign the ones still wanted again with the fork's operator key:")
+		}
+		orders++
+		printLogEntry(stdout, entry, state)
+	}
+	if orders == 0 {
+		fmt.Fprintln(stdout, "no retire, delete or void is among them")
+	}
+}
+
+// printLogEntry prints one entry of an old feed's log on one line: position,
+// hash, kind, what it names, who signed it, and whether it counted there.
+func printLogEntry(stdout io.Writer, entry index.LogEntry, state index.LogState) {
+	target := headEntryFromIndexEntry(entry.Entry).Target
+	if dataset, ok := state.Dataset(entry.Entry.DatasetID); ok {
+		target += " (" + dataset.Name + ")"
+	}
+	var signers []string
+	for _, signer := range entry.Entry.Signers() {
+		signers = append(signers, keys.EncodePublicKey(signer))
+	}
+	if len(signers) == 0 {
+		signers = []string{"nobody"}
+	}
+	kind := entry.Entry.RawKind
+	if kind == "" {
+		kind = string(entry.Entry.Kind)
+	}
+	fmt.Fprintf(stdout, "%d %s %s %s signed by %s", entry.Position, entry.Hash, kind, target, strings.Join(signers, ", "))
+	if entry.Ignored {
+		fmt.Fprintf(stdout, "; ignored there: %s", entry.Reason)
+	}
+	fmt.Fprintln(stdout)
 }
 
 // runOnlineCommand runs the long-lived online half and turns a fatal setup
