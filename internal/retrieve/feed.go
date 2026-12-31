@@ -216,7 +216,7 @@ func (r *feedRun) search(ctx context.Context, state index.LogState) ([]catalog.S
 		return nil, nil
 	}
 
-	covered := coveredDatasets(catalogs)
+	covered := catalog.Covered(catalogs)
 	for i := range catalogs {
 		catalogs[i].Datasets = slices.DeleteFunc(catalogs[i].Datasets, func(d catalog.Dataset) bool { return !covered[d.DatasetID] })
 	}
@@ -267,36 +267,6 @@ func (r *feedRun) readCatalog(ctx context.Context, idText string, state index.Lo
 		return catalog.Catalog{}, err
 	}
 	return catalog.Read(dir, state)
-}
-
-// coveredDatasets returns the IDs whose manifest is in the catalogs, together
-// with the wholes copy when the manifest names a part. The two copies may be
-// in different catalogs.
-func coveredDatasets(catalogs []catalog.Catalog) map[string]bool {
-	covered := make(map[string]bool)
-	hasWholes := make(map[string]bool)
-	needsWholes := make(map[string]bool)
-	for _, read := range catalogs {
-		for _, d := range read.Datasets {
-			if len(d.Manifest) != 0 {
-				covered[d.DatasetID] = true
-			}
-			if len(d.Wholes) != 0 {
-				hasWholes[d.DatasetID] = true
-			}
-			for _, line := range d.Manifest {
-				if _, _, _, isPart := dataset.ParsePartPath(line.Path); isPart {
-					needsWholes[d.DatasetID] = true
-				}
-			}
-		}
-	}
-	for id := range needsWholes {
-		if !hasWholes[id] {
-			delete(covered, id)
-		}
-	}
-	return covered
 }
 
 // plan turns matches into outputs. It asks each dataset for its metadata, and

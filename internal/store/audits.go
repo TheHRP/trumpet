@@ -50,6 +50,30 @@ func (s *State) AuditLedger() *audit.Ledger {
 	return ledger
 }
 
+// ReadAuditLedger reads the verified-holder ledger of an existing data directory.
+// It takes no lock and writes nothing, so it works while a client runs there; the
+// state cache is replaced atomically. A missing cache is an empty ledger, which
+// covers no dataset. A damaged or unreadable one is an error.
+func ReadAuditLedger(path string) (*audit.Ledger, error) {
+	s, err := open(path, false, false)
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	state, err := s.LoadState()
+	if err != nil {
+		return nil, err
+	}
+	if state.Report.Err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnreadableLedger, state.Report.Err)
+	}
+	return state.AuditLedger(), nil
+}
+
+// ErrUnreadableLedger means a directory is Trumpet's but its audit records are
+// damaged or cannot be read, so its verified holders are unknown.
+var ErrUnreadableLedger = errors.New("the audit ledger cannot be read")
+
 // SetAuditLedger replaces the audit records with the ledger's. The caller saves
 // the state.
 func (s *State) SetAuditLedger(ledger *audit.Ledger) error {

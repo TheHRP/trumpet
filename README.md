@@ -6,13 +6,13 @@
 
 Trumpet is one program that lets volunteers store an archive's data with no server, no account and no operator after the first upload.
 
-**Status: partly built, no release yet.** Checked on 2026-12-29:
+**Status: partly built, no release yet.** Checked on 2026-12-30:
 
 - An archive can create its keys, publish a directory as a signed feed, and seed it.
 - Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
 - A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine, audits other holders, checks every stored piece about every 30 days and repairs damage. It joins rescues of datasets with too few holders while it has space. It does not evict yet, so a full client takes no new datasets.
 - A volunteer can erase any dataset from their own disk with `trumpet drop`.
-- `trumpet survey` is not built yet.
+- Anyone can estimate how available each dataset of a feed is with `trumpet survey`. It is a snapshot of what peers claim, not a count of copies.
 
 To try it, install Go 1.26 or later, clone this repository and run `make build`. That writes the binary `trumpet` in the repository folder.
 
@@ -43,11 +43,11 @@ There is no release yet, so the `wget` line will work only once there is one.
 | `trumpet publish <dir> --feed-key <file>` | Working | Archive | Cuts a directory into datasets, appends them to the index, signs, seeds. The first run also needs `--policy <file>`, `--root <file>` and `--key-statement <file>` |
 | `trumpet retrieve <feed address> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from a feed under their original names |
 | `trumpet retrieve <dataset ID> <path regex> <dest folder>` | Working | Anyone | Fetches matching files from one dataset under their original names |
-| `trumpet survey <address>` | Not built yet | Anyone | Crawls the swarms and reports copies per dataset |
+| `trumpet survey <feed address>` | Working | Anyone | Crawls the swarms and reports the evidence of availability per dataset and split file |
 | `trumpet rebuild <feed address> <dir>` | Working | Anyone | Restores every file to its original name, from the swarm or from datasets already on disk |
 | `trumpet keys <command>` | Working | Archive, trustees | Creates keys and signs statements and operator entries offline |
 
-The table shows the required arguments. Run `trumpet follow`, `drop`, `publish`, `retrieve`, `rebuild` or `keys` with nothing after it to print every form and flag.
+The table shows the required arguments. Run `trumpet follow`, `drop`, `publish`, `retrieve`, `survey`, `rebuild` or `keys` with nothing after it to print every form and flag.
 
 ## Design goals
 

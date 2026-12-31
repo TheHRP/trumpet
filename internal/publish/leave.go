@@ -124,18 +124,42 @@ func listedDatasets(state index.LogState, work *WorkDir) ([]leaveDataset, error)
 // loadWorkState reads the work directory's state cache. A file that is missing or
 // damaged gives an empty state: every count starts again from zero.
 func loadWorkState(work *WorkDir, stderr io.Writer) *store.State {
-	state := store.NewState()
-	path, err := work.Resolve(WorkStateFile)
-	if err == nil {
-		var contents []byte
-		if contents, err = readFileIfRegular(path); err == nil {
-			err = state.UnmarshalText(contents)
-		}
-	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	state, err := readWorkState(work)
+	if err != nil {
 		fmt.Fprintf(stderr, "trumpet publish: read the audit records: %v; every count starts again from zero\n", err)
 	}
 	return state
+}
+
+// readWorkState is loadWorkState with the reason why a damaged file could not be
+// read. The state is never nil.
+func readWorkState(work *WorkDir) (*store.State, error) {
+	state := store.NewState()
+	path, err := work.Resolve(WorkStateFile)
+	if err != nil {
+		return state, err
+	}
+	contents, err := readFileIfRegular(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return state, nil
+	}
+	if err == nil {
+		err = state.UnmarshalText(contents)
+	}
+	return state, err
+}
+
+// ReadAuditLedger is store.ReadAuditLedger for an archive's work directory.
+func ReadAuditLedger(workDir string) (*audit.Ledger, error) {
+	work, err := OpenWorkDir(workDir, false)
+	if err != nil {
+		return nil, err
+	}
+	state, err := readWorkState(work)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", store.ErrUnreadableLedger, err)
+	}
+	return state.AuditLedger(), nil
 }
 
 func (o *Online) openLeave() error {

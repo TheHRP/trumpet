@@ -375,7 +375,7 @@ func checkClass(class, acceptClass string) error {
 	case !slices.Contains(implementedClasses, class):
 		return fmt.Errorf("this feed's class is %q, which this release does not support", class)
 	case class != "open" && acceptClass != class:
-		return fmt.Errorf("this feed's class is %q, not \"open\"; to follow it, add --accept-class %s", class, class)
+		return fmt.Errorf("this feed's class is %q, not \"open\"; to accept it, add --accept-class %s", class, class)
 	}
 	return nil
 }
