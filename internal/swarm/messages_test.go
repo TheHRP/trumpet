@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
+	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
 const testMessage = "tr_dht_record"
@@ -168,5 +169,25 @@ func TestMessagesUseAPeersNewestConnection(t *testing.T) {
 	}
 	if found := m.supporting(infoHash, testMessage); len(found) != 1 || found["p"] != newest {
 		t.Fatal("an older connection was chosen")
+	}
+}
+
+// The follower needs one message's peer to be known before the other's.
+func TestConnectedIsCalledInTheOrderOfRegistration(t *testing.T) {
+	infoHash := [20]byte{1}
+	want := []string{"c", "a", "d", "b", "e"}
+	for range 20 {
+		m := newExtensionMessages()
+		var got []string
+		message := &pp.ExtendedHandshakeMessage{M: make(map[pp.ExtensionName]pp.ExtensionNumber)}
+		for i, name := range want {
+			m.handle(infoHash, name, &MessageHandler{Connected: func(string) { got = append(got, name) }})
+			message.M[pp.ExtensionName(name)] = pp.ExtensionNumber(i + 1)
+		}
+		pc := new(torrent.PeerConn)
+		m.conns[pc] = &messageConn{infoHash: infoHash, peer: "p", names: make(map[string]bool)}
+		if m.handshake(pc, message); !slices.Equal(got, want) {
+			t.Fatalf("Connected was called for %q, want %q", got, want)
+		}
 	}
 }

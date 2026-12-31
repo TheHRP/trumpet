@@ -73,6 +73,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
 | **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
 | **Record message** | The BitTorrent extension message `tr_dht_record`, with which peers of the index swarm pass the DHT record to each other. It carries the whole signed item and gets the same checks as one from the DHT. |
+| **Key-statement message** | The BitTorrent extension message `tr_key_statement`, with which peers of the index swarm pass key-statement items to each other, in the same form and with the same checks as a record message. |
 | **Weight** | A decimal integer from 1 through 1,000,000 on an add entry. A collection at weight 2 gets about twice the copies. |
 
 ## Client behaviour
@@ -120,6 +121,26 @@ Defined by [decision 0010](docs/decisions/0010-private-feeds-encrypted-datasets-
 | **Group size** | The number of machines that are meant to keep copies of a private feed, as the archive states it in the index. Two thirds of it replaces the usual five verified holders. |
 | **Name list** | The file inside an encrypted dataset that says which encrypted file holds which original path. |
 | **Collection label** | The random name that stands for a collection in a private feed's index. |
+
+## Post-quantum signatures
+
+Defined in ARCHITECTURE.md under [Post-quantum signatures](ARCHITECTURE.md#post-quantum-signatures-not-built). None of this is built.
+
+| Term | Meaning |
+| --- | --- |
+| **Composite key** | One ML-DSA-65 key and one Ed25519 key that always sign together. Every feed, operator and trustee key becomes one. |
+| **Composite signature** | The signatures of both halves of a composite key over one message. It is valid only if both are. |
+| **Key name** | SHA-256 of the first two lines of a public key file, 52 characters in base32. Statements, entries and people use it to name a key. |
+| **Public key file** | The text file with a composite key's public keys and its locator. An index carries one for every key its root or key statements name. |
+| **Locator key** | A third key, Ed25519, made at random beside a composite key and named in the same public key file. It is neither half of the composite key. It signs only BEP 44 items. It shows where to look and authorizes nothing. The feed key hint in an address becomes a locator key. |
+| **Key item** | The DHT item beside the root item that gives a new client the public key files of the operator and the trustees. |
+| **Run** | One or more entries in a row in one segment that share their signature lines. |
+| **Run message** | The short text that a run's signers sign: the hash of the entry before the run and of its last entry. No file holds it. |
+| **Carried file** | A statement file, or the public key files of the key item, too large for a DHT item, cut into pieces for the DHT and joined again by the reader. |
+| **Carrier item** | A BEP 44 immutable item with one piece of a carried file. |
+| **Unusable slot** | A signer's place in the DHT whose item is correctly signed on the envelope but gives no valid statement, because a carrier is missing or the content is wrong. Enough of them keep a wait open. |
+| **Index-version statement** | The feed key's signed statement of which index torrent is version N. A follower downloads an index only after checking it. |
+| **Tail** | In a fork, the entries after a cutoff that falls inside a run. They are kept only to check that run's signature. |
 
 ## Asking others to erase
 
@@ -178,6 +199,35 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | **Storage key** | The key that opens the inputs and results stored on a conductor's machine. It is kept outside the data directory. |
 | **Glissando** | A worker giving its machine back to the machine's person: ease, hold, hand off, and slide back up when idle. The person can stop it at once at any point. |
 
+## Open votes
+
+Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ballot-box-feeds.md). Every term here is proposed. None of this is built, and the note recommends building it later, if at all. `trumpet` never parses any of it or acts on it: to `trumpet`, a ballot is a file in a dataset.
+
+| Term | Meaning |
+| --- | --- |
+| **Assembly** | The voters that one set of keepers keeps a voter list for. The club or co-op behind it is a group in the everyday sense; the thing the files name is the assembly. |
+| **Assembly ID** | SHA-256 of the unsigned assembly file, which names the keepers' keys and, for each ballot box, its root Statement ID and its box keeper's key. Everything a count uses verifies back to it. |
+| **Keeper** | One of the parties, five to start with, who sign each voter list statement, open a vote and close it. Each act needs more than half of the keepers, which is 3 of 5. A keeper is not a trustee and uses no trustee key. |
+| **Voter** | A person whose voting key is on a vote's voter list. |
+| **Voting key** | The key a voter signs with, made for one assembly. It is never a family, module, feed, operator or trustee key. |
+| **Voter list** | The file that names every voting key that may vote, one key name on each line, each name once. |
+| **Voter list statement** | The statement, signed by more than half of the keepers, that pins one version of the voter list by its hash and names the version before it. |
+| **List ID** | The Statement ID of a voter list statement. A vote pins its voters by a List ID, never by the hash of the unsigned file. |
+| **Vote** | One question with fixed options, one topic and an announced closing time, opened by a statement that more than half of the keepers sign. It pins one List ID. |
+| **Vote ID** | The Statement ID of the statement that opens a vote. |
+| **Topic** | A label that a vote carries and a delegation names. |
+| **Ballot** | A voter's signed choice in one vote: an option, `abstain`, or `none` to take an earlier ballot back. |
+| **Delegation** | A voter's signed statement that, on one topic, their vote follows another voter's. It carries an end time, and it is in force for a vote only when that time is later than the vote's announced closing time, whenever the count is made. A later one that names `none` withdraws it. |
+| **Delegate** | The key that a delegation names. If it is not on the vote's voter list, the delegation is a dead end. |
+| **Ballot box** | An ordinary open feed that an assembly names as a place where ballots and delegations count. |
+| **Box keeper** | The party that runs a ballot box: it takes statements from voters and publishes them in its feed. |
+| **Promise** | A box keeper's answer, signed with the box keeper key that the assembly file names, that it holds a signed statement file and that a dataset containing that file is in its log already or will be added by one of its next two index versions after a named entry. For an empty box the named entry is `none`. It is proof against that box keeper only when the box's log has those two index versions and still no such dataset, or when the named entry is not `none` and is not in the box's log. It says nothing about a vote's cutoff, and does not show that a voter saw the newest log. |
+| **Closing statement** | The statement, signed by more than half of the keepers, that ends a vote. For each ballot box it names the last entry that counts, by its hash, in the way a freeze names its cutoff, or `none` for a box with no entry. |
+| **Count** | The result of the counting rule for one vote: for each voter the path of their vote, the totals, and the votes each ballot carries. Anyone can make it again, and nothing signs it. |
+| **Provisional count** | A count made with no valid closing statement in hand, on the ballot boxes as they are. |
+| **Not cast** | Said of a voter whose vote, followed along delegations, reaches no ballot with a choice: the path ends at someone with no ballot other than `none` and no delegation in force, at a key that is not on the list, or in a loop. A withdrawn or expired delegation is not in force. It is not an abstention. |
+| **Votes carried** | The number of voters whose vote ends at one ballot, its own voter included. |
+
 ## Which word wins
 
 | Say | Not | Why |
@@ -186,6 +236,8 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | holder | seeder, replica | A holder has the full dataset and has been seen. "Seeder" is BitTorrent's looser sense. |
 | verified holder | tested copy, piece-checked peer | A verified holder passed this client's own block audit against its local copy. Elephant's tested copy is closest to a piece-checked peer. |
 | dataset | chunk, bundle, shard | One torrent, immutable. |
+| carrier item | chunk, fragment, part | A part is a slice of a split file. |
+| key name | fingerprint, key ID | A workstream has a fingerprint. |
 | part | chunk, piece | "Piece" is BitTorrent's 4 MiB unit. A part is a slice of a split file. |
 | feed | channel, archive (for the stream) | The archive is the party. The feed is what it publishes. |
 | index | catalog (for the log) | The catalog holds manifests. The index holds entries. |
@@ -206,3 +258,10 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | mute | remove, delete, revoke (for a person) | A delete is a signed index entry. |
 | sheet music | score, task list | A score decides placement. |
 | hold (Glissando) | freeze, pause a lease | A freeze is a trustee notice. Outside Glissando, "hold" means having a dataset. |
+| box keeper (proposed) | collector, teller | A collector receives erase confirmations. |
+| promise (proposed) | receipt | A receipt sounds like proof that a ballot counts. A promise can be broken. |
+| assembly (proposed) | group (in a file or an identifier), section, electorate | A group size and a `group` entry belong to private feeds. A section is a Trombone circle. |
+| keeper (proposed) | trustee, admin | A trustee holds a feed's trustee key. |
+| voter (proposed) | member | A member belongs to a Trombone workstream. |
+| votes carried (proposed) | weight, voting power | A weight is a number on an add entry. |
+| not cast (proposed) | abstained, lost, spoilt | An abstention is a choice a voter signed. |

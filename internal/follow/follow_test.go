@@ -1103,12 +1103,19 @@ func TestStaleTransportItemDoesNotOverwriteVerifiedItem(t *testing.T) {
 		copy(item.Key[:], f.operator.PublicKey())
 		return item
 	}
+	f.follow.root, f.follow.haveRoot = f.root, true
+	acceptItem := func(item feed.StatementItem) {
+		t.Helper()
+		if err := f.follow.acceptStatements([]feed.StatementItem{item}, nil, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	newer := newItem(10, otherStatement)
-	f.follow.saveStatementItems([]feed.StatementItem{{
+	acceptItem(feed.StatementItem{
 		Item:      newer,
 		Statement: otherStatement,
 		Kind:      keys.KindNewFeedKey,
-	}})
+	})
 	target := statementItemKey(newer)
 	path, err := f.store.KeyStatementItemPath(f.address.String(), target)
 	if err != nil {
@@ -1123,11 +1130,11 @@ func TestStaleTransportItemDoesNotOverwriteVerifiedItem(t *testing.T) {
 	}
 
 	stale := newItem(9, f.statement)
-	f.follow.saveStatementItems([]feed.StatementItem{{
+	acceptItem(feed.StatementItem{
 		Item:      stale,
 		Statement: f.statement,
 		Kind:      keys.KindNewFeedKey,
-	}})
+	})
 	loaded, err = feed.LoadItem(path)
 	if err != nil {
 		t.Fatal(err)
@@ -1137,11 +1144,11 @@ func TestStaleTransportItemDoesNotOverwriteVerifiedItem(t *testing.T) {
 	}
 
 	conflict := newItem(10, f.statement)
-	f.follow.saveStatementItems([]feed.StatementItem{{
+	acceptItem(feed.StatementItem{
 		Item:      conflict,
 		Statement: f.statement,
 		Kind:      keys.KindNewFeedKey,
-	}})
+	})
 	loaded, err = feed.LoadItem(path)
 	if err != nil {
 		t.Fatal(err)

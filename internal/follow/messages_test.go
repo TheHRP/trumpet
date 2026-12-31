@@ -400,7 +400,7 @@ func TestNewPeerReceivesTheCurrentRecord(t *testing.T) {
 	eventually(t, "A's check", func() bool {
 		a.client.mu.Lock()
 		defer a.client.mu.Unlock()
-		return a.client.gets == 12
+		return a.client.gets == 18
 	})
 	// Move the clock once, and only between checks. A jump during a check
 	// times out its lookups, and one right after the adoption closes version 1

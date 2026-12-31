@@ -30,6 +30,9 @@ func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 	f.mu.Lock()
 	f.checks++
 	check := f.checks
+	if f.messages != nil {
+		f.messages.expectKeys()
+	}
 	result, err := f.checkOnceLocked(ctx)
 	result.check = check
 	if ctx.Err() == nil {
@@ -308,6 +311,17 @@ func lastFeedKeySequence(set keys.KeySet) uint64 {
 	return set.FeedKeyHistory[len(set.FeedKeyHistory)-1].Sequence
 }
 
+// applyKeySet makes a resolved key set the current one. A fork does not take
+// away the feed key that is already known.
+func (f *Follower) applyKeySet(set keys.KeySet) {
+	if set.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
+		set = mergeForkedKeySet(f.keySet, set)
+	}
+	f.keySet = set
+	f.haveKeySet = true
+	f.noteKeyHistory()
+}
+
 // mergeForkedKeySet combines a verified pre-fork key set with the resolver's
 // fork result. The newer feed key wins; the old key is preserved only when
 // the resolver stopped before it or has no unique key. Key history and fork
@@ -343,34 +357,31 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		err    error
 	)
 	if f.haveRoot {
-		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now)
+		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.keyTurns, f.keySet)
 	} else {
 		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}
+	f.keyTurns++
 	if err != nil && len(result.KeySet.OperatorKey) != keys.PublicKeySize {
 		// The DHT fetch can fail before the resolver runs. The statements
-		// already held are still authoritative for this client, so resolve
-		// them rather than falling back to an older key set. A resolver
-		// result that is already valid (for example a fork with no unique
-		// feed key) is kept as it is.
+		// already held, and those found before the failure, are still
+		// authoritative for this client, so resolve them rather than falling
+		// back to an older key set. A resolver result that is already valid
+		// (for example a fork with no unique feed key) is kept as it is.
 		root := f.root
 		if !f.haveRoot && len(result.Root.Bytes()) > 0 && keys.VerifyRootStatement(f.address, result.Root.Bytes()) {
 			root = result.Root
 		}
 		if len(root.Bytes()) > 0 {
+			for _, item := range result.StatementItems {
+				held = append(held, keys.ObservedStatement{Statement: item.Statement, FirstSeen: now})
+			}
 			fallback := keys.ResolveKeySet(root, held, now)
 			if fallback.OK() {
 				result.KeySet = fallback
 			}
 		}
 	}
-	flushErr := f.flushStagedFirstSeen(staged, now)
-	if err == nil {
-		err = flushErr
-	} else if flushErr != nil {
-		err = errors.Join(err, flushErr)
-	}
-
 	// A root and root item remain usable even if a later bootstrap step (for
 	// example, no feed key named) fails.
 	if len(result.Root.Bytes()) > 0 && keys.VerifyRootStatement(f.address, result.Root.Bytes()) {
@@ -385,23 +396,14 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		}
 	}
 	if result.KeySet.OK() && len(result.KeySet.OperatorKey) == keys.PublicKeySize {
-		if result.KeySet.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
-			f.keySet = mergeForkedKeySet(f.keySet, result.KeySet)
-			if errors.Is(err, feed.ErrNoFeedKeyNamed) {
-				err = flushErr
-			}
-		} else {
-			f.keySet = result.KeySet
-		}
-		f.haveKeySet = true
-		f.noteKeyHistory()
-		for _, statement := range f.keySet.KeyHistoryStatements {
-			if statement.BelongsToFeed(f.address) {
-				f.saveStatementText(f.rememberStatement(statement))
-			}
+		f.applyKeySet(result.KeySet)
+		if f.keySet.HasFeedKey() && errors.Is(err, feed.ErrNoFeedKeyNamed) {
+			err = nil // a fork keeps the feed key from before it
 		}
 	}
-	f.saveStatementItems(result.StatementItems)
+	if acceptErr := f.acceptStatements(result.StatementItems, nil, now); acceptErr != nil {
+		err = errors.Join(err, acceptErr)
+	}
 
 	// The root item is a rebuildable locator cache. Recover it best-effort
 	// without making its absence block the key refresh above.

@@ -102,7 +102,9 @@ func (f *Follower) Leave() {
 // holds the index the current record names, or fetched and refused it. Only such
 // a check can end a quarantine: any other may have missed an entry that lists
 // the dataset again. An index adopted from a peer since the check has not been
-// checked, so held must still be the one the check ended with. TOOT-70 adds the lookups for freezes.
+// checked, so held must still be the one the check ended with. The lookups
+// include the freezes of every trustee key in force. TOOT-70 adds the rule for
+// replaced trustees, whose lookups take turns.
 func completedCheck(result Result, err error, held [20]byte) time.Time {
 	if result.IndexInfoHash != held {
 		return time.Time{}
@@ -160,8 +162,13 @@ func (f *Follower) republish(ctx context.Context) {
 }
 
 // mayRepublish reports whether a statement item belongs to the verified key
-// history and no later statement of the same signer and kind replaces it.
+// history and no later statement of the same signer and kind replaces it. A
+// freeze or a veto takes no place in key history and is re-put for as long as
+// this client follows the feed, and so is a kind this version does not know.
 func (f *Follower) mayRepublish(item feed.StatementItem) bool {
+	if item.Statement.Kind.Side() || !item.Statement.Kind.Known() {
+		return true
+	}
 	if !f.haveKeySet || !hasStatementID(f.keySet.KeyHistoryStatements, item.Statement.StatementID()) {
 		return false
 	}

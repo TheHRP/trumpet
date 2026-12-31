@@ -137,6 +137,7 @@ type appendRun struct {
 	stderr  io.Writer
 
 	verified  index.DirectoryVerification
+	staged    index.DirectoryVerification // the new version
 	address   keys.FeedAddress
 	rootBytes []byte
 	feedKey   keys.Key
@@ -153,6 +154,7 @@ type appendRun struct {
 
 	stagingIndex     string
 	indexTorrent     swarm.Torrent
+	indexOrder       []string
 	indexTorrentTemp string
 	indexInfoHash    [20]byte
 	indexInfoText    string
@@ -504,11 +506,13 @@ func (r *appendRun) stage() error {
 	if err := copyTree(r.work.IndexDir(), stage); err != nil {
 		return fmt.Errorf("publish: stage existing index: %w", err)
 	}
+	statements := append([]keys.Statement(nil), r.verified.KeyStatements...)
+	statements = append(statements, heldStatements(r.work, r.verified.Root, statements, r.now, r.stderr)...)
 	allSegments := make([][]index.Entry, 0, len(r.oldSegments)+len(r.newSegs))
 	allSegments = append(allSegments, r.oldSegments...)
 	allSegments = append(allSegments, r.newSegs...)
 
-	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.verified.KeyStatements, r.verified.Policy, allSegments)
+	written, err := index.WriteDirectoryResult(stage, r.rootBytes, statements, r.verified.Policy, allSegments)
 	if err != nil {
 		return fmt.Errorf("publish: write new index directory: %w", err)
 	}
@@ -522,11 +526,21 @@ func (r *appendRun) stage() error {
 	if err := index.CheckAppendOnly(r.verified.Log, staged.Log); err != nil {
 		return fmt.Errorf("publish: new index is not an append-only extension: %w", err)
 	}
+	r.staged = staged
 	r.finalState = staged.Log.State()
 	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)
 
+	// A side statement can arrive after one with a higher sequence, so the
+	// recorded order of the earlier versions goes before the implied one.
+	order := written.Files
+	prior := publishRun{ctx: r.ctx, work: r.work, root: r.verified.Root, address: r.address, stderr: r.stderr}
+	if recorded, err := prior.priorIndexOrder(); err != nil {
+		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; the index torrent uses the order its files imply\n", err)
+	} else if len(recorded) > 0 {
+		order = append(recorded, written.VersionFiles...)
+	}
 	indexName := "trumpet-index-" + r.verified.Root.StatementID()
-	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return fmt.Errorf("publish: create index torrent: %w", err)
 	}
@@ -536,6 +550,7 @@ func (r *appendRun) stage() error {
 	r.indexInfoHash = indexTorrent.InfoHash
 	r.indexInfoText = dataset.FormatDatasetID(indexTorrent.InfoHash)
 	r.indexTorrent = indexTorrent
+	r.indexOrder = order
 	r.indexTorrentTemp, err = writeTempInWork(r.work, indexTorrent.Metadata, 0o644)
 	if err != nil {
 		return fmt.Errorf("publish: stage index torrent: %w", err)
@@ -656,6 +671,7 @@ func (r *appendRun) commit() error {
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	indexCommitted = true
+	_ = writeIndexOrder(r.work, r.indexOrder)
 	if oldIndexExists {
 		_ = os.RemoveAll(backup)
 	}
@@ -794,7 +810,7 @@ func (r *appendRun) onlineItems() *Online {
 		feedKey:  r.feedKey,
 		address:  r.address,
 		root:     r.verified.Root,
-		verified: r.verified,
+		verified: r.staged,
 		clock:    r.clock,
 		stderr:   r.stderr,
 		saveItem: func(work *WorkDir, name string, item feed.Item) error {

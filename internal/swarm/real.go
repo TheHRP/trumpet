@@ -80,8 +80,8 @@ var (
 // New starts a standalone DHT node, bootstraps it from the public routers and
 // returns a Real backed by it. The caller closes it with Close.
 //
-// New is the DHT-only path used by the network test. A full client, with
-// BitTorrent and DHT on one port, is NewClient.
+// New is the DHT-only path, for `trumpet publish --put-item` and the network
+// test. A full client, with BitTorrent and DHT on one port, is NewClient.
 func New(ctx context.Context) (*Real, error) {
 	server, err := newDHTServer(nil)
 	if err != nil {
