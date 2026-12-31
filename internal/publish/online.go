@@ -1318,14 +1318,17 @@ func (o *Online) putRecord(ctx context.Context) {
 	o.recordPut = true
 }
 
-// statementItems reads the ready-made key-statement items at the root of
-// the work directory. It selects the newest statement per signer and kind
-// among items that belong to this feed, are signed by that signer, and are
-// carried by the verified index. Superseded items are not re-put. An error
+// statementItems returns the ready-made key-statement items of the work
+// directory to put again, at most one for each target: the one with the
+// greatest transport sequence. A freeze, a veto and an unknown kind are always
+// put. A statement that takes a place in key history is put while it is the
+// newest of its signer and kind that the verified index carries, so a
+// superseded item is not. A trustee-signed one that is ahead of the index is
+// put too, because its other signatures may still be on their way. An error
 // means some item files could not be listed; the items returned with it are
 // still valid.
 func (o *Online) statementItems() ([]feed.Item, error) {
-	paths, pathsErr := o.statementItemPaths()
+	held, heldErr := workStatementItems(o.work, o.root, o.verified.KeySet, o.stderr)
 	type group struct {
 		signer string
 		kind   keys.StatementKind
@@ -1340,7 +1343,9 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 	// statement alive after the newer one expires, and an ignored
 	// statement must not suppress a valid one.
 	newest := make(map[group]newestStatement)
+	last := uint64(0)
 	for _, statement := range o.authorizedStatements() {
+		last = max(last, statement.Sequence)
 		if !statement.Kind.Known() {
 			continue
 		}
@@ -1356,59 +1361,29 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 			}
 		}
 	}
-	type candidate struct {
-		item      feed.Item
-		transport int64
+	carried := make(map[string]bool)
+	for _, statement := range o.verified.KeyStatements {
+		carried[statement.StatementID()] = true
 	}
-	selected := make(map[group]candidate)
-	for _, path := range paths {
-		name := filepath.Base(path)
-		item, err := feed.LoadItem(path)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
+	selected := make(map[string]feed.Item)
+	for _, item := range held {
+		id := item.Statement.StatementID()
+		want := newest[group{signer: keys.EncodePublicKey(item.Signer), kind: item.Kind}]
+		switch {
+		case item.Kind.Side() || !item.Kind.Known():
+		case want.id == id && !want.ambiguous:
+		case item.Kind != keys.KindNewFeedKey && !carried[id] && item.Statement.Sequence > last:
+		default:
 			continue
 		}
-		statementBytes, err := feed.ParseStatementValue(item.Value)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
-			continue
-		}
-		statement, err := keys.ParseStatement(statementBytes)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
-			continue
-		}
-		if statement.Feed != o.root.StatementID() {
-			continue
-		}
-		salt, err := feed.StatementSalt(o.root.RootHash(), statement.Kind)
-		if err != nil || !bytes.Equal(item.Salt, salt) {
-			continue
-		}
-		signer := keys.EncodePublicKey(item.Key[:])
-		signed := false
-		for _, valid := range statement.ValidSigners() {
-			if keys.EncodePublicKey(valid) == signer {
-				signed = true
-				break
-			}
-		}
-		if !signed {
-			continue
-		}
-		key := group{signer: signer, kind: statement.Kind}
-		want, ok := newest[key]
-		if !ok || want.ambiguous || want.id != statement.StatementID() {
-			continue
-		}
-		current, ok := selected[key]
-		if !ok || item.Sequence > current.transport {
-			selected[key] = candidate{item: item.Clone(), transport: item.Sequence}
+		target := string(item.Item.Key[:]) + string(item.Item.Salt)
+		if current, ok := selected[target]; !ok || item.Item.Sequence > current.Sequence {
+			selected[target] = item.Item
 		}
 	}
 	items := make([]feed.Item, 0, len(selected))
-	for _, candidate := range selected {
-		items = append(items, candidate.item)
+	for _, item := range selected {
+		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if c := bytes.Compare(items[i].Key[:], items[j].Key[:]); c != 0 {
@@ -1416,7 +1391,7 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		}
 		return bytes.Compare(items[i].Salt, items[j].Salt) < 0
 	})
-	return items, pathsErr
+	return items, heldErr
 }
 
 // authorizedStatements returns the statements the key resolver accepted:
@@ -1436,40 +1411,6 @@ func (o *Online) authorizedStatements() []keys.Statement {
 		}
 	}
 	return statements
-}
-
-// statementItemPaths returns the ready-made item files directly in the work
-// directory and in its optional dht-items directory, in a stable order. A
-// missing file or directory is normal; any other read failure is returned
-// with the paths that could be listed.
-func (o *Online) statementItemPaths() ([]string, error) {
-	var paths []string
-	var errs []error
-	for _, dir := range []string{o.work.Root, filepath.Join(o.work.Root, "dht-items")} {
-		entries, err := os.ReadDir(dir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), statementItemSuffix) {
-				continue
-			}
-			path := filepath.Join(dir, entry.Name())
-			info, err := os.Lstat(path)
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					errs = append(errs, err)
-				}
-				continue
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			paths = append(paths, path)
-		}
-	}
-	sort.Strings(paths)
-	return paths, errors.Join(errs...)
 }
 
 func (o *Online) printStatus() {

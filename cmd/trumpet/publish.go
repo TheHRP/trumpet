@@ -43,7 +43,20 @@ const publishUsage = `usage: trumpet publish <dir> [--collection <name>] [--weig
 
        trumpet publish --repair-root-item [--work-dir <path>] --feed-key <file>
   restore root.item with the address hint's feed key
+
+       trumpet publish --put-item <item file>... [--work-dir <path>]
+  put ready-made key-statement items into the DHT from any machine, with no
+  private key; with --work-dir, that archive also keeps and re-puts them
 `
+
+// openDHT starts the DHT client of --put-item. Tests replace it.
+var openDHT = func(ctx context.Context) (swarm.DHT, func(), error) {
+	client, err := swarm.New(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return client, client.Close, nil
+}
 
 // publishSignalContext returns a context cancelled by the first interrupt
 // and restores the default signal action so a second interrupt terminates
@@ -81,6 +94,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	seedOnly := flags.Bool("seed-only", false, "seed the existing index and datasets and re-put the DHT items; do not pack")
 	status := flags.Bool("status", false, "with --seed-only: print the verified holders of each dataset once and exit")
 	repairRootItem := flags.Bool("repair-root-item", false, "restore root.item with the address hint's feed key")
+	putItem := flags.Bool("put-item", false, "put ready-made key-statement item files into the DHT")
 	port := flags.Int("port", 0, "BitTorrent and DHT port for the online half (default 42069)")
 	positional, rest := reorderPublishArgs(args)
 	if err := flags.Parse(append(rest, positional...)); err != nil {
@@ -115,6 +129,40 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "trumpet publish: --export-head and --append cannot be used together")
 		flags.Usage()
 		return 2
+	}
+	if *putItem {
+		invalid, keep := "", ""
+		flags.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "put-item":
+			case "work-dir":
+				keep = *workDir
+			default:
+				invalid = f.Name
+			}
+		})
+		if invalid != "" {
+			fmt.Fprintf(stderr, "trumpet publish: --%s cannot be used with --put-item\n", invalid)
+			flags.Usage()
+			return 2
+		}
+		if flags.NArg() == 0 {
+			fmt.Fprintln(stderr, "trumpet publish: --put-item requires at least one item file")
+			flags.Usage()
+			return 2
+		}
+		ctx, stop := publishSignalContext()
+		defer stop()
+		if err := publish.PutItems(ctx, publish.PutItemsOptions{
+			Paths:   flags.Args(),
+			WorkDir: keep,
+			Open:    openDHT,
+			Stdout:  stdout,
+		}); err != nil {
+			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	if *repairRootItem {
 		invalid := ""
@@ -481,7 +529,7 @@ func publishFlagTakesValue(arg string) bool {
 		name = name[:equals]
 	}
 	switch name {
-	case "copy", "no-seed", "seed-only", "status", "repair-root-item", "append", "h", "help":
+	case "copy", "no-seed", "seed-only", "status", "repair-root-item", "put-item", "append", "h", "help":
 		return false
 	}
 	return true

@@ -1,0 +1,290 @@
+package publish
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// statementItemsDir is the folder of the work directory that holds ready-made
+// key-statement items. Items directly in the work directory count too.
+const statementItemsDir = "dht-items"
+
+// statementItemPaths returns the ready-made item files directly in the work
+// directory and in its optional dht-items directory, in a stable order. A
+// missing file or directory is normal; any other read failure is returned
+// with the paths that could be listed.
+func statementItemPaths(work *WorkDir) ([]string, error) {
+	var paths []string
+	var errs []error
+	for _, dir := range []string{work.Root, filepath.Join(work.Root, statementItemsDir)} {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), statementItemSuffix) {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			info, err := os.Lstat(path)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	return paths, errors.Join(errs...)
+}
+
+// workStatementItems reads the key-statement items the work directory holds
+// and returns those that pass the checks a follower makes. An item for another
+// feed is skipped and any other bad one is reported. An error means some files
+// could not be listed; the items returned with it are still valid.
+func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet, stderr io.Writer) ([]feed.StatementItem, error) {
+	paths, pathsErr := statementItemPaths(work)
+	signers := feed.SignersOf(root, set)
+	var items []feed.StatementItem
+	for _, path := range paths {
+		item, err := feed.LoadItem(path)
+		var accepted feed.StatementItem
+		if err == nil {
+			accepted, err = feed.AcceptStatementItem(item, root.RootHash(), signers)
+		}
+		switch {
+		case err == nil:
+			items = append(items, accepted)
+		case errors.Is(err, feed.ErrWrongSalt), errors.Is(err, feed.ErrStatementFeed):
+		case stderr != nil:
+			fmt.Fprintf(stderr, "trumpet publish: %s: %v\n", filepath.Base(path), err)
+		}
+	}
+	return items, pathsErr
+}
+
+// heldStatements returns the statements among the work directory's items that
+// the next index version must add to carried, the ones it has already. The
+// signature lines of one statement's items are put together. The bytes of a
+// statement in an index never change, so a statement waits, with a note, until
+// it has enough signatures; and one that takes a place in key history waits
+// until it is the only one that extends that history.
+func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.Statement, now time.Time, stderr io.Writer) ([]keys.Statement, error) {
+	observed := make([]keys.ObservedStatement, 0, len(carried))
+	done := make(map[string]bool, len(carried))
+	for _, statement := range carried {
+		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: now})
+		done[statement.StatementID()] = true
+	}
+	set := keys.ResolveKeySet(root, observed, now)
+	items, err := workStatementItems(work, root, set, stderr)
+	if err != nil {
+		return nil, fmt.Errorf("publish: read key-statement items: %w", err)
+	}
+
+	held := make(map[string]keys.Statement)
+	for _, item := range items {
+		id := item.Statement.StatementID()
+		if done[id] {
+			continue
+		}
+		statement, ok := held[id]
+		if !ok {
+			statement = item.Statement
+			statement.Signatures = nil
+		}
+		statement.Signatures = append(statement.Signatures, item.Statement.Signatures...)
+		held[id] = statement
+	}
+	waiting := make([]keys.Statement, 0, len(held))
+	for _, statement := range held {
+		statement, err := feed.CheckStatement(statement, root.RootHash(), feed.SignersOf(root, set))
+		if err != nil {
+			return nil, err
+		}
+		waiting = append(waiting, statement)
+	}
+	sort.Slice(waiting, func(i, j int) bool {
+		if waiting[i].Sequence != waiting[j].Sequence {
+			return waiting[i].Sequence < waiting[j].Sequence
+		}
+		return waiting[i].StatementID() < waiting[j].StatementID()
+	})
+
+	var added []keys.Statement
+	rivals := make(map[string]int)
+	ready := waiting[:0]
+	for _, statement := range waiting {
+		if reason := statementWaits(statement, set.OperatorKey, set.TrusteeKeys); reason != "" {
+			fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: %s\n", statement.Kind.Name(), statement.StatementID(), reason)
+			continue
+		}
+		if statement.Kind.Known() && !statement.Kind.Side() {
+			rivals[statement.Previous]++
+		}
+		ready = append(ready, statement)
+	}
+	for _, statement := range ready {
+		if statement.Kind.Known() && !statement.Kind.Side() {
+			trial := append(observed[:len(observed):len(observed)], keys.ObservedStatement{Statement: statement, FirstSeen: now})
+			next := keys.ResolveKeySet(root, trial, now)
+			last := len(next.KeyHistoryStatements) - 1
+			if rivals[statement.Previous] > 1 || next.Forked || last < 0 || next.KeyHistoryStatements[last].StatementID() != statement.StatementID() {
+				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history\n", statement.Kind.Name(), statement.StatementID())
+				continue
+			}
+			observed = trial
+		}
+		added = append(added, statement)
+	}
+	return added, nil
+}
+
+// statementWaits says why statement cannot go into an index yet, or "". Nothing
+// says how many signatures an unknown kind needs, so one never waits.
+func statementWaits(statement keys.Statement, operator ed25519.PublicKey, trustees []ed25519.PublicKey) string {
+	if !statement.Kind.Known() {
+		return ""
+	}
+	authorization, err := statement.Authorize(operator, trustees)
+	switch {
+	case err != nil:
+		return authorization.Reason
+	case statement.Kind == keys.KindNewFeedKey:
+		return "give it with --key-statement"
+	case statement.Activation == keys.ActivationImmediate && authorization.Threshold != keys.TrusteeThresholdImmediate:
+		return fmt.Sprintf("%d trustee signatures, need 4 for activation %s", authorization.TrusteeSignatures, statement.Activation)
+	}
+	return ""
+}
+
+// PutItemsOptions names the item files PutItems puts into the DHT.
+type PutItemsOptions struct {
+	Paths []string
+	// WorkDir, when set, is an archive work directory that also keeps a copy
+	// of each item. Its seeding process re-puts them.
+	WorkDir string
+	// Open starts the DHT client and returns the function that closes it. It
+	// is called after every file is checked.
+	Open   func(context.Context) (swarm.DHT, func(), error)
+	Clock  Clock
+	Stdout io.Writer
+}
+
+// PutItems puts ready-made key-statement items into the DHT. It needs no
+// private key and no feed address, so any machine can run it. Nothing is put
+// unless every file is a complete item whose signer signed the statement in it;
+// followers decide whether that signer counts.
+func PutItems(ctx context.Context, options PutItemsOptions) error {
+	if len(options.Paths) == 0 {
+		return errors.New("publish: --put-item requires at least one item file")
+	}
+	items := make([]feed.StatementItem, 0, len(options.Paths))
+	for _, path := range options.Paths {
+		item, err := feed.LoadItem(path)
+		if err != nil {
+			return fmt.Errorf("publish: item %q: %w", path, err)
+		}
+		if len(item.Salt) != feed.StatementSaltSize {
+			return fmt.Errorf("publish: item %q: %w: not a key-statement item", path, feed.ErrWrongSalt)
+		}
+		root := [32]byte(item.Salt[len(feed.StatementSaltPrefix):])
+		signer := []ed25519.PublicKey{item.Key[:]}
+		accepted, err := feed.AcceptStatementItem(item, root, feed.StatementSigners{Operators: signer, Trustees: signer})
+		if err != nil {
+			return fmt.Errorf("publish: item %q: %w", path, err)
+		}
+		items = append(items, accepted)
+	}
+	if options.WorkDir != "" {
+		if err := keepItems(options.WorkDir, items); err != nil {
+			return err
+		}
+	}
+	client, closeClient, err := options.Open(ctx)
+	if err != nil {
+		return fmt.Errorf("publish: start DHT client: %w", err)
+	}
+	defer closeClient()
+	clock := options.Clock
+	if clock == nil {
+		clock = systemClock{}
+	}
+	var errs []error
+	for i, item := range items {
+		if err := feed.PutStatementItem(ctx, timedDHT{DHT: client, clock: clock}, item.Item); err != nil {
+			errs = append(errs, fmt.Errorf("publish: put %q: %w", options.Paths[i], err))
+			continue
+		}
+		fmt.Fprintf(options.Stdout, "put %s %s signed by %s\n", item.Kind.Name(), item.Statement.StatementID(), keys.EncodePublicKey(item.Signer))
+	}
+	return errors.Join(errs...)
+}
+
+// keepItems copies items for the feed of the work directory at path into its
+// dht-items folder. It takes no lock: each copy appears complete under its
+// name, so it can run beside the process that seeds the archive, which reads the
+// folder again before each re-put.
+func keepItems(path string, items []feed.StatementItem) error {
+	work, err := OpenWorkDir(path, false)
+	if err != nil {
+		return err
+	}
+	rootBytes, err := readFileIfRegular(filepath.Join(work.IndexDir(), index.IndexRootFile))
+	if err != nil {
+		return fmt.Errorf("publish: read root statement: %w", err)
+	}
+	root, err := keys.ParseRootStatement(rootBytes)
+	if err != nil {
+		return fmt.Errorf("publish: parse root statement: %w", err)
+	}
+	for _, item := range items {
+		if item.Statement.Feed != root.StatementID() {
+			return fmt.Errorf("publish: statement %s: %w", item.Statement.StatementID(), feed.ErrStatementFeed)
+		}
+	}
+	dir := filepath.Join(work.Root, statementItemsDir)
+	if err := ensureRealDir(dir, true); err != nil {
+		return err
+	}
+	for _, item := range items {
+		name := fmt.Sprintf("%s-%s-%d%s", item.Statement.StatementID(), keys.EncodePublicKey(item.Signer), item.Item.Sequence, statementItemSuffix)
+		if err := keepItem(dir, name, item.Item); err != nil {
+			return fmt.Errorf("publish: keep item: %w", err)
+		}
+	}
+	return nil
+}
+
+func keepItem(dir, name string, item feed.Item) error {
+	temporary, err := os.CreateTemp(dir, ".item-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temporary.Name())
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := feed.SaveItem(temporary.Name(), item); err != nil {
+		return err
+	}
+	return os.Rename(temporary.Name(), filepath.Join(dir, name))
+}

@@ -1,0 +1,302 @@
+package publish
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// testFreeze is a freeze of the feed key by the trustees whose seeds are given.
+// It hangs from previous.
+func testFreeze(t *testing.T, id testIdentity, sequence uint64, previous string, seeds ...byte) keys.Statement {
+	t.Helper()
+	statement, err := keys.NewFreezeStatement(id.root.StatementID(), sequence, previous, id.feed.PublicKey(), id.root.StatementID(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range seeds {
+		statement = statement.AddSignature(testKey(t, seed))
+	}
+	return statement
+}
+
+// saveTestItem writes the item of one trustee, with only that trustee's line
+// when alone is set.
+func saveTestItem(t *testing.T, dir string, statement keys.Statement, seed byte, transport int64, alone bool) string {
+	t.Helper()
+	if alone {
+		statement.Signatures = nil
+		statement = statement.AddSignature(testKey(t, seed))
+	}
+	item, err := feed.SignStatementItem(statement, testKey(t, seed), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, strings.Join([]string{statement.StatementID(), testKey(t, seed).PublicKeyText()}, "-")+statementItemSuffix)
+	writeTestFile(t, path, nil, 0o600)
+	if err := feed.SaveItem(path, item); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func indexStatementIDs(t *testing.T, work string, id testIdentity) (ids []string) {
+	t.Helper()
+	verified := verifyWorkIndex(t, work, idAddress(t, id))
+	for _, statement := range verified.KeyStatements {
+		ids = append(ids, statement.StatementID())
+	}
+	if !bytes.Equal(verified.KeySet.FeedKey, id.feed.PublicKey()) {
+		t.Fatal("the feed key changed")
+	}
+	return ids
+}
+
+// torrentOrder returns the files of the index torrent, which must match the
+// index directory.
+func torrentOrder(t *testing.T, work string) []string {
+	t.Helper()
+	info, err := swarm.ReadMetadata(readTestPath(t, filepath.Join(work, IndexTorrentFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.ValidateDirectoryFileOrderContents(filepath.Join(work, IndexDirectory), info.Files); err != nil {
+		t.Fatalf("index torrent order: %v", err)
+	}
+	return info.Files
+}
+
+// The next version of the index gets every statement that the work directory
+// holds, once it has enough signatures, and the earlier versions keep their
+// place in the torrent.
+func TestNextIndexVersionCarriesHeldStatements(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	items := filepath.Join(work, statementItemsDir)
+	publish := func() (Result, string) {
+		t.Helper()
+		var stderr bytes.Buffer
+		options := id.options(source, work)
+		options.Stderr = &stderr
+		result, err := Run(context.Background(), options)
+		if err != nil {
+			t.Fatalf("Run: %v\n%s", err, stderr.String())
+		}
+		return result, stderr.String()
+	}
+
+	// Each trustee signed alone. Two are too few.
+	freeze := testFreeze(t, id, 2, id.statement.StatementID(), 1, 2, 3)
+	saveTestItem(t, items, freeze, 1, 5, true)
+	saveTestItem(t, items, freeze, 2, 5, true)
+	if result, stderr := publish(); !result.NothingNew || !strings.Contains(stderr, "freeze: 2 trustee signatures, need 3") {
+		t.Fatalf("a freeze with two signatures: nothing new = %v\n%s", result.NothingNew, stderr)
+	}
+	saveTestItem(t, items, freeze, 3, 5, true)
+	before := torrentOrder(t, work)
+	if result, _ := publish(); result.NothingNew || result.NewStatements != 1 {
+		t.Fatalf("a freeze with three signatures: %+v", result)
+	}
+	if !slices.Contains(indexStatementIDs(t, work, id), freeze.StatementID()) {
+		t.Fatal("the index does not carry the freeze")
+	}
+	after := torrentOrder(t, work)
+	if !slices.Equal(after[:len(before)], before) {
+		t.Fatalf("the earlier version moved in the torrent: %q then %q", before, after)
+	}
+	if result, stderr := publish(); !result.NothingNew || stderr != "" {
+		t.Fatalf("a carried freeze is new again: %+v\n%s", result, stderr)
+	}
+
+	// Two statements for one place in key history wait. One alone goes in.
+	replacement := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	rival, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	immediate, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 3, replacement.StatementID(), testKey(t, 61).PublicKey(), keys.ActivationImmediate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		rival, immediate = rival.AddSignature(testKey(t, seed)), immediate.AddSignature(testKey(t, seed))
+	}
+	saveTestItem(t, items, replacement, 1, 6, false)
+	path := saveTestItem(t, items, rival, 1, 6, false)
+	if result, stderr := publish(); !result.NothingNew || strings.Count(stderr, "not the one statement") != 2 {
+		t.Fatalf("two rivals: nothing new = %v\n%s", result.NothingNew, stderr)
+	}
+	writeTestFile(t, path, readTestPath(t, saveTestItem(t, items, immediate, 1, 7, false)), 0o600)
+	result, stderr := publish()
+	if ids := indexStatementIDs(t, work, id); result.NewStatements != 1 || !slices.Contains(ids, replacement.StatementID()) ||
+		!strings.Contains(stderr, "3 trustee signatures, need 4 for activation immediate") {
+		t.Fatalf("one replacement and an immediate one with three signatures: %+v, index has %q\n%s", result, ids, stderr)
+	}
+}
+
+// A takedown takes the held statements along. The freeze has a lower sequence
+// than a statement of an earlier version, so only the recorded order puts it
+// into the new version.
+func TestAppendCarriesHeldStatements(t *testing.T) {
+	id, source, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(source)
+	replacement := filepath.Join(base, "replacement.txt")
+	writeTestFile(t, replacement, testTrusteeStatementChain(t, id, 2, 2, id.statement)[0].Encode(), 0o644)
+	options := id.options(source, work)
+	options.KeyStatementPaths = []string{replacement}
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	before := torrentOrder(t, work)
+
+	freeze := testFreeze(t, id, 1, id.root.StatementID(), 1, 2, 3)
+	saveTestItem(t, work, freeze, 1, 5, false)
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	entryPath := filepath.Join(base, "retire.entry")
+	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	var stderr bytes.Buffer
+	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{entryPath}, NoSeed: true, Now: testNow, Stderr: &stderr}); err != nil {
+		t.Fatalf("Append: %v\n%s", err, stderr.String())
+	}
+	if !slices.Contains(indexStatementIDs(t, work, id), freeze.StatementID()) {
+		t.Fatalf("the index does not carry the freeze\n%s", stderr.String())
+	}
+	after := torrentOrder(t, work)
+	if !slices.Equal(after[:len(before)], before) || !slices.Contains(after[len(before):], index.KeyStatementPath(freeze)) {
+		t.Fatalf("torrent order %q then %q\n%s", before, after, stderr.String())
+	}
+	// The next run, which publishes the retired file again, keeps that order.
+	if _, err := Run(context.Background(), id.options(source, work)); err != nil {
+		t.Fatal(err)
+	}
+	if again := torrentOrder(t, work); !slices.Equal(again[:len(after)], after) {
+		t.Fatalf("the torrent order changed to %q", again)
+	}
+}
+
+func TestSuppliedFreezeNeedsItsSignatures(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	path := filepath.Join(filepath.Dir(source), "freeze.txt")
+	writeTestFile(t, path, testFreeze(t, id, 2, id.statement.StatementID(), 1, 2).Encode(), 0o644)
+	options := id.options(source, work)
+	options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "2 trustee signatures, need 3") {
+		t.Fatalf("Run = %v, want a refusal", err)
+	}
+}
+
+// PutItems needs no key and no work directory. The archive that is seeding puts
+// the items it keeps again after they lapse.
+func TestPutItemsAndPutThemAgain(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	base := filepath.Dir(source)
+	freeze := testFreeze(t, id, 2, id.statement.StatementID(), 1, 2, 3)
+	unknown, err := keys.NewStatement("future-kind", id.root.StatementID(), 2, id.statement.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown = unknown.AddSignature(testKey(t, 4))
+	salt := append(append([]byte(feed.StatementSaltPrefix), rootHash(id)...), 9)
+	unknownItem := feed.Item{Salt: salt, Sequence: 1, Value: feed.EncodeStatementValue(unknown.Encode())}
+	copy(unknownItem.Key[:], testKey(t, 4).PublicKey())
+	copy(unknownItem.Signature[:], testKey(t, 4).Sign(swarm.SigningBytes(salt, 1, unknownItem.Value)))
+	unknownPath := filepath.Join(base, "unknown"+statementItemSuffix)
+	if err := feed.SaveItem(unknownPath, unknownItem); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{unknownPath}
+	for _, seed := range []byte{1, 2, 3} {
+		paths = append(paths, saveTestItem(t, base, freeze, seed, 5, false))
+	}
+
+	dht := swarm.NewFake()
+	put := func(workDir string, paths ...string) (string, error) {
+		var stdout bytes.Buffer
+		err := PutItems(context.Background(), PutItemsOptions{
+			Paths:   paths,
+			WorkDir: workDir,
+			Open:    func(context.Context) (swarm.DHT, func(), error) { return dht, func() {}, nil },
+			Clock:   &onlineTestClock{now: testNow},
+			Stdout:  &stdout,
+		})
+		return stdout.String(), err
+	}
+	stored := func(dht swarm.DHT) (count int) {
+		for _, path := range paths {
+			item, err := feed.LoadItem(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if value, _, _, err := dht.GetMutable(context.Background(), item.Key, item.Salt); err == nil && bytes.Equal(value, item.Value) {
+				count++
+			}
+		}
+		return count
+	}
+	if stdout, err := put("", paths...); err != nil || strings.Count(stdout, freeze.StatementID()) != 3 || stored(dht) != 4 {
+		t.Fatalf("PutItems = %v, %d items stored\n%s", err, stored(dht), stdout)
+	}
+
+	// One bad file stops everything, and so does another feed's work directory.
+	dht = swarm.NewFake()
+	root := filepath.Join(base, "root"+statementItemSuffix)
+	writeTestFile(t, root, readTestPath(t, filepath.Join(work, rootItemFileName)), 0o600)
+	if _, err := put("", paths[0], root); !errors.Is(err, feed.ErrWrongSalt) || stored(dht) != 0 {
+		t.Fatalf("PutItems with a root item = %v, %d items stored", err, stored(dht))
+	}
+	other := id
+	other.root, err = keys.NewRootStatement(id.root.TrusteeKeys, id.root.OperatorKey, "open", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := saveTestItem(t, base, testFreeze(t, other, 1, other.root.StatementID(), 1), 1, 5, false)
+	if _, err := put(work, paths[0], foreign); !errors.Is(err, feed.ErrStatementFeed) || stored(dht) != 0 {
+		t.Fatalf("PutItems for another feed = %v, %d items stored", err, stored(dht))
+	}
+
+	if _, err := put(work, paths...); err != nil {
+		t.Fatal(err)
+	}
+	fake := swarm.NewFakeSwarm()
+	client := fake.NewClient(swarm.FakeClientConfig{DataDir: work})
+	defer client.Close()
+	var stdout, stderr bytes.Buffer
+	online := startOnlineForTest(t, work, id.keyPath, client, &onlineTestClock{now: testNow}, &stdout, &stderr)
+	defer online.Close()
+	fake.DHT.LoseAll()
+	online.republish(context.Background())
+	if stored(fake.DHT) != 4 {
+		t.Fatalf("the archive put %d of 4 items again\n%s", stored(fake.DHT), stderr.String())
+	}
+}
+
+func rootHash(id testIdentity) []byte {
+	hash := id.root.RootHash()
+	return hash[:]
+}
+
+// A trustee's replacement statement is put while the index does not carry it
+// yet, because the other signatures may still be on their way.
+func TestStatementAheadOfTheIndexIsPut(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	ahead := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	stale, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 1, id.root.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveTestItem(t, work, ahead, 1, 5, true)
+	saveTestItem(t, work, stale.AddSignature(testKey(t, 2)), 2, 5, false)
+	online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verifyWorkIndex(t, work, idAddress(t, id))}
+	items, err := online.statementItems()
+	if err != nil || len(items) != 1 || !bytes.Equal(items[0].Key[:], testKey(t, 1).PublicKey()) {
+		t.Fatalf("statementItems = %d items, %v; want the one ahead of the index", len(items), err)
+	}
+}

@@ -623,7 +623,20 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 		existingNames[name] = true
 		r.statements = append(r.statements, statement)
 		r.newStmts = append(r.newStmts, statement)
+		if statement.Kind.Side() {
+			// Its bytes cannot change once an index carries it, so signatures
+			// that come later would never reach that index.
+			if reason := statementWaits(statement, r.root.OperatorKey, r.root.TrusteeKeys); reason != "" {
+				return fmt.Errorf("publish: key statement %s cannot go into the index: %s", statement.StatementID(), reason)
+			}
+		}
 	}
+	held, err := heldStatements(r.work, r.root, r.statements, r.now, r.stderr)
+	if err != nil {
+		return err
+	}
+	r.statements = append(r.statements, held...)
+	r.newStmts = append(r.newStmts, held...)
 
 	observed := make([]keys.ObservedStatement, 0, len(r.statements))
 	for _, statement := range r.statements {
@@ -931,17 +944,11 @@ func (r *publishRun) finish() (Result, error) {
 	hasPriorOrder := false
 	if !r.first {
 		var err error
-		priorOrder, hasPriorOrder, err = r.currentIndexOrder()
+		priorOrder, err = r.priorIndexOrder()
 		if err != nil {
 			return result, err
 		}
-		if !hasPriorOrder {
-			priorOrder, err = r.reconstructedIndexOrder()
-			if err != nil {
-				return result, err
-			}
-			hasPriorOrder = len(priorOrder) > 0
-		}
+		hasPriorOrder = len(priorOrder) > 0
 	}
 
 	allSegments := make([][]index.Entry, 0, len(r.existingSegs)+len(r.newDataSegs)+len(r.newCatSegs))
@@ -1121,15 +1128,9 @@ func (r *publishRun) writeNextRecordSequence() error {
 // deleted cache harmless on a run that has nothing new to publish: unchanged
 // files are left byte-for-byte alone, and a missing or stale one is rewritten.
 func (r *publishRun) repairMetadata() error {
-	order, authoritative, err := r.currentIndexOrder()
+	order, err := r.priorIndexOrder()
 	if err != nil {
 		return err
-	}
-	if !authoritative {
-		order, err = r.reconstructedIndexOrder()
-		if err != nil {
-			return err
-		}
 	}
 	if len(order) == 0 {
 		return errors.New("publish: index directory has no payload files")
@@ -1234,6 +1235,16 @@ func (r *publishRun) repairMetadata() error {
 		}
 	}
 	return nil
+}
+
+// priorIndexOrder returns the file order of the index already in the work
+// directory: the recorded one, or else the one its files imply.
+func (r *publishRun) priorIndexOrder() ([]string, error) {
+	order, authoritative, err := r.currentIndexOrder()
+	if err != nil || authoritative {
+		return order, err
+	}
+	return r.reconstructedIndexOrder()
 }
 
 // currentIndexOrder reads the work directory's index torrent and index-order

@@ -3,6 +3,8 @@ package feed
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -19,6 +21,8 @@ func TestStatementSalts(t *testing.T) {
 		{keys.KindNewFeedKey, 0x01},
 		{keys.KindNewTrustee, 0x02},
 		{keys.KindNewOperatorKey, 0x03},
+		{keys.KindFreeze, 0x04},
+		{keys.KindVeto, 0x05},
 	}
 	for _, tc := range cases {
 		salt, err := StatementSalt(root, tc.kind)
@@ -221,5 +225,71 @@ func TestSignStatementItemPacksSignatures(t *testing.T) {
 	}
 	if len(carried) != 5 || len(statement.Signatures) != 5 {
 		t.Fatalf("items carry %d signers, want 5", len(carried))
+	}
+}
+
+// The freeze of ARCHITECTURE.md, "Worked test vector for key compromise", as
+// trustee 1 puts it.
+func TestFreezeItemMatchesTheDocumentedExample(t *testing.T) {
+	const freeze = "trumpet-statement 1\n" +
+		"feed=l5ytgesl7hhrzas34hugb3c7eecknymfadti5ngyvl7htlwxpfxq sequence=3 previous=pv6fy6xu2u7jb3p62cbuckppr6b2hjrer5aratsbaeqvw5txo5za kind=freeze feed-key=klmtavwbtnekb2qkjtjg7hxp72gxwupf7jmbb3f6ozxr2kh2ztzq feed-after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q operator=3cl3egmsoia47ntztd3msownh57wqzp2ne6kjs64x5ejcsdn553q operator-after=i5knrqhhh6tdrt2nfbglqcfu3xhgvip3tpw3s5qu63w5srawtd3q\n" +
+		"signature fnyyleaitxfxowto75gbbtfnegp4zdpx3km7uvb4njymym4md2ka mfyjkgyysal22lfhamiebfu2kvrbtjpr7re6jns3blngz7ktnxj5ps7lwxczovwzbd7g3refqtykwlz2giqpr6ydzxaxopx5kmlfiaa\n" +
+		"signature n6ttzlzo2xd72nazjwv5slyn3zjhdckhkccjpwg3jok6ycpjvw3a y6yjigvqhql72sabq77hlpoedmvken22lnqpxd4miczw7jhmqfkmnoa6ndge77ucov5y3txfsalpxbmrwed2e763fgzbattsxms2way\n" +
+		"signature 6jxufkedxp7fsaedxsjbqagttoofctbl23jnymzip6orwgcyt2pa ty76sc4i4s4ujdqizd2ofvd7j467z3upo47wmwsl4pvm6kjkyqahswd3qwnrd77jd56ayrjjwknpewpwtpkimxrfumo5qsau6o4eqaa\n"
+	statement, err := keys.ParseStatement([]byte(freeze))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustee1, err := keys.NewFromSeed(testBytes(t, "1317b193d1915e5a9a77c4c9b572c8cd621c56f5834d2c4a9a7eff5a4937e60e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := SignStatementItem(statement, trustee1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := itemTarget(item.Key, item.Salt)
+	if got := hex.EncodeToString(target[:]); got != "6e3cd7d5d0245878fe5a8c4ea76db65cb49ef32a" || len(item.Value) != 924 || len(item.Salt) != 54 {
+		t.Fatalf("target %s, value of %d bytes, salt of %d", got, len(item.Value), len(item.Salt))
+	}
+	if file, err := ParseStatementValue(item.Value); err != nil || string(file) != freeze {
+		t.Fatalf("value holds %q, %v", file, err)
+	}
+	root := [32]byte(item.Salt[len(StatementSaltPrefix):])
+	accepted, err := AcceptStatementItem(item, root, StatementSigners{Trustees: []ed25519.PublicKey{trustee1.PublicKey()}})
+	if err != nil || accepted.Statement.StatementID() != statement.StatementID() || len(accepted.Statement.Signatures) != 1 {
+		t.Fatalf("accepted %d signature lines, %v; want only the named trustee's", len(accepted.Statement.Signatures), err)
+	}
+	if _, err := AcceptStatementItem(item, root, StatementSigners{Operators: []ed25519.PublicKey{trustee1.PublicKey()}}); !errors.Is(err, ErrUnknownSigner) {
+		t.Fatalf("a freeze by the operator key: %v, want ErrUnknownSigner", err)
+	}
+}
+
+// A check looks up every slot of the keys in force and at most eight others,
+// and a few checks reach all of them.
+func TestSlotsTakeTurns(t *testing.T) {
+	keyOf := func(n byte) ed25519.PublicKey { return bytes.Repeat([]byte{n}, keys.PublicKeySize) }
+	signers := StatementSigners{Operators: []ed25519.PublicKey{keyOf(1), keyOf(2)}, seats: 5}
+	for i := range byte(9) {
+		signers.Trustees = append(signers.Trustees, keyOf(10+i))
+	}
+	// Four replaced trustees with three kinds, and one operator key with two.
+	const inForce, others = 17, 14
+	seen := make(map[string]bool)
+	for turn := range int64(2) {
+		slots := signers.slots(turn)
+		if len(slots) != inForce+maxOtherSlots {
+			t.Fatalf("check %d looks up %d slots, want %d", turn, len(slots), inForce+maxOtherSlots)
+		}
+		for _, slot := range slots {
+			seen[string(slot.signer)+string(slot.kind)] = true
+		}
+	}
+	if len(seen) != inForce+others {
+		t.Fatalf("two checks looked up %d slots, want all %d", len(seen), inForce+others)
+	}
+	signers.Operators, signers.Trustees = signers.Operators[:1], signers.Trustees[:5]
+	if slots := signers.slots(7); len(slots) != inForce {
+		t.Fatalf("%d slots with no replaced key, want %d", len(slots), inForce)
 	}
 }

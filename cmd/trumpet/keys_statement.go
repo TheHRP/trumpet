@@ -27,6 +27,16 @@ const keysStatementOperatorUsage = `usage: trumpet keys statement operator --roo
   create an unsigned new-operator-key statement (activation defaults to delayed)
 `
 
+const keysStatementFreezeUsage = `usage: trumpet keys statement freeze --root <root file> --out <file> [--feed-key <public key> --feed-after <entry hash>] [--operator <public key> --operator-after <entry hash>] [--sequence <n>] [--previous <Statement ID>]
+  create an unsigned freeze of the feed key, the operator key or both
+  each -after is the last good entry by that key (its Entry hash), or the root Statement ID for none
+  --previous is the last good statement in key history, and --sequence is one more than its sequence
+`
+
+const keysStatementVetoUsage = `usage: trumpet keys statement veto --statement <statement file> --out <file>
+  create an unsigned veto of a waiting operator or trustee replacement
+`
+
 const keysSignUsage = `usage: trumpet keys sign --key <private key file> --in <statement> --out <statement> [--root <root file>] [--in-place]
   add one signature to a key statement; --in-place with the same --in and --out allows replacing the file
 `
@@ -40,7 +50,7 @@ const keysShowUsage = `usage: trumpet keys show [--root <root file>] [--statemen
 // network, a feed address or a data directory.
 func runKeysStatement(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "trumpet keys statement: a kind is required: feed-key, trustee or operator")
+		fmt.Fprintln(stderr, "trumpet keys statement: a kind is required: feed-key, trustee, operator, freeze or veto")
 		return 2
 	}
 
@@ -51,8 +61,12 @@ func runKeysStatement(args []string, stdout, stderr io.Writer) int {
 		return runKeysStatementTrustee(args[1:], stdout, stderr)
 	case "operator", "new-operator-key":
 		return runKeysStatementOperator(args[1:], stdout, stderr)
+	case "freeze":
+		return runKeysStatementFreeze(args[1:], stdout, stderr)
+	case "veto":
+		return runKeysStatementVeto(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "trumpet keys statement: unknown kind %q (want feed-key, trustee or operator)\n", args[0])
+		fmt.Fprintf(stderr, "trumpet keys statement: unknown kind %q (want feed-key, trustee, operator, freeze or veto)\n", args[0])
 		return 2
 	}
 }
@@ -191,6 +205,90 @@ func runKeysStatementOperator(args []string, stdout, stderr io.Writer) int {
 		return keysOneLineError(stderr, "trumpet keys statement operator", 2, "%v", err)
 	}
 	return writeNewStatement("trumpet keys statement operator", *out, statement, stdout, stderr)
+}
+
+func runKeysStatementFreeze(args []string, stdout, stderr io.Writer) int {
+	const command = "trumpet keys statement freeze"
+	flags := newKeysFlagSet(command, keysStatementFreezeUsage, stderr)
+	rootPath := flags.String("root", "", "root statement file")
+	feedKeyText := flags.String("feed-key", "", "feed public key to freeze")
+	feedAfter := flags.String("feed-after", "", "last entry of the feed key that still counts")
+	operatorText := flags.String("operator", "", "operator public key to freeze")
+	operatorAfter := flags.String("operator-after", "", "last entry of the operator key that still counts")
+	out := flags.String("out", "", "statement file to create")
+	sequence := flags.Uint64("sequence", 1, "one more than the sequence of the last good statement")
+	previousText := flags.String("previous", "", "last good statement's ID (defaults to the root Statement ID at sequence 1)")
+
+	positional, code, ok := parseKeysFlags(flags, args, stderr)
+	if !ok {
+		return code
+	}
+	if len(positional) != 0 {
+		return keysOneLineError(stderr, command, 2, "unexpected argument %q", positional[0])
+	}
+	if *rootPath == "" || *out == "" {
+		return keysOneLineError(stderr, command, 2, "--root and --out are required")
+	}
+	if *feedKeyText == "" && *operatorText == "" {
+		return keysOneLineError(stderr, command, 2, "--feed-key, --operator or both are required")
+	}
+	if (*feedKeyText == "") != (*feedAfter == "") || (*operatorText == "") != (*operatorAfter == "") {
+		return keysOneLineError(stderr, command, 2, "--feed-key needs --feed-after, and --operator needs --operator-after")
+	}
+	root, code, ok := readRootForStatement(*rootPath, stderr, command)
+	if !ok {
+		return code
+	}
+	var feedKey, operator ed25519.PublicKey
+	var err error
+	if *feedKeyText != "" {
+		if feedKey, err = keys.ParsePublicKey(*feedKeyText); err != nil {
+			return keysOneLineError(stderr, command, 2, "--feed-key: %v", err)
+		}
+	}
+	if *operatorText != "" {
+		if operator, err = keys.ParsePublicKey(*operatorText); err != nil {
+			return keysOneLineError(stderr, command, 2, "--operator: %v", err)
+		}
+	}
+	previous, code, ok := statementPrevious(root, *sequence, *previousText, stderr, command)
+	if !ok {
+		return code
+	}
+	statement, err := keys.NewFreezeStatement(root.StatementID(), *sequence, previous, feedKey, *feedAfter, operator, *operatorAfter)
+	if err != nil {
+		return keysOneLineError(stderr, command, 2, "%v", err)
+	}
+	return writeNewStatement(command, *out, statement, stdout, stderr)
+}
+
+func runKeysStatementVeto(args []string, stdout, stderr io.Writer) int {
+	const command = "trumpet keys statement veto"
+	flags := newKeysFlagSet(command, keysStatementVetoUsage, stderr)
+	vetoedPath := flags.String("statement", "", "statement file to veto")
+	out := flags.String("out", "", "statement file to create")
+	positional, code, ok := parseKeysFlags(flags, args, stderr)
+	if !ok {
+		return code
+	}
+	if len(positional) != 0 {
+		return keysOneLineError(stderr, command, 2, "unexpected argument %q", positional[0])
+	}
+	if *vetoedPath == "" || *out == "" {
+		return keysOneLineError(stderr, command, 2, "--statement and --out are required")
+	}
+	vetoed, code, ok := readStatementFile(*vetoedPath, stderr, command)
+	if !ok {
+		return code
+	}
+	if vetoed.Kind != keys.KindNewOperatorKey && vetoed.Kind != keys.KindNewTrustee {
+		return keysOneLineError(stderr, command, 2, "%s cannot be vetoed; only an operator or trustee replacement can", vetoed.Kind.Name())
+	}
+	statement, err := keys.NewVetoStatement(vetoed)
+	if err != nil {
+		return keysOneLineError(stderr, command, 2, "%v", err)
+	}
+	return writeNewStatement(command, *out, statement, stdout, stderr)
 }
 
 func runKeysSign(args []string, stdout, stderr io.Writer) int {
@@ -411,6 +509,10 @@ func resolveKeySetInForce(root keys.RootStatement, targetSequence uint64, paths 
 		if err != nil {
 			return keySet, err
 		}
+		if statement.Kind.Side() {
+			// It takes no place in key history and names no new key.
+			continue
+		}
 		if statement.Sequence >= targetSequence {
 			return keySet, fmt.Errorf("earlier statement %q has sequence %d, which is not earlier than %d", path, statement.Sequence, targetSequence)
 		}
@@ -495,8 +597,10 @@ func printThreshold(w io.Writer, statement keys.Statement, root keys.RootStateme
 
 	detail := ""
 	switch statement.Kind {
-	case keys.KindNewFeedKey:
+	case keys.KindNewFeedKey, keys.KindVeto:
 		detail = "operator key"
+	case keys.KindFreeze:
+		detail = fmt.Sprintf("%d trustee signatures, need %d", authorization.TrusteeSignatures, authorization.RequiredTrustees)
 	case keys.KindNewTrustee:
 		detail = fmt.Sprintf("%d trustee signatures, need 3", authorization.TrusteeSignatures)
 	case keys.KindNewOperatorKey:
@@ -552,6 +656,15 @@ func printStatementFields(w io.Writer, statement keys.Statement, address string)
 	case keys.KindNewOperatorKey:
 		fmt.Fprintf(w, "operator key: %s\n", keys.EncodePublicKey(statement.Operator))
 		fmt.Fprintf(w, "activation: %s\n", statement.Activation)
+	case keys.KindFreeze:
+		if statement.FeedKey != nil {
+			fmt.Fprintf(w, "feed key: %s\n", keys.EncodePublicKey(statement.FeedKey))
+			fmt.Fprintf(w, "feed after: %s\n", statement.FeedAfter)
+		}
+		if statement.Operator != nil {
+			fmt.Fprintf(w, "operator key: %s\n", keys.EncodePublicKey(statement.Operator))
+			fmt.Fprintf(w, "operator after: %s\n", statement.OperatorAfter)
+		}
 	}
 	for _, field := range statement.ExtraFields {
 		fmt.Fprintf(w, "%s: %s\n", field.Name, field.Value)

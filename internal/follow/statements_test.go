@@ -1,0 +1,396 @@
+package follow
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+// freeze is a freeze of the feed key that three trustees signed.
+func (f *fixture) freeze(t *testing.T) keys.Statement {
+	t.Helper()
+	statement, err := keys.NewFreezeStatement(f.root.StatementID(), 2, f.statement.StatementID(), f.feedKey.PublicKey(), f.root.StatementID(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		statement = statement.AddSignature(trustee)
+	}
+	return statement
+}
+
+// unknownKind is a statement of a kind this version does not know.
+func (f *fixture) unknownKind(t *testing.T, signer keys.Key) keys.Statement {
+	t.Helper()
+	statement, err := keys.NewStatement("future-kind", f.root.StatementID(), 2, f.statement.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return statement.AddSignature(signer)
+}
+
+func signedItem(t *testing.T, statement keys.Statement, signer keys.Key, sequence int64) feed.Item {
+	t.Helper()
+	item, err := feed.SignStatementItem(statement, signer, sequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item
+}
+
+// rawItem is an item with any kind code, for a statement of an unknown kind or
+// one that its signer did not sign.
+func (f *fixture) rawItem(statement keys.Statement, code byte, signer keys.Key, sequence int64) feed.Item {
+	salt := append([]byte(feed.StatementSaltPrefix), f.address.RootHash[:]...)
+	item := feed.Item{Salt: append(salt, code), Sequence: sequence, Value: feed.EncodeStatementValue(statement.Encode())}
+	copy(item.Key[:], signer.PublicKey())
+	copy(item.Signature[:], signer.Sign(swarm.SigningBytes(item.Salt, sequence, item.Value)))
+	return item
+}
+
+func statementPayload(t *testing.T, item feed.Item) []byte {
+	t.Helper()
+	payload, err := feed.EncodeRecordMessage(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func (f *fixture) putStatement(t *testing.T, item feed.Item) {
+	t.Helper()
+	if err := feed.PutStatementItem(context.Background(), f.dht, item); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordedTimes returns the times that the first-seen file has for a statement,
+// one for each line.
+func recordedTimes(t *testing.T, follower *Follower, id string) (times []string) {
+	t.Helper()
+	path, err := follower.opts.Store.FirstSeenPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(data)) {
+		if strings.Contains(line, id) {
+			times = append(times, line)
+		}
+	}
+	return times
+}
+
+// requireStored checks that a statement is on disk, was first seen once, at the
+// time given, and changed nothing in the key set but the reasons.
+func (f *fixture) requireStored(t *testing.T, follower *Follower, statement keys.Statement, at time.Time) {
+	t.Helper()
+	follower.mu.Lock()
+	defer follower.mu.Unlock()
+	id := statement.StatementID()
+	if held, ok := follower.statements[id]; !ok || len(held.Signatures) != len(statement.Signatures) {
+		t.Fatalf("%s is held = %v with %d signatures, want %d", statement.Kind, ok, len(held.Signatures), len(statement.Signatures))
+	}
+	if lines := recordedTimes(t, follower, id); len(lines) != 1 {
+		t.Fatalf("first-seen has %d lines for the %s, want 1: %q", len(lines), statement.Kind, lines)
+	}
+	if seen := follower.firstSeen[statementFirstSeenKey(id)]; !seen.Equal(at) {
+		t.Fatalf("%s first seen at %v, want %v", statement.Kind, seen, at)
+	}
+	data, err := os.ReadFile(filepath.Join(follower.opts.Store.Root(), "feeds", follower.storeAddress, "key-statements", id))
+	if err != nil || string(data) != string(follower.statements[id].Encode()) {
+		t.Fatalf("stored %s = %q, %v", statement.Kind, data, err)
+	}
+
+	want := keys.ResolveKeySet(f.root, []keys.ObservedStatement{{Statement: f.statement, FirstSeen: at}}, at)
+	got := follower.keySet
+	if got.Err != nil || !slices.Equal(got.FeedKey, want.FeedKey) || !slices.Equal(got.OperatorKey, want.OperatorKey) ||
+		len(got.TrusteeKeys) != len(want.TrusteeKeys) || len(got.KeyHistoryStatements) != 1 || got.Forked {
+		t.Fatalf("the %s changed the key set: %+v", statement.Kind, got)
+	}
+}
+
+// Three trustees put one freeze under their own keys. A finds it in the DHT, B,
+// whose DHT is blocked, gets it from A, and neither sees it as new again.
+func TestFreezeReachesFollowersByDHTAndByPeer(t *testing.T) {
+	f := newFixture(t)
+	infoHash := f.publish(f.versionDir(1), f.log(t, []index.Entry{f.entry(f.root.StatementID(), 1)}), 1)
+	a, b := f.startMember(t, "10.0.0.1"), f.startMember(t, "10.0.0.2")
+	b.client.change(func(client *memberClient) { client.dhtErr = errors.New("DHT blocked") })
+	b.clock.Advance(time.Minute)
+	seenByB := b.clock.Now()
+
+	freeze := f.freeze(t)
+	for i, trustee := range f.trustees[:3] {
+		f.putStatement(t, signedItem(t, freeze, trustee, int64(i+1)))
+	}
+	a.clock.Advance(DefaultCheckInterval)
+	seenByA := a.clock.Now()
+	holds := func(m *member) func() bool {
+		return func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			_, held := m.statements[freeze.StatementID()]
+			_, seen := m.firstSeen[statementFirstSeenKey(freeze.StatementID())]
+			return held && seen && len(m.statementItems) == 4
+		}
+	}
+	eventually(t, "A finds the freeze in the DHT", holds(a))
+	f.requireStored(t, a.Follower, freeze, seenByA)
+	eventually(t, "B hears of the freeze from A", holds(b))
+	f.requireStored(t, b.Follower, freeze, seenByB)
+
+	// The DHT returns the same items later.
+	b.client.change(func(client *memberClient) { client.dhtErr = nil; client.gets = 0 })
+	b.clock.waitPending(t, DefaultCheckInterval)
+	b.clock.Advance(DefaultCheckInterval)
+	eventually(t, "B's next check", func() bool {
+		b.client.mu.Lock()
+		defer b.client.mu.Unlock()
+		return b.client.gets >= 18
+	})
+	b.clock.waitPending(t, DefaultCheckInterval)
+	f.requireStored(t, b.Follower, freeze, seenByB)
+	for _, m := range []*member{a, b} {
+		if n := m.client.fetchCount(infoHash); n != 1 || !m.holds(infoHash) {
+			t.Fatalf("the index was downloaded %d times", n)
+		}
+	}
+}
+
+// The items lapse from the DHT, and one follower brings them back.
+func TestHeldFreezeIsPutAgain(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	freeze := f.freeze(t)
+	item := signedItem(t, freeze, f.trustees[0], 5)
+	f.putStatement(t, item)
+	mustCheck(t, f.follow)
+	seen := f.clock.Now()
+	f.requireStored(t, f.follow, freeze, seen)
+
+	f.dht.LoseAll()
+	f.clock.Advance(RepublishInterval)
+	// A restart loads the freeze and its item from disk.
+	follower, _ := f.restart(t)
+	_, _ = follower.CheckOnce(context.Background())
+	value, sequence, _, err := f.dht.GetMutable(context.Background(), item.Key, item.Salt)
+	if err != nil || sequence != item.Sequence || string(value) != string(item.Value) {
+		t.Fatalf("after the lapse the DHT has sequence %d, %v; want the freeze again", sequence, err)
+	}
+	f.requireStored(t, follower, freeze, seen)
+}
+
+// A client that arrives when no item is left finds the statements in the index.
+// One that already had the freeze keeps its own time.
+func TestStatementsInTheIndexAreStored(t *testing.T) {
+	f := newFixture(t)
+	first, _, _ := f.adoptOne(t)
+	freeze, unknown := f.freeze(t), f.unknownKind(t, f.trustees[4])
+	f.putStatement(t, signedItem(t, freeze, f.trustees[1], 1))
+	mustCheck(t, f.follow)
+	early := f.clock.Now()
+
+	f.clock.Advance(DefaultCheckInterval)
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	infoHash := f.publishIndex(f.versionDir(2), []keys.Statement{f.statement, freeze, unknown}, f.log(t, []index.Entry{first}), 2, f.feedKey)
+	f.dht.LoseAll()
+	f.putBootstrap(context.Background())
+	record, err := feed.SignRecord(f.address.RootHash, infoHash, 2, f.feedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.PutRecord(context.Background(), f.dht, record.Item); err != nil {
+		t.Fatal(err)
+	}
+	mustCheck(t, f.follow)
+	requireHeld(t, f.follow, infoHash)
+	f.requireStored(t, f.follow, freeze, early)
+	f.requireStored(t, f.follow, unknown, f.clock.Now())
+
+	late, _, _ := f.newPeer(t, 43003)
+	mustCheck(t, late)
+	requireHeld(t, late, infoHash)
+	f.requireStored(t, late, freeze, f.clock.Now())
+	f.requireStored(t, late, unknown, f.clock.Now())
+}
+
+// A statement whose file could not be written is written at the next check,
+// with one first-seen time.
+func TestFailedStatementWriteIsRetried(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	freeze := f.freeze(t)
+	path := filepath.Join(f.store.Root(), "feeds", f.follow.storeAddress, "key-statements", freeze.StatementID())
+	// A folder in the file's place makes the write fail, whoever runs the test.
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.putStatement(t, signedItem(t, freeze, f.trustees[0], 1))
+	_, _ = f.follow.CheckOnce(context.Background())
+	seen := f.clock.Now()
+	if !f.follow.unsavedStatements[freeze.StatementID()] {
+		t.Fatal("the failed write is not remembered")
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Advance(DefaultCheckInterval)
+	mustCheck(t, f.follow)
+	f.requireStored(t, f.follow, freeze, seen)
+}
+
+// deliverStatement passes one payload through the limits and, if it was queued,
+// through the check. It reports whether it was queued.
+func (m *messageFixture) deliverStatement(peer string, payload []byte) bool {
+	m.receivedStatement(peer, payload)
+	select {
+	case message := <-m.statementQueue:
+		m.checkStatement(message)
+		return true
+	default:
+		return false
+	}
+}
+
+func newStatementFixture(t *testing.T) *messageFixture {
+	m := newMessageFixture(t)
+	m.updateStatements(nil, feed.SignersOf(m.f.root))
+	return m
+}
+
+func TestOnlyVerifiedStatementsArePassedOn(t *testing.T) {
+	m := newStatementFixture(t)
+	f := m.f
+	freeze := f.freeze(t)
+	good := signedItem(t, freeze, f.trustees[0], 7)
+
+	badSignature := good.Clone()
+	badSignature.Signature[0] ^= 1
+	otherRoot, err := keys.NewRootStatement(f.root.TrusteeKeys, f.root.OperatorKey, "open", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := keys.NewFreezeStatement(otherRoot.StatementID(), 2, otherRoot.StatementID(), f.feedKey.PublicKey(), otherRoot.StatementID(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign = foreign.AddSignature(f.trustees[0])
+	stranger := freeze.AddSignature(f.feedKey)
+	veto, err := keys.NewVetoStatement(f.statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name    string
+		item    feed.Item
+		strikes int
+		held    bool
+	}{
+		{"bad item signature", badSignature, 1, false},
+		{"another feed's salt", signedItem(t, foreign, f.trustees[0], 7), 1, false},
+		{"another feed's statement", f.rawItem(foreign, 4, f.trustees[0], 7), 1, false},
+		{"wrong kind code", f.rawItem(freeze, 5, f.trustees[0], 7), 1, false},
+		{"known code for an unknown kind", f.rawItem(f.unknownKind(t, f.trustees[0]), 4, f.trustees[0], 7), 1, false},
+		{"signer of the item did not sign the statement", f.rawItem(freeze, 4, f.trustees[4], 7), 1, false},
+		{"freeze by a key the feed does not name", signedItem(t, stranger, f.feedKey, 7), 0, false},
+		{"veto by a trustee", signedItem(t, veto.AddSignature(f.trustees[0]), f.trustees[0], 7), 0, false},
+		{"freeze", good, 0, true},
+		{"veto", signedItem(t, veto.AddSignature(f.operator), f.operator, 7), 0, true},
+		{"unknown kind", f.rawItem(f.unknownKind(t, f.trustees[1]), 9, f.trustees[1], 7), 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			before := len(m.items)
+			if !m.deliverStatement(test.name, statementPayload(t, test.item)) {
+				t.Fatal("the message was not checked")
+			}
+			_, held := m.items[statementItemKey(test.item)]
+			stored := m.takeStatements()
+			if held != test.held || len(stored) != len(m.items)-before || (len(stored) == 1) != test.held {
+				t.Fatalf("passed on = %v, stored = %d; want %v", held, len(stored), test.held)
+			}
+			if got := m.invalidCount(test.name); got != test.strikes {
+				t.Fatalf("%d strikes, want %d", got, test.strikes)
+			}
+			// The same item again is not new.
+			if m.deliverStatement(test.name, statementPayload(t, test.item)); test.held && len(m.takeStatements()) != 0 {
+				t.Fatal("a held item was stored twice")
+			}
+		})
+	}
+	if m.deliverStatement("large", make([]byte, feed.MaxRecordMessageSize+1)) || m.invalidCount("large") != 1 {
+		t.Fatal("an oversize payload was parsed or not counted")
+	}
+}
+
+func TestStatementMessagesAreLimited(t *testing.T) {
+	m := newStatementFixture(t)
+	f := m.f
+	freeze := f.freeze(t)
+	accepted := 0
+	for i := range 3 * StatementMessages {
+		if m.deliverStatement("p", statementPayload(t, signedItem(t, freeze, f.trustees[0], int64(i+1)))) {
+			accepted++
+		}
+	}
+	if accepted != StatementMessages {
+		t.Fatalf("%d messages were checked, want %d", accepted, StatementMessages)
+	}
+	next := statementPayload(t, signedItem(t, freeze, f.trustees[0], 1000))
+	if !m.deliverStatement("other", next) {
+		t.Fatal("one peer used up another's limit")
+	}
+	f.clock.Advance(StatementWindow - time.Second)
+	if m.deliverStatement("p", next) {
+		t.Fatal("the limit ended early")
+	}
+	f.clock.Advance(time.Second)
+	if !m.deliverStatement("p", next) || m.invalidCount("p") != 0 {
+		t.Fatal("the peer is still limited after the window, or has a strike")
+	}
+
+	// The sender keeps inside that limit, and freezes and vetoes go first.
+	sender := newStatementFixture(t)
+	items := make(map[string]feed.StatementItem)
+	add := func(kind keys.StatementKind, n byte) [64]byte {
+		item := feed.StatementItem{Kind: kind, Item: signedItem(t, freeze, f.trustees[0], 1)}
+		item.Item.Signature[0], item.Item.Key[0] = n, n
+		items[statementItemKey(item.Item)] = item
+		return item.Item.Signature
+	}
+	for i := range byte(StatementMessages) {
+		add(keys.KindNewTrustee, i)
+	}
+	side := add(keys.KindFreeze, 255)
+	sender.updateStatements(items, feed.SignersOf(f.root))
+	infoHash := [20]byte{7}
+	sender.takesStatements(infoHash, "p", true)
+	if len(sender.peers) != 0 {
+		t.Fatal("a peer of a torrent that was not adopted is sent statements")
+	}
+	sender.swarms[infoHash] = true
+	sender.takesStatements(infoHash, "p", true)
+	wait, waiting := sender.sendStatements()
+	peer := sender.peers["p"]
+	if !waiting || wait != StatementWindow+time.Second || len(peer.passed) != StatementMessages || !peer.passed[side] {
+		t.Fatalf("sent %d, freeze first = %v, wait %v %v", len(peer.passed), peer.passed[side], wait, waiting)
+	}
+	sender.f.clock.Advance(wait)
+	if _, waiting := sender.sendStatements(); waiting || len(peer.passed) != StatementMessages+1 {
+		t.Fatalf("sent %d after the window, want all", len(peer.passed))
+	}
+}

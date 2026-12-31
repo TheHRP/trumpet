@@ -504,11 +504,18 @@ func (r *appendRun) stage() error {
 	if err := copyTree(r.work.IndexDir(), stage); err != nil {
 		return fmt.Errorf("publish: stage existing index: %w", err)
 	}
+	statements := append([]keys.Statement(nil), r.verified.KeyStatements...)
+	held, err := heldStatements(r.work, r.verified.Root, statements, r.now, r.stderr)
+	if err != nil {
+		// An unreadable item must not hold up a takedown.
+		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; this index version adds no key statement\n", err)
+	}
+	statements = append(statements, held...)
 	allSegments := make([][]index.Entry, 0, len(r.oldSegments)+len(r.newSegs))
 	allSegments = append(allSegments, r.oldSegments...)
 	allSegments = append(allSegments, r.newSegs...)
 
-	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.verified.KeyStatements, r.verified.Policy, allSegments)
+	written, err := index.WriteDirectoryResult(stage, r.rootBytes, statements, r.verified.Policy, allSegments)
 	if err != nil {
 		return fmt.Errorf("publish: write new index directory: %w", err)
 	}
@@ -525,8 +532,17 @@ func (r *appendRun) stage() error {
 	r.finalState = staged.Log.State()
 	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)
 
+	// A side statement can arrive after one with a higher sequence, so the
+	// recorded order of the earlier versions goes before the implied one.
+	order := written.Files
+	prior := publishRun{ctx: r.ctx, work: r.work, root: r.verified.Root, address: r.address, stderr: r.stderr}
+	if recorded, err := prior.priorIndexOrder(); err != nil {
+		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; the index torrent uses the order its files imply\n", err)
+	} else if len(recorded) > 0 {
+		order = append(recorded, written.VersionFiles...)
+	}
 	indexName := "trumpet-index-" + r.verified.Root.StatementID()
-	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, written.Files)
+	indexTorrent, err := swarm.BuildOrderedTorrent(r.ctx, stage, indexName, index.IndexPieceSize, order)
 	if err != nil {
 		return fmt.Errorf("publish: create index torrent: %w", err)
 	}
