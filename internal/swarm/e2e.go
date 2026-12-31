@@ -65,8 +65,10 @@ func configureE2EDHT(config *dht.ServerConfig) {
 	// Node IDs are derived from the IP address, which all nodes share.
 	config.NoSecurity = true
 	config.PeerStore = &portPeerStore{peers: make(map[peer_store.InfoHash]map[netip.AddrPort]krpc.NodeAddr)}
-	// A stopped process must not hold up a lookup for seconds.
-	config.QueryResendDelay = func() time.Duration { return 50 * time.Millisecond }
+	// How long a query waits for its answer: the library sends each query once.
+	// Shorter, and a busy machine loses the answers of running nodes. Longer, and
+	// a few stopped nodes use up a lookup's whole time limit, which is a second.
+	config.QueryResendDelay = func() time.Duration { return 250 * time.Millisecond }
 	// The timers run thousands of times faster, and so do the queries.
 	dht.DefaultSendLimiter.SetLimit(100_000)
 	dht.DefaultSendLimiter.SetBurst(1_000)
