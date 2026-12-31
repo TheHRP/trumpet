@@ -179,7 +179,8 @@ const (
 	// or retired again. It is seeded once every piece has been checked.
 	EventDatasetRestored EventKind = "dataset-restored"
 	// EventDatasetErased means a dataset was erased: for a local drop, or, with
-	// a Reason, at the end of its quarantine. Bytes is what that freed on disk.
+	// a Reason, at the end of its quarantine or when it was given up as a
+	// replacement. Bytes is what that freed on disk.
 	EventDatasetErased EventKind = "dataset-erased"
 	// EventRescueJoined means this client starts to download a rescue. Holders
 	// is its holder estimate.
@@ -188,7 +189,8 @@ const (
 	// the count of other verified holders and the allowance used.
 	EventEviction EventKind = "eviction"
 	// EventEvictionWaits means a replacement waits, and nothing is evicted for it
-	// yet. Reason says why. Each distinct reason is reported once.
+	// yet, or that it is given up because no holder serves it. Reason says why.
+	// Each distinct reason of a wait is reported once.
 	EventEvictionWaits EventKind = "eviction-waits"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.

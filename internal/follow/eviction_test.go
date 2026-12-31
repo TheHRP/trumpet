@@ -15,6 +15,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/place"
 	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -566,28 +567,500 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 			t.Errorf("staged replacement = %s", got)
 		}
 		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "discard the partial download")
+		// A restart tries a refused dataset again, with no pause.
+		if at := v.holder.state.ReplacementGivenUp(better.DatasetID); !at.IsZero() {
+			t.Errorf("given up at %v, want no pause", at)
+		}
 	})
-	// Held, so it stays under the ordinary rules, and nothing is evicted for it.
+	// Complete, but still in the reserve, so it is erased at once and the next
+	// replacement gets the space.
 	t.Run("complete", func(t *testing.T) {
-		f := newHoldFixture(t, 14)
-		peers := f.peers(6)
-		v, worst := f.full(evictionBudget)
-		for _, peer := range peers[4:] {
-			f.check(peer.StopSeeding(datasetInfoHash(worst)))
-		}
-		better := f.better(holdSize)
-		v.follow(f.datasets)
-		v.wantWaiting(worst, better.DatasetID)
+		f, v, worst, better := stagedReplacement(t)
 		retire(f, better.DatasetID)
-		for _, peer := range peers[4:] {
-			_, err := peer.Seed(context.Background(), filepath.Join(f.root, f.name(worst)), holdPiece)
-			f.check(err)
+		next := f.better(holdSize)
+		v.feedCheck()
+		v.wantWaiting(worst, next.DatasetID)
+		if slices.Contains(v.folders(), better.DatasetID) || v.holder.seeding[better.DatasetID] {
+			t.Error("the unwanted replacement is still held")
 		}
-		f.clock.Advance(maxEvictionRetry)
-		v.audit()
-		v.follow(f.datasets)
-		v.wantWaiting(worst, better.DatasetID)
+		wantReason(t, v.reasons(EventDatasetErased), better.DatasetID, "it was staged in the reserve")
 	})
+	// A newer index that is not here may want it again. Three ways to not know: the
+	// record of a newer index is here, the check failed, or none has ended yet.
+	for _, why := range []string{"newer record", "failed check", "start"} {
+		t.Run("complete, a newer index may exist, "+why, func(t *testing.T) {
+			f, v, worst, better := stagedReplacement(t)
+			retire(f, better.DatasetID)
+			next := f.better(holdPiece) // it would fit in the reserve beside the first
+			if why == "start" {
+				v.restart()
+				v.at("45.34.1.1")
+			}
+			hold := func() {
+				log := heldLog{datasets: f.datasets, outdated: func() bool { return why == "newer record" }}
+				if why == "newer record" {
+					log.checked = f.clock.Now()
+				}
+				v.holder.check(context.Background(), log)
+				v.settle()
+			}
+			hold()
+			f.clock.Advance(replacementWait - time.Minute)
+			hold()
+			v.wantWaiting(worst, better.DatasetID)
+			if slices.Contains(v.client.fetched, next.DatasetID) {
+				t.Error("another replacement was downloaded into the reserve")
+			}
+			if why == "start" {
+				v.feedCheck()
+			} else {
+				f.clock.Advance(time.Minute) // a record whose index nobody serves blocks nothing for ever
+				hold()
+			}
+			v.wantWaiting(worst, next.DatasetID)
+			if slices.Contains(v.folders(), better.DatasetID) {
+				t.Error("it is still held after the wait")
+			}
+		})
+	}
+	// Its folder cannot be erased, but it is not served and does not keep its place.
+	t.Run("complete, not removable", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		v.client.releaseErr = errors.New("still open")
+		retire(f, better.DatasetID)
+		v.feedCheck()
+		record, _ := v.holder.state.Dataset(better.DatasetID)
+		if record.Complete || v.serves(better.DatasetID) {
+			t.Errorf("record = %+v, served %v", record, v.serves(better.DatasetID))
+		}
+		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "erase the replacement that was given up")
+		v.restart()
+		v.at("45.34.1.1")
+		v.feedCheck()
+		if slices.Contains(v.folders(), better.DatasetID) {
+			t.Error("the next start did not erase it")
+		}
+	})
+	// A rescue would only fetch it again.
+	t.Run("complete, too few holders", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		f.check(v.holder.state.SetHolderSamples(store.HolderSamples{
+			DatasetID: better.DatasetID, Start: f.clock.Now().Add(-7 * day), Counts: make([]int, 7)}))
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		if got := v.holder.state.Replacement("feed"); got != "" || !v.serves(better.DatasetID) {
+			t.Errorf("staged replacement = %q, served %v; want an ordinary held dataset", got, v.serves(better.DatasetID))
+		}
+	})
+	// Only a copy that has passed its check is worth keeping for its holders, and
+	// after a restart that check has to end first.
+	for _, damaged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("too few holders, unchecked at a start, damaged %v", damaged), func(t *testing.T) {
+			f, v, _, better := stagedReplacement(t)
+			f.check(v.holder.state.SetHolderSamples(store.HolderSamples{
+				DatasetID: better.DatasetID, Start: f.clock.Now().Add(-7 * day), Counts: make([]int, 7)}))
+			v.holder.record(better.DatasetID, false)
+			if damaged {
+				f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+			}
+			retire(f, better.DatasetID)
+			v.restart()
+			v.at("45.34.1.1")
+			v.follow(f.datasets)
+			if got := v.holder.state.Replacement("feed"); got != "" || slices.Contains(v.folders(), better.DatasetID) == damaged {
+				t.Errorf("staged replacement = %q, on disk %v", got, v.folders())
+			}
+		})
+	}
+	// The reserve is free again, so it is an ordinary dataset before it is unwanted.
+	t.Run("complete, outside the reserve", func(t *testing.T) {
+		f, v, worst, better := stagedReplacement(t)
+		v.requestDrop(worst)
+		v.holder.applyDrops(context.Background())
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		if got := v.holder.state.Replacement("feed"); got != "" || !v.serves(better.DatasetID) {
+			t.Errorf("staged replacement = %q, served %v; want an ordinary held dataset", got, v.serves(better.DatasetID))
+		}
+	})
+	// A delete has its own clock.
+	t.Run("complete, deleted", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+		f.datasets[i].Status = index.StatusDeleted
+		orders := map[string]string{better.DatasetID: strings.Repeat("a", 64)}
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, orders: orders})
+		v.settle()
+		quarantined, err := v.store.QuarantinedDatasets()
+		if err != nil || !slices.Equal(quarantined, []string{better.DatasetID}) || v.holder.state.Replacement("feed") != "" {
+			t.Errorf("in quarantine: %v, %v; staged replacement = %q", quarantined, err, v.holder.state.Replacement("feed"))
+		}
+	})
+}
+
+// stagedReplacement returns a full volunteer whose replacement is complete in the
+// reserve, and whose worst dataset has too few other holders to go.
+func stagedReplacement(t *testing.T) (f *holdFixture, v *volunteer, worst string, better index.Dataset) {
+	t.Helper()
+	f = newHoldFixture(t, 14)
+	peers := f.peers(6)
+	v, worst = f.full(evictionBudget)
+	for _, peer := range peers[4:] {
+		f.check(peer.StopSeeding(datasetInfoHash(worst)))
+	}
+	better = f.better(holdSize)
+	v.follow(f.datasets)
+	v.wantWaiting(worst, better.DatasetID)
+	return f, v, worst, better
+}
+
+// feedCheck runs the hold step after a feed check that completed.
+func (v *volunteer) feedCheck() {
+	v.f.t.Helper()
+	v.holder.check(context.Background(), heldLog{
+		datasets: v.f.datasets, checked: v.f.clock.Now(), outdated: func() bool { return false },
+	})
+	v.settle()
+}
+
+// Nobody serves the best replacement, so after a day of tries the next one is
+// staged, and the first is not tried again before the others.
+func TestReplacementThatNobodyServesIsGivenUp(t *testing.T) {
+	t.Parallel()
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial files %v", partial), func(t *testing.T) {
+			f := newHoldFixture(t, 14)
+			f.peers(6)
+			v, worst := f.full(evictionBudget)
+			unserved := f.better(holdSize)
+			if partial {
+				v.client.cut = 3
+				v.feedCheck()
+				v.client.cut = 0
+			}
+			f.check(f.source.StopSeeding(datasetInfoHash(unserved.DatasetID)))
+			v.feedCheck()
+			next := f.better(holdSize)
+
+			// Offline tries do not count, and a restart does not forget the others.
+			for range 2 * replacementTries {
+				v.follow(f.datasets)
+			}
+			before, _ := v.holder.state.ReplacementTries("feed")
+			v.restart()
+			v.at("45.34.1.1")
+			for range replacementTries - before - 1 {
+				v.feedCheck()
+			}
+			if got := v.holder.state.Replacement("feed"); got != unserved.DatasetID || slices.Contains(v.client.fetched, next.DatasetID) {
+				t.Fatalf("staged replacement = %q before its last try, want %s", got, unserved.DatasetID)
+			}
+			v.feedCheck()
+			if !slices.Contains(v.folders(), next.DatasetID) {
+				t.Fatalf("the next replacement %s was not staged\nevents: %+v", next.DatasetID, v.events)
+			}
+			if partials, err := v.store.PartialDatasets(); err != nil || len(partials) != 0 {
+				t.Errorf("partial downloads = %v, %v", partials, err)
+			}
+			wantReason(t, v.reasons(EventEvictionWaits), "", "dataset "+unserved.DatasetID+" is given up")
+			v.audit() // the restart keeps the passes, but the pair may still wait for them
+			v.feedCheck()
+			if got := v.evictions(); !slices.Equal(got, []string{worst}) {
+				t.Errorf("evicted %v, want %s\nwaits: %q", got, worst, v.reasons(EventEvictionWaits))
+			}
+		})
+	}
+}
+
+// The replacement is complete, then damaged, and nobody serves the pieces it needs.
+func TestDamagedReplacementThatNobodyServesIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f, v, worst, better := stagedReplacement(t)
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+	v.holder.damage(better)
+	v.feedCheck()
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, holdSize))
+	next := f.better(holdSize)
+	v.feedCheck()
+	v.wantWaiting(worst, next.DatasetID)
+	if slices.Contains(v.folders(), better.DatasetID) {
+		t.Error("the damaged replacement is still on disk")
+	}
+}
+
+// The failed tries of the download do not count against a later repair.
+func TestCompleteReplacementStartsTheCountAgain(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	peers := f.peers(6)
+	v, worst := f.full(evictionBudget)
+	for _, peer := range peers[4:] {
+		f.check(peer.StopSeeding(datasetInfoHash(worst)))
+	}
+	better := f.better(holdSize)
+	v.client.cut = 1
+	v.feedCheck()
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, holdSize))
+	v.client.cut = 0
+	v.feedCheck()
+	v.wantWaiting(worst, better.DatasetID)
+
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+	v.holder.damage(better)
+	for range 3 {
+		v.feedCheck()
+	}
+	if got := v.holder.state.Replacement("feed"); got != better.DatasetID || !v.holder.damaged[better.DatasetID] {
+		t.Errorf("staged replacement = %q after three failed repairs, want %s", got, better.DatasetID)
+	}
+}
+
+// A rescue has begun the same download, and goes on with its partial files.
+func TestGivenUpReplacementLeavesTheRescueItsFiles(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.follow(f.datasets)
+	v.client.cut = 0
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(v.holder.state.SetRescue(store.Rescue{DatasetID: better.DatasetID, Joined: store.RescueJoining}))
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries, holdSize))
+	v.feedCheck()
+	partials, err := v.store.PartialDatasets()
+	if err != nil || !slices.Equal(partials, []string{better.DatasetID}) || v.holder.state.Replacement("feed") != "" {
+		t.Errorf("partial downloads = %v, %v; staged replacement = %q", partials, err, v.holder.state.Replacement("feed"))
+	}
+}
+
+// One new verified piece starts the count again.
+func TestNewPieceKeepsTheReplacement(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	h := v.holder
+	f.check(h.state.SetReplacement("feed", f.datasets[0].DatasetID))
+	for _, step := range []struct{ verified, tries, most int64 }{
+		{0, 1, 0}, {holdPiece, 0, holdPiece}, {holdPiece, 1, holdPiece}, {0, 2, holdPiece}, {2 * holdPiece, 0, 2 * holdPiece},
+	} {
+		h.tryCounts = true
+		h.countReplacementTry(step.verified)
+		if tries, most := h.state.ReplacementTries("feed"); tries != step.tries || most != step.most {
+			t.Errorf("after %d verified bytes: %d tries and %d bytes, want %d and %d", step.verified, tries, most, step.tries, step.most)
+		}
+	}
+}
+
+// An index that a peer names can start a hold step at any moment of a try. A feed
+// that publishes all the time must not keep the tries from counting.
+func TestTryCountsWhenAPeerNamesANewerIndex(t *testing.T) {
+	t.Parallel()
+	for _, checkedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("feed check first %v", checkedFirst), func(t *testing.T) {
+			t.Parallel()
+			f := newHoldFixture(t, 14)
+			f.peers(6)
+			v, _ := f.full(evictionBudget)
+			better := f.better(holdSize)
+			f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+			// The try waits in results until settle, so both steps come before its end.
+			for _, checked := range []bool{checkedFirst, !checkedFirst} {
+				log := heldLog{datasets: f.datasets, outdated: func() bool { return false }}
+				if checked {
+					log.checked = f.clock.Now()
+				}
+				v.holder.check(context.Background(), log)
+				if v.holder.jobs[better.DatasetID] == nil {
+					t.Fatal("no try is running")
+				}
+			}
+			v.settle()
+			if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 {
+				t.Fatalf("%d tries, want 1", tries)
+			}
+			// One feed check allows one failed try.
+			v.follow(f.datasets)
+			if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 {
+				t.Errorf("%d tries after a try with no feed check, want 1", tries)
+			}
+		})
+	}
+}
+
+// Bytes that fail the piece check are not progress. Counted, they would also hide
+// the real progress after them.
+func TestBadPiecesAreNoProgress(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.feedCheck()
+	v.client.cut = 0
+	before, _ := v.holder.state.ReplacementTries("feed")
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	v.client.trustPartial = true
+	v.feedCheck()
+	if tries, most := v.holder.state.ReplacementTries("feed"); tries != before+1 || most != 0 {
+		t.Errorf("%d tries and %d bytes, want %d and 0", tries, most, before+1)
+	}
+}
+
+// Its torrent file cannot be written, so its files are never asked for.
+func TestReplacementWhoseMetadataCannotBeSavedIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	f.check(os.MkdirAll(filepath.Join(v.dir, "torrents", better.DatasetID+".torrent", "in the way"), 0o700))
+	v.feedCheck()
+	if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 || v.holder.state.Replacement("feed") != better.DatasetID {
+		t.Fatalf("%d tries of %q, want 1 of %s\nevents: %+v", tries, v.holder.state.Replacement("feed"), better.DatasetID, v.events)
+	}
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, 0))
+	next := f.better(holdSize)
+	v.feedCheck()
+	if !slices.Contains(v.folders(), next.DatasetID) {
+		t.Errorf("the next replacement %s was not staged: %v", next.DatasetID, v.folders())
+	}
+}
+
+// Junk that was given up takes its next turn after everything else, whatever it
+// scores.
+func TestGivenUpReplacementsTakeTurns(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	h, now := v.holder, f.clock.Now()
+	var waiting []index.Dataset
+	for range 3 {
+		waiting = append(waiting, f.better(holdSize))
+	}
+	usage := store.DiskUsage{Datasets: map[string]int64{f.datasets[0].DatasetID: holdSize}}
+	fill := place.Fill(place.FillInput{ClientID: v.opts.ClientID, Datasets: waiting, Budget: evictionBudget, Reserve: 2 * holdSize})
+	next := func() string {
+		replacement, _, _ := h.planReplacement(usage, fill, waiting, f.datasets[:1], 0, now)
+		return replacement.DatasetID
+	}
+	want := func(what, id string) {
+		t.Helper()
+		if got := next(); got != id {
+			t.Errorf("%s: replacement %q, want %q", what, got, id)
+		}
+	}
+	var order []string
+	for _, ago := range []time.Duration{9 * day, 8 * day, day} {
+		id := next()
+		if id == "" || slices.Contains(order, id) {
+			t.Fatalf("replacement %q after %v", id, order)
+		}
+		order = append(order, id)
+		f.check(h.state.SetReplacementGivenUp(id, now.Add(-ago)))
+	}
+	want("all given up", order[0])
+	f.check(h.state.SetReplacementGivenUp(order[0], now))
+	want("the first given up again", order[1])
+	f.check(h.state.SetReplacementGivenUp(order[1], now))
+	want("all given up in the last week", "")
+	f.check(h.state.SetReplacementGivenUp(order[2], now.Add(day)))
+	want("a clock that was set back", order[2])
+
+	// One that cannot be staged does not hold back the next in turn.
+	for i, ago := range []time.Duration{10 * day, 9 * day, 8 * day} {
+		f.check(h.state.SetReplacementGivenUp(order[i], now.Add(-ago)))
+	}
+	size := &fill.Wanted[slices.IndexFunc(fill.Wanted, func(d index.Dataset) bool { return d.DatasetID == order[0] })].Size
+	*size = 3 * holdSize
+	want("the first does not fit", order[1])
+	wantReason(t, v.reasons(EventEvictionWaits), "", "dataset "+order[0]+" has")
+	*size = 2 * holdSize
+	want("the first needs more victims than there are", order[1])
+}
+
+// The best dataset is larger than the free headroom, so the next one is staged.
+func TestReplacementThatDoesNotFitIsPassedOver(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	large := f.better(2 * holdSize)
+	next := f.better(holdSize)
+	v.follow(f.datasets)
+	if got := v.evictions(); !slices.Equal(got, []string{worst}) || !slices.Contains(v.folders(), next.DatasetID) || slices.Contains(v.client.fetched, large.DatasetID) {
+		t.Errorf("evicted %v, held %v, waits %q", got, v.folders(), v.reasons(EventEvictionWaits))
+	}
+}
+
+// After a start its torrent file is gone and nobody serves the metadata, so it can
+// neither be served nor checked.
+func TestReplacementThatCannotBeOpenedIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f, v, worst, better := stagedReplacement(t)
+	f.check(os.Remove(filepath.Join(v.dir, "torrents", better.DatasetID+".torrent")))
+	v.restart()
+	v.at("45.34.1.1")
+	v.client.noMetadata = better.DatasetID
+	v.feedCheck()
+	if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 || !slices.Contains(v.folders(), better.DatasetID) {
+		t.Fatalf("%d tries, on disk %v\nevents: %+v", tries, v.folders(), v.events)
+	}
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, 0))
+	next := f.better(holdSize)
+	v.feedCheck()
+	v.wantWaiting(worst, next.DatasetID)
+	if slices.Contains(v.folders(), better.DatasetID) {
+		t.Error("the replacement that cannot be opened is still on disk")
+	}
+}
+
+// Its delete is its own clock. Listed again, it is not passed over.
+func TestDeletedReplacementIsNotPassedOver(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.follow(f.datasets)
+	last := &f.datasets[len(f.datasets)-1]
+	last.Status = index.StatusDeleted
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets, orders: map[string]string{better.DatasetID: strings.Repeat("a", 64)}})
+	v.settle()
+	if got := v.holder.state.Replacement("feed"); got != "" || !v.holder.state.ReplacementGivenUp(better.DatasetID).IsZero() {
+		t.Errorf("staged replacement = %q, given up %v", got, v.holder.state.ReplacementGivenUp(better.DatasetID))
+	}
+}
+
+// At a start it still waits to be opened when it is erased. When that fails, it must
+// not be served from the queue either.
+func TestErasedReplacementIsNotOpened(t *testing.T) {
+	t.Parallel()
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("erase fails %v", fails), func(t *testing.T) {
+			f, v, _, better := stagedReplacement(t)
+			i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+			f.datasets[i].Status = index.StatusRetired
+			v.restart()
+			v.at("45.34.1.1")
+			if fails {
+				v.client.releaseErr = errors.New("still open")
+			}
+			v.feedCheck()
+			record, _ := v.holder.state.Dataset(better.DatasetID)
+			if got := v.reasons(EventHoldProblem); (len(got) != 0) != fails || slices.Contains(v.folders(), better.DatasetID) != fails ||
+				record.Complete || v.serves(better.DatasetID) {
+				t.Errorf("problems = %q, on disk %v, record %+v, served %v", got, v.folders(), record, v.serves(better.DatasetID))
+			}
+		})
+	}
 }
 
 // Two victims make room for one replacement: one batch, and one check each.
