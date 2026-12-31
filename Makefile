@@ -6,7 +6,7 @@ TARGETS := linux/amd64 linux/arm64 linux/arm darwin/amd64 darwin/arm64 \
 REVIEW_DIR := .github/advisory-reviewer
 BASE ?= main
 
-.PHONY: check build lint test cross bench network-test review
+.PHONY: check build lint test cross bench network-test e2e review
 
 check: lint test build cross
 
@@ -66,6 +66,13 @@ bench:
 # BitTorrent client. They are not part of make check.
 network-test:
 	go test -tags network -count=1 -v -timeout 30m ./internal/swarm/... ./internal/feed/... ./internal/publish/...
+
+# The end-to-end test runs a whole swarm of trumpet processes on this computer,
+# in a build of its own, and reaches no other computer. It needs Linux or macOS.
+# TRUMPET_E2E_LOGS=<folder> keeps every process's output.
+e2e:
+	go vet -tags e2e ./cmd/trumpet ./internal/swarm ./test/e2e
+	go test -tags e2e -count=1 -v -timeout 15m ./test/e2e
 
 # Local advisory review. This needs Node and a Pi/Bedrock authentication; it is
 # deliberately not part of `check`, which stays offline and Go-only.
