@@ -463,13 +463,15 @@ func parseEvictionCredit(record StateRecord) (credit EvictionCredit, err error) 
 }
 
 // SetReplacement records the dataset that is staged as the replacement of a
-// feed's next eviction. An empty ID removes the record.
+// feed's next eviction, with no failed try yet. An empty ID removes the record.
 func (s *State) SetReplacement(feed, datasetID string) error {
 	if datasetID == "" {
 		s.RemoveRecord("eviction-replacement", feed)
 		return nil
 	}
-	return s.putKnown("eviction-replacement", feed, []StateField{{Name: "dataset", Value: datasetID}})
+	return s.putKnown("eviction-replacement", feed, []StateField{
+		{Name: "dataset", Value: datasetID}, {Name: "tries", Value: "0"}, {Name: "bytes", Value: "0"},
+	})
 }
 
 // Replacement returns the dataset that SetReplacement recorded, or "".
@@ -477,6 +479,47 @@ func (s *State) Replacement(feed string) string {
 	record, _ := s.Record("eviction-replacement", feed)
 	id, _ := fieldValue(record.Fields, "dataset")
 	return id
+}
+
+// SetReplacementTries records how many tries in a row brought a feed's replacement
+// no new verified piece, and the most verified bytes that any try has seen.
+func (s *State) SetReplacementTries(feed string, tries, bytes int64) error {
+	return s.putKnown("eviction-replacement", feed, []StateField{
+		{Name: "tries", Value: strconv.FormatInt(tries, 10)}, {Name: "bytes", Value: strconv.FormatInt(bytes, 10)},
+	})
+}
+
+// ReplacementTries returns what SetReplacementTries recorded, or zeros.
+func (s *State) ReplacementTries(feed string) (tries, bytes int64) {
+	record, _ := s.Record("eviction-replacement", feed)
+	tries, bytes, _ = parseReplacementTries(record)
+	return tries, bytes
+}
+
+// parseReplacementTries accepts a record without the fields: an earlier build
+// wrote none.
+func parseReplacementTries(record StateRecord) (tries, bytes int64, err error) {
+	for name, value := range map[string]*int64{"tries": &tries, "bytes": &bytes} {
+		if text, ok := fieldValue(record.Fields, name); ok {
+			if *value, err = parseDecimal(text); err != nil {
+				return 0, 0, fmt.Errorf("invalid replacement %s %q", name, text)
+			}
+		}
+	}
+	return tries, bytes, nil
+}
+
+// SetReplacementGivenUp records when a dataset was last given up as a replacement.
+func (s *State) SetReplacementGivenUp(datasetID string, at time.Time) error {
+	return s.putKnown("eviction-given-up", datasetID, []StateField{{Name: "time", Value: formatUnix(at)}})
+}
+
+// ReplacementGivenUp returns the time that SetReplacementGivenUp recorded, or the
+// zero time.
+func (s *State) ReplacementGivenUp(datasetID string) time.Time {
+	record, _ := s.Record("eviction-given-up", datasetID)
+	at, _ := auditTime(record, "time")
+	return at
 }
 
 // SetEvictionRetry records the earliest time of the next stop-and-check of a
@@ -541,7 +584,7 @@ func validateKnownRecord(record StateRecord) error {
 	case "audit-clock", "leave-retry":
 		_, err := auditTime(record, "time")
 		return err
-	case "eviction-retry":
+	case "eviction-retry", "eviction-given-up":
 		if !ValidDatasetID(record.Key) {
 			return invalidDatasetIDError(record.Key)
 		}
@@ -554,7 +597,8 @@ func validateKnownRecord(record StateRecord) error {
 		if id, _ := fieldValue(record.Fields, "dataset"); !ValidDatasetID(id) {
 			return invalidDatasetIDError(id)
 		}
-		return nil
+		_, _, err := parseReplacementTries(record)
+		return err
 	case "holders":
 		_, err := parseHolderSamples(record)
 		return err

@@ -114,6 +114,8 @@ type holdClient struct {
 	metadata map[string][]byte
 	// metadataErr fails Metadata.
 	metadataErr error
+	// noMetadata is a dataset whose metadata nobody serves.
+	noMetadata string
 	// cut ends each Fetch after this many progress reports; 0 never does.
 	cut int
 	// hang makes Fetch wait for its context.
@@ -215,6 +217,9 @@ func (c *holdClient) Announce(ctx context.Context, infoHash [20]byte) error {
 }
 
 func (c *holdClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
+	if dataset.FormatDatasetID(infoHash) == c.noMetadata {
+		return swarm.Torrent{}, swarm.ErrNoPeer
+	}
 	if metadata, ok := c.metadata[dataset.FormatDatasetID(infoHash)]; ok {
 		return swarm.Torrent{InfoHash: infoHash, Metadata: metadata}, nil
 	}
@@ -231,6 +236,7 @@ func (c *holdClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 	}
 	if c.trustPartial {
 		c.trustPartial = false
+		progress(swarm.FetchProgress{BytesCompleted: holdSize, BytesTotal: holdSize})
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
