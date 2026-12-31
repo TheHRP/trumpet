@@ -527,6 +527,18 @@ func TestBlockEvictionsKeepsALongerBlock(t *testing.T) {
 		t.Error("accepted a path as the feed")
 	}
 
+	// Nothing is evicted during a block, but an erase can still be completed.
+	id := strings.Repeat("7", 40)
+	if err := s.RecordEviction("feed", id, 100, now); err == nil {
+		t.Error("recorded an eviction during a block")
+	}
+	if err := s.FinishEviction(Eviction{Feed: "feed", DatasetID: id}, now); err != nil {
+		t.Errorf("complete an erase during a block: %v", err)
+	}
+	if err := s.RecordEviction("other", id, 100, now); err != nil {
+		t.Errorf("record an eviction of a feed without a block: %v", err)
+	}
+
 	// A damaged ledger is lost for every feed, and keeps the longest block.
 	path, _ := s.EvictionsPath()
 	week := now.Add(30 * 24 * time.Hour)
@@ -542,5 +554,24 @@ func TestBlockEvictionsKeepsALongerBlock(t *testing.T) {
 	}
 	if _, status, err := s.LoadEvictions(now); err != nil || !status.Lost || !status.BlockedUntil.Equal(week) {
 		t.Errorf("after damage: %+v, %v, want blocked until %v", status, err, week)
+	}
+}
+
+// The ledger goes away after the limits were read, just before the eviction.
+func TestRecordEvictionRefusesAfterALoss(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := s.EvictionsPath()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordEviction("feed", strings.Repeat("7", 40), 100, now); err == nil {
+		t.Error("recorded an eviction in a lost ledger")
+	}
+	if entries, status, err := s.LoadEvictions(now); err != nil || len(entries) != 0 || !evictionBlockActive(now, status.BlockedUntil) {
+		t.Errorf("after the loss: %v, %+v, %v", entries, status, err)
 	}
 }

@@ -268,7 +268,8 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 var evictionErased = StateField{Name: "erased", Value: "yes"}
 
 // RecordEviction appends one ordinary eviction to the durable ledger. From then
-// on it is committed: UnfinishedEvictions names it until FinishEviction.
+// on it is committed: UnfinishedEvictions names it until FinishEviction. It refuses
+// while a block is active, also one that it writes because the ledger is lost.
 func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Time) error {
 	return s.appendEviction(feed, datasetID, bytes, now, "")
 }
@@ -346,9 +347,12 @@ func (s *Store) appendEviction(feed, datasetID string, bytes int64, now time.Tim
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return err
 	}
-	_, _, err := s.loadEvictionsLocked(now)
+	_, status, err := s.loadEvictionsLocked(now)
 	if err != nil {
 		return err
+	}
+	if extra == "" && (evictionBlockActive(now, status.BlockedUntil) || evictionBlockActive(now, status.FeedBlockedUntil[feed])) {
+		return errors.New("store: automatic eviction is blocked")
 	}
 	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes) + extra
 	return s.appendLineLocked("evictions", line)

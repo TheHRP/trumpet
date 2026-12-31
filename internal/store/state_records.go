@@ -402,14 +402,24 @@ type EvictionCredit struct {
 	Start   time.Time
 	Budget  int64
 	Entries int
+	// Clock is the latest clock reading, at most an hour old. Behind says that the
+	// epoch started while the clock was behind that reading.
+	Clock  time.Time
+	Behind bool
 }
 
 // SetEvictionCredit starts a feed's eviction-credit epoch.
 func (s *State) SetEvictionCredit(feed string, credit EvictionCredit) error {
+	behind := "no"
+	if credit.Behind {
+		behind = "yes"
+	}
 	return s.putKnown("eviction-credit", feed, []StateField{
 		{Name: "start", Value: formatUnix(credit.Start)},
 		{Name: "budget", Value: strconv.FormatInt(credit.Budget, 10)},
 		{Name: "entries", Value: strconv.Itoa(credit.Entries)},
+		{Name: "clock", Value: formatUnix(credit.Clock)},
+		{Name: "behind", Value: behind},
 	})
 }
 
@@ -427,6 +437,11 @@ func parseEvictionCredit(record StateRecord) (credit EvictionCredit, err error) 
 	if credit.Start, err = auditTime(record, "start"); err != nil {
 		return EvictionCredit{}, err
 	}
+	if credit.Clock, err = auditTime(record, "clock"); err != nil {
+		return EvictionCredit{}, err
+	}
+	behind, _ := fieldValue(record.Fields, "behind")
+	credit.Behind = behind == "yes"
 	budget, _ := fieldValue(record.Fields, "budget")
 	entries, _ := fieldValue(record.Fields, "entries")
 	count, countErr := parseDecimal(entries)

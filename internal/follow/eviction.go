@@ -505,7 +505,8 @@ func (h *holder) finishEvictions() bool {
 // evictionLimits reads the ledger and replays the eviction credit. It starts a new
 // credit epoch when there is none, when the budget has changed or when the ledger
 // was lost. That blocks eviction for seven days: a first start looks the same as a
-// lost state file.
+// lost state file. An epoch that starts while the clock is behind an earlier reading
+// starts again when the clock has caught up, or correcting it would end the block.
 func (h *holder) evictionLimits(now time.Time) (limits evictionLimits, err error) {
 	ledger, status, err := h.store.LoadEvictions(now)
 	if err != nil {
@@ -520,23 +521,38 @@ func (h *holder) evictionLimits(now time.Time) (limits evictionLimits, err error
 			limits.entries = append(limits.entries, place.EvictionRecord{Time: entry.Time, Bytes: entry.Bytes})
 		}
 	}
+	start := time.Unix(now.Unix(), 0)
+	lost := status.BlockedUntil.Add(-creditEpochBlock) // when the ledger was last lost
 	epoch, known := h.state.EvictionCredit(h.feed)
-	known = known && epoch.Budget == h.opts.Budget && epoch.Entries <= len(limits.entries)
-	start := status.BlockedUntil.Add(-creditEpochBlock) // when the ledger was last lost
-	if !known {
-		until := now.Add(creditEpochBlock)
+	blocked := epoch.Start.Add(creditEpochBlock) // a ledger without this block was lost, by a clock that was behind
+	known = known && epoch.Budget == h.opts.Budget && epoch.Entries <= len(limits.entries) && !lost.After(epoch.Start) &&
+		(!status.BlockedUntil.Before(blocked) || !status.FeedBlockedUntil[h.feed].Before(blocked)) &&
+		(!epoch.Behind || start.Before(epoch.Clock))
+	switch {
+	case !known:
+		until := start.Add(creditEpochBlock)
 		if err := h.store.BlockEvictions(h.feed, until, now); err != nil {
 			return limits, err
 		}
-		if status.BlockedUntil.Before(until) {
-			start = time.Unix(now.Unix(), 0)
-		}
 		if status.FeedBlockedUntil[h.feed].Before(until) {
-			status.FeedBlockedUntil[h.feed] = time.Unix(until.Unix(), 0)
+			status.FeedBlockedUntil[h.feed] = until
 		}
+		epoch = store.EvictionCredit{
+			Start: start, Budget: h.opts.Budget, Entries: len(limits.entries),
+			Clock: epoch.Clock, Behind: start.Before(epoch.Clock),
+		}
+		if lost.After(start) {
+			epoch.Start = lost // the damaged ledger had a longer block
+		}
+		if !epoch.Behind {
+			epoch.Clock = start
+		}
+	case start.Sub(epoch.Clock) >= time.Hour:
+		epoch.Clock = start
+	default:
+		start = time.Time{} // nothing to record
 	}
-	if !known || epoch.Start.Before(start) {
-		epoch = store.EvictionCredit{Start: start, Budget: h.opts.Budget, Entries: len(limits.entries)}
+	if !start.IsZero() {
 		if err := h.state.SetEvictionCredit(h.feed, epoch); err != nil {
 			return limits, err
 		}

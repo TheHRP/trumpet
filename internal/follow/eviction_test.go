@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -670,6 +671,105 @@ func TestNewCreditEpochBlocksEviction(t *testing.T) {
 	want("after losing the ledger", 0, true)
 	f.clock.Advance(7 * day)
 	want("a week later", 2*evictionBudget/20, false)
+}
+
+// A clock that is behind when an epoch starts must not end the block when it is
+// corrected, whatever the epoch started for.
+func TestClockBehindDoesNotEndTheBlock(t *testing.T) {
+	t.Parallel()
+	lose := func(v *volunteer) { v.f.check(os.Remove(filepath.Join(v.dir, "evictions"))) }
+	for name, reset := range map[string]func(*volunteer){
+		"budget":      func(v *volunteer) { v.holder.opts.Budget *= 2 },
+		"lost ledger": lose,
+		"loss found by another reader": func(v *volunteer) {
+			lose(v)
+			_, err := v.store.LoadDurable(v.f.clock.Now())
+			v.f.check(err)
+		},
+	} {
+		for _, behind := range []time.Duration{9 * day, 39 * day, 50 * day} {
+			for _, seen := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %v behind, limits read then %v", name, behind, seen), func(t *testing.T) {
+					f := newHoldFixture(t, 1)
+					v := f.volunteer(1, evictionBudget)
+					v.follow(f.datasets)
+					want := func(what string, blocked bool) (credit int64) {
+						t.Helper()
+						limits, err := v.holder.evictionLimits(f.clock.Now())
+						f.check(err)
+						if limits.blockedUntil.After(f.clock.Now()) != blocked {
+							t.Errorf("%s: %+v, want blocked %v", what, limits, blocked)
+						}
+						return limits.credit
+					}
+					f.clock.Advance(40 * day)
+					want("after 40 days", false)
+					f.clock.Advance(-behind)
+					reset(v)
+					if seen {
+						want("clock behind", true)
+					}
+					f.clock.Advance(behind)
+					if credit := want("clock right again", true); credit != 0 {
+						t.Errorf("credit of %d bytes from the time the clock was behind", credit)
+					}
+					f.clock.Advance(7*day - time.Second)
+					want("before a week", true)
+					f.clock.Advance(time.Second)
+					want("a week later", false)
+				})
+			}
+		}
+	}
+}
+
+// A clock that ran far ahead for a while does not block eviction for as long.
+func TestClockThatRanAheadBlocksOneWeek(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	f.clock.Advance(4000 * day)
+	limits := func() evictionLimits {
+		t.Helper()
+		limits, err := v.holder.evictionLimits(f.clock.Now())
+		f.check(err)
+		return limits
+	}
+	limits()
+	f.clock.Advance(-3960 * day)
+	v.holder.opts.Budget *= 2
+	if got := limits(); !got.blockedUntil.Equal(time.Unix(f.clock.Now().Add(7*day).Unix(), 0)) {
+		t.Errorf("limits = %+v, want a block of 7 days", got)
+	}
+	f.clock.Advance(7 * day)
+	if got := limits(); got.blockedUntil.After(f.clock.Now()) || got.credit == 0 {
+		t.Errorf("a week later: %+v, want no block", got)
+	}
+}
+
+// Fill and the rescue must not both charge for it, or too much is evicted.
+func TestStagedReplacementIsAlsoARescue(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.follow(f.datasets)
+	victims := maps.Clone(v.holder.victims)
+	f.check(v.holder.state.SetRescue(store.Rescue{DatasetID: better.DatasetID, Joined: store.RescueJoining}))
+	v.follow(f.datasets)
+	if got := v.summary(); got.RescuesNoRoom != 0 || !victims[worst] || !maps.Equal(v.holder.victims, victims) {
+		t.Errorf("victims = %v, before the rescue %v; summary %+v", v.holder.victims, victims, got)
+	}
+	v.client.cut = 0
+	for range 3 {
+		v.follow(f.datasets)
+	}
+	if got := v.evictions(); !slices.Equal(got, []string{worst}) || !v.serves(better.DatasetID) {
+		t.Errorf("evicted %v, want only %s", got, worst)
+	}
 }
 
 // More would be evicted for it than it needs.
