@@ -12,7 +12,11 @@ case $0 in */*) cd "${0%/*}" ;; esac
 
 awk -v assembly=a1 -v vote=v1 -v topic=collections -v closes=1800000000 -v options="yes no" '
 function value(field) { sub(/^[a-z-]+=/, "", field); return field }
-function number(text) { return text ~ /^[1-9][0-9]*$/ }
+# A number is 1 through 9223372036854775807, with no leading zero.
+function number(text) {
+	if (text !~ /^[1-9][0-9]*$/) return 0
+	return length(text) < 19 || (length(text) == 19 && (text "") <= "9223372036854775807")
+}
 # Is number 1 greater than number 2? Neither has a leading zero, so the longer
 # one is greater, and equal lengths compare as text.
 function greater(n1, n2) {

@@ -144,12 +144,12 @@ A statement counts if any one box published it before that box's cutoff. So one 
 
 - A box keeper answers each statement it takes with a **promise**: "I hold this file. `head` is the last entry of my index now. A dataset with this file is in my log already, or one of my next two index versions will add one." The first half matters because anyone may send a published statement again, and `publish` does not pack a file twice. One `publish` run makes one index version, however many datasets it adds.
 - **The promise names the hash of the whole signed file**, not the Statement ID. A Statement ID does not cover the signature lines, so a box could otherwise publish the body with the signature cut off and seem to have kept its word. For the same reason a box stores each statement under the hash of the whole file, and that is the name a voter looks for.
-- **A promise is broken in two cases**, and each is proof against that box keeper that anyone can check: the box's log has two index versions after `head` and the file is nowhere in the log up to the second of them; or `head` is not in the box's log at all, which means the box showed the voter another history.
+- **A promise is broken in two cases**, and each is proof against that box keeper that anyone can check: the box's log has two index versions after `head` and the file is nowhere in the log up to the second of them; or `head` is an entry hash that is not in the box's log at all, which means the box showed the voter another history. A `head` of `none` is not an entry and is never missing.
 - A box keeper that **refuses**, or does not answer, leaves the voter with no proof. The voter has the other boxes.
 - A box keeper that **stops publishing** breaks no promise. Everyone can see that it stopped.
 - A box keeper that **publishes late**, after the cutoff but inside its two index versions, breaks no promise either. The ballot is in the log and does not count. A promise is about the log, not about the deadline, because the box does not set the cutoff. Like a refusal, this leaves no proof, and the voter has the other boxes and the advice to vote early.
 
-**Two views of one box.** A box keeper could show one log to a voter and another to the keepers. Every follower already refuses an index that does not extend the log it holds, and a closing statement names each cutoff by its hash, which fixes the whole log before it. So a count stands on one log for each box. A voter who was shown another one holds a promise whose `head` that log does not contain.
+**Two views of one box.** A box keeper could show one log to a voter and another to the keepers. Every follower already refuses an index that does not extend the log it holds, and a closing statement names each cutoff by its hash, which fixes the whole log before it. So a count stands on one log for each box. A voter who was shown a different history holds a promise whose `head` that log does not contain. A promise does not show that a voter saw the **newest** log. A box can show a voter an old part of its real log, and the voter's provisional count then misses later statements. Nothing proves that. Reading more than one box is the defence.
 
 ### 2. Who may vote
 
@@ -164,7 +164,7 @@ A key costs nothing. Douceur showed in 2002 that without "a logically centralize
 | The voters admit each new voter by a vote | The assembly | Slow, and it needs a first list from somewhere. LiquidFeedback's authors propose it for a decentralized version |
 | One vote for each holder, or votes by disk space | The client's audits | Rejected. See below |
 
-**Recommended.** The voter list is a file with one key name on each line. A voter list statement pins it and is signed by a majority of keepers. Each version names the one before it, so the lists form a chain, and `diff` shows who was added and who was left out. A vote pins one version by its ID, so **the list cannot change while a vote runs**.
+**Recommended.** The voter list is a file with one key name on each line, sorted, each name once. A list with a line that is not a key name, or with a name twice, is not a list, and a vote that pins it opens nothing. A voter list statement pins it and is signed by a majority of keepers. Each version names the one before it, so the lists form a chain, and `diff` shows who was added and who was left out. A vote pins one version by its ID, so **the list cannot change while a vote runs**.
 
 **How a key gets on the list.** The keepers decide, and the note cannot decide it for them. The honest minimum is that a keeper has met the person, or the person is on a register the group already trusts.
 
@@ -207,7 +207,8 @@ There is no trusted clock, so **nothing can prove that a ballot was in time**. S
 
 - The vote statement carries `closes`, a time. It is an announcement, not something a program enforces alone.
 - After that time the keepers sign a **closing statement**. It names one **cutoff** in each ballot box: the last entry that counts, quoted by its hash, as a freeze does. A majority of keepers must sign the same statement.
-- **A keeper signs only what their own program saw.** Each keeper's program follows the boxes and records when it first held each entry, on its own clock. A keeper signs a proposed closing statement only if their program held every named cutoff before `closes`, and held nothing later in that box more than one hour before `closes`. One keeper drafts, the others check against their own records.
+- **A keeper signs only what their own program saw.** Each keeper's program follows the boxes and records when it first held each entry, on its own clock. For each box, every keeper says which entry was the newest one their program held before `closes`. A box's log is one chain, so these entries are in order. The cutoff is the newest entry that a majority of keepers held before `closes`. A keeper signs it if their own record agrees that they held it in time, even if they hold later entries too. So a box that shows some keepers more than others cannot stop the close.
+- **A keeper signs a cutoff only for a box they can read.** Their program must hold every dataset that the box added up to the cutoff. A box that fails this for a majority of keepers gets `none`, and so does a box that showed keepers two histories that do not extend each other. A box that lists a dataset and never serves it therefore loses its place in that vote, and cannot hold up the count.
 - A box whose keeper vanished gets its last entry as the cutoff. A box with no entry at all gets `none` in place of an entry hash and counts as empty, so a box keeper who publishes nothing cannot keep a vote open. A promise from such a box has `head=none`.
 - Two different closing statements for one vote, each with a majority, mean that at least one keeper signed both. The vote is then **disputed**. A count uses every closing statement it is given or finds in the boxes, prints a result for each, and names the keepers who signed more than one. A second closing statement that nobody has published yet cannot be counted. Once someone shows it, it is proof against those keepers, and every count made from then on says "disputed".
 - If the keepers never sign, the vote never closes. Anyone can still make a provisional count.
@@ -232,7 +233,9 @@ A vote statement opens nothing if an option is named `none`, `abstain` or `not-c
 
 **Every number is exact.** `sequence`, `until` and `closes` are decimal numbers from 1 through 9223372036854775807 with no leading zero, and they are compared as whole numbers, never as floating point.
 
-**A count is final only on complete logs.** Each cutoff that is not `none` must be an entry in the copy of that box's log that the counter holds, and the counter must hold every dataset added up to it. Otherwise the count says "incomplete" and names the box. It is never shown as the result.
+**A count is final only on complete logs.** Each cutoff that is not `none` must be an entry in the copy of that box's log that the counter holds, and the counter must hold every dataset added up to it. Otherwise the count says "incomplete" and names the box. It is never shown as the result. The keepers held those datasets when they closed, so this fails only when data was lost afterwards, and holding data is what volunteers are for.
+
+**A count does not judge a box's keys.** It reads the entries that chain, hash by hash, to the cutoff. Which feed key or operator key signed them, and whether a key replacement in that box had finished its wait, does not enter the count: those answers depend on a client's clock. The voters' signatures make the statements genuine, and the keepers' signatures fix the cutoff.
 
 1. **Collect.** Take every ballot and delegation file in a dataset that a box added at or before that box's cutoff. The same bytes in several boxes are one file. A box's cutoff is the one that the closing statement gives for that box's root Statement ID; a closing statement that does not name every box of the assembly exactly once closes nothing.
 2. **Drop** a statement if any of these holds: it does not parse; its `sequence`, or a delegation's `until`, is not a number as defined above; its signature does not verify against the public key file of its `voter`; its voter is not on the pinned list; it is a ballot for another vote; its choice is not one of the vote's options, `abstain` or `none`; it is a delegation for another assembly or another topic; it delegates to its own voter.
@@ -245,7 +248,7 @@ A vote statement opens nothing if an option is named `none`, `abstain` or `not-c
    - Otherwise move to the delegate. If the delegate is not on the list, the vote is not cast. If the path has been at this delegate before, it is a loop and the vote is not cast.
 6. **Report** for each voter the path and where it ended; for each option, `abstain` and not cast, the number of voters; and for each ballot at which a vote ends, the number of votes it carries. The totals add up to the size of the list.
 
-A program need not walk every path from its start. It can work out where each voter's vote ends once, reuse that for everyone who delegates to them, and print the next step and the end in place of the whole path. The result is the same. The worked example prints whole paths, which is fine for 13 voters and not for 100,000 in one chain.
+A program need not walk every path from its start. It can work out where each voter's vote ends once, reuse that for everyone who delegates to them, and print the next step and the end in place of the whole path. The result is the same. The worked example prints whole paths, which is fine for 15 voters and not for 100,000 in one chain.
 
 The rule names no winner. A vote on two options ends in two numbers, and a tie stays a tie. What majority is needed is for the question text to say and for people to read.
 
@@ -253,7 +256,7 @@ The rule names no winner. A vote on two options ends in two numbers, and a tie s
 
 #### Worked example
 
-[`docs/vectors/TOOT-172/`](../vectors/TOOT-172/) holds a list of 13 voters, 28 statements and the count, in 66 lines of `sh`, `sort` and `awk`:
+[`docs/vectors/TOOT-172/`](../vectors/TOOT-172/) holds a list of 15 voters, 30 statements and the count, in 70 lines of `sh`, `sort` and `awk`:
 
 ```text
 sh docs/vectors/TOOT-172/count.sh | diff - docs/vectors/TOOT-172/expected.txt
@@ -264,28 +267,30 @@ The example starts after step 2's signature check: `statements.txt` has one body
 | Voter | Statements that count | Path | Result |
 | --- | --- | --- | --- |
 | ana | Delegates to ben | ana, ben | yes |
-| ben | Ballots 1 (yes), 9 (no) and 10 (yes). 10 is the greatest, although "9" sorts after "10" as text | ben | yes |
+| ben | Ballots 1 (yes), 9 (no) and 10 (yes). 10 is the greatest, although "9" sorts after "10" as text. A ballot numbered 9223372036854775808 is dropped as out of range | ben | yes |
 | cai | Delegates to ana. A ballot for `maybe`, which is not an option, is dropped | cai, ana, ben | yes |
 | dee | Ballot 1 (yes), then ballot 2 (no). A ballot numbered `03` is dropped for its leading zero | dee | no |
 | eli and fay | Delegate to each other | A loop | not cast |
 | gus | Delegates to ben, and votes no directly | gus | no |
 | hal | Delegates to ben, then withdraws it | hal | not cast |
 | ivy | Delegates to zed, who is not on the list | ivy, zed | not cast |
-| jo | Abstains. A delegation to themselves is dropped | jo | abstain |
+| jo | Abstains | jo | abstain |
 | kim | Two ballots numbered 3. The line ending `choice=yes` sorts last | kim | yes |
 | lou | Delegates to dee. Votes yes, then takes the ballot back with `none` | lou, dee | no |
-| mia | Delegates to ben with `until=1790000000`, before the close. A later delegation with `until=soon` is dropped | mia | not cast |
+| mia | Delegates to ben. A later delegation to dee with `until=soon` is dropped | mia, ben | yes |
+| ned | Delegates to ben with `until=1800000000`, which is not later than the close | ned | not cast |
+| oz | Delegates to themselves, which is dropped | oz | not cast |
 
 `zed` also signed a ballot. It is dropped, because `zed` is not on the list. So are ben's delegation on the topic `money` and cai's ballot in vote `v2`.
 
 ```text
 total abstain 1
 total no 3
-total not-cast 5
-total yes 4
+total not-cast 6
+total yes 5
 ```
 
-Ben's ballot carries three votes and dee's two.
+Ben's ballot carries four votes and dee's two.
 
 **From real files to that input.** Checking a composite signature by hand needs OpenSSL 3.5 or later, as the TOOT-159 design describes. After that, one input line is the kind from the file's first line, a space, and the file's second line:
 
@@ -297,7 +302,7 @@ The example script was run on macOS with the system `awk`. It was not run on the
 
 ### 6. Where things live
 
-**In the swarm, as ordinary files.** A box keeper's program writes each statement it accepted into a folder that its person names, as one small text file named by the hash of the whole file. That folder is outside the program's data directory, because `trumpet` never opens another module's directory. The box keeper's person runs `trumpet publish` on that folder, by hand or on a timer. Each run adds a dataset with the new files and a `manifest` in `sha256sum` format. Volunteers hold and audit those datasets like any others. Recovery needs a BitTorrent client and `cat`.
+**In the swarm, as ordinary files.** A box keeper's program writes each statement it accepted into a folder that its person names, as one small text file named by the hash of the whole file. That folder is outside the program's data directory, because `trumpet` never opens another module's directory. The program writes a file elsewhere first and moves it into the folder whole, so that `publish` never packs half a statement, and it signs the promise only after that. The box keeper's person runs `trumpet publish` on that folder, by hand or on a timer. Each run adds a dataset with the new files and a `manifest` in `sha256sum` format. Volunteers hold and audit those datasets like any others. Recovery needs a BitTorrent client and `cat`.
 
 **In the DHT, nothing new.** A ballot box puts what every feed puts: its root item, its record and its key statements. There is no item for a voter, a ballot or a vote. So a DHT node near a lookup learns that someone reads a ballot box. It does not learn which voter they are or whose ballot they want. A ballot would not fit anyway: with a composite signature it needs six carrier items, and each may expire after two hours unless someone puts it again.
 
@@ -487,7 +492,7 @@ If this note is accepted as proposed:
 **Tickets, in order, if the conditions are met.** They are listed here and not filed.
 
 1. Guide: an open vote by hand on a Trumpet feed, with the warnings of this note at the top. Docs and a count script. This is the trial, and it can stand alone.
-2. Design: exact formats for the assembly file, voter list, vote statement, ballot, delegation, promise and closing statement, and for the index-swarm message, in ARCHITECTURE.md with test vectors. It answers what this note leaves open: repeated fields, the size and rate limits of the message, limits on what a box keeper accepts and on what one vote may fill a box with, the one-hour rule for cutoffs, and what happens to a vote when a box's feed is frozen or forked. It also proposes the sentences for rules 4 and 7.
+2. Design: exact formats for the assembly file, voter list, vote statement, ballot, delegation, promise and closing statement, and for the index-swarm message, in ARCHITECTURE.md with test vectors. It answers what this note leaves open: repeated fields, the size and rate limits of the message, limits on what a box keeper accepts and on what one vote may fill a box with, how keepers tell each other what they held before the close, and what happens to a vote when a box's feed is frozen or forked. It also proposes the sentences for rules 4 and 7.
 3. The module's skeleton: its program, data directory and keys, and the guard test that keeps it out of `trumpet`.
 4. Count: an offline command that is a pure function of its input files, tested against the vectors and against the stock-tools script.
 5. Keepers' offline commands: sign a voter list, open a vote, close a vote.

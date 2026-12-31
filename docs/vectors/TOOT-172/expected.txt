@@ -1,4 +1,4 @@
-carried ben 3
+carried ben 4
 carried dee 2
 carried gus 1
 carried jo 1
@@ -15,8 +15,10 @@ path ivy ivy>zed not-cast:not-listed
 path jo jo abstain
 path kim kim yes
 path lou lou>dee no
-path mia mia not-cast:expired
+path mia mia>ben yes
+path ned ned not-cast:expired
+path oz oz not-cast:no-ballot
 total abstain 1
 total no 3
-total not-cast 5
-total yes 4
+total not-cast 6
+total yes 5

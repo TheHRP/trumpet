@@ -22,7 +22,9 @@ ballot vote=v2 voter=cai sequence=1 choice=no
 ballot vote=v1 voter=ben sequence=10 choice=yes
 ballot vote=v1 voter=ben sequence=9 choice=no
 ballot vote=v1 voter=cai sequence=1 choice=maybe
-delegation assembly=a1 voter=jo sequence=5 topic=collections delegate=jo until=1830000000
-delegation assembly=a1 voter=mia sequence=1 topic=collections delegate=ben until=1790000000
 ballot vote=v1 voter=dee sequence=03 choice=yes
+delegation assembly=a1 voter=mia sequence=1 topic=collections delegate=ben until=1830000000
 delegation assembly=a1 voter=mia sequence=2 topic=collections delegate=dee until=soon
+delegation assembly=a1 voter=ned sequence=1 topic=collections delegate=ben until=1800000000
+delegation assembly=a1 voter=oz sequence=1 topic=collections delegate=oz until=1830000000
+ballot vote=v1 voter=ben sequence=9223372036854775808 choice=no

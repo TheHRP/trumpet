@@ -189,7 +189,7 @@ Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ba
 | **Keeper** | One of the parties, five to start with, who sign each voter list statement, open a vote and close it. Each act needs more than half of the keepers, which is 3 of 5. A keeper is not a trustee and uses no trustee key. |
 | **Voter** | A person whose voting key is on a vote's voter list. |
 | **Voting key** | The key a voter signs with, made for one assembly. It is never a family, module, feed, operator or trustee key. |
-| **Voter list** | The file that names every voting key that may vote, one key name on each line. |
+| **Voter list** | The file that names every voting key that may vote, one key name on each line, each name once. |
 | **Voter list statement** | The statement, signed by more than half of the keepers, that pins one version of the voter list by its hash and names the version before it. |
 | **List ID** | The Statement ID of a voter list statement. A vote pins its voters by a List ID, never by the hash of the unsigned file. |
 | **Vote** | One question with fixed options, one topic and an announced closing time, opened by a statement that more than half of the keepers sign. It pins one List ID. |
@@ -200,10 +200,10 @@ Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ba
 | **Delegate** | The key that a delegation names. If it is not on the vote's voter list, the delegation is a dead end. |
 | **Ballot box** | An ordinary open feed that an assembly names as a place where ballots and delegations count. |
 | **Box keeper** | The party that runs a ballot box: it takes statements from voters and publishes them in its feed. |
-| **Promise** | A box keeper's answer, signed with the box keeper key that the assembly file names, that it holds a signed statement file and that a dataset containing that file is in its log already or will be added by one of its next two index versions after a named entry. For an empty box the named entry is `none`. It is proof against that box keeper only when the box's log has those two index versions and still no such dataset, or when the log does not contain the named entry. It says nothing about a vote's cutoff. |
+| **Promise** | A box keeper's answer, signed with the box keeper key that the assembly file names, that it holds a signed statement file and that a dataset containing that file is in its log already or will be added by one of its next two index versions after a named entry. For an empty box the named entry is `none`. It is proof against that box keeper only when the box's log has those two index versions and still no such dataset, or when the named entry is not `none` and is not in the box's log. It says nothing about a vote's cutoff, and does not show that a voter saw the newest log. |
 | **Closing statement** | The statement, signed by more than half of the keepers, that ends a vote. For each ballot box it names the last entry that counts, by its hash, in the way a freeze names its cutoff, or `none` for a box with no entry. |
 | **Count** | The result of the counting rule for one vote: for each voter the path of their vote, the totals, and the votes each ballot carries. Anyone can make it again, and nothing signs it. |
-| **Provisional count** | A count made before a closing statement exists, on the ballot boxes as they are. |
+| **Provisional count** | A count made with no valid closing statement in hand, on the ballot boxes as they are. |
 | **Not cast** | Said of a voter whose vote, followed along delegations, reaches no ballot with a choice: the path ends at someone with no ballot other than `none` and no delegation in force, at a key that is not on the list, or in a loop. A withdrawn or expired delegation is not in force. It is not an abstention. |
 | **Votes carried** | The number of voters whose vote ends at one ballot, its own voter included. |
 

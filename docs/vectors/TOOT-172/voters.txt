@@ -11,3 +11,5 @@ jo
 kim
 lou
 mia
+ned
+oz
