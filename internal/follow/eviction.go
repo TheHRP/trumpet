@@ -1,6 +1,7 @@
 package follow
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -93,24 +94,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	unwanted := h.evictable(fill.HeldButNotWanted)
 	needed := -free
 	if !staged {
-		pair := h.planReplacement(waiting, unwanted, now)
-		if !pair.OK {
+		if replacement, needed, ok = h.planReplacement(usage, fill, waiting, unwanted, free, now); !ok {
 			return fetch, false
 		}
-		replacement = h.byID()[infoHashText(pair.Replacement.ID)]
-		own := usage.Partials[replacement.DatasetID]
-		plan := place.CheckStaging(place.StagingInput{
-			Budget: fill.Budget, Reserve: fill.Reserve, X: fill.Budget - fill.Reserve - free - own, Size: replacement.Size,
-		})
-		if plan.Refused {
-			h.evictionWaits(replacement.DatasetID, "", "no room to stage", fmt.Sprintf(
-				"dataset %s has %d bytes and must be downloaded before anything is evicted, but only %d bytes are free (%d outside the reserve of %d): %d too few",
-				replacement.DatasetID, plan.Size, plan.H, plan.F, plan.R, plan.Shortfall))
-		}
-		if !plan.Eviction {
-			return fetch, false
-		}
-		needed = plan.VictimBytes
 	}
 
 	victims, total := h.chooseVictims(replacement, unwanted, usage, needed)
@@ -127,8 +113,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		return replacement, !here
 	}
 	if total < needed {
-		h.evictionWaits(replacement.DatasetID, "", "too few victims", fmt.Sprintf(
-			"dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", replacement.DatasetID, needed, total))
+		h.evictionWaits(replacement.DatasetID, "", "too few victims", tooFewVictims(replacement.DatasetID, needed, total))
 		return fetch, false
 	}
 	if len(victims) == 0 || !h.updateLedger(now) {
@@ -341,7 +326,7 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	switch {
 	case here && (h.refused[id] || dropped || takenDown(replacement.Status)):
 		return false // left alone, or applyDrops or applyOrders has it
-	case here && wanted && !(stalled && h.damaged[id]):
+	case here && wanted && (!stalled || h.seeding[id]):
 		return false
 	case here && listed && !complete && !h.damaged[id] && h.tried[id] != h.round:
 		return false // its piece check has not ended, for example after a start
@@ -375,6 +360,8 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 			return true
 		}
 		h.forget(id)
+		// After a start it may still wait to be opened.
+		h.queue = slices.DeleteFunc(h.queue, func(next queuedOpen) bool { return next.dataset.DatasetID == id })
 		event := datasetEvent(EventDatasetErased, replacement, nil)
 		event.Bytes, event.Reason = bytes, "it was staged in the reserve as a replacement, and is given up"
 		h.emit(event)
@@ -387,7 +374,7 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
 		}
 	}
-	if listed {
+	if listed && !dropped && !takenDown(replacement.Status) {
 		if err := h.state.SetReplacementGivenUp(id, h.clock.Now()); err != nil {
 			h.problem(id, fmt.Errorf("record that it was given up: %w", err))
 		}
@@ -401,9 +388,9 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	return true
 }
 
-// countReplacementTry counts a failed try to download the replacement. One that
-// brought a new verified piece starts the count again, and one while the client is
-// offline says nothing about the holders.
+// countReplacementTry counts a failed try to download, repair or open the
+// replacement. One that brought a new verified piece starts the count again, and one
+// while the client is offline says nothing about the holders.
 func (h *holder) countReplacementTry(verified int64) {
 	tries, most := h.state.ReplacementTries(h.feed)
 	switch {
@@ -420,25 +407,66 @@ func (h *holder) countReplacementTry(verified int64) {
 	h.saveState()
 }
 
-// planReplacement pairs the best waiting dataset with the worst victim. One that was
-// given up is passed over for replacementPause, and then comes after every dataset
-// that was never given up or was given up longer ago. So a feed full of datasets that
-// nobody serves delays the others, but cannot keep them out.
-func (h *holder) planReplacement(waiting, unwanted []index.Dataset, now time.Time) place.EvictionPair {
-	turns := make(map[int64][]index.Dataset)
+// planReplacement returns the best waiting dataset that can be staged now, and the
+// bytes that its victims must free. One that does not fit, or needs more victims than
+// there are, does not hold back the next. One that was given up is passed over for
+// replacementPause, and then comes after every dataset that was never given up or was
+// given up longer ago. So a feed full of datasets that nobody serves delays the others,
+// but cannot keep them out.
+func (h *holder) planReplacement(usage store.DiskUsage, fill place.FillResult, waiting, unwanted []index.Dataset, free int64, now time.Time) (replacement index.Dataset, needed int64, ok bool) {
+	if len(unwanted) == 0 {
+		return replacement, 0, false
+	}
+	givenUp := make(map[string]int64)
 	for _, dataset := range waiting {
 		at := h.state.ReplacementGivenUp(dataset.DatasetID)
 		// A time in the future comes from a clock that was set back.
 		if since := now.Sub(at); since < 0 || since >= replacementPause {
-			turns[at.Unix()] = append(turns[at.Unix()], dataset)
+			givenUp[dataset.DatasetID] = at.Unix() // the zero time is the first
 		}
 	}
-	for _, at := range slices.Sorted(maps.Keys(turns)) { // the zero time is the first
-		if pair := place.PlanEviction(h.opts.ClientID, turns[at], unwanted); pair.OK {
-			return pair
+	// Fill's order is the score order.
+	queue := slices.DeleteFunc(slices.Clone(fill.Wanted), func(dataset index.Dataset) bool {
+		_, waits := givenUp[dataset.DatasetID]
+		return !waits
+	})
+	slices.SortStableFunc(queue, func(a, b index.Dataset) int {
+		return cmp.Compare(givenUp[a.DatasetID], givenUp[b.DatasetID])
+	})
+	reported := false
+	report := func(id, reason, text string) {
+		if !reported { // the first is enough
+			h.evictionWaits(id, "", reason, text)
 		}
+		reported = true
 	}
-	return place.EvictionPair{}
+	for _, next := range queue {
+		id := next.DatasetID
+		if !place.PlanEviction(h.opts.ClientID, []index.Dataset{next}, unwanted[:1]).OK {
+			continue // it scores worse than every victim
+		}
+		plan := place.CheckStaging(place.StagingInput{
+			Budget: fill.Budget, Reserve: fill.Reserve, X: fill.Budget - fill.Reserve - free - usage.Partials[id], Size: next.Size,
+		})
+		if plan.Refused {
+			report(id, "no room to stage", fmt.Sprintf(
+				"dataset %s has %d bytes and must be downloaded before anything is evicted, but only %d bytes are free (%d outside the reserve of %d): %d too few",
+				id, plan.Size, plan.H, plan.F, plan.R, plan.Shortfall))
+		}
+		if !plan.Eviction {
+			continue
+		}
+		if _, total := h.chooseVictims(next, unwanted, usage, plan.VictimBytes); total < plan.VictimBytes {
+			report(id, "too few victims", tooFewVictims(id, plan.VictimBytes, total))
+			continue
+		}
+		return next, plan.VictimBytes, true
+	}
+	return replacement, 0, false
+}
+
+func tooFewVictims(id string, needed, total int64) string {
+	return fmt.Sprintf("dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", id, needed, total)
 }
 
 func (h *holder) setReplacement(id string) bool {

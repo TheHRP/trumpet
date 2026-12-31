@@ -15,6 +15,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/place"
 	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -865,21 +866,22 @@ func TestGivenUpReplacementsTakeTurns(t *testing.T) {
 	for range 3 {
 		waiting = append(waiting, f.better(holdSize))
 	}
+	usage := store.DiskUsage{Datasets: map[string]int64{f.datasets[0].DatasetID: holdSize}}
+	fill := place.Fill(place.FillInput{ClientID: v.opts.ClientID, Datasets: waiting, Budget: evictionBudget, Reserve: 2 * holdSize})
+	next := func() string {
+		replacement, _, _ := h.planReplacement(usage, fill, waiting, f.datasets[:1], 0, now)
+		return replacement.DatasetID
+	}
 	want := func(what, id string) {
 		t.Helper()
-		got := ""
-		if pair := h.planReplacement(waiting, f.datasets[:1], now); pair.OK {
-			got = infoHashText(pair.Replacement.ID)
-		}
-		if got != id {
+		if got := next(); got != id {
 			t.Errorf("%s: replacement %q, want %q", what, got, id)
 		}
 	}
 	var order []string
 	for _, ago := range []time.Duration{9 * day, 8 * day, day} {
-		pair := h.planReplacement(waiting, f.datasets[:1], now)
-		id := infoHashText(pair.Replacement.ID)
-		if !pair.OK || slices.Contains(order, id) {
+		id := next()
+		if id == "" || slices.Contains(order, id) {
 			t.Fatalf("replacement %q after %v", id, order)
 		}
 		order = append(order, id)
@@ -892,6 +894,85 @@ func TestGivenUpReplacementsTakeTurns(t *testing.T) {
 	want("all given up in the last week", "")
 	f.check(h.state.SetReplacementGivenUp(order[2], now.Add(day)))
 	want("a clock that was set back", order[2])
+
+	// One that cannot be staged does not hold back the next in turn.
+	for i, ago := range []time.Duration{10 * day, 9 * day, 8 * day} {
+		f.check(h.state.SetReplacementGivenUp(order[i], now.Add(-ago)))
+	}
+	size := &fill.Wanted[slices.IndexFunc(fill.Wanted, func(d index.Dataset) bool { return d.DatasetID == order[0] })].Size
+	*size = 3 * holdSize
+	want("the first does not fit", order[1])
+	wantReason(t, v.reasons(EventEvictionWaits), "", "dataset "+order[0]+" has")
+	*size = 2 * holdSize
+	want("the first needs more victims than there are", order[1])
+}
+
+// The best dataset is larger than the free headroom, so the next one is staged.
+func TestReplacementThatDoesNotFitIsPassedOver(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	large := f.better(2 * holdSize)
+	next := f.better(holdSize)
+	v.follow(f.datasets)
+	if got := v.evictions(); !slices.Equal(got, []string{worst}) || !slices.Contains(v.folders(), next.DatasetID) || slices.Contains(v.client.fetched, large.DatasetID) {
+		t.Errorf("evicted %v, held %v, waits %q", got, v.folders(), v.reasons(EventEvictionWaits))
+	}
+}
+
+// After a start its torrent file is gone and nobody serves the metadata, so it can
+// neither be served nor checked.
+func TestReplacementThatCannotBeOpenedIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f, v, worst, better := stagedReplacement(t)
+	f.check(os.Remove(filepath.Join(v.dir, "torrents", better.DatasetID+".torrent")))
+	v.restart()
+	v.at("45.34.1.1")
+	v.client.noMetadata = better.DatasetID
+	v.feedCheck()
+	if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 || !slices.Contains(v.folders(), better.DatasetID) {
+		t.Fatalf("%d tries, on disk %v\nevents: %+v", tries, v.folders(), v.events)
+	}
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, 0))
+	next := f.better(holdSize)
+	v.feedCheck()
+	v.wantWaiting(worst, next.DatasetID)
+	if slices.Contains(v.folders(), better.DatasetID) {
+		t.Error("the replacement that cannot be opened is still on disk")
+	}
+}
+
+// Its delete is its own clock. Listed again, it is not passed over.
+func TestDeletedReplacementIsNotPassedOver(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.follow(f.datasets)
+	last := &f.datasets[len(f.datasets)-1]
+	last.Status = index.StatusDeleted
+	v.holder.check(context.Background(), heldLog{datasets: f.datasets, orders: map[string]string{better.DatasetID: strings.Repeat("a", 64)}})
+	v.settle()
+	if got := v.holder.state.Replacement("feed"); got != "" || !v.holder.state.ReplacementGivenUp(better.DatasetID).IsZero() {
+		t.Errorf("staged replacement = %q, given up %v", got, v.holder.state.ReplacementGivenUp(better.DatasetID))
+	}
+}
+
+// At a start it still waits to be opened when it is erased.
+func TestErasedReplacementIsNotOpened(t *testing.T) {
+	t.Parallel()
+	f, v, _, better := stagedReplacement(t)
+	i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+	f.datasets[i].Status = index.StatusRetired
+	v.restart()
+	v.at("45.34.1.1")
+	v.follow(f.datasets)
+	if got := v.reasons(EventHoldProblem); len(got) != 0 || slices.Contains(v.folders(), better.DatasetID) {
+		t.Errorf("problems = %q, on disk %v", got, v.folders())
+	}
 }
 
 // Two victims make room for one replacement: one batch, and one check each.
