@@ -64,7 +64,7 @@ An **assembly** is the voters that one set of keepers keeps a list for. An unsig
 
 ### The files
 
-Every key is a composite key and every signature a composite signature, as TOOT-159 defines them ([pull request 109](https://github.com/TheHRP/trumpet/pull/109), approved and not yet merged). Every file uses the common statement encoding. The lines below are **sketches for sizing and for the counting rule. They are not formats of record.** The first build ticket proposes exact bytes in ARCHITECTURE.md, as rule 10 requires. Each sketch shows the magic line and the body line. The signature lines that follow are left out.
+Every key is a composite key and every signature a composite signature, as [Post-quantum signatures](../../ARCHITECTURE.md#post-quantum-signatures-not-built) defines them (TOOT-159, [decision 0013](0013-composite-ml-dsa-65-and-ed25519-signatures.md)). That design is accepted and not built. Every file uses the common statement encoding. The lines below are **sketches for sizing and for the counting rule. They are not formats of record.** The first build ticket proposes exact bytes in ARCHITECTURE.md, as rule 10 requires. Each sketch shows the magic line and the body line. The signature lines that follow are left out.
 
 Two things in the sketches are for that ticket to settle:
 
@@ -292,7 +292,7 @@ total yes 5
 
 Ben's ballot carries four votes and dee's two.
 
-**From real files to that input.** Checking a composite signature by hand needs OpenSSL 3.5 or later, as the TOOT-159 design describes. After that, one input line is the kind from the file's first line, a space, and the file's second line:
+**From real files to that input.** Checking a composite signature by hand needs OpenSSL 3.5 or later, as [Checking a signature with stock tools](../../ARCHITECTURE.md#checking-a-signature-with-stock-tools) describes. After that, one input line is the kind from the file's first line, a space, and the file's second line:
 
 ```text
 printf '%s %s\n' "$(sed -n '1{s/^brass-//;s/ .*//;p;}' "$file")" "$(sed -n 2p "$file")"
@@ -514,7 +514,6 @@ Each has a recommended answer, which the text above already uses.
 8. **Voting keys of their own, never family keys or trustee keys?** Recommended: yes.
 9. **For an archive: keepers whom the volunteers choose, and never votes by disk space?** Recommended: yes.
 10. **What is the module called?** This note gives it no name.
-11. **Is 0015 the right number?** Pull request 109 takes 0013 and 0014 and is not merged yet. If it changes, this file is renamed.
 
 ## Sources
 
