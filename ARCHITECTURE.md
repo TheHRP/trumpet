@@ -3432,6 +3432,8 @@ public <3175 characters>
 - The **key name** is SHA-256 over the first two lines, both LFs included, written in base32. That is the same rule as for a Statement ID. It pins all three public keys.
 - A file is 3,341 bytes. A reader checks every length, the hash in the second line and the name it was looking for.
 
+**When two keys are the same.** One composite key with two locators has two names, so different names do not prove different keys. Wherever a rule asks for different keys, none of the three public keys in one key file may appear in the other: the ML-DSA-65 key, the Ed25519 key and the locator. This covers the trustees of a root, the operator against the trustees, the signers counted for a threshold, and every rule that a new key must be one the key history has never named. A root that breaks it makes the index invalid, and `keys root` refuses to write one. A statement that breaks it has no effect. A new client already compares the locators and the composite hashes in the key item, and compares the halves once it has the key files.
+
 **Where a key name stands.** Every place that holds a public key today holds a key name: `trustee`, `operator`, `feed-key` and `replaces` in root and key statements, the signer in every signature line, and `operator` in the head handoff. Both are 52 characters, so no line but a signature line changes length. A signature line is now:
 
 ```text
@@ -3458,7 +3460,7 @@ The reader derives the public keys and rejects the file if the name does not mat
 
 **Commands.** `keys new --out <private key file> --public <public key file>` writes both files, refuses if either exists, and prints the key name. Both flags are required, so the command writes only to files the user named. A flag that introduces a key takes a public key file: `--trustee`, `--operator` and `--feed-key` of `keys root`, and `--new` of `keys statement`. A flag that points at a key the feed already has takes the 52-character key name: `--replace` of `keys statement trustee`, `--feed-key` and `--operator` of `keys statement freeze`, and `--feed-key` of `keys show`. `keys show` prints the name of a key file. People compare names, 52 characters as before, and send the files.
 
-A signature line holds only its signer's name, so checking one offline needs that signer's key file. `keys show`, `keys sign` and `keys entry cosign` take `--keys <folder>`, a folder of public key files such as the `keys/` folder of an index. Files whose name does not match their content are refused. A signature whose key file is missing is shown as "not checked", never as valid, and does not count.
+A signature line holds only its signer's name, so checking one offline needs that signer's key file. `keys show`, `keys sign`, `keys item` and `keys entry cosign` take `--keys <folder>`, a folder of public key files such as the `keys/` folder of an index. Files whose name does not match their content are refused. A signature whose key file is missing is shown as "not checked", never as valid, and does not count. `keys item` refuses to write an item then, because the signers would otherwise write different files.
 
 ### Key statements and public keys in the index
 
@@ -3541,15 +3543,20 @@ A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. 
 - The mutable item's `v` lists the targets in order: `d1:cl20:<target>20:<target>...ee`. A record also keeps its BEP 46 field: `d1:cl...e2:ih20:<info hash>e`. A generic BEP 46 tool still finds `ih`.
 - A file has at most 40 carriers, so at most 39,840 bytes. That holds every statement with the signatures of a majority of up to nine trustees, and of four fifths of up to seven, `includes` counted.
 
-A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks, at every check, until it has them all. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing.
+A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing.
 
-For a wait, two failures differ. A carrier lookup that times out is "no answer", like any other lookup. When every carrier lookup has finished and the file still cannot be joined or does not verify, because a carrier was not found or the content is wrong, the item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later. Without that difference, one stolen trustee key could point at carriers that do not exist and stop every erasure.
+For a wait, the reason for a failure matters. A carrier lookup that times out is "no answer", like any other lookup. The other failures have an answer:
 
-Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
+- **A carrier was not found.** The signers of a freeze share its carriers, so one carrier that lapsed can hide a real freeze in all their slots at once. A slot in this state is "no answer" if it is a `veto` slot that could stop this wait, or if a majority of one trustee set has `freeze` slots in this state. Otherwise it counts as "not found". So a lapsed carrier does not end a wait while a majority of slots point at it, and one stolen trustee key that points at carriers which do not exist cannot stop every erasure.
+- **All carriers arrived and the file does not verify.** The item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later.
+
+A list with a missing carrier is tried again at the next check, then after 2, 4 and more checks, up to once a day, and always in a check that could end a wait. A new list starts again at once. So a list of carriers that do not exist soon costs a follower at most 40 lookups a day.
+
+Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash. Every carrier lookup and put has the 60-second limit of the other DHT calls. A re-put round starts with the item that has waited longest, so one that keeps timing out does not starve the rest.
 
 **Every signer puts the whole statement.** `keys item` keeps the valid signature lines, sorts them by key name, and writes the same file for every signer. Equal pieces have equal targets, so the signers' items point at the same carriers, which are put once. This also means that a statement is not lost from the DHT when one of its signers signs a newer one of the same kind: the other signers' slots still hold all of it. An item made before all signatures were there works too. The client joins the lines it finds, and the signer makes a new item when the file is complete.
 
-Only an immediate replacement in a feed with eight or nine trustees does not fit: it needs seven or eight signatures. Its items carry as many lines as fit, the item's own signer first and then the others by key name, as [How statements travel](#how-statements-travel) says today for four or more.
+Only an immediate replacement in a feed with eight or nine trustees does not fit: it needs seven or eight signatures. Its items carry as many lines as fit, normally six: the item's own signer first, then the signers that follow it by key name, starting again at the first after the last. Every line is then in six items, and the client joins them. The swarm messages carry the same files, so such a replacement needs two or more messages.
 
 | Item | Slot | Carried file | Carriers | `v` | Swarm message |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -3588,7 +3595,7 @@ carrier <base32>
 
 `keys item` writes it and signs with the locator key from the same private key file. A putter checks each carrier against its target in `value`. So the hand-over stays as it is: one file, and any machine can put it.
 
-**Swarm messages.** `tr_dht_record` and `tr_key_statement` keep their names and their rules. The payload is the signed item with one more key, `1:b`, that holds the carried file. The receiver cuts it, compares the targets with `v`, and then checks it like an item from the DHT. The limit rises from 1,280 to **41,000 bytes**: a file of 40 carriers makes a message of at most 40,980. A whole statement still fits in one message.
+**Swarm messages.** `tr_dht_record` and `tr_key_statement` keep their names and their rules. The payload is the signed item with one more key, `1:b`, that holds the carried file. The receiver cuts it, compares the targets with `v`, and then checks it like an item from the DHT. The limit rises from 1,280 to **41,000 bytes**: a file of 40 carriers makes a message of at most 40,980. A whole statement fits in one message, except the immediate replacements with eight or nine trustees above.
 
 ### Bootstrap and feed checks
 
@@ -3596,8 +3603,8 @@ carrier <base32>
 
 1. Fetch the root item under the hint. It must hash to the address.
 2. Fetch the key item under the hint. Each row must hash to a name in the root.
-3. Ask the statement slots under those locators. A `new-feed-key` statement brings the key file of the feed key it names, with its locator.
-4. Fetch that feed key's record and check that the index-version statement fits the key file.
+3. Ask the statement slots under those locators. A statement that names a new key brings that key's file, with its locator. So the client goes on to the slots of the operators and trustees it learns of this way, the last named first, as [How statements travel](#how-statements-travel) says. After a succession, the current feed key is found in the new operator's slot.
+4. Fetch the record of the feed key named last and check that the index-version statement fits the key file.
 5. Fetch the index. Verify it from the root with the key files inside it, and require its key history to name that same feed key as current. Only now does anything have authority. Then check the statements from step 3 again, this time with the keys.
 
 This is the rule **Finding the current feed key** already has: a locator carries no authority. A wrong locator can cost a new client one download of at most 512 MiB.
@@ -3615,7 +3622,9 @@ This is the rule **Finding the current feed key** already has: a locator carries
 | Puts in an hour with no freeze | 3 | 20 |
 | More puts in an hour for that freeze | 3 | 20 |
 
-Lookups for carriers can run at the same time.
+Lookups for carriers can run at the same time, and so can puts.
+
+The puts grow with what is kept: a `new-trustee` by three trustees adds 24 an hour, and every old freeze by three trustees adds 20 for as long as the feed is followed, because [freezes and vetoes are never dropped](#how-statements-travel). Ten old freezes make 200. At the seven or eight seconds a put took in [decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md), that is about 25 minutes one after another, so it still fits in the hour. BEP 44's rule to skip an item with enough copies lowers it for a feed with many followers.
 
 ### If Ed25519 can be forged
 
