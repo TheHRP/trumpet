@@ -597,7 +597,7 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 				v.at("45.34.1.1")
 			}
 			hold := func() {
-				log := heldLog{datasets: f.datasets, outdated: func() bool { return why == "newer record" }}
+				log := heldLog{datasets: f.datasets, maybeOutdated: func() bool { return why == "newer record" }}
 				if why == "newer record" {
 					log.checked = f.clock.Now()
 				}
@@ -718,7 +718,7 @@ func stagedReplacement(t *testing.T) (f *holdFixture, v *volunteer, worst string
 func (v *volunteer) feedCheck() {
 	v.f.t.Helper()
 	v.holder.check(context.Background(), heldLog{
-		datasets: v.f.datasets, checked: v.f.clock.Now(), outdated: func() bool { return false },
+		datasets: v.f.datasets, checked: v.f.clock.Now(), maybeOutdated: func() bool { return false },
 	})
 	v.settle()
 }
@@ -870,7 +870,7 @@ func TestTryCountsWhenAPeerNamesANewerIndex(t *testing.T) {
 			f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
 			// The try waits in results until settle, so both steps come before its end.
 			for _, checked := range []bool{checkedFirst, !checkedFirst} {
-				log := heldLog{datasets: f.datasets, outdated: func() bool { return false }}
+				log := heldLog{datasets: f.datasets, maybeOutdated: func() bool { return false }}
 				if checked {
 					log.checked = f.clock.Now()
 				}

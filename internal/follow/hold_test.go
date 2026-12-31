@@ -316,6 +316,15 @@ func (v *volunteer) start() {
 	v.holder.ownAddresses = ownAddresses("8.8.8.8", "2a00::1")
 }
 
+// newHolder returns the only feed of a hold step that no goroutine runs. It also
+// does what belongs to no feed.
+func newHolder(feed string, opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
+	d := NewDisk(DiskOptions{Client: client, Store: data, Clock: clock})
+	h := d.newHolder(feed, opts, emit)
+	d.base, d.feeds = h, []*holder{h}
+	return h
+}
+
 // ownAddresses stands in for this computer's interfaces.
 func ownAddresses(addresses ...string) func() ([]netip.Addr, error) {
 	var own []netip.Addr
@@ -358,7 +367,8 @@ func (v *volunteer) follow(datasets []index.Dataset) {
 
 func (v *volunteer) settle() {
 	for v.holder.running > 0 {
-		v.holder.finish(context.Background(), <-v.holder.results)
+		result := <-v.holder.results
+		result.by.finish(context.Background(), result)
 		v.checkBudget()
 	}
 }
@@ -680,7 +690,7 @@ func TestHoldChargesPartialDownloads(t *testing.T) {
 			store.DiskUsage{Total: 20, Partials: map[string]int64{ranked[0]: 20}}, nil, ranked[1:2], 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			v.holder.log.datasets, v.holder.active = test.datasets, test.active
+			v.holder.log, v.holder.active = heldLog{datasets: test.datasets}, test.active
 			result, waiting := v.holder.fill(test.usage, nil)
 			if got := idsOf(result.ToFetchNow); !slices.Equal(got, test.fetch) || len(waiting) != test.waiting {
 				t.Errorf("fetch %v with %d waiting, want %v with %d", got, len(waiting), test.fetch, test.waiting)

@@ -143,7 +143,7 @@ func runSurvey(args []string, stdout, stderr io.Writer) int {
 	feed, err := survey.OpenFeed(ctx, client, positional[0], opts)
 	switch {
 	case err == nil:
-		printFeed(stderr, positional[0], *feed.Verification)
+		printFeed(stderr, positional[0], feed.Verification.Class, feed.Verification.Policy)
 		if err := checkClass(feed.Root.Class, *acceptClass); err != nil {
 			return fail(1, "%v", err)
 		}

@@ -35,6 +35,12 @@ first complete feed check at least 30 days after this client first saw the
 delete. When the budget is full, it takes a better-scoring new dataset by evicting
 its worst one, after a final check that five others hold that.
 
+To follow several feeds, give the command again for each, with the same data
+directory. The "trumpet follow" that already runs there takes the feed over, and
+the new command shows the feed's class and content policy, then ends. For a feed that is
+followed already, it replaces the budget and the collections. After a restart,
+give every command again.
+
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
 such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
 --only follows the named collection and no other; it may be repeated.
@@ -44,7 +50,8 @@ not get past a class this release does not support.
 --accept-fork-history follows a fork although its history differs from what this
 client saw of the old feed, or cannot be compared with it. Give it at each start.
 --data-dir is the data directory; the default is trumpet-data in your home folder.
---port chooses the BitTorrent and DHT port; the default is 42069.
+--port chooses the BitTorrent and DHT port; the default is 42069. A client that
+already runs keeps its port.
 
 To move from a feed to its fork, stop follow and start it with the fork's address
 and the same data directory. Datasets on disk that the fork lists are kept, checked
@@ -100,6 +107,12 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 	context.AfterFunc(ctx, stop)
 
 	data, err := store.Open(cfg.dataDir)
+	if errors.Is(err, store.ErrAlreadyInUse) {
+		if data, code = handOffFollow(ctx, cfg, stdout, stderr); data == nil {
+			return code
+		}
+		err = nil // that client has stopped, so this process takes over
+	}
 	if err != nil {
 		return fail("%v", err)
 	}
@@ -118,67 +131,54 @@ func runFollow(args []string, stdout, stderr io.Writer) int {
 		return fail("start the swarm client: %v", err)
 	}
 	defer client.Close()
+	followerClient, ok := client.(swarm.FollowerClient)
+	if !ok {
+		return fail("the swarm client cannot follow a feed")
+	}
 
-	looping := false
-	// Run starts the hold step, so nothing but the index is fetched before the
-	// class gate.
-	follower, err := follow.New(follow.Options{
-		Address: cfg.address,
-		Client:  client,
-		Store:   data,
-		Clock:   followClock,
-		Hold: &follow.HoldOptions{
-			ClientID: place.ClientID(durable.ClientID.ID),
-			Budget:   cfg.budget,
-			Only:     cfg.only,
-			Skip:     cfg.skip,
-		},
-		OnEvent: func(event follow.Event) {
-			// Before the loop starts, startFeed reports a failed check.
-			if looping || event.Kind != follow.EventCheckFailed {
-				printFollowEvent(event, stdout, stderr)
-			}
-		},
-	})
+	session := &followSession{
+		data: data, client: client, clientID: place.ClientID(durable.ClientID.ID), stdout: stdout, stderr: stderr,
+		feeds: make(map[string]*followedFeed), ended: make(chan error, 1),
+		// Started before the feed is found: that can take long, and a local drop
+		// must not wait.
+		disk: follow.NewDisk(follow.DiskOptions{
+			Client: followerClient, Store: data, Clock: followClock,
+			OnEvent: func(event follow.Event) { printFollowEvent(event, stdout, stderr) },
+		}),
+	}
+	work, cancel := context.WithCancel(ctx)
+	defer session.disk.Start(work)()
+	defer session.running.Wait()
+	defer cancel()
+
+	first, err := session.add(cfg)
 	if err != nil {
 		return fail("%v", err)
 	}
+	session.running.Go(func() { session.takeRequests(work) })
+	err = session.begin(ctx, first, nil)
+	if err == nil {
+		err = saveFollowChoices(data, cfg, stderr)
+	}
+	switch {
+	case ctx.Err() != nil:
+	case err == nil:
+		fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
+		session.run(work, first)
+	case session.remove(first, err):
+		fmt.Fprintf(stderr, "%s: %s; the other feeds are still followed\n", command, printable(err.Error()))
+	}
 
-	// Peers met in the first check must be able to pass records later.
-	follower.PassRecords()
-	// It can take long to find the feed, and a local drop must not wait.
-	stopDrops := follower.WatchDrops(ctx)
-	defer stopDrops()
-	held, err := startFeed(ctx, follower, data, stderr)
-	if ctx.Err() != nil {
+	select {
+	case <-ctx.Done():
+	case err := <-session.ended:
+		if ctx.Err() == nil {
+			return fail("%v", err)
+		}
+	}
+	if !session.followed.Load() {
 		fmt.Fprintf(stderr, "%s: interrupted\n", command)
 		return 130
-	}
-	if err != nil {
-		return fail("%v", err)
-	}
-
-	printFeed(stdout, cfg.address, held)
-	if err := checkClass(held.Class, cfg.acceptClass); err != nil {
-		return fail("%v", err)
-	}
-	if err := checkFork(follower, cfg.acceptForkHistory, stdout, stderr); err != nil {
-		return fail("%v", err)
-	}
-	fmt.Fprint(stdout, `before you follow this feed:
-- Your IP address is visible to every peer. Trumpet does not hide it.
-- You carry the responsibility for what this feed lists.
-- "trumpet drop <dataset>" removes any dataset from your disk at once, with no one's permission.
-`)
-
-	if err := saveFollowChoices(data, cfg, stderr); err != nil {
-		return fail("record the budget and collection choices: %v", err)
-	}
-	fmt.Fprintf(stdout, "following the feed with a budget of %d bytes; interrupt to stop\n", cfg.budget)
-	stopDrops()
-	looping = true
-	if err := follower.Run(ctx); ctx.Err() == nil {
-		return fail("%v", err)
 	}
 	fmt.Fprintln(stdout, "stopped")
 	return 0
@@ -218,14 +218,8 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 	if err != nil {
 		return refuse("%v; the smallest budget is 10G (%d bytes)", err, place.MinimumBudget)
 	}
-	for _, name := range slices.Concat(only, skip) {
-		// The reserved name is a valid filter: catalogs are ordinary candidates.
-		if name == catalog.Collection {
-			continue
-		}
-		if err := catalog.ValidateCollection(name); err != nil {
-			return refuse("--only or --skip %q: %v", name, err)
-		}
+	if err := checkFilters(only, skip); err != nil {
+		return refuse("%v", err)
 	}
 	if *dataDir == "" {
 		return refuse("no data directory: give one with --data-dir")
@@ -243,6 +237,19 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 		dataDir:           *dataDir,
 		port:              *port,
 	}, 0, true
+}
+
+func checkFilters(only, skip []string) error {
+	for _, name := range slices.Concat(only, skip) {
+		// The reserved name is a valid filter: catalogs are ordinary candidates.
+		if name == catalog.Collection {
+			continue
+		}
+		if err := catalog.ValidateCollection(name); err != nil {
+			return fmt.Errorf("--only or --skip %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // defaultDataDir returns "" when there is no home folder.
@@ -286,8 +293,8 @@ func parseSpace(text string) (int64, error) {
 // a DHT that cannot be reached or lacks part of the feed is waited for; any
 // other failure is returned. A class this release does not implement is named
 // even when no index verifies, because such a class can have an index layout
-// this release refuses.
-func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store, stderr io.Writer) (index.DirectoryVerification, error) {
+// this release refuses. onWait, when not nil, gets the cause of each wait.
+func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store, stderr io.Writer, onWait func(error)) (index.DirectoryVerification, error) {
 	// The address fixes the class and the policy, so an index held from an
 	// earlier run is enough to show them. The feed loop looks for a newer one.
 	if held, ok := follower.LoadHeld(ctx); ok {
@@ -319,6 +326,9 @@ func startFeed(ctx context.Context, follower *follow.Follower, data *store.Store
 			return index.DirectoryVerification{}, fmt.Errorf("the feed could not be verified, so it is not followed: %w", err)
 		}
 		fmt.Fprintf(stderr, "trumpet follow: waiting for the feed; next try in %s: %v\n", wait, cause)
+		if onWait != nil {
+			onWait(cause)
+		}
 		select {
 		case <-ctx.Done():
 			return index.DirectoryVerification{}, ctx.Err()
@@ -372,9 +382,9 @@ func waitCause(err error) error {
 
 // printFeed shows the feed address, class and content policy. The index
 // verification has already checked the policy against the root statement.
-func printFeed(stdout io.Writer, address string, held index.DirectoryVerification) {
-	fmt.Fprintf(stdout, "feed: %s\nclass: %s\n", address, held.Class)
-	policy := string(held.Policy)
+func printFeed(stdout io.Writer, address, class string, contentPolicy []byte) {
+	fmt.Fprintf(stdout, "feed: %s\nclass: %s\n", address, class)
+	policy := string(contentPolicy)
 	shown := printable(policy)
 	note := ""
 	if shown != policy {
@@ -405,15 +415,19 @@ func checkClass(class, acceptClass string) error {
 func saveFollowChoices(data *store.Store, cfg followConfig, stderr io.Writer) error {
 	state, err := data.LoadFeedState(cfg.address)
 	if err != nil {
-		return err
+		return fmt.Errorf("read the feed's state file: %w", err)
 	}
 	if status := state.Report.Status; status == store.StateCorrupt || status == store.StateUnreadable {
 		fmt.Fprintf(stderr, "trumpet follow: warning: the feed's state file was %s and is replaced: %v\n", status, state.Report.Err)
 	}
-	if err := state.SetFollowChoices(cfg.budget, cfg.only, cfg.skip); err != nil {
-		return err
+	err = state.SetFollowChoices(cfg.budget, cfg.only, cfg.skip)
+	if err == nil {
+		err = data.SaveFeedState(cfg.address, state)
 	}
-	return data.SaveFeedState(cfg.address, state)
+	if err != nil {
+		return fmt.Errorf("record the budget and collection choices: %w", err)
+	}
+	return nil
 }
 
 func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {

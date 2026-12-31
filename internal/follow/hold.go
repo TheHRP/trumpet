@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/netip"
 	"path/filepath"
 	"slices"
 	"time"
@@ -72,25 +71,24 @@ type HoldSummary struct {
 	Audited bool
 }
 
-// holder is the hold step: it applies the operator's entries, runs fill,
-// downloads what fits, seeds what is complete and audits the other holders. It
-// reads held datasets again on the self-check cycle and repairs what is damaged.
-// One goroutine owns its fields. Downloads, piece checks and audits run in
-// goroutines of their own and report on results. It deletes files only for a
-// local drop, in erase at the end of a quarantine, in finishEvictions for an
-// eviction, and in releaseReplacement for a replacement it gives up.
+// holder is one feed's part of the hold step: it applies the operator's entries,
+// runs fill, downloads what fits, seeds what is complete and audits the other
+// holders. It reads held datasets again on the self-check cycle and repairs what
+// is damaged. The goroutine of its Disk owns its fields. Downloads, piece checks
+// and audits run in goroutines of their own and report on results. It deletes
+// files only for a local drop, in erase at the end of a quarantine, in
+// finishEvictions for an eviction, and in releaseReplacement for a replacement it
+// gives up.
 type holder struct {
+	*Disk
 	// feed is the feed address, which names this feed's evictions.
-	feed   string
-	opts   HoldOptions
-	store  *store.Store
-	client swarm.FollowerClient
-	clock  Clock
-	emit   func(Event)
+	feed string
+	opts HoldOptions
+	emit func(Event)
 
-	// state is the root state cache. Nil until the first rescan succeeds.
-	state *store.State
-	log   heldLog
+	log heldLog
+	// ready is set once log is known.
+	ready bool
 	// round counts feed checks. tried is the round of each dataset's last
 	// failed attempt, so one check tries a dataset once.
 	round int
@@ -102,81 +100,36 @@ type holder struct {
 	// logChecked is set while log comes from a feed check that completed. After any
 	// other check, or before the first, a newer index may have been missed.
 	logChecked bool
+	// completed is the start of the feed check that log comes from, if that
+	// completed. Unlike log.checked it stays, for the plans of other feeds.
+	completed time.Time
 	// replacementWaits is since when a complete replacement that log does not want is
 	// kept, because a newer index may want it. Zero when none is.
 	replacementWaits time.Time
+	// behind is since when the end of every feed check has left a newer index that
+	// could not be had. Zero when the last one left none.
+	behind time.Time
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
-	// space from the datasets after them.
+	// space from the datasets after them. It is per feed, because the size in one
+	// feed's add entry must not refuse a dataset of another.
 	refused map[string]bool
-	// damaged holds datasets whose folder failed a piece check. They are not
-	// held and not seeded until a repair has verified.
-	damaged map[string]bool
 	// reported holds problems already reported in this process.
 	reported map[string]bool
-	// wanted holds the datasets the last fill wanted. An eviction may not take
-	// them, so audits put the others first.
+	// wanted holds the datasets the last fill wanted, and is nil before the first.
+	// An eviction may not take them, so audits put the others first.
 	wanted map[string]bool
-	// active maps each running download to its size in its add entry.
-	active  map[string]int64
-	seeding map[string]bool
+	// active maps each download that this feed runs to its size in its add entry.
+	active map[string]int64
 	// queue holds the datasets already on disk that wait to be opened, one at a
 	// time. checking is set until the last one is open.
 	queue    []queuedOpen
 	checking bool
-	// selfChecking is set while a self-check is running.
-	selfChecking bool
-	// started places datasets without a usable last check in the cycle. It is
-	// when this process began, or when the clock was last found set back or far
-	// ahead of clockSeen, the time of the last look for a due self-check.
-	started, clockSeen time.Time
-	// jobs stops the running download, opening or audit round of a dataset.
-	jobs map[string]context.CancelFunc
-	// takenDown holds the datasets whose running job a delete, a void or the
-	// pause of a rescue has ended.
-	takenDown map[string]bool
-	running   int
-	// drops is the local drop list as last read.
-	drops map[string]struct{}
-	// erased holds what a drop erased for dropAnswerTime, and longer while a
-	// waiting command could not be told or the erase fails.
-	erased map[string]eraseResult
-	// eraseTries counts the failed erases of each dropped dataset, at most one
-	// per DropCheckInterval.
-	eraseTries map[string]int
-	results    chan holdResult
-	// saved is when the state file was last written. unsaved is set while the
-	// last write failed.
-	saved   time.Time
-	unsaved bool
-	// announced is when each dataset was last announced to the DHT. It is kept
-	// in memory only, so a restart announces everything again.
-	announced map[string]time.Time
-	// announcing and sampling are set while a round of each is running.
-	announcing, sampling bool
-
-	// ledger holds this client's audit results. It is loaded with state.
-	ledger *audit.Ledger
-	// auditsForgotten is set while state still has audit records of datasets that
-	// are gone. The next save removes them all at once, because each removal goes
-	// through every record.
-	auditsForgotten bool
-	// auditing is set while the one goroutine that runs an audit round is
-	// running. That goroutine alone uses auditor.
-	auditing     bool
-	auditor      auditround.Runner
-	ownAddresses func() ([]netip.Addr, error)
-
 	// victims holds the datasets chosen for the next eviction, so that their
 	// holders are audited first.
 	victims map[string]bool
-	// stopped is the stop-and-check in progress, or nil. Its dataset is not served.
-	stopped *stopCheck
 	// batch is the eviction batch in progress, or nil.
 	batch *evictionBatch
-	// evicting holds the victims whose eviction is in the ledger and whose erase is
-	// not complete. They are never served.
-	evicting map[string]bool
 }
 
 type holdKind int
@@ -200,6 +153,8 @@ type queuedOpen struct {
 }
 
 type holdResult struct {
+	// by is the holder that started the job, and takes its result.
+	by       *holder
 	kind     holdKind
 	dataset  index.Dataset
 	metadata []byte
@@ -218,46 +173,23 @@ type holdResult struct {
 	holders int
 }
 
-func newHolder(feed string, opts HoldOptions, data *store.Store, client swarm.FollowerClient, clock Clock, emit func(Event)) *holder {
-	if opts.MaxDownloads <= 0 {
-		opts.MaxDownloads = DefaultMaxDownloads
-	}
-	if opts.Quarantine <= 0 {
-		opts.Quarantine = DefaultQuarantine
-	}
-	return &holder{
-		feed: feed, opts: opts, store: data, client: client, clock: clock, emit: emit,
-		tried:      make(map[string]int),
-		refused:    make(map[string]bool),
-		damaged:    make(map[string]bool),
-		started:    clock.Now().Round(0),
-		clockSeen:  clock.Now().Round(0),
-		reported:   make(map[string]bool),
-		active:     make(map[string]int64),
-		seeding:    make(map[string]bool),
-		jobs:       make(map[string]context.CancelFunc),
-		takenDown:  make(map[string]bool),
-		announced:  make(map[string]time.Time),
-		erased:     make(map[string]eraseResult),
-		eraseTries: make(map[string]int),
-		evicting:   make(map[string]bool),
-		results:    make(chan holdResult),
-
-		auditor:      auditround.Runner{Clock: clock},
-		ownAddresses: auditround.LocalAddresses,
-	}
-}
-
-// startHold runs the hold step beside the feed loop, so that a slow check does
-// not hold up downloads. notify hands it the held index and the start of the
-// feed check that has just completed, or zero; stop ends it and waits for its
-// downloads to end.
+// startHold adds the feed to the hold step, which runs beside the feed loop, so
+// that a slow check does not hold up downloads. notify hands it the held index
+// and the start of the feed check that has just completed, or zero. Without
+// Options.Disk the feed has a hold step of its own, and stop ends that and waits
+// for its downloads to end.
 func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (notify func(checked time.Time, check int64), stop func()) {
+	f.holdMu.Lock()
+	defer f.holdMu.Unlock()
 	if f.opts.Hold == nil {
 		return func(time.Time, int64) {}, func() {}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	h := newHolder(f.opts.Address, *f.opts.Hold, f.opts.Store, f.opts.Client.(swarm.FollowerClient), f.clock, func(event Event) {
+	disk, stop := f.opts.Disk, func() {}
+	if disk == nil {
+		disk = NewDisk(DiskOptions{Client: f.opts.Client.(swarm.FollowerClient), Store: f.opts.Store, Clock: f.clock, OnEvent: f.opts.OnEvent})
+		stop = disk.Start(ctx)
+	}
+	h := disk.newHolder(f.opts.Address, *f.opts.Hold, func(event Event) {
 		// Not through the loop's queue: that one waits for a check to let go
 		// of the follower's lock, so that OnEvent may call the follower.
 		if f.opts.OnEvent != nil {
@@ -265,13 +197,15 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 			f.opts.OnEvent(event)
 		}
 	})
-	logs := make(chan heldLog)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.run(ctx, logs)
-	}()
-	notify = func(checked time.Time, check int64) {
+	f.holder = h
+	disk.do(ctx, func(context.Context) { disk.feeds = append(disk.feeds, h) })
+	// The hold step has the feed now, or never will. Nothing can be erased between,
+	// because the goroutine that took the call is the one that erases.
+	if f.expected {
+		f.expected = false
+		disk.expected.Add(-1)
+	}
+	return func(checked time.Time, check int64) {
 		held, ok := f.CurrentIndex()
 		if !ok {
 			return
@@ -281,14 +215,33 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 			return
 		}
 		log.outdated = func() bool { return f.outdated(held, check, messages) }
-		select {
-		case logs <- log:
-		case <-ctx.Done():
+		log.maybeOutdated = func() bool {
+			// A check holds the lock while it runs, for minutes at worst.
+			if !f.mu.TryLock() {
+				return true
+			}
+			defer f.mu.Unlock()
+			return f.outdatedLocked(held, check, messages)
 		}
-	}
-	return notify, func() {
-		cancel()
-		<-done
+		disk.do(ctx, func(ctx context.Context) {
+			h.check(ctx, log)
+			h.swarmUpkeep(ctx)
+		})
+	}, stop
+}
+
+// SetHold replaces the budget and the filters of the hold step. It works before
+// and during Run. OnEvent must not call it.
+func (f *Follower) SetHold(ctx context.Context, opts HoldOptions) {
+	f.holdMu.Lock()
+	f.opts.Hold = &opts
+	h := f.holder
+	f.holdMu.Unlock()
+	if h != nil {
+		h.do(ctx, func(ctx context.Context) {
+			h.opts = opts.withDefaults()
+			h.replan(ctx)
+		})
 	}
 }
 
@@ -301,47 +254,25 @@ func (f *Follower) outdated(held index.DirectoryVerification, check int64, messa
 	// can change between the reads.
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.outdatedLocked(held, check, messages)
+}
+
+func (f *Follower) outdatedLocked(held index.DirectoryVerification, check int64, messages *recordMessages) bool {
 	current := f.currentHeld()
 	record, _ := messages.newest()
 	return current == nil || current.Log.Head != held.Log.Head || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet) ||
 		record != nil || f.checks != check
 }
 
-func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
-	h.applyDrops(ctx)
-	tick := h.clock.After(DropCheckInterval)
-	round := h.clock.After(swarmRound)
-	for {
-		select {
-		case <-ctx.Done():
-			// Every job ends with ctx. A dataset that finished anyway is
-			// recorded, so the next start need not check it again.
-			for h.running > 0 {
-				h.finish(ctx, <-h.results)
-			}
-			h.saveAgain()
-			return
-		case log := <-logs:
-			h.check(ctx, log)
-			h.swarmUpkeep(ctx)
-		case <-round:
-			h.saveAgain()
-			h.swarmUpkeep(ctx)
-			h.startAudits(ctx)
-			round = h.clock.After(swarmRound)
-		case result := <-h.results:
-			h.finish(ctx, result)
-		case <-tick:
-			h.applyDrops(ctx)
-			tick = h.clock.After(DropCheckInterval)
-		}
-	}
-}
-
 // check runs the hold step for a verified log and reports the summary.
 func (h *holder) check(ctx context.Context, log heldLog) {
-	h.log = log
+	h.log, h.ready, h.completed = log, true, log.checked
 	h.logChecked = !log.checked.IsZero()
+	if log.maybeOutdated == nil || !log.maybeOutdated() {
+		h.behind = time.Time{}
+	} else if h.behind.IsZero() {
+		h.behind = h.clock.Now()
+	}
 	h.tryCounts = h.tryCounts || h.logChecked
 	h.round++
 	if h.state == nil {
@@ -377,6 +308,9 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 		summary.WorstHeld, summary.VerifiedHolders, summary.Audited = infoHashText(worst), count.Int(), covered
 	}
 	h.emit(Event{Kind: EventHoldSummary, Hold: summary})
+	// What this feed lists changes what the others may erase, and what counts
+	// against their budgets.
+	h.replanOthers(ctx)
 	h.selfCheck(ctx)
 }
 
@@ -396,17 +330,19 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	if err != nil {
 		return HoldSummary{}, fmt.Errorf("read the local drop list: %w", err)
 	}
-	usage, err := h.store.DiskUsage()
+	onDisk, err := h.store.DiskUsage()
 	if err != nil {
 		return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
 	}
-	h.openHeld(ctx, usage)
+	h.openHeld(ctx, onDisk)
+	usage := h.charged(onDisk)
 	result, waiting := h.fill(usage, drops)
 	// Without the drop list or the quarantine list, the plan may want too much.
 	if !dropStatus.Blocked && ordersErr == nil && h.releaseReplacement(usage, result) {
-		if usage, err = h.store.DiskUsage(); err != nil {
+		if onDisk, err = h.store.DiskUsage(); err != nil {
 			return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
 		}
+		usage = h.charged(onDisk)
 		result, waiting = h.fill(usage, drops)
 	}
 	h.wanted = make(map[string]bool)
@@ -466,7 +402,7 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	}
 
 	for _, dataset := range h.state.Datasets() {
-		if dataset.Complete {
+		if dataset.Complete && h.charges(dataset.ID) {
 			summary.Held++
 		}
 	}
@@ -506,7 +442,7 @@ func (h *holder) repairs(usage store.DiskUsage, drops map[string]struct{}) []ind
 	// Files that are missing or short grow again. That fits, unless the
 	// volunteer has lowered the budget below what is on disk.
 	room := h.opts.Budget - usage.Total
-	for id, size := range h.active {
+	for id, size := range h.downloads() {
 		if !h.damaged[id] { // a repair does not use a partial download
 			size -= usage.Partials[id]
 		}
@@ -658,7 +594,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 		// Missing or bad: it is a cache.
 		go func() {
 			metadata, err := h.fetchMetadata(ctx, id)
-			h.results <- holdResult{kind: gotMetadata, dataset: dataset, metadata: metadata, err: err}
+			h.report(holdResult{kind: gotMetadata, dataset: dataset, metadata: metadata, err: err})
 		}()
 		return
 	}
@@ -672,7 +608,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 			result.err = h.seed(ctx, id, metadata, h.client.ResumeSeeding)
 			result.seeding = result.err == nil
 		}
-		h.results <- result
+		h.report(result)
 	}()
 }
 
@@ -791,13 +727,15 @@ func stallCause(ctx context.Context, err error) error {
 	return err
 }
 
-// byID returns the feed's datasets by ID.
+// byID returns the feed's datasets by ID. The caller must not change the map.
 func (h *holder) byID() map[string]index.Dataset {
-	log := make(map[string]index.Dataset, len(h.log.datasets))
-	for _, dataset := range h.log.datasets {
-		log[dataset.DatasetID] = dataset
+	if h.log.byID == nil {
+		h.log.byID = make(map[string]index.Dataset, len(h.log.datasets))
+		for _, dataset := range h.log.datasets {
+			h.log.byID[dataset.DatasetID] = dataset
+		}
 	}
-	return log
+	return h.log.byID
 }
 
 // selfCheck starts the next check of the self-check cycle if one is due. Only
@@ -805,7 +743,7 @@ func (h *holder) byID() map[string]index.Dataset {
 // seeded meanwhile. A folder that is not seeded is not checked here: openHeld
 // checks it first if it may be seeded, and a quarantined one is never opened.
 func (h *holder) selfCheck(ctx context.Context) {
-	if h.checking || h.selfChecking || ctx.Err() != nil {
+	if h.anyChecking() || h.selfChecking || ctx.Err() != nil {
 		return
 	}
 	// Round drops the monotonic reading, which would hide a clock set back.
@@ -838,13 +776,10 @@ func (h *holder) selfCheck(ctx context.Context) {
 	if id == "" || due.After(now) {
 		return
 	}
-	dataset, listed := h.byID()[id]
-	if !listed {
-		dataset.DatasetID = id
-	}
+	owner, dataset := h.owner(id)
 	h.selfChecking = true
-	ctx = h.startJob(ctx, id)
-	go func() { h.results <- h.checkPieces(ctx, dataset) }()
+	ctx = owner.startJob(ctx, id)
+	go func() { owner.report(owner.checkPieces(ctx, dataset)) }()
 }
 
 // checkPieces reads every piece of a seeded dataset.
@@ -896,11 +831,12 @@ func (h *holder) openHeld(ctx context.Context, usage store.DiskUsage) {
 		switch {
 		case h.evicting[folder.ID] || h.stopped != nil && h.stopped.dataset.DatasetID == folder.ID:
 		case h.seeding[folder.ID] || h.refused[folder.ID] || h.tried[folder.ID] == h.round || dropped || h.jobs[folder.ID] != nil:
+		case !known && h.maybeListedElsewhere(folder.ID): // that feed opens it
 		case !known:
 			h.problemOnce(folder.ID, errors.New("on disk, but not in this feed's index; left alone and not seeded"))
 		case h.damaged[folder.ID]: // repairs has it
 		case takenDown(dataset.Status):
-			// applyOrders has reported why it is still here.
+			// applyOrders has reported why it is still here, or another feed opens it.
 		case folder.Complete:
 			vouched = append(vouched, queuedOpen{dataset, true})
 		default:
@@ -928,7 +864,7 @@ func (h *holder) openNext(ctx context.Context) {
 			continue
 		}
 		ctx := h.startJob(ctx, id)
-		go func() { h.results <- h.open(ctx, next.dataset, next.vouched) }()
+		go func() { h.report(h.open(ctx, next.dataset, next.vouched)) }()
 		return
 	}
 	h.queue = nil
@@ -1015,6 +951,11 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	}
 	if result.seeding {
 		h.seeding[id] = true
+		if !h.ready && !h.live(id) { // this feed has left
+			if err := h.stopSeeding(id); err != nil {
+				h.problem(id, err)
+			}
+		}
 	}
 	if (result.complete || result.seeding) && id == h.state.Replacement(h.feed) {
 		// The tries until now do not count against a later repair.
@@ -1095,8 +1036,21 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	h.replan(ctx)
 }
 
+// replan plans again after the disk has changed, this feed first.
 func (h *holder) replan(ctx context.Context) {
-	if ctx.Err() != nil {
+	h.planAgain(ctx)
+	h.replanOthers(ctx)
+}
+
+func (h *holder) replanOthers(ctx context.Context) {
+	for _, other := range h.others() {
+		other.planAgain(ctx)
+	}
+}
+
+// planAgain does nothing before the feed's first check.
+func (h *holder) planAgain(ctx context.Context) {
+	if ctx.Err() != nil || !h.ready || h.state == nil {
 		return
 	}
 	if _, err := h.plan(ctx); err != nil {

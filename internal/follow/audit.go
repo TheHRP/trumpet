@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
@@ -53,8 +52,8 @@ func (h *holder) updateLedger(now time.Time) bool {
 	return err == nil
 }
 
-// startAudits starts the audit round that is due, if there is one. Rounds run
-// one at a time, beside the downloads.
+// startAudits starts the audit round that is due for the datasets of any feed, if
+// there is one. Rounds run one at a time, beside the downloads.
 func (h *holder) startAudits(ctx context.Context) {
 	if h.auditing || h.state == nil || ctx.Err() != nil {
 		return
@@ -64,11 +63,24 @@ func (h *holder) startAudits(ctx context.Context) {
 	if !h.updateLedger(now) || h.unsaved {
 		return
 	}
-	held := slices.DeleteFunc(h.held(), func(dataset audit.Held) bool {
-		id := infoHashText(dataset.DatasetID)
-		_, dropped := h.drops[id]
-		return dropped || !h.seeding[id] || h.refused[id] || h.jobs[id] != nil
-	})
+	var held []audit.Held
+	at := make(map[[20]byte]int)
+	owners := make(map[[20]byte]*holder)
+	for _, feed := range h.feeds {
+		for _, dataset := range feed.held() {
+			id := infoHashText(dataset.DatasetID)
+			if _, dropped := h.drops[id]; dropped || !h.seeding[id] || feed.refused[id] || h.jobs[id] != nil {
+				continue
+			}
+			if i, exists := at[dataset.DatasetID]; exists {
+				held[i].Wanted = held[i].Wanted || dataset.Wanted
+				held[i].Victim = held[i].Victim || dataset.Victim
+				continue
+			}
+			at[dataset.DatasetID], owners[dataset.DatasetID] = len(held), feed
+			held = append(held, dataset)
+		}
+	}
 	round, due := audit.NextRound(held, h.ledger, now)
 	if !due {
 		return
@@ -88,10 +100,11 @@ func (h *holder) startAudits(ctx context.Context) {
 	// The round is the dataset's job, so a drop, delete or void ends it before
 	// the files are moved or erased.
 	id := infoHashText(round.DatasetID)
-	ctx = h.startJob(ctx, id)
+	owner := owners[round.DatasetID]
+	ctx = owner.startJob(ctx, id)
 	go func() {
-		err := h.auditRound(ctx, round)
-		h.results <- holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: err}
+		err := owner.auditRound(ctx, round)
+		owner.report(holdResult{kind: roundDone, dataset: index.Dataset{DatasetID: id}, err: err})
 	}()
 }
 
@@ -105,7 +118,7 @@ func (h *holder) auditRound(ctx context.Context, round audit.Round) error {
 	defer local.Close()
 	h.auditor.Client = h.client
 	return h.auditor.Run(ctx, &round, local, func(result audit.Result) {
-		h.results <- holdResult{kind: audited, audit: result}
+		h.report(holdResult{kind: audited, audit: result})
 	})
 }
 

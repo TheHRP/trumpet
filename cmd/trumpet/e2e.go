@@ -90,8 +90,9 @@ func (c e2eClock) Now() time.Time {
 func (c e2eClock) After(d time.Duration) <-chan time.Time { return time.After(c.wait(d)) }
 
 func (c e2eClock) wait(d time.Duration) time.Duration {
-	// `trumpet drop` waits for another process, which is not faster than usual.
-	if len(os.Args) > 1 && os.Args[1] == "drop" {
+	// `trumpet drop`, and a feed that is handed over, wait for another process, which
+	// is not faster than usual.
+	if len(os.Args) > 1 && os.Args[1] == "drop" || d == followAnswerWait {
 		return d
 	}
 	if d == follow.DatasetStallTimeout {

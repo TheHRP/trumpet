@@ -400,6 +400,36 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 		b.follow, b.client = b.reopen(t)
 		check(t, b, index.ForkUnknown)
 	})
+	t.Run("the command that asked for the fork has gone", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		longer := filepath.Join(t.TempDir(), "longer")
+		three := a.entry(entries[1].Hash(), 3)
+		a.writeIndex(longer, a.log(t, entries, []index.Entry{three}))
+		b := a.fork(longer, three.Hash())
+		if _, err := b.follow.CheckOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		read := func() string {
+			data, err := os.ReadFile(filepath.Join(b.store.Root(), "first-seen"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+		before, gone := read(), errors.New("gone")
+		err := b.follow.StartFollowing(func() error {
+			if !strings.Contains(read(), three.Hash()) {
+				t.Error("accepted before the times were recorded")
+			}
+			return gone
+		})
+		if !errors.Is(err, gone) || read() != before {
+			t.Errorf("err = %v; first-seen:\n%s\nwant:\n%s", err, read(), before)
+		}
+		if _, seen, err := b.store.FirstSeen(store.FirstSeenEntry, three.Hash()); seen || err != nil {
+			t.Errorf("an entry of the fork still has a time: %v, %v", seen, err)
+		}
+	})
 	t.Run("the old feed's folder is gone", func(t *testing.T) {
 		a, entries := oldFeed(t, true)
 		if err := os.RemoveAll(feedDir(t, a)); err != nil {

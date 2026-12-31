@@ -145,7 +145,7 @@ func TestDropIsFinishedAtTheNextStart(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		v.holder.run(ctx, nil)
+		v.holder.run(ctx)
 	}()
 	f.clock.waitPending(t, DropCheckInterval)
 

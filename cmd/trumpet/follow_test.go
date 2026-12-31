@@ -95,7 +95,9 @@ type followTestClient struct {
 }
 
 func (c *followTestClient) HandleMessages(infoHash [20]byte, name string, handler *swarm.MessageHandler) error {
+	c.harness.mu.Lock()
 	c.listening = c.listening || infoHash == c.harness.index && handler != nil
+	c.harness.mu.Unlock()
 	return c.FakeClient.HandleMessages(infoHash, name, handler)
 }
 
@@ -121,7 +123,10 @@ func (c *followTestClient) GetMutable(ctx context.Context, publicKey [32]byte, s
 
 func (c *followTestClient) FetchMetadata(ctx context.Context, infoHash [20]byte) (swarm.Torrent, error) {
 	c.record(infoHash)
-	if !c.listening {
+	c.harness.mu.Lock()
+	listening := c.listening
+	c.harness.mu.Unlock()
+	if !listening {
 		c.harness.t.Error("the index was opened before the record message was registered, so peers met now cannot pass records")
 	}
 	return c.FakeClient.FetchMetadata(ctx, infoHash)
@@ -138,6 +143,13 @@ func (c *followTestClient) Fetch(ctx context.Context, infoHash [20]byte, dir str
 }
 
 func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *followHarness {
+	t.Helper()
+	return newFeedOn(t, swarm.NewFakeSwarm(), 43001, class, policy, spoilPolicy)
+}
+
+// newFeedOn publishes a feed on a swarm that can hold others. Feeds with different
+// policies are different feeds, and each needs a port of its own.
+func newFeedOn(t *testing.T, network *swarm.FakeSwarm, port int, class, policy string, spoilPolicy bool) *followHarness {
 	t.Helper()
 	must := func(err error) {
 		t.Helper()
@@ -165,15 +177,14 @@ func newFollowHarness(t *testing.T, class, policy string, spoilPolicy bool) *fol
 	statement = statement.AddSignature(operator)
 
 	sourceDir := t.TempDir()
-	fakeSwarm := swarm.NewFakeSwarm()
 	h := &followHarness{
 		t:       t,
-		swarm:   fakeSwarm,
+		swarm:   network,
 		address: address.String(),
 		dataDir: filepath.Join(t.TempDir(), "data"),
 		now:     time.Unix(1_800_000_000, 0),
 
-		source: fakeSwarm.NewClient(swarm.FakeClientConfig{DataDir: sourceDir, Port: 43001, IP: "10.0.0.1"}),
+		source: network.NewClient(swarm.FakeClientConfig{DataDir: sourceDir, Port: port, IP: "10.0.0.1"}),
 	}
 
 	entry, err := index.NewAdd(root.StatementID(), strings.Repeat("ab", 20), "data-000001", 1000, "data", 1, feedKey)
@@ -254,6 +265,7 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var once sync.Once
 	oldOpen, oldClock, oldContext := openFollowClient, followClock, retrieveSignalContext
 	defer func() {
 		openFollowClient, followClock, retrieveSignalContext = oldOpen, oldClock, oldContext
@@ -293,9 +305,10 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 				return fired
 			}
 			if d == follow.DefaultCheckInterval {
+				// Every feed waits for its next check, but during runs once.
 				go func() {
 					if h.during != nil {
-						h.during()
+						once.Do(h.during)
 					}
 					cancel()
 				}()

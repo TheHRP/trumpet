@@ -74,11 +74,13 @@ func (h *holder) announceHeld(ctx context.Context) {
 		if failed != nil {
 			failed = fmt.Errorf("announce %d of %d held datasets: %w", failures, len(due), failed)
 		}
-		h.results <- holdResult{kind: announced, err: failed}
+		h.report(holdResult{kind: announced, err: failed})
 	}()
 }
 
-// sampleHolders runs the sampling plan for the datasets fill may hold. A lookup
+// sampleHolders runs the sampling plan for the datasets that fill may hold for
+// any feed. The samples of a dataset that no feed lists stay: its feed may not
+// have been followed again yet after a restart. A lookup
 // that fails is a missed slot and is not tried again in it.
 func (h *holder) sampleHolders(ctx context.Context) {
 	if h.sampling {
@@ -89,21 +91,30 @@ func (h *holder) sampleHolders(ctx context.Context) {
 		h.problemOnce("", fmt.Errorf("read the local drop list: %w", err))
 		return
 	}
-	candidates := h.candidates(drops)
+	candidates := make(map[string]index.Dataset)
+	var clientID place.ClientID // the same for every feed; the base holder has none
+	for _, feed := range h.feeds {
+		clientID = feed.opts.ClientID
+		for id, dataset := range feed.candidates(drops) {
+			if _, exists := candidates[id]; !exists {
+				candidates[id] = dataset
+			}
+		}
+	}
 	h.state.KeepHolderSamples(func(id string) bool {
 		_, ok := candidates[id]
-		return ok
+		return ok || !h.listed(id)
 	})
 	var datasets []holderestimate.Dataset
 	for id := range candidates {
 		if h.evicting[id] {
 			continue // still on disk, but no longer a copy
 		}
-		if _, onDisk := h.state.Dataset(id); onDisk && !h.seeding[id] && (h.checking || h.stopped != nil && h.stopped.dataset.DatasetID == id) {
+		if _, onDisk := h.state.Dataset(id); onDisk && !h.seeding[id] && (h.anyChecking() || h.stopped != nil && h.stopped.dataset.DatasetID == id) {
 			continue // about to be seeded again; a count now would leave this client out
 		}
 		datasets = append(datasets, holderestimate.Dataset{
-			ID: id, U: place.U(h.opts.ClientID, datasetInfoHash(id)), Samples: h.state.HolderSamples(id),
+			ID: id, U: place.U(clientID, datasetInfoHash(id)), Samples: h.state.HolderSamples(id),
 		})
 	}
 	due := holderestimate.Plan(datasets, h.clock.Now())
@@ -121,9 +132,9 @@ func (h *holder) sampleHolders(ctx context.Context) {
 		eachAtOnce(jobs, samplesAtOnce, func(job holdResult) {
 			job.at = h.clock.Now()
 			job.holders, job.err = h.countHolders(ctx, job.dataset, connections)
-			h.results <- job
+			h.report(job)
 		})
-		h.results <- holdResult{kind: samplingDone}
+		h.report(holdResult{kind: samplingDone})
 	}()
 }
 
