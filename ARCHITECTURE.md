@@ -398,6 +398,8 @@ Each trustee holds an ordinary key of their own. Nothing is split or reassembled
 
 ## Keys, statements and feed addresses
 
+**A change is designed.** [Post-quantum signatures](#post-quantum-signatures-not-built) replaces the Ed25519 keys and signatures in this section before the first release. Until its tickets are done, the code follows the text here.
+
 This section is the TOOT-19 design proposal. The bootstrap construction below was decided by the maintainer on 2026-12-21. The other choices become settled when this proposal is approved and merged; they are written as exact rules so that the review judges the same bytes that the code tickets will implement. TOOT-25 keeps the entry and segment formats, and TOOT-72 keeps the freeze, veto, fork and compromise state tables.
 
 The ten questions in TOOT-19 have these answers.
@@ -589,6 +591,8 @@ The chosen root item is mutable under the feed key hint, with a salt derived fro
 **Known limit: a stale hint.** If the feed key is frozen and replaced, address strings already handed out still contain the old hint. Existing followers are not affected: they hold the root, follow key statements and learn the new feed key. A new volunteer using an old string can still bootstrap while the old hint's root item remains available: the root hash verifies the same root, and key history names the current feed key. Once that root item has expired or the old key's holder will not serve it, the old string stops working. New volunteers then need the reissued string, which has the same hash and a new hint. A reissued string also keeps a compromised old key from denying bootstrap. This limit cannot be repaired by trusting the hint more.
 
 ### DHT keys, records and lookups (TOOT-35)
+
+[Post-quantum signatures](#post-quantum-signatures-not-built) changes the item values, the salts in use, the message size and the acceptance rules before the first release.
 
 This section is the TOOT-35 design proposal. It fixes the BEP 44 targets, salts, values and sequence numbers used by the feed, the offline files that carry signed items, the lookup order, and the index-swarm message. It becomes settled when the pull request receives the maintainer's written approval and is merged. TOOT-46 re-opens the bootstrap construction and adds the root item; decision 0007 records that amendment. No statement or record gains authority from this section alone: the root hash in the feed address and the key history remain the trust root.
 
@@ -1098,6 +1102,8 @@ The index is an append-only log, published as a torrent that every follower seed
 - **Self-proving.** The index torrent carries the root statement and every key statement since, so any copy of it proves its own authenticity. `internal/index` writes that directory and verifies it from a feed address alone: it checks that `root.txt` hashes to the address, that `policy.txt` hashes to the root's policy field, that every `key-statements/` file parses and resolves through the caller's first-seen times, and that the segments verify under the resulting key set. It reads no clock, network or state beyond its arguments. A candidate can also be checked against a held log with the append-only rule. Files the layout does not name are reported and ignored, never trusted or deleted.
 
 ### Index entries, the hash chain, segments and the index torrent
+
+[Post-quantum signatures](#post-quantum-signatures-not-built) changes how entries are signed before the first release: one signature for a run of entries.
 
 This is the TOOT-25 design proposal. It becomes settled when this pull request is approved and merged. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit answer on the pull request; the recommendations are written below as exact rules. Questions 1, 2, 5, 6, 7, 8 and 11 are proposals in the same review.
 
@@ -2921,6 +2927,8 @@ A new client has no history to check, so it judges a fork by where the address c
 
 The rule behind all of this: **destructive actions are slow and can be vetoed; protective actions are immediate.**
 
+[Post-quantum signatures](#post-quantum-signatures-not-built) changes the signatures and sizes here before the first release, and one rule: which DHT slots count as answered when a wait ends.
+
 The rest of this section is the TOOT-72 design. The maintainer accepted every recommended option on 2026-12-22, and it is settled once the pull request is merged. Forks work: TOOT-74 built the archive side and TOOT-75 the volunteer side. No code implements the rest yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
 
 ### Decisions and answers
@@ -3019,7 +3027,7 @@ The operator key in force is the one named by the last statement in the chain th
 
 **Statements seen late.** A client may see a statement only after one of its signers was replaced, and would then reject what others accepted. So a statement whose signers would have been enough by the keys named for their roles earlier in the chain also becomes authorised when an authorised statement is built on it: a trustee-signed one needs a trustee-signed successor, a `new-feed-key` any successor. The later signers vouch for it through the `previous` hashes. A delayed statement authorised this way still runs its full wait. A retired key gains nothing alone, because nobody in force builds on what it signs.
 
-**When a wait ends.** A computer may sleep through the 30 days and miss a veto. So a wait ends at the first feed check completed at or after the 30-day mark, and a veto found in that check still counts. A check is complete for a given wait when the lookups that could stop it each gave an item that verifies or "not found", and the index the current record names is held, or was fetched and refused. For a succession or trustee replacement those are the `veto` slots of the operator keys that could veto it. For an erasure at the end of a quarantine they are the `freeze` slots of every trustee who is or was in force, because replaced trustees can still sign a valid freeze. Replaced ones take turns, so this can need several checks; each must have been asked at or after the 30-day mark. An item whose BEP 44 signature is good but whose content is not a valid statement counts as "not found": that signer has nothing there. Otherwise one stolen trustee key, even a retired one, could stop every erasure with junk. A genuine freeze is also in the slots of its other signers. An item with a bad BEP 44 signature, a timeout or an index that cannot be fetched is retried at the next check, and the wait goes on. It is not treated as "not found", because blocking a lookup would then be a way to hide a veto. A client whose DHT access is blocked for good therefore keeps the old key and its quarantined data, and says so; a four-fifths statement still reaches it through the index swarm and needs no wait. If someone uses a stolen feed key to keep it that way, a freeze of that key ends the obstruction: with no current feed key there is no record to follow. The client then appends `ended=<unix seconds>` and `statement=<Statement ID>` to `waits`, and later vetoes have no effect. If that file is lost, the loss rule under [Data directory](#the-state-file-is-a-cache-beside-durable-facts-the-contradiction) applies: the wait runs again, and meanwhile neither key can take anything away. The erasure at the end of a quarantine waits for a completed check in the same way, so a freeze or a void is never missed by minutes.
+**When a wait ends.** A computer may sleep through the 30 days and miss a veto. So a wait ends at the first feed check completed at or after the 30-day mark, and a veto found in that check still counts. A check is complete for a given wait when the lookups that could stop it each gave an item that verifies or "not found", and the index the current record names is held, or was fetched and refused. For a succession or trustee replacement those are the `veto` slots of the operator keys that could veto it. For an erasure at the end of a quarantine they are the `freeze` slots of every trustee who is or was in force, because replaced trustees can still sign a valid freeze. Replaced ones take turns, so this can need several checks; each must have been asked at or after the 30-day mark. An item whose BEP 44 signature is good but whose content is not a valid statement counts as "not found": that signer has nothing there. Otherwise one stolen trustee key, even a retired one, could stop every erasure with junk. (TOOT-159 changes this before the first release: junk that is enough to hide a veto or a freeze is no answer. See [the rule](#if-ed25519-can-be-forged).) A genuine freeze is also in the slots of its other signers. An item with a bad BEP 44 signature, a timeout or an index that cannot be fetched is retried at the next check, and the wait goes on. It is not treated as "not found", because blocking a lookup would then be a way to hide a veto. A client whose DHT access is blocked for good therefore keeps the old key and its quarantined data, and says so; a four-fifths statement still reaches it through the index swarm and needs no wait. If someone uses a stolen feed key to keep it that way, a freeze of that key ends the obstruction: with no current feed key there is no record to follow. The client then appends `ended=<unix seconds>` and `statement=<Statement ID>` to `waits`, and later vetoes have no effect. If that file is lost, the loss rule under [Data directory](#the-state-file-is-a-cache-beside-durable-facts-the-contradiction) applies: the wait runs again, and meanwhile neither key can take anything away. The erasure at the end of a quarantine waits for a completed check in the same way, so a freeze or a void is never missed by minutes.
 
 **Two statements in one place.** When several authorised chain statements name the same `previous`:
 
@@ -3374,6 +3382,516 @@ Trumpet can erase its own copy. It can only ask about everyone else's. [Decision
 
 None of them changes when a deleted dataset is erased. A shunned address does not count as a holder for that client, so an eviction gets harder there and never easier. The two also cannot copy datasets from each other, which can hold up a rescue in a small feed. One rule above would change: a seeding client answers the first block request of every incoming peer, except a shunned address.
 
+## Post-quantum signatures (not built)
+
+This section is the TOOT-159 design. The maintainer approved it on 2026-12-31, with option B for [junk in a DHT slot](#if-ed25519-can-be-forged). It is settled once the pull request is merged. No code implements it yet: the code and the sections above still use Ed25519 alone. The first release waits for it.
+
+On 2026-12-30 NIST [deprecated Ed25519](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition). Signing with it is disallowed after 2027-12-31, except as [one component of a dual signature](https://csrc.nist.gov/projects/crypto-transitions/timelines) with at least one other component that is approved. Both pages were read on 2026-12-31. NIST says it will update the schedule.
+
+**In short.** Every feed, operator and trustee key becomes a **composite key**: one ML-DSA-65 key and one Ed25519 key. A signature counts only when both halves verify. The formats name a key by a hash that is as long as today's public key, so the root statement, the feed address and every threshold stay as they are. The large parts, public keys and signatures, travel in the index, in the index-swarm messages and in extra DHT items. Ed25519 alone is left in one place, the BEP 44 envelope, where it only finds things. NIST's exception does not cover that use, and BEP 44 allows nothing else.
+
+Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only what a key and a signature are, with one exception that the maintainer decided: which DHT slots count as answered when a wait ends.
+
+### Post-quantum: the eleven answers
+
+| Question | Decided | Not chosen, and why |
+| --- | --- | --- |
+| 1. Algorithm | ML-DSA-65 for all three roles | [Compared below](#which-algorithm) |
+| 2. Both signatures, or ML-DSA alone | Both must verify. A forger has to break both. Ed25519 adds 64 bytes to 3,309 | ML-DSA alone saves 2% and leaves everything on one young algorithm. Ed25519 alone is disallowed for new signatures after 2027 |
+| 3. What is signed in the log | One signature for each **run**: a row of entries in one segment by the same signers. One publish signs its adds once. An operator entry is a run of its own | Every entry: 566 MB at 100,000 entries, above the 512 MiB index limit. Only the head: [loses who signed what](#runs-one-signature-for-many-entries) |
+| 4. How statements travel | The DHT item lists up to 40 **carrier items**, which hold the file in pieces. All signers of a statement share them. The swarm message carries the whole file | A small torrent for each statement: it needs a seeder online, so a trustee could not hand a file to someone who puts it once |
+| 5. If Ed25519 can be forged | DHT items can be blocked. No entry, statement or index version can be forged. [Each effect](#if-ed25519-can-be-forged) | |
+| 6. Feed key hint | A **locator key** of its own, used only for BEP 44. The address stays 120 characters | Using the key's Ed25519 half: [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) section 9.3 forbids using a component key alone as well |
+| 7. Naming the algorithm | The version number of the signer's public key file. No field to negotiate. [The next change](#the-next-algorithm-change) needs no fork | A field in each signature line: a second place that could disagree with the key |
+| 8. Private key files | Three seeds and the key name in one file. `keys new` prints the name and writes a public key file | One seed for all three: shorter, but it ties the locator to the keys that carry authority |
+| 9. Stock tools | OpenSSL 3.5 or later checks a signature by hand. [Where that exists](#checking-a-signature-with-stock-tools). Fetching the data needs no signature check | |
+| 10. Other signatures and SHA-1 | [Each one below](#other-signatures-and-older-hashes) | |
+| 11. Version | Version 1 changes in place | Version 2 beside it: every reader would then carry a version no release ever wrote |
+
+**Why version 1 can change.** Nothing has been released. Point J of [Decisions and answers](#decisions-and-answers) allowed this once, and this is the second and last time: after the first release, a changed format gets a new version. Any test feed made before the change must be created again with a new address. Readers reject its files, because the field names and the signature lengths differ.
+
+### Which algorithm
+
+A freeze is the case to look at: it needs three signatures for five trustees, and it must travel through items of at most 1,000 bytes.
+
+| | Public key | Signature | One signature line | Carrier items for a freeze by three trustees | Index, 100,000 entries in runs of 100 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ed25519 today | 32 B | 64 B | 167 B | 0 | 36.7 MB (each entry signed) |
+| ML-DSA-44 and Ed25519 | 1,344 B | 2,484 B | 4,039 B | 13 | 24.0 MB |
+| **ML-DSA-65 and Ed25519** | **1,984 B** | **3,373 B** | **5,461 B** | **17** | **25.5 MB** |
+| ML-DSA-87 and Ed25519 | 2,624 B | 4,691 B | 7,570 B | 24 | 27.6 MB |
+| SLH-DSA-SHA2-128s and Ed25519 | 64 B | 7,920 B | 12,736 B | 39 | operator and trustee keys only |
+| SLH-DSA-SHA2-192s and Ed25519 | 80 B | 16,288 B | 26,125 B | 80, more than one item can list | operator and trustee keys only |
+
+- **ML-DSA-65** is what NIST recommends as the default. RFC 10073 defines it together with Ed25519, so Trumpet does not have to invent how the two are joined. The larger size costs little, because a run needs one signature.
+- **ML-DSA-44** is approved too and saves four carrier items of 17. A feed's root keys are meant to last for decades, so the margin is worth more.
+- **ML-DSA-87** has no combination with Ed25519 in RFC 10073. The RFC joins it with P-384, among others, and P-384 is itself deprecated from 2029.
+- **SLH-DSA** rests only on hash functions, which makes it the most cautious choice for keys that sign rarely. Go's standard library does not have it, so it needs a new dependency. It would also give the client a second algorithm to check and make a freeze two to five times as large to send. A later release can add the 128s variant one key at a time, as [the next algorithm change](#the-next-algorithm-change) explains, if its statements still fit the limits below. The 192s variant does not fit them.
+
+**Go.** `crypto/mldsa` is in the standard library from Go 1.27. [Decision 0014](docs/decisions/0014-go-1-27-for-crypto-mldsa.md) sets that floor. A small program that uses the package was built with cgo off for all eight targets.
+
+**Speed.** Go 1.27.0 on an Apple M3 Pro, one short run: checking takes 0.042 ms for Ed25519 and 0.099 ms for ML-DSA-65, so 0.14 ms for a composite signature. An index of 100,000 entries in runs of 100 needs 1,000 checks instead of 100,000. ARMv7 was not measured.
+
+### Composite keys and signatures
+
+The algorithm is `id-MLDSA65-Ed25519-SHA512` from RFC 10073, with an empty application context. For a message `M`:
+
+```text
+M'        = "CompositeAlgorithmSignatures2025" || "COMPSIG-MLDSA65-Ed25519-SHA512" || 0x00 || SHA-512(M)
+signature = ML-DSA-65.Sign(M', context = "COMPSIG-MLDSA65-Ed25519-SHA512") || Ed25519.Sign(M')
+```
+
+| Value | Bytes | In base32 |
+| --- | ---: | ---: |
+| Composite public key: ML-DSA-65 (1,952), then Ed25519 (32) | 1,984 | 3,175 characters |
+| Composite signature: ML-DSA-65 (3,309), then Ed25519 (64) | 3,373 | 5,397 characters |
+
+- **Both halves or nothing.** A signature with one good half is an invalid signature. Nothing reports or uses the halves separately.
+- `M` is always a text that starts with its own `trumpet-` line, so a signature on one kind of file never fits another.
+- Trumpet signs with the deterministic form of ML-DSA. Someone who signs the same file twice then gets the same bytes, and copies merge without two lines by one key. A reader does not depend on this: a second valid signature by the same key counts once, and the client keeps the one it has.
+
+**The public key file** follows the common encoding, with one more line:
+
+```text
+trumpet-public-key 1
+locator=<52 characters> mldsa65-ed25519-sha256=<52 characters>
+public <3175 characters>
+```
+
+- `locator` is the raw public key of the locator key. `mldsa65-ed25519-sha256` is SHA-256 of the 1,984 raw bytes in the `public` line.
+- The **key name** is SHA-256 over the first two lines, both LFs included, written in base32. That is the same rule as for a Statement ID. It pins all three public keys.
+- A file is 3,341 bytes. A reader checks every length, the hash in the second line and the name it was looking for.
+
+**When two keys are the same.** One composite key with two locators has two names, so different names do not prove different keys. Inside one key file, the locator must differ from the Ed25519 half, and in a private key file all three seeds must differ. Every reader refuses a file that breaks this, because the locator would then be the reuse that RFC 10073 forbids. Wherever a rule asks for different keys, none of the three public keys in one key file may appear in the other: the ML-DSA-65 key, the Ed25519 key and the locator. This covers the trustees of a root, the operator against the trustees, the signers counted for a threshold, and every rule that a new key must be one the key history has never named. A root that breaks it makes the index invalid, and `keys root` refuses to write one. A statement that breaks it has no effect. A new client compares the root's keys as soon as it has the key item.
+
+**Where a key name stands.** Every place that holds a public key today holds a key name: `trustee`, `operator`, `feed-key` and `replaces` in root and key statements, the signer in every signature line, and `operator` in the head handoff. Both are 52 characters, so no line but a signature line changes length. A signature line is now:
+
+```text
+signature <52-character key name> <5397-character composite signature>
+```
+
+All the rules for signature lines stay. A line whose key file the reader does not have cannot be checked, so it does not count.
+
+**From a name to a locator.** An item file and a swarm message hold the locator, and everything else holds the key name. A name cannot be turned into a locator, so code that asks whether an item belongs to a key looks it up in that key's public key file: `publish` through its feed key file, a follower through `keys/` in the index. `publish-state` keeps the key name, and beside it the locator, so that a saved record can still be matched when the cache or the DHT is gone.
+
+**The locator key** is a plain Ed25519 key that signs BEP 44 items and nothing else. Each composite key has one. Its signature shows which slot an item belongs to. It never authorizes anything. It is still a new signature by Ed25519 alone, and no exception we found in the NIST pages covers it after 2027. BEP 44 leaves no choice. So the honest claim is: everything that carries authority meets the rule, and the DHT envelope does not.
+
+**The private key file** holds three independent random seeds:
+
+```text
+trumpet-private-key 1
+locator-seed=<52 characters>
+ed25519-seed=<52 characters>
+ml-dsa-65-seed=<52 characters>
+key=<key name>
+```
+
+The reader derives the public keys and rejects the file if the name does not match. The other rules in [Private key files](#private-key-files) stay: mode 0600, no passphrase, never overwritten.
+
+**Commands.** `keys new --out <private key file> --public <public key file>` writes both files, refuses if either exists, and prints the key name. Both flags are required, so the command writes only to files the user named. A flag that introduces a key takes a public key file: `--trustee`, `--operator` and `--feed-key` of `keys root`, and `--new` of `keys statement`. A flag that points at a key the feed already has takes the 52-character key name: `--replace` of `keys statement trustee`, `--feed-key` and `--operator` of `keys statement freeze`, and `--feed-key` of `keys show`. `keys show` prints the name of a key file. People compare names, 52 characters as before, and send the files.
+
+A signature line holds only its signer's name, so checking one offline needs that signer's key file. `keys show`, `keys sign`, `keys item` and `keys entry cosign` take `--keys <folder>`, a folder of public key files such as the `keys/` folder of an index. Files whose name does not match their content are refused. A signature whose key file is missing is shown as "not checked", never as valid, and does not count. `keys item` leaves out every line that is wrong or cannot be checked and names it. It refuses only when the item's own signer has no valid line.
+
+### Key statements and public keys in the index
+
+- **Key files.** The index torrent gets a folder `keys/` with one file `keys/<key name>.txt` for each key that the root or a key statement names. In a version block the new key files come after `root.txt` and `policy.txt` and before the new key statements, sorted by name.
+- **Where `publish` gets them.** `publish --keys <folder>` names a folder of public key files. The first publish and `publish --fork` need the files of the operator and every trustee there, and refuse to start without them, because neither the root nor sequence 1 carries them. The feed key's file comes with sequence 1. Later keys come with the statements that name them. `publish` makes the key item from the same files.
+- **Verifying.** An index that lacks the file of a key named by its root or by a key statement is invalid, and so is one whose key file does not hash to its name. A key file that nothing names is reported and ignored.
+- **A statement file outside the index** may end with one public key file, straight after its signature lines. A statement that names a new key always carries that key's file, so one file is enough to pass around, sign and put in the DHT. `publish` splits it: the statement goes to `key-statements/`, the key to `keys/`. The Statement ID and the signatures do not cover the key file. They cover its name, which pins it.
+- **A line whose signer's key file is unknown** cannot be checked and does not count. The other lines count as usual, so an extra unknown line never spoils a statement that has enough valid ones. If no line can be checked, the client treats the statement as an item that did not verify and asks again at the next check.
+
+| File, with a 20-digit sequence | Body | File in the index (signatures: bytes) |
+| --- | ---: | --- |
+| `trumpet-root 1`, class `open` | 453 B | none: 453 B |
+| `trumpet-root 1`, 32-character class | 481 B | none: 481 B |
+| `trumpet-root 2`, fork, nine trustees, 32-character class | 909 B, 967 B with `tail` | none: 909 B or 967 B |
+| `new-feed-key` | 309 B | 1: 5,770 B |
+| `freeze`, both keys | 438 B | 3: 16,821 B; 5: 27,743 B |
+| `veto` | 180 B | 1: 5,641 B |
+| `new-operator-key` | 334 B | 3: 16,717 B; 4: 22,178 B; 8: 44,022 B |
+| `new-trustee` | 390 B | 3: 16,773 B; 4: 22,234 B; 8: 44,078 B |
+| Public key file | | 3,341 B |
+
+`includes` adds what it adds today: 62 bytes for one side statement and 53 for each further one.
+
+### Runs: one signature for many entries
+
+A **run** is one or more entries in a row in one segment, followed by the signature lines for all of them:
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=... kind=add ...
+trumpet-entry 1
+previous=... kind=add ...
+signature <key name> <signature>
+```
+
+Today's format is a run of one entry. The signers do not sign the entries themselves. They sign the **run message**, 131 bytes that the reader works out and that no file holds:
+
+```text
+trumpet-run 1
+after=<hash of the entry before the run> last=<hash of the run's last entry>
+```
+
+`after` is the root Statement ID when the run starts the log. The hash chain ties every entry between the two into the message. Naming both ends matters: with `last` alone, a thief could place an entry of their own in front of an operator's entry and claim that the operator had signed both.
+
+- **Signers.** Every entry of a run has the run's signers. Whether they may make an entry of that kind at that place is decided for each entry, as today. If no signature is valid, all entries of the run are ignored and the chain goes on.
+- **Limits.** A run has 1 to 10,000 entries and at most ten signature lines, and does not cross a segment. A segment that ends without signature lines is malformed.
+- **Who makes which.** `publish` signs once for each segment of adds. An operator entry is always a run of its own, because operators and trustees sign offline and must see exactly what they sign. An emergency erase must be a run of one. In a longer run, a delete is an ordinary delete however many trustees signed.
+- **Append-only.** The test compares runs: the same entries, grouped the same way, with the same signature lines.
+- **Entry hashes, positions and anchors do not change.** Neither do voids, retires, deletes and catalogs.
+
+**A cutoff or anchor inside a run.** Entries up to it count and later ones do not, as today. The signature can only be checked with the whole run, so the rest of the run has to stay available:
+
+- *After a freeze of the feed key*, the archive keeps the rest of that run in the log. Those entries are ignored, as they already are when only the operator key is frozen. It drops the runs after it and goes on from there. The new feed key's `after` still equals `feed-after`.
+- *In a fork*, the segment is cut at the cutoff and keeps the run's signature lines. The entries that were cut off go into `adopted/tail`, in the form of a segment without signature lines. The verifier uses them for one thing: to find the `last` hash of that run. They are not part of the fork's log. The fork's root statement then has one more field after `cutoff`: `tail=<hash of the run's last entry>`. So the fork's address pins the tail, and every client reads the same log. With the field, `adopted/tail` must be there and must chain from the cutoff to that hash, or the index is invalid. Without the field, a tail file is not read. `keys root --fork-of` adds the field whenever the run goes on after the cutoff, and `publish --fork` refuses a root that lacks it then. In the version block the order is `adopted/root.txt`, `adopted/keys/`, `adopted/key-statements/`, `adopted/tail`, and then the same inwards for an older fork, which keeps its own tail.
+
+An honest publish and a thief's publish are never in the same run, because a run is one act of signing. So a cutoff inside a run is rare.
+
+**Index size.** An entry without its signature is about 200 bytes, measured on the TOOT-78 fixture. Key files and key statements come on top, 30 kB to 100 kB for most feeds, and padding as today.
+
+| Entries | Today: Ed25519 on each | Composite on each | **Runs of 10** | **Runs of 100** | **Runs of 1,000** | Head only |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.37 MB | 5.7 MB | 0.75 MB | 0.25 MB | 0.21 MB | 0.21 MB |
+| 10,000 | 3.7 MB | 56.6 MB | 7.5 MB | 2.5 MB | 2.1 MB | 2.0 MB |
+| 100,000 | 36.7 MB | 566 MB | 74.6 MB | 25.5 MB | 20.5 MB | 20.0 MB |
+| 1,000,000 | 367 MB | 5,661 MB | **746 MB** | 255 MB | 205 MB | 200 MB |
+
+A publish makes at least two runs, one for its data and one for its catalogs, so an archive that publishes 20 datasets a day is near the "runs of 10" column. Its index is about twice as large as today. One that publishes 200 at a time gets a smaller index than today.
+
+**The 512 MiB index limit** stays, but it is no longer above every index of 1,000,000 entries. Runs of 10 reach it at about 720,000 entries, which is more than 90 years of 20 datasets a day. Runs of 1 reach it at about 95,000 entries: an archive that publishes one dataset every hour, with its catalog, gets there in five to six years. So `publish` warns when the index passes half the limit, says how many entries each run holds on average, and refuses to write an index above the limit, because followers would reject it. The way out is to publish larger batches. Raising the limit is possible in a later release, but not free: checking 1,000,000 entries already took 5.25 GiB of memory in the TOOT-78 measurements.
+
+**What signing only the head would lose.** The feed key makes the head, so one signature by an online key would stand for everything below it. A delete by a thief who holds only the feed key would look like the operator's. A freeze could not tell which entries the frozen key made. An emergency erase would have no place for its co-signatures. Each of these would need signatures on some entries again, which is what a run is.
+
+### DHT items with carriers
+
+A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. So an item that needs a signature becomes a pointer:
+
+- The **carried file** is a text file: a key statement with all its valid signature lines, followed by the key file of the key it names, if it names one; or the index-version statement below; or, for the [key item](#bootstrap-and-feed-checks), public key files only.
+- It is cut into pieces of 996 bytes; the last may be shorter. Each piece is a bencoded byte string, put as a BEP 44 **immutable** item: a **carrier item**. Its target is SHA-1 of that value.
+- The mutable item's `v` lists the targets in order: `d1:cl20:<target>20:<target>...ee`. A record also keeps its BEP 46 field: `d1:cl...e2:ih20:<info hash>e`. A generic BEP 46 tool still finds `ih`.
+- A file has at most 40 carriers, so at most 39,840 bytes. That holds every statement with the signatures of a majority of up to nine trustees, and of four fifths of up to seven, `includes` counted.
+
+A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks. It joins them, checks the result as text, and then checks the composite signature. The key item has no signature: there each key file must hash to its name in the root. Until that succeeds the item means nothing.
+
+For a wait, the reason for a failure matters. A carrier lookup that times out is "no answer", like any other lookup. A slot is **unusable** when its item has a good BEP 44 signature and every lookup has finished, but no valid statement comes out: a carrier was not found, or the file does not verify. [Unusable slots](#if-ed25519-can-be-forged) has the rule for them. It matters without any attack, too: the signers of a freeze share its carriers, so one carrier that lapsed makes all their slots unusable at once.
+
+A client limits what one slot can make it fetch. In a statement slot, every fetch of a list starts a pause, whether the list was complete or not: 1 check, then 2, 4 and so on, up to a day. The pause starts over when the list has been complete and unchanged for a day. A new list waits for the end of the pause, and until it is fetched the slot is unusable. So a hostile signer costs a follower at most about 240 carrier lookups in a day for each slot, however often the list changes. The price is that a real statement can be up to a day late in a slot that changes often. The other signers' slots and the swarm are not affected. The record's slot has no pause for a new list, because an archive may publish many times a day; there only a list with a missing carrier waits. A thief of the feed's locator key can therefore cost 40 lookups a check.
+
+Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash. Every carrier lookup and put has the 60-second limit of the other DHT calls. A re-put round starts with the item whose last attempt is the longest ago, and a timeout is an attempt. So an item that keeps timing out goes to the back and does not starve the rest.
+
+**Every signer puts the whole statement.** `keys item` keeps the valid signature lines, sorts them by key name, and writes the same file for every signer. Equal pieces have equal targets, so the signers' items point at the same carriers, which are put once. This also means that a statement is not lost from the DHT when one of its signers signs a newer one of the same kind: the other signers' slots still hold all of it. An item made before all signatures were there works too. The client joins the lines it finds, and the signer makes a new item when the file is complete.
+
+A file that would need more than 40 carriers carries as many lines as fit, six or seven. That happens to an immediate replacement in a feed with eight or nine trustees, and it can happen to any statement with seven or more signatures. The count of carriers decides, not the count of signers: a freeze of both keys with seven signatures still fits, in 39. The lines are the item's own signer first, then the signers that follow it by key name, starting again at the first after the last. Every line is then in at least six items, and the client joins them. The swarm messages carry the same files, so such a statement can need two or more messages. Six lines are always at least a majority. A statement so long that its body, its key file and the signer's own line need more than 40 carriers, which only large unknown fields can cause, gets no item: `keys item` refuses and says that it can travel in the index only.
+
+| Item | Slot | Carried file | Carriers | `v` | Swarm message |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Record | Feed key's locator; record salt | 5,618 B | 6 | 172 B | 5,998 B |
+| `new-feed-key` | Operator's locator; `0x01` | 9,111 B | 10 | 237 B | 9,560 B |
+| `new-trustee`, 3 signatures; 4 | Each signer's locator; `0x02` | 20,114 B; 25,575 B | 21; 26 | 490 B; 605 B | 20,817 B; 26,393 B |
+| `new-operator-key`, 3 signatures; 4 | Each signer's locator; `0x03` | 20,058 B; 25,519 B | 21; 26 | 490 B; 605 B | 20,761 B; 26,337 B |
+| `freeze` of both keys, 3 signatures; 5 | Each signer's locator; `0x04` | 16,821 B; 27,743 B | 17; 28 | 398 B; 651 B | 17,432 B; 28,607 B |
+| `veto` | Operator's locator; `0x05` | 5,641 B | 6 | 145 B | 5,998 B |
+| Root item | Hint; root salt | none | 0 | 457 B, at most 1,000 B | not sent |
+| Key item, five trustees; nine | Hint; key salt | 20,046 B; 33,410 B | 21; 34 | 490 B; 789 B | not sent |
+
+Sizes are the largest without `includes` or unknown fields. The root item is for the class `open`.
+
+**The index-version statement.** The record alone would be an Ed25519 signature that tells clients what to download. So the feed key also signs:
+
+```text
+trumpet-index-version 1
+feed=<root Statement ID> version=<number> index=<40 hexadecimal characters>
+signature <feed key name> <signature>
+```
+
+- `version` follows the rule the record's sequence has today: it starts at 1 for each feed key and goes up by one with each new index. The record's BEP 44 sequence must equal it, and `ih` must equal `index`.
+- A follower downloads an index only after this statement verifies under the current feed key. It orders records by `version`. The BEP 44 sequence is never used for that, so a forged one cannot make a follower ignore later records.
+- The rules in [What a client accepts](#what-a-client-accepts) for lower, equal and higher sequences now apply to `version`.
+
+**The key item.** The root names keys by hash, and a new client needs the keys themselves to find and check key statements. The key item is a second item beside the root item: under the hint, salt `"trumpet-keys-v1\x00" || root` (48 bytes), transport sequence 1. Its carried file is the public key files one after another, the operator's first and then the trustees' in root order. Each must hash to its name in the root. That is 20,046 bytes for five trustees and 33,410 for nine. The archive and followers put it again with the root item. The archive keeps it as `key.item` beside `root.item` in its work directory, and `publish --repair-root-item` restores both with the old hint key. The [known limit](#bootstrap-from-a-feed-address) of a stale hint applies to both: an old address works while both items remain in the DHT.
+
+**The ready-to-put item file** gets one line for each carrier after its two lines, in list order. `key` is the locator public key, and `carrier` holds the bencoded value in base32:
+
+```text
+trumpet-dht-item 1
+target=... key=... salt=... sequence=... value=... signature=...
+carrier <base32>
+```
+
+`keys item` writes it and signs with the locator key from the same private key file. A putter checks each carrier against its target in `value`. The largest file, with 40 carriers, has about 66,200 bytes, so the reader's limit rises from 64 KiB to 128 KiB. The hand-over stays as it is: one file, and any machine can put it.
+
+**Swarm messages.** `tr_dht_record` and `tr_key_statement` keep their names and their rules. The payload is the signed item with one more key, `1:b`, that holds the carried file. The receiver cuts it, compares the targets with `v`, and then checks it like an item from the DHT. The limit rises from 1,280 to **41,000 bytes**: a file of 40 carriers makes a message of at most 40,980. A whole statement fits in one message, except the ones with more signatures than fit, above.
+
+### Bootstrap and feed checks
+
+**A new client** gets the root's keys first, so it checks every signature from then on:
+
+1. Fetch the root item under the hint. It must hash to the address.
+2. Fetch the key item under the hint, with its carriers. It holds the public key files of the operator and every trustee, and each must hash to its name in the root. If one is missing, wait and try again, as for the root item.
+3. Ask the statement slots of those keys and check the composite signatures. A statement that names a new key brings that key's file. The client goes on to the new key's slots only when the statement has enough valid signatures for its level, by keys it already accepted for that role: the operator for `new-feed-key`, a majority or four fifths of the trustees for the others. So one trustee cannot lead it anywhere. It asks the keys named last first, as [How statements travel](#how-statements-travel) says. After a succession, it finds the current feed key in the new operator's slot.
+4. Fetch the record of the feed key named last and check the index-version statement with that key, before any download.
+5. Fetch the index. Verify it from the root with the key files inside it, together with the statements from step 3, and require its key history to name that same feed key as current. Only now does the feed count as found.
+
+Step 5 stays the final word, because the DHT can hold back a statement: a real operator key that was replaced since could still name a false feed key. An index that fails is not downloaded again, as today.
+
+**A follower** checks each composite signature before it does anything else, with the key files of the index it holds.
+
+**A freeze is as fast as before.** A freeze by three trustees is three mutable items and 17 carriers that they share. A follower finds it at its next check and passes it to its peers at once, in one message. It needs no BitTorrent download.
+
+| For five trustees | Today | With carriers |
+| --- | ---: | ---: |
+| Lookups in a check that finds nothing new | 18 | 18 |
+| More when the record is new, and no peer sent it | 0 | 6 |
+| More for a new freeze by three trustees | 0 | 17 |
+| Lookups for a first bootstrap, one feed key statement | 19 | 57 |
+| Puts in an hour with no freeze | 3 | 41 |
+| More puts in an hour for that freeze | 3 | 20 |
+
+Lookups for carriers can run at the same time, and so can puts.
+
+A `new-trustee` by three trustees adds 24 puts an hour. Old freezes do not add up: a slot holds one item, the newest of its signer, and an item that was replaced is [not put again](#republishing). A freeze is put for as long as it is in the slot of at least one of its signers. With five trustees in force that is at most three different freezes, 56 puts, however many were signed; slots of replaced trustees can add more. At the seven or eight seconds a put took in [decision 0005](docs/decisions/0005-anacrolix-dht-for-the-dht-including-bep-44.md), 97 puts take about 12 minutes one after another. BEP 44's rule to skip an item with enough copies lowers it for a feed with many followers.
+
+### If Ed25519 can be forged
+
+Suppose someone can sign for any Ed25519 key, but not for ML-DSA-65. The left column is what they can write.
+
+| Target | Block | Misdirect | Roll back | How a client notices |
+| --- | --- | --- | --- | --- |
+| **DHT record** | Yes, in the DHT. With a very high sequence, storage nodes refuse the real record from then on. Followers still get new versions through the index swarm | A follower: no, nothing is downloaded without a valid index-version statement. A new client: no, it has the keys to check that statement | A follower: no. A new client: only if the real record has lapsed or the attacker also controls the storage nodes around it, because the sequence must equal `version` | The sequence differs from `version`, or the composite signature is missing or wrong. The client warns that the feed key's locator was misused |
+| **Root item** | Yes: a new client cannot start from this address | No, the root must hash to the address | No, there is one root | The hash differs, or the sequence is not 1. "Possible attack", as today |
+| **Key item** | Yes, the same | No, each key file must hash to its name in the root | No | The same |
+| **Key-statement items** | Yes, one signer's slot at a time. Each signer has a slot, and the swarm and the index are two other routes | No, a new key is followed only with enough composite signatures | Yes, for a new client: see below. Nobody who holds the newer statement is affected | The file does not verify, or a peer sends a newer statement. A new client that meets only the attacker notices nothing |
+| **Peer messages** | No, peers send to each other directly | No, the composite signature is checked before anything else | No, `version` decides | A message that fails counts as wrongly signed, and the peer is ignored under the existing limits |
+
+**A new client can be shown the past.** After a feed key was replaced, an attacker can put the old `new-feed-key` statement back into the operator's slot, together with the old key's last record and index. All of it is real, so every composite signature is good, and the client settles on the feed as it was then. It would fetch datasets that were deleted since. Nothing in a feed proves what is current without a clock or a word from someone else. So once Ed25519 is broken, a new volunteer should start from a current index obtained out of band, or compare the index info hash with a follower. An index obtained out of band, checked from the address, is also the way out for a new client that is blocked.
+
+If instead **ML-DSA-65 is broken** and Ed25519 is not, nothing can be forged and the DHT works normally. If both are broken, a feed's only protection is the history its followers already hold.
+
+**Unusable slots.** Today, an item with a good BEP 44 signature but no valid content counts as "not found" [when a wait ends](#how-the-key-set-is-worked-out), so that one stolen trustee key cannot stop every erasure. But someone who can forge Ed25519 could fill the slots with junk and hide a freeze or a veto from a client that hears nothing from peers. The maintainer chose option B on 2026-12-31. The rule for a wait is now:
+
+- **`veto` slots.** An unusable `veto` slot that could stop this wait is "no answer", so the wait goes on.
+- **`freeze` slots.** They are "no answer" when a majority of one trustee set has unusable ones, whatever makes each of them unusable. Fewer than that count as "not found". They cannot hide a freeze, because the slot of each of its signers holds all of it. (Signers who have since signed a newer freeze are the limit that [What can still be hidden](#how-statements-travel) already names.)
+- **An older statement that comes back.** Someone who can forge Ed25519 can put a signer's old statement back at a higher sequence, to cover a newer one. So a slot is unusable for a wait when it shows a statement it showed before, at a higher sequence and without a valid signature line that is new in this slot. A file that gained a signature is therefore fine. `keys item` changes with this: for a file it already made an item for, it writes the same bytes again instead of taking a new sequence. If `--out` already holds exactly those bytes, it says so and succeeds; it still refuses to overwrite anything else.
+- **What a slot shows still counts.** The rule decides only whether the slot has answered. A real statement found in it is used as always, so an honest signer who lost the old item can delay a wait, until that signer's next statement of the kind, but loses no freeze or veto.
+
+Nobody gains power by this. A thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. All it can do is keep a wait open, which erases nothing.
+
+| Not chosen | Why |
+| --- | --- |
+| A. Keep today's rule | After an Ed25519 break, a hidden freeze could lead to an erasure and a hidden veto to a false succession |
+| B2. B, and a composite signature over each item's sequence and Statement ID | Closes the gap below, but adds about six carriers for each signer that cannot be shared: 35 instead of 17 for a freeze by three trustees |
+| C. Every unusable slot is "no answer" | One stolen trustee key could stop every erasure for good |
+
+**One gap stays.** A client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority.
+
+### Checking a signature with stock tools
+
+Getting the data back needs no signature check and no Trumpet. That does not change: datasets, manifests and [the recovery guide](docs/recovery-without-trumpet.md) stay as they are, and `scripts/recover.sh` skips signature lines.
+
+A signature can be checked by hand with OpenSSL 3.5 or later, SHA-256 and a base32 decoder. [The script beside the vectors](docs/vectors/TOOT-159/check-signature.sh) does it for one signature of a statement. It was run on macOS with OpenSSL 3.6.4 and 4.1.1, where it accepted the statements in the worked example and refused a changed one.
+
+| Target | Tool | State on 2026-12-31 |
+| --- | --- | --- |
+| Linux: Debian 13 | `openssl` 3.5.10 | New enough. Not run there |
+| Linux: Ubuntu 26.04 | `openssl` 3.5.5 | New enough. Not run there |
+| Linux: older releases | `openssl` before 3.5 | No ML-DSA. Install a newer OpenSSL |
+| FreeBSD 15.0 | `openssl` 3.5.4 in the base system | New enough. Not run there |
+| macOS | The system's `openssl` is LibreSSL | Tested with LibreSSL 3.3.6: it cannot read the key. OpenSSL from Homebrew works |
+| Windows | None built in that we could confirm | Install OpenSSL. .NET 10 has an `MLDsa` class, not tried |
+
+Linux on arm64 and ARMv7 gets the same packages as amd64. `ssh-keygen` has a composite of its own, ML-DSA-44 with Ed25519, which is another algorithm and cannot check these.
+
+Where no tool is available, the guide will say: "You can still restore every file. You cannot check by hand that the feed's keys signed this index. Compare the index info hash with someone you trust, or check it with `trumpet rebuild --from`." It will also say that checking only the Ed25519 half proves nothing.
+
+### The next algorithm change
+
+The version line of a file still fixes everything in it, and a reader still rejects a version it does not know. What is new is that the algorithm belongs to the key, not to the statement:
+
+1. A new release adds `trumpet-public-key 2`, with its own fields and algorithm, beside version 1. A key name covers the version line, so nobody can present a key under another algorithm.
+2. Followers upgrade. The archive waits until enough of them have.
+3. The archive and the trustees replace their keys one at a time, with the statements that exist: `new-feed-key`, `new-operator-key`, `new-trustee`. A statement names the new key by its 52 characters and does not care which version the key file has. The length of a signature line follows from the signer's key file.
+4. The feed keeps its address, its log and its trustees. No fork is needed.
+
+A client that is too old finds a key file it cannot read. It keeps its last verified state, keeps seeding, and says that a newer release is needed. It never skips the unknown key.
+
+Three things cannot change this way. An algorithm whose statements need more than 40 carriers or 41,000 bytes in a message also needs a new transport format, and followers must have that before the first key changes. SLH-DSA-SHA2-192s is an example: a freeze by three trustees takes 78,813 bytes. And the root's own keys stay named in the root for good, so a new client keeps trusting the old algorithm for the first steps of the history, unless the feed forks. Last, a new hash instead of SHA-256 changes names and IDs, so it needs new versions of all formats.
+
+### Other signatures and older hashes
+
+| Use | Decision | Why |
+| --- | --- | --- |
+| Release signature | Its own ticket: TOOT-76 | It protects the binary, not a feed. Ed25519 through `minisign`, `signify` or older `ssh-keygen` is disallowed for new signatures after 2027. Candidates that pass: OpenSSL 3.5 with ML-DSA, or OpenSSH 10.6 and later with `ssh-mldsa44-ed25519` |
+| Confirmation key ([decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md)) | Its own ticket: TOOT-168 | Not built and not in the first release. The key has no authority, but a composite signature does not fit the note's 1,280-byte message and makes its 128 MB store several times larger |
+| Family key and module key (decisions [0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and [0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md)) | The same ticket: TOOT-168 | Not built. Their byte formats are still open. TLS in Go 1.27 can use ML-DSA certificates |
+| SHA-1 in BitTorrent v1 info hashes and pieces | Accepted | Rule 8 keeps datasets readable by stock clients. To replace data someone else published, an attacker needs a second preimage, and none is known for SHA-1. Someone who prepares a file for the archive can make two versions with the same piece hashes. `retrieve` and `rebuild` catch that, because the archive's manifest gives the SHA-256 of one of them. Whoever builds the whole dataset can also make two versions of the manifest, and nothing catches that. Only the archive or a thief with its feed key can do so, and either could list a false file openly. NIST deprecates SHA-1 for uses other than signatures through 2030 and disallows it after that, so look at BitTorrent v2 before then |
+| SHA-1 in BEP 44 targets | Accepted | BEP 44 fixes it. A target is an address, and what is found there is checked by SHA-256 or a composite signature |
+| Ed25519 on BEP 44 items | Accepted, although NIST's rule disallows it after 2027 | BEP 44 fixes it, and nothing relies on it. [What a forger can do](#if-ed25519-can-be-forged) |
+| SHA-256 | Covered: stays | Approved, with no end date |
+
+### Worked example for composite signatures
+
+The complete files are in [`docs/vectors/TOOT-159/`](docs/vectors/TOOT-159/). A composite signature line is 5,461 characters, so the text below shortens them to `...`. ML-DSA was checked against the RFC 10073 test vector for this algorithm, and both halves of the statements with OpenSSL.
+
+**All of this is public test material. Never use these keys for a feed.** The three seeds of a key are `SHA-256("trumpet TOOT-159 test vector: " + part + ": " + role)`, where `part` is `locator`, `ed25519` or `ml-dsa-65`. The policy is the one of TOOT-19.
+
+| Role | Key name | Locator |
+| --- | --- | --- |
+| trustee 1 | `fbimya3jegnz4w26t3uelinpy3m6hz3cyjcng376jrqjz27waqiq` | `6ho35nh2sviheztn7ehi54m5yhwplkq4u6cn2kegj2kgwlsrsbvq` |
+| trustee 2 | `qcwnocktbkauid7cer2ueobigsuh7lqd7des6mmphrcetwepqfoq` | `nadjstt2qjkkdd3oyqjaohdc6bxbopjpiwokud6h7zhvvqcutlca` |
+| trustee 3 | `y5aqjzfd2ugd3qgahvlnpwiisimnrpygeg5mg33u4ulhjfcrhw6q` | `kovvia6pwkmqgu2dw7jxjkuqrduh6m3qjpbmwo37nlhmxhv6rfqq` |
+| trustee 4 | `ns26umwcgalmnbxtm556ymjcn7sbvrnkdpaqrhldefhl7ewjtknq` | `6jfoapfri6b3exwgsi3deqdioe4f4tpqkyvduxfbzf5yvrmytukq` |
+| trustee 5 | `sng4cjbidodc4b7vstwqas6yn4dqz7gaicbzxbwoi24ekjnuvbnq` | `5jj3flm5zutnrvyfxq4axcwneu2l5jksr7lhh7xlqaygpnyfzwqa` |
+| operator 1 | `owukniv5fd6pdpbcbekln24znouo23zcdamyetiuclaohtnbyvdq` | `jgj6bnnvcsk2xz2smcjjkq3mlue2gytvluexu5h224jigc3jyjwq` |
+| feed key 1 | `qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a` | `cwzgzz762zbrzroc3enekd54wkafkyvd6oams5yokzbmtrlykeuq` |
+
+Private key file of feed key 1, 279 bytes:
+
+```text
+trumpet-private-key 1
+locator-seed=f5dls52ig5noim6lgyqwzvb6qqwcqaqxkszfplykvo4aoiophkoq
+ed25519-seed=hfmn2pulvd5ffqin2rbg4n65wpk5qq4l7pbjeqqbcsb57mctdbia
+ml-dsa-65-seed=3djg5olxhlrtmjb4pgjzrm7iksrmahkl6qmarjvhuasjs4yzsk7q
+key=qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a
+```
+
+Its public key file, 3,341 bytes. SHA-256 of the first two lines is the key name:
+
+```text
+trumpet-public-key 1
+locator=cwzgzz762zbrzroc3enekd54wkafkyvd6oams5yokzbmtrlykeuq mldsa65-ed25519-sha256=2wanqy65jkvr5nhkhlipaizktesr55vzbvxcdjlmocsjgkzlf6nq
+public ...
+```
+
+Root statement, 453 bytes. Its Statement ID is `4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq`:
+
+```text
+trumpet-root 1
+trustee=fbimya3jegnz4w26t3uelinpy3m6hz3cyjcng376jrqjz27waqiq trustee=qcwnocktbkauid7cer2ueobigsuh7lqd7des6mmphrcetwepqfoq trustee=y5aqjzfd2ugd3qgahvlnpwiisimnrpygeg5mg33u4ulhjfcrhw6q trustee=ns26umwcgalmnbxtm556ymjcn7sbvrnkdpaqrhldefhl7ewjtknq trustee=sng4cjbidodc4b7vstwqas6yn4dqz7gaicbzxbwoi24ekjnuvbnq operator=owukniv5fd6pdpbcbekln24znouo23zcdamyetiuclaohtnbyvdq class=open policy=5uunn45zbowfbqokx4m3dztake73bcmads2lcxuctowpsxhnfqga
+```
+
+The address, with the locator of feed key 1 as the hint, has 120 characters: `trumpet1-w3xrfnbb4pbj1ctg8j779f90m8yeh4nc0sq3ndchkd65qchx4rahbckcwzzdcgrwrq1dj6j51yyb502ncahz7069ew75cgp9rnw52a8-e5895m0`
+
+Sequence 1, 5,692 bytes, Statement ID `leaayzez7liqdu6logtkcss7p4jwtcmwkzsh363ithm2zch3lbmq`:
+
+```text
+trumpet-statement 1
+feed=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq sequence=1 previous=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq kind=new-feed-key feed-key=qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a
+signature owukniv5fd6pdpbcbekln24znouo23zcdamyetiuclaohtnbyvdq ...
+```
+
+`segments/000001`, 5,861 bytes: one run of two adds, signed once by feed key 1. The entry hashes are `tq5nojlaxpahjmxsmfsg6lmkhbfvw445cy7yb6ocyxjh3ksb57ca` and `wfxqbmmul4siwpm7nzn6u2v77boctxrisjarjxohl2tyttgqfjpa`.
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq kind=add dataset=0000000000000000000000000000000000000001 name=demo-000001 size=1048576 collection=demo weight=1
+trumpet-entry 1
+previous=tq5nojlaxpahjmxsmfsg6lmkhbfvw445cy7yb6ocyxjh3ksb57ca kind=add dataset=0000000000000000000000000000000000000002 name=demo-000002 size=2097152 collection=demo weight=2
+signature qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a ...
+```
+
+What feed key 1 signed, 131 bytes:
+
+```text
+trumpet-run 1
+after=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq last=wfxqbmmul4siwpm7nzn6u2v77boctxrisjarjxohl2tyttgqfjpa
+```
+
+`segments/000002`, 22,001 bytes: an emergency erase, a run of one with four signatures. The entry hash is `zz27fmek3vxh36x3fujeh2gjnxx27efn3mpbjk7n6u64ciji5zka`. All four sign the same run message, whose `after` is entry 2 and whose `last` is this entry.
+
+```text
+trumpet-segment 1
+trumpet-entry 1
+previous=wfxqbmmul4siwpm7nzn6u2v77boctxrisjarjxohl2tyttgqfjpa kind=delete dataset=0000000000000000000000000000000000000001
+signature owukniv5fd6pdpbcbekln24znouo23zcdamyetiuclaohtnbyvdq ...
+signature fbimya3jegnz4w26t3uelinpy3m6hz3cyjcng376jrqjz27waqiq ...
+signature qcwnocktbkauid7cer2ueobigsuh7lqd7des6mmphrcetwepqfoq ...
+signature y5aqjzfd2ugd3qgahvlnpwiisimnrpygeg5mg33u4ulhjfcrhw6q ...
+```
+
+The index torrent:
+
+| Version | Files in order (offset, length) | Padding | Info hash |
+| ---: | --- | --- | --- |
+| 1 | `root.txt` (0, 453), `policy.txt` (453, 52), seven files in `keys/` (505 to 23,892; 3,341 each), `key-statements/1-leaa...lbmq.txt` (23,892, 5,692), `segments/000001` (29,584, 5,861) | `padding/1-1`, 13,707 bytes | `4b3a604e7d949406641c18e70177e24afe38a604` |
+| 2 | `segments/000002` (49,152, 22,001) | `padding/2-1`, 10,767 bytes | `540393af174dec71f099c57b5f12632f107de69e` |
+
+Five pieces, 81,920 bytes. The index-version statement for version 2 has 5,600 bytes:
+
+```text
+trumpet-index-version 1
+feed=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq version=2 index=540393af174dec71f099c57b5f12632f107de69e
+signature qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a ...
+```
+
+| DHT item | Target | Sequence | Carriers | `v` | Swarm message |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Record, `record.dht-item` | `384e90358a3841f811a11160378ce3b4993062cc` | 2 | 6 | 172 B | 5,962 B |
+| Key item, `keys.dht-item` | `87033b58122142b0f3d457555b2face62090df3f` | 1 | 21 | 490 B | not sent |
+| Root item, `root.dht-item` | `e06719c7dbcaba4d35db51471fc4884d440b29e8` | 1 | 0 | 457 B | not sent |
+| Freeze by trustee 1, `freeze/trustee-1.dht-item` | `730bb68545e3454bcecf17086bc5c250cee9c867` | 1798675200 | 17 | 398 B | 17,274 B |
+
+The record's `v`, in hexadecimal:
+
+```text
+64313a636c32303a01dc89f9ccacb05e412d3ba0daa831f649d8e19f32303a4ae36613555f49b0130ab7da63654f259649d36932303aefca08d1020e4ff9b8ef011db61e4d5dfdd182a432303a20d2b0b534b911ac002563b7c8946fc2239adc7532303abe6dba5e1f12cb3fd84eb48ee3a90306577c53ff32303a39d88a15226be7087274112a979d79eee600790965323a696832303a540393af174dec71f099c57b5f12632f107de69e65
+```
+
+**A freeze inside a run.** Trustees 1, 2 and 3 freeze feed key 1 after entry 1. The file has 16,672 bytes, and its Statement ID is `d2hfqkhpzcvc5s2xxvbydafjljmuwehqh5wuwv5fwtrb2zxzqloa`:
+
+```text
+trumpet-statement 1
+feed=4d5ypvllewlsbm2qishhjpjaui6orevmazxdvnmrtngfxmr5eykq sequence=2 previous=leaayzez7liqdu6logtkcss7p4jwtcmwkzsh363ithm2zch3lbmq kind=freeze feed-key=qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a feed-after=tq5nojlaxpahjmxsmfsg6lmkhbfvw445cy7yb6ocyxjh3ksb57ca
+signature fbimya3jegnz4w26t3uelinpy3m6hz3cyjcng376jrqjz27waqiq ...
+signature qcwnocktbkauid7cer2ueobigsuh7lqd7des6mmphrcetwepqfoq ...
+signature y5aqjzfd2ugd3qgahvlnpwiisimnrpygeg5mg33u4ulhjfcrhw6q ...
+```
+
+Entry 2 stops counting. It stays in the log, because the signature on entry 1 covers it.
+
+### What this replaces, and what each ticket changes
+
+When the tickets below are done, this section is worked into the ones it changes, and they lose their Ed25519 text.
+
+| Section above | What changes |
+| --- | --- |
+| [Common statement encoding](#common-statement-encoding), [Root statement](#root-statement), [Key statement kinds](#key-statement-kinds) | Key names for public keys; the signature line |
+| [Publishing statements in BEP 44](#publishing-statements-in-bep-44), [Item keys, salts and values](#item-keys-salts-and-values), [Offline ready-to-put items](#offline-ready-to-put-items) | Carriers, the key item, locator keys and all sizes |
+| [Bootstrap from a feed address](#bootstrap-from-a-feed-address), [Lookup order](#lookup-order) | The key item, and composite signatures checked from the first statement on |
+| [What a client accepts](#what-a-client-accepts), [Index-swarm record message](#index-swarm-record-message) | `version` instead of the sequence; the key `b`; 41,000 bytes |
+| [Private key files](#private-key-files) | Three seeds and a name |
+| [Entry encoding](#entry-encoding-one-signed-line-questions-1-2-and-11), [Segments](#segments-question-6), [The index torrent layout](#the-index-torrent-layout-question-7) | Runs, the run message and `keys/` |
+| [Thresholds](#thresholds), [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/`, `adopted/tail` and the `tail` field of `trumpet-root 2` |
+| [Starting values](#starting-values) | The message limit; the index limit is no longer "above the measured 1M-entry index" for every feed |
+| [Layout](#layout-question-3) of the data directory, [the archive's working directory](#publish-inputs-and-the-archives-working-directory-question-10) | A cached key item beside `root-item`; `key.item` beside `root.item`; items with their carriers; `publish --keys`; the locator in `publish-state` |
+
+The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 makes them, except where another ticket is named.
+
+| Ticket | Formats and limits | Fixtures and vectors |
+| --- | --- | --- |
+| TOOT-69, statements | Items become pointers with carriers; `--put-item` puts the carriers too; message limit 1,280 to 41,000 bytes; every signer's item carries the whole statement; a stored statement can have a key file (TOOT-164) | The freeze and veto vectors, item and message tests, the size tests at 996 bytes |
+| TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and slots with a file that cannot be used follow the rule for [unusable slots](#if-ed25519-can-be-forged) | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
+| TOOT-71, succession | `waits` records a signer by key name, which has the same length; a new key needs its key file before its statement can take effect | The succession, veto and two-step vectors |
+| TOOT-73, emergency erase | `keys entry cosign` signs the run message; only a run of one can be an emergency erase; ten signature lines take 54,610 bytes | Entry 9 of the index vector; a co-signed run of two stays an ordinary delete |
+| TOOT-74, fork, archive side (merged) | `keys root` and `publish --fork` take public key files; the index gets `adopted/keys/`, and `adopted/tail` with the root field `tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
+| TOOT-75, fork, volunteer side (merged) | Reads a cutoff inside a run, with `adopted/tail`, and checks the runs' signature lines. What it compares stays: entry hashes and the effect of each entry | Every fixture that holds a signed index |
+
+**Order of work.** Each ticket waits for the one before it, and TOOT-166 also waits for TOOT-73 and TOOT-75. The first release (TOOT-77) waits for all of TOOT-160 to TOOT-167. This design alone does not open the way to a release.
+
+| | Ticket | Changes a released format |
+| ---: | --- | --- |
+| 1 | TOOT-160: raise the Go floor to 1.27 | No, but the others need it |
+| 2 | TOOT-161: composite keys, public and private key files, `keys new`, the root statement | Yes |
+| 3 | TOOT-162: key statements with composite signatures, and `keys/` in the index | Yes |
+| 4 | TOOT-163: runs | Yes |
+| 5 | TOOT-164: carriers, the key item, the index-version statement and the messages | Yes |
+| 6 | TOOT-165: bootstrap, feed checks and the rule for unusable slots | Yes |
+| 7 | TOOT-166: freeze, succession, emergency erase and fork | Yes |
+| 8 | TOOT-167: recovery guide, all documents, and one end-to-end run on the final formats | Documents and tests |
+| | TOOT-168: family, module and confirmation keys. It does not block the release | Nothing in it is released |
+
 ## Threats and known weaknesses
 
 No single machine, domain, person or key can destroy the data. The worst a stolen key does is interrupt seeding until trustees freeze it. Trustees are the exception that no threshold can remove: careful human vetting of who holds those keys is the real defence, and the thresholds only limit the damage when it fails. The numbers below are for five trustees.
@@ -3391,6 +3909,7 @@ No single machine, domain, person or key can destroy the data. The worst a stole
 | The operator key is stolen and three trustees collude | They can erase datasets at once with an emergency erase. Only vetting prevents this. A client that already follows a fork keeps what the fork lists |
 | Up to two trustees lost | Freeze, delayed replacement and emergency erase are still possible. With two lost, nothing can be replaced at once, so a thief with the operator key can veto every successor and only a fork helps |
 | Every key lost or compromised | Anyone can fork the feed, and volunteers keep their data |
+| Ed25519 can be forged ([design](#if-ed25519-can-be-forged), not built) | Every entry, key statement and index version still holds, because each also needs an ML-DSA-65 signature. Data on disk, placement and eviction are unaffected. DHT items can be overwritten: a new client can be kept out, or shown an old real state of the feed, until it gets a current index out of band, and followers get updates and freezes through the index swarm only. A client that no peer reaches may not hear of a freeze or a veto. **With today's code, which has Ed25519 alone, a forger holds every key of the feed.** That is why the first release waits |
 | Fake peers announced in the DHT | Rescues are delayed; placement and eviction are unaffected |
 | DHT lookups blocked for a client | Updates still arrive through the index swarm, from peers that were in it with the client when they adopted the update. Waits do not end, so delayed replacements and erasures are held back until lookups work again |
 
@@ -3512,6 +4031,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 ## Open questions
 
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
+- TOOT-159: [Post-quantum signatures](#post-quantum-signatures-not-built) was approved by the maintainer on 2026-12-31, with option B for [unusable DHT slots](#if-ed25519-can-be-forged). It is settled once the pull request is merged.
 - TOOT-102: the wording for deletes, erase confirmations, reverse audits and shunning are proposed in [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md). Its six questions need the maintainer's written answer on the pull request before merge.
 - TOOT-172: open votes with delegation are proposed in [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ballot-box-feeds.md), with the recommendation to build them later, if at all, as a module of their own. `trumpet` does not change. Its eleven questions need the maintainer's written answer on the pull request before merge.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
@@ -3525,6 +4045,9 @@ These are decided in principle but have no exact format. Do not invent one silen
 ## References
 
 - [Elephant design document](https://github.com/skorokithakis/elephant/blob/main/DESIGN.md): the design Trumpet starts from.
+- [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html): composite ML-DSA signatures.
+- [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final): ML-DSA.
+- [NIST transition timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines): which algorithms may be used until when.
 - [BEP 10](https://www.bittorrent.org/beps/bep_0010.html): the extension protocol used to pass the record between index-swarm peers.
 - [BEP 44](https://www.bittorrent.org/beps/bep_0044.html): signed mutable items in the DHT.
 - [BEP 46](https://bittorrent.org/beps/bep_0046.html): a mutable item that points at the current torrent.
