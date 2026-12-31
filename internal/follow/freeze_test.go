@@ -415,6 +415,47 @@ func TestAFreezeOfTheFeedKeyEndsItsRecords(t *testing.T) {
 	}
 }
 
+// A thief with the operator key names their own feed key and publishes under it.
+// The freeze takes both back, on a client that followed the thief and after a
+// restart.
+func TestAFreezeTakesBackAStolenFeedKeyStatement(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, entries[:1]), 1)
+	mustCheck(t, f.follow)
+	thief, rotation := f.putRotation(entries[0].Hash())
+	junk, err := index.NewAdd(entries[0].Hash(), entries[1].DatasetID, "data-000009", 4096, "data", 1, thief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	held := f.publishIndex(f.versionDir(2), []keys.Statement{f.statement, rotation}, f.log(t, entries[:1], []index.Entry{junk}), 1, thief)
+	mustCheck(t, f.follow)
+	requireHeld(t, f.follow, held)
+	if got := statusOf(t, f.follow, junk.DatasetID); got != index.StatusListed {
+		t.Fatalf("the thief's dataset is %q before the freeze", got)
+	}
+
+	f.putFreeze(f.freezeAfter("", entries[0].Hash(), 3))
+	check := func(follower *Follower) {
+		t.Helper()
+		// The record under the first feed key names an index that does not extend the
+		// held one, so it is refused, and what is held stays.
+		if _, err := follower.CheckOnce(context.Background()); err != nil && !errors.Is(err, ErrCandidateRejected) {
+			t.Fatal(err)
+		}
+		requireHeld(t, follower, held)
+		if !slices.Equal(follower.keySet.FeedKey, f.feedKey.PublicKey()) {
+			t.Fatalf("the feed key is %s, want the first one", follower.keySet.FeedKeyStatus())
+		}
+		if first, second := statusOf(t, follower, entries[0].DatasetID), statusOf(t, follower, junk.DatasetID); first != index.StatusListed || second != "" {
+			t.Fatalf("the datasets are %q and %q, want listed and not listed", first, second)
+		}
+	}
+	check(f.follow)
+	follower, _ := f.restart(t)
+	check(follower)
+}
+
 // An index can lack a freeze that the client holds, and can carry one that it has
 // not seen. The freeze counts either way.
 func TestAFreezeAndTheIndexThatCarriesIt(t *testing.T) {
@@ -679,6 +720,21 @@ func TestOneShotUnderAFrozenFeedKey(t *testing.T) {
 	if len(result.Log.EntryInfo) != 2 || !result.Log.EntryInfo[0].OK() || !result.Log.EntryInfo[1].Frozen {
 		t.Fatalf("statuses = %+v", result.Log.EntryInfo)
 	}
+
+	// A newer index that lacks a freeze of the operator key is read with it too.
+	g, more, deleted := newFreezeFixture(t)
+	g.publish(g.versionDir(1), g.log(t, more), 1)
+	mustCheck(t, g.follow)
+	copyTree(t, g.versionDir(1), g.versionDir(2))
+	g.publish(g.versionDir(2), g.log(t, more, []index.Entry{deleted}), 2)
+	g.putFreeze(g.freezeAfter("", more[1].Hash(), 3))
+	if result, err = g.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy")); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Log.EntryInfo) != 3 || !result.Log.EntryInfo[2].Frozen {
+		t.Fatalf("statuses = %+v", result.Log.EntryInfo)
+	}
+
 	late, _, _ := f.newPeer(t, 43003)
 	if _, err := late.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy")); !errors.Is(err, feed.ErrFeedKeyFrozen) {
 		t.Fatalf("OneShot = %v, want ErrFeedKeyFrozen", err)

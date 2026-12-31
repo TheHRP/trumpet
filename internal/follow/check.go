@@ -1976,6 +1976,9 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 		err = verifyIndexFileSet(dir, torrent.Metadata)
 	}
 	if err == nil {
+		err = f.shareFreezes(&destinationVerification)
+	}
+	if err == nil {
 		err = f.reauthorizeVerification(&destinationVerification)
 	}
 	if err != nil {
