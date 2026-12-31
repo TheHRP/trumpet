@@ -3410,7 +3410,7 @@ A freeze is the case to look at: it needs three signatures for five trustees, an
 - **ML-DSA-65** is what NIST recommends as the default. RFC 10073 defines it together with Ed25519, so Trumpet does not have to invent how the two are joined. The larger size costs little, because a run needs one signature.
 - **ML-DSA-44** is approved too and saves four carrier items of 17. A feed's root keys are meant to last for decades, so the margin is worth more.
 - **ML-DSA-87** has no combination with Ed25519 in RFC 10073. The RFC joins it with P-384, among others, and P-384 is itself deprecated from 2029.
-- **SLH-DSA** rests only on hash functions, which makes it the most cautious choice for keys that sign rarely. Go's standard library does not have it, so it needs a new dependency. It would also give the client a second algorithm to check and make a freeze two to five times as large to send. A later release can still add it for one key at a time, as [the next algorithm change](#the-next-algorithm-change) explains.
+- **SLH-DSA** rests only on hash functions, which makes it the most cautious choice for keys that sign rarely. Go's standard library does not have it, so it needs a new dependency. It would also give the client a second algorithm to check and make a freeze two to five times as large to send. A later release can add the 128s variant one key at a time, as [the next algorithm change](#the-next-algorithm-change) explains, if its statements still fit the limits below. The 192s variant does not fit them.
 
 **Go.** `crypto/mldsa` is in the standard library from Go 1.27. [Decision 0014](docs/decisions/0014-go-1-27-for-crypto-mldsa.md) proposes that floor. A small program that uses the package was built with cgo off for all eight targets.
 
@@ -3699,7 +3699,7 @@ The version line of a file still fixes everything in it, and a reader still reje
 
 A client that is too old finds a key file it cannot read. It keeps its last verified state, keeps seeding, and says that a newer release is needed. It never skips the unknown key.
 
-Two things cannot change this way. The root's own keys stay named in the root for good, so a new client keeps trusting the old algorithm for the first steps of the history, unless the feed forks. And a new hash instead of SHA-256 changes names and IDs, so it needs new versions of all formats.
+Three things cannot change this way. An algorithm whose statements need more than 40 carriers or 41,000 bytes in a message also needs a new transport format, and followers must have that before the first key changes. SLH-DSA-SHA2-192s is an example: a freeze by three trustees takes 78,813 bytes. And the root's own keys stay named in the root for good, so a new client keeps trusting the old algorithm for the first steps of the history, unless the feed forks. Last, a new hash instead of SHA-256 changes names and IDs, so it needs new versions of all formats.
 
 ### Other signatures and older hashes
 
