@@ -39,6 +39,19 @@ func checkIndexSize(metadata []byte, max int64) error {
 }
 
 func validIndexLayoutPath(name string) bool {
+	// A fork's index carries the old feed's root and key statements, one adopted
+	// folder inside another for a fork of a fork.
+	depth := 0
+	for strings.HasPrefix(name, index.IndexAdoptedDirectory+"/") {
+		name = strings.TrimPrefix(name, index.IndexAdoptedDirectory+"/")
+		depth++
+	}
+	if depth > index.MaxAdoptedDepth {
+		return false
+	}
+	if depth > 0 && name != index.IndexRootFile && !strings.HasPrefix(name, index.IndexKeyStatementsDirectory+"/") {
+		return false
+	}
 	if name == "root.txt" || name == "policy.txt" {
 		return true
 	}
@@ -125,7 +138,7 @@ func validateIndexMetadataFiles(metadata []byte, rootID string) error {
 	folded := make(map[string]bool, len(info.Files))
 	directories := make(map[string]bool)
 	for i, name := range info.Files {
-		if name == "" || strings.Count(name, "/") > 1 || strings.ContainsRune(name, '\x00') || strings.Contains(name, ":") || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") {
+		if name == "" || strings.ContainsRune(name, '\x00') || strings.Contains(name, ":") || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") {
 			return fmt.Errorf("%w: unsafe path %q", errUnsafeIndexMetadata, name)
 		}
 		for _, part := range strings.Split(name, "/") {

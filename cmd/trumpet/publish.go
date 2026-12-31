@@ -484,6 +484,10 @@ func datasetNames(state index.LogState) map[string]string {
 // printLogEntry prints one entry of an old feed's log on one line: position,
 // hash, kind, what it names, who signed it, and whether it counted there.
 func printLogEntry(stdout io.Writer, entry index.LogEntry, names map[string]string) {
+	fmt.Fprintln(stdout, logEntryText(entry, names))
+}
+
+func logEntryText(entry index.LogEntry, names map[string]string) string {
 	target := headEntryFromIndexEntry(entry.Entry).Target
 	if name, ok := names[entry.Entry.DatasetID]; ok {
 		target += " (" + name + ")"
@@ -499,11 +503,11 @@ func printLogEntry(stdout io.Writer, entry index.LogEntry, names map[string]stri
 	if kind == "" {
 		kind = string(entry.Entry.Kind)
 	}
-	fmt.Fprintf(stdout, "%d %s %s %s signed by %s", entry.Position, entry.Hash, kind, target, strings.Join(signers, ", "))
+	text := fmt.Sprintf("%d %s %s %s signed by %s", entry.Position, entry.Hash, kind, target, strings.Join(signers, ", "))
 	if entry.Ignored {
-		fmt.Fprintf(stdout, "; ignored there: %s", entry.Reason)
+		text += "; ignored there: " + entry.Reason
 	}
-	fmt.Fprintln(stdout)
+	return text
 }
 
 // runOnlineCommand runs the long-lived online half and turns a fatal setup

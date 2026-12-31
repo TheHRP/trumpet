@@ -361,6 +361,31 @@ func (s *Store) IndexVersionNames(feedAddress string) ([]string, error) {
 	return names, nil
 }
 
+// FeedAddresses lists the feeds that have a folder in this data directory.
+func (s *Store) FeedAddresses() ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	dir, err := s.confinedDirectory("feeds", false)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var addresses []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			addresses = append(addresses, entry.Name())
+		}
+	}
+	return addresses, err
+}
+
 // IndexVersionHashes lists, sorted and without duplicates, the info hash of
 // every index version that has anything in the feed's index area: a version
 // directory, a crash-leftover scratch or previous directory, or a metadata

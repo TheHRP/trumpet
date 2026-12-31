@@ -979,6 +979,11 @@ func (f *Follower) release(infoHash [20]byte, dir string) error {
 // valid candidate with different segment boundaries or key statements is not
 // rejected for borrowing an unrelated old file.
 func copyMatchingIndexFiles(from, to string, metadata []byte) error {
+	return copyIndexFiles(from, to, metadata, func(string) bool { return true })
+}
+
+// copyIndexFiles is copyMatchingIndexFiles for the names that wanted accepts.
+func copyIndexFiles(from, to string, metadata []byte, wanted func(name string) bool) error {
 	info, err := swarm.ReadMetadata(metadata)
 	if err != nil {
 		return err
@@ -995,6 +1000,9 @@ func copyMatchingIndexFiles(from, to string, metadata []byte) error {
 	for i, name := range info.Files {
 		if name == "" || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || len(name) >= 3 && name[:3] == "../" {
 			return fmt.Errorf("%w: unsafe path %q", errUnsafeIndexMetadata, name)
+		}
+		if !wanted(name) {
+			continue
 		}
 		source := filepath.Join(from, filepath.FromSlash(name))
 		fileInfo, err := os.Lstat(source)

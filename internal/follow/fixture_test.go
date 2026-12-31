@@ -249,8 +249,13 @@ func (f *fixture) stageSource(dir string) string {
 
 func (f *fixture) publish(dir string, log index.Log, sequence int64) [20]byte {
 	f.t.Helper()
+	return f.publishWritten(dir, f.writeIndex(dir, log), sequence)
+}
+
+// publishWritten serves an index already in dir and puts its record.
+func (f *fixture) publishWritten(dir string, written index.DirectoryVerification, sequence int64) [20]byte {
+	f.t.Helper()
 	ctx := context.Background()
-	written := f.writeIndex(dir, log)
 	staged := f.stageSource(dir)
 	metadata, err := swarm.BuildOrderedTorrent(ctx, staged, "trumpet-index-"+f.root.StatementID(), index.IndexPieceSize, written.Files)
 	if err != nil {
