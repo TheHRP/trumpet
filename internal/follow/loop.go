@@ -19,7 +19,8 @@ import (
 // applies the operator's retire, delete and void entries to them, from the
 // index already held at the start and again after each check. Only a data
 // directory that has disappeared ends the loop: Run then returns
-// store.ErrDirectoryGone, and the caller must stop the client.
+// store.ErrDirectoryGone, and the caller must stop the client. With Options.Disk the
+// feed stays part of that hold step after Run has returned.
 func (f *Follower) Run(ctx context.Context) error {
 	messages, stop := f.startMessages(ctx)
 	defer stop()
@@ -58,6 +59,24 @@ func (f *Follower) Run(ctx context.Context) error {
 				f.flushEvents()
 			}
 		}
+	}
+}
+
+// Leave closes the feed's index in the swarm client and stops listening for
+// records. Its files stay. It is for a feed that was looked up and is not followed
+// after all, while the client goes on for other feeds. Do not call it with Run.
+func (f *Follower) Leave() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.messages != nil {
+		f.messages.close()
+		f.messages = nil
+	}
+	if f.hasHeld {
+		_ = f.release(f.heldInfoHash, f.heldDir)
+	}
+	for infoHash, retired := range f.retiring {
+		_ = f.release(infoHash, retired.dir)
 	}
 }
 

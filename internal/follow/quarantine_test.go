@@ -122,6 +122,7 @@ func (f *orderFixture) held(checked time.Time) heldLog {
 		f.t.Fatal("the log is not authorized")
 	}
 	held.outdated = func() bool { return false }
+	held.maybeOutdated = held.outdated
 	return held
 }
 

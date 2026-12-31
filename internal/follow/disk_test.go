@@ -1,0 +1,260 @@
+package follow
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/store"
+)
+
+// second adds another feed to the volunteer's hold step.
+func (v *volunteer) second(budget int64) *holder {
+	h := v.holder.newHolder("second", HoldOptions{ClientID: v.opts.ClientID, Budget: budget}, func(event Event) {
+		v.events = append(v.events, event)
+	})
+	v.holder.feeds = append(v.holder.feeds, h)
+	return h
+}
+
+func (v *volunteer) checkFeed(h *holder, log heldLog) {
+	v.f.t.Helper()
+	h.check(context.Background(), log)
+	v.settle()
+}
+
+func withStatus(status index.DatasetStatus, datasets ...index.Dataset) heldLog {
+	log := heldLog{orders: make(map[string]string), outdated: func() bool { return false }, maybeOutdated: func() bool { return false }}
+	for _, dataset := range datasets {
+		dataset.Status = status
+		log.datasets = append(log.datasets, dataset)
+		if takenDown(status) {
+			log.orders[dataset.DatasetID] = dataset.DatasetID + "000000000000000000000000"
+		}
+	}
+	return log
+}
+
+// A copy stays while any followed feed lists the dataset, and is erased after the
+// wait of the feed that took it down last.
+func TestADeleteInOneFeedLeavesTheCopyOfAnother(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	other := v.second(roomForAll)
+	checked := func(log heldLog) heldLog { log.checked = f.clock.Now(); return log }
+	listed, deleted := withStatus(index.StatusListed, f.datasets...), withStatus(index.StatusDeleted, f.datasets...)
+
+	// Until the other feed's index is known, it may list everything.
+	v.checkFeed(v.holder, checked(listed))
+	v.checkFeed(v.holder, checked(deleted))
+	v.wantHeld(id)
+
+	v.checkFeed(other, checked(listed))
+	v.checkFeed(v.holder, checked(deleted))
+	f.clock.Advance(40 * day)
+	v.checkFeed(v.holder, checked(deleted))
+	v.wantHeld(id)
+	if v.count(EventDatasetQuarantined) != 0 || len(v.client.fetched) != 1 {
+		t.Errorf("fetched %v; events: %+v", v.client.fetched, v.events)
+	}
+
+	// The other feed deletes it too. This feed's wait is long over, the other's is not.
+	second := withStatus(index.StatusDeleted, f.datasets...)
+	second.orders[id] = "1" + second.orders[id][1:]
+	v.checkFeed(other, checked(second))
+	v.wantQuarantined(id)
+	f.clock.Advance(29 * day)
+	v.checkFeed(v.holder, checked(deleted))
+	v.wantQuarantined(id)
+	f.clock.Advance(day)
+	// The other feed has not completed a check since its wait ended.
+	v.checkFeed(v.holder, checked(deleted))
+	v.wantQuarantined(id)
+	// Nor does one count that a newer check has overtaken.
+	stale := checked(second)
+	stale.outdated = func() bool { return true }
+	stale.maybeOutdated = stale.outdated
+	v.checkFeed(other, stale)
+	v.checkFeed(v.holder, checked(deleted))
+	v.wantQuarantined(id)
+	v.checkFeed(other, checked(second))
+	if v.onDisk(id) || v.count(EventDatasetErased) != 1 {
+		t.Errorf("still on disk; events: %+v", v.events)
+	}
+}
+
+// A dataset that is deleted in one feed comes back from quarantine for a feed that
+// lists it.
+func TestAnotherFeedRestoresAQuarantinedDataset(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets...))
+	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets...))
+	v.wantQuarantined(id)
+	v.checkFeed(v.second(roomForAll), withStatus(index.StatusListed, f.datasets...))
+	v.wantHeld(id)
+	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets...))
+	v.wantHeld(id)
+	if len(v.client.fetched) != 1 {
+		t.Errorf("fetched %v, want one download", v.client.fetched)
+	}
+}
+
+// Each feed fills its own budget. A shared dataset is stored once and counts in
+// both, and what only one feed lists counts in that feed alone.
+func TestEachFeedHasItsOwnBudget(t *testing.T) {
+	f := newHoldFixture(t, 5)
+	v := f.volunteer(1, roomForAll)
+	shared := f.datasets[0]
+	other := v.second(roomForTwo)
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[:3]...))
+	v.checkFeed(other, withStatus(index.StatusListed, shared, f.datasets[3], f.datasets[4]))
+
+	held := v.folders()
+	if len(held) != 4 || !slices.Contains(held, shared.DatasetID) || len(v.client.fetched) != 4 {
+		t.Fatalf("held %v after fetching %v, want the three of the first feed and one more", held, v.client.fetched)
+	}
+	usage, err := v.store.DiskUsage()
+	f.check(err)
+	mine, theirs := v.holder.charged(usage), other.charged(usage)
+	if len(mine.Datasets) != 3 || len(theirs.Datasets) != 2 || theirs.Total > roomForTwo || mine.Total != usage.Total-holdSize-usage.Metadata[v.only(theirs, mine)] {
+		t.Errorf("of %d bytes, the first feed is charged %d and the second %d", usage.Total, mine.Total, theirs.Total)
+	}
+
+	// The folder of a followed feed counts in that feed only, and one of a feed that
+	// is not followed counts in both.
+	usage.Feeds["feed"], usage.Feeds["second"], usage.Feeds["gone"] = 10, 200, 3000
+	usage.Total += 3210
+	if got, want := v.holder.charged(usage).Total, mine.Total+3010; got != want {
+		t.Errorf("the first feed is charged %d, want %d", got, want)
+	}
+
+	// The first feed's checks change nothing for the other.
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[:3]...))
+	if got := v.folders(); !slices.Equal(got, held) {
+		t.Errorf("held %v, then %v", held, got)
+	}
+}
+
+// only returns the dataset that is in a and not in b.
+func (v *volunteer) only(a, b store.DiskUsage) string {
+	for id := range a.Datasets {
+		if _, exists := b.Datasets[id]; !exists {
+			return id
+		}
+	}
+	return ""
+}
+
+// The size in one feed's add entry must not refuse a dataset of another feed.
+func TestABadEntryInOneFeedDoesNotRefuseAnothersDataset(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, roomForAll)
+	bad := f.datasets[0]
+	bad.Size = 1
+	v.checkFeed(v.holder, withStatus(index.StatusListed, bad))
+	if len(v.folders()) != 0 {
+		t.Fatalf("held %v", v.folders())
+	}
+	v.checkFeed(v.second(roomForAll), withStatus(index.StatusListed, f.datasets...))
+	v.wantHeld(f.datasets[0].DatasetID)
+}
+
+// A feed may not evict what another one wants, or may want.
+func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		known bool
+		wants bool
+		evict bool
+	}{
+		{"not planned yet", false, false, false},
+		{"wanted", true, true, false},
+		{"listed but not wanted", true, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newHoldFixture(t, 14)
+			f.peers(5)
+			v, worst := f.full(evictionBudget)
+			other := v.second(roomForAll)
+			dataset := f.datasets[slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == worst })]
+			if !test.wants {
+				other.opts.Skip = []string{"data"}
+			}
+			if test.known {
+				v.checkFeed(other, withStatus(index.StatusListed, dataset))
+			}
+			f.better(holdSize)
+			v.follow(f.datasets)
+			if got := slices.Contains(v.evictions(), worst); got != test.evict {
+				t.Errorf("evicted %v, want %s among them: %v\nevents: %+v", v.evictions(), worst, test.evict, v.events)
+			}
+		})
+	}
+}
+
+// After a restart the feeds come back one by one. Until then the records of the
+// others stay.
+func TestAFeedKeepsTheRecordsOfOthers(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, roomForAll)
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[0]))
+	later := f.datasets[1].DatasetID
+	start := time.Unix(f.clock.Now().Unix()/86400*86400, 0)
+	f.check(v.holder.state.SetHolderSamples(store.HolderSamples{DatasetID: later, Start: start, Counts: []int{1}}))
+	f.check(v.holder.state.SetRescue(store.Rescue{DatasetID: later, Start: start, Joined: store.RescueDone}))
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[0]))
+	v.holder.sampleHolders(context.Background())
+	v.settle()
+	if samples := v.holder.state.HolderSamples(later); len(samples.Counts) != 1 {
+		t.Errorf("samples = %+v", samples)
+	}
+	if rescue := v.holder.state.Rescue(later); rescue.Joined != store.RescueDone {
+		t.Errorf("rescue = %+v", rescue)
+	}
+}
+
+func TestSetHoldChangesTheBudgetOfARunningFeed(t *testing.T) {
+	f := newFixture(t)
+	f.publish(f.versionDir(1), f.log(t, []index.Entry{f.entry(f.root.StatementID(), 1)}), 1)
+	summaries := make(chan HoldSummary, 100)
+	disk := NewDisk(DiskOptions{Client: f.client, Store: f.store, Clock: f.clock})
+	ctx, cancel := context.WithCancel(t.Context())
+	stop := disk.Start(ctx)
+	f.follow.opts.Disk = disk
+	f.follow.opts.Hold = &HoldOptions{Budget: 1_000_000}
+	f.follow.opts.OnEvent = func(event Event) {
+		if event.Kind == EventHoldSummary {
+			summaries <- event.Hold
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = f.follow.Run(ctx)
+	}()
+	want := func(budget int64) {
+		t.Helper()
+		select {
+		case summary := <-summaries:
+			if summary.Budget != budget {
+				t.Errorf("budget = %d, want %d", summary.Budget, budget)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("no summary")
+		}
+	}
+	want(1_000_000)
+	f.follow.SetHold(ctx, HoldOptions{Budget: 2_000_000})
+	f.clock.waitPending(t, DefaultCheckInterval)
+	f.clock.Advance(DefaultCheckInterval)
+	want(2_000_000)
+	cancel()
+	<-done
+	stop()
+}

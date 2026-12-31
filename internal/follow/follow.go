@@ -289,10 +289,13 @@ type Options struct {
 	// DefaultMaxIndexBytes; a negative value disables the limit.
 	MaxIndexBytes int64
 	// OnEvent receives every Event when non-nil. This package never prints.
-	// With Hold set, Run and WatchDrops may call it from two goroutines at once.
+	// With Hold set, Run may call it from two goroutines at once.
 	OnEvent func(Event)
 	// Hold makes Run download and seed datasets. Nil keeps the index only.
 	Hold *HoldOptions
+	// Disk is the hold step to share with the other feeds followed on the same
+	// data directory. The caller starts and stops it. Nil gives Run one of its own.
+	Disk *Disk
 	// FirstSeen overrides Store as the first-seen recorder. Nil uses Store.
 	// It may implement the batch interface, the single-record interface, or
 	// both; the batch form is preferred.
@@ -307,6 +310,10 @@ type Follower struct {
 	clock        Clock
 	address      keys.FeedAddress
 	storeAddress string
+
+	// holdMu guards opts.Hold and holder, the feed's part of the hold step.
+	holdMu sync.Mutex
+	holder *holder
 
 	mu     sync.Mutex
 	loaded bool

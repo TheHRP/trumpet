@@ -75,11 +75,11 @@ func TestLifecycle(t *testing.T) {
 	}
 
 	w.step("step 1: keys and a root statement, offline")
-	a := newArchive(w)
+	a := newArchive(w, "archive")
 
 	w.step("step 2: publish two collections, with a split file and a duplicate")
 	a.writeSources()
-	a.publishFirst()
+	a.publishFirst(collectionA)
 	listed := a.datasets()
 	records := a.checkFirst(listed)
 	seeder := a.seed("archive", "publish", "--seed-only")
@@ -290,16 +290,17 @@ func atoi(text string) int {
 
 // newArchive makes an archive's keys, root statement and first key statement.
 // They are new in every run: `trumpet keys` takes no seed. No dataset ID or score
-// depends on them.
-func newArchive(w *world) *archive {
+// depends on them. Its files are in folder.
+func newArchive(w *world, folder string) *archive {
+	folder = filepath.Join(w.base, folder)
 	a := &archive{
-		w: w, port: w.port(), keys: filepath.Join(w.base, "keys"),
-		sources: filepath.Join(w.base, "sources"), work: filepath.Join(w.base, "work"),
+		w: w, port: w.port(), keys: filepath.Join(folder, "keys"),
+		sources: filepath.Join(folder, "sources"), work: filepath.Join(folder, "work"),
 	}
 	if err := os.MkdirAll(a.keys, 0o700); err != nil {
 		w.t.Fatal(err)
 	}
-	if err := os.WriteFile(a.key("policy.txt"), []byte("Generated test files only.\n"), 0o644); err != nil {
+	if err := os.WriteFile(a.key("policy.txt"), []byte("Generated test files only, for "+filepath.Base(folder)+".\n"), 0o644); err != nil {
 		w.t.Fatal(err)
 	}
 	root := []string{"keys", "root", "--class", "open", "--policy", a.key("policy.txt"), "--out", a.key("root.txt")}
@@ -351,8 +352,8 @@ func (a *archive) writeSources() {
 	}
 }
 
-func (a *archive) publishFirst() {
-	a.w.run("publish", filepath.Join(a.sources, collectionA), "--collection", collectionA, "--weight", "1000",
+func (a *archive) publishFirst(collection string) {
+	a.w.run("publish", filepath.Join(a.sources, collection), "--collection", collection, "--weight", "1000",
 		"--work-dir", a.work, "--feed-key", a.key("feed.key"), "--root", a.key("root.txt"),
 		"--policy", a.key("policy.txt"), "--key-statement", a.key("statement.txt"), "--no-seed")
 	a.w.run("publish", filepath.Join(a.sources, collectionB), "--collection", collectionB, "--weight", "1",

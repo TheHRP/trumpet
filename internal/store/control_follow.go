@@ -1,0 +1,162 @@
+package store
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"strings"
+)
+
+// FollowRequest is one waiting command's request to follow a feed. The client that
+// takes it checks every value again.
+type FollowRequest struct {
+	Token string
+	// Address is the feed address, and Budget the bytes for it.
+	Address string
+	Budget  int64
+	// Only and Skip are collection names, which hold no space.
+	Only, Skip  []string
+	AcceptClass string
+}
+
+// FollowState says how far the running client is with a FollowRequest.
+type FollowState string
+
+const (
+	// FollowWaiting means that the feed is not found yet. Another answer follows.
+	FollowWaiting FollowState = "waiting"
+	// FollowAccepted means that the client follows the feed.
+	FollowAccepted FollowState = "following"
+	// FollowRefused means that it does not, and Problem says why.
+	FollowRefused FollowState = "refused"
+)
+
+// FollowAnswer is what the running client did with a FollowRequest.
+type FollowAnswer struct {
+	State FollowState
+	// Problem is the reason of a wait or a refusal.
+	Problem string
+	// Class and Policy are the feed's class and the exact bytes of its content
+	// policy, for the command to show. Class is empty when the feed did not verify.
+	Class  string
+	Policy []byte
+}
+
+// FollowHandoff is a feed that waits for the client running on the same data
+// directory. It is used without the lock, and writes only its own files in
+// control/.
+type FollowHandoff struct{ handoff }
+
+// RequestFollow asks the process that has locked the data directory to follow a
+// feed. Close must be called.
+func RequestFollow(path string, request FollowRequest) (*FollowHandoff, error) {
+	lines := fmt.Sprintf("follow=%s\nspace=%d\n", request.Address, request.Budget)
+	for _, field := range []struct{ name, value string }{
+		{"only", strings.Join(request.Only, " ")},
+		{"skip", strings.Join(request.Skip, " ")},
+		{"accept-class", request.AcceptClass},
+	} {
+		if strings.ContainsAny(field.value, "\r\n") {
+			return nil, fmt.Errorf("the value of %s holds a line break", field.name)
+		}
+		if field.value != "" {
+			lines += field.name + "=" + field.value + "\n"
+		}
+	}
+	s, err := open(path, false, false)
+	if err != nil {
+		return nil, err
+	}
+	h := &FollowHandoff{handoff{store: s}}
+	s.mu.Lock()
+	err = h.writeLocked(lines)
+	s.mu.Unlock()
+	if err != nil {
+		h.Close()
+		return nil, err
+	}
+	return h, nil
+}
+
+// Answer returns the running client's newest answer. ok is false until there is one.
+// A client that starts removes old requests, so one that is gone without a final
+// answer is written again.
+func (h *FollowHandoff) Answer() (answer FollowAnswer, ok bool, err error) {
+	s := h.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return answer, false, err
+	}
+	// The request is looked for first: the client writes its final answer before it
+	// removes the request.
+	_, requestErr := s.readControlLocked(h.token+".request", controlRequestHeader)
+	fields, err := s.readControlLocked(h.token+".ack", controlAckHeader)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return answer, false, err
+	}
+	if err == nil {
+		answer = FollowAnswer{State: FollowState(fields["state"]), Problem: fields["problem"], Class: fields["class"]}
+		if answer.Policy, err = base64.StdEncoding.DecodeString(fields["policy"]); err != nil {
+			return answer, false, fmt.Errorf("the running client's answer is damaged: %w", err)
+		}
+		if answer.State != FollowWaiting {
+			return answer, true, nil
+		}
+		ok = true
+	}
+	if errors.Is(requestErr, fs.ErrNotExist) {
+		return answer, ok, s.writeControlLocked(h.token+".request", h.text)
+	}
+	return answer, ok, nil
+}
+
+// FollowRequests lists the feeds that commands wait for. A request without an
+// address or a readable budget is skipped.
+func (s *Store) FollowRequests() ([]FollowRequest, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var requests []FollowRequest
+	err := s.eachRequestLocked(func(token string, fields map[string]string) {
+		budget, err := parseDecimal(fields["space"])
+		if err != nil || fields["follow"] == "" {
+			return
+		}
+		requests = append(requests, FollowRequest{
+			Token: token, Address: fields["follow"], Budget: budget,
+			Only: strings.Fields(fields["only"]), Skip: strings.Fields(fields["skip"]), AcceptClass: fields["accept-class"],
+		})
+	})
+	return requests, err
+}
+
+// AnswerFollow answers a request, and removes it unless the answer is
+// FollowWaiting. The error is fs.ErrNotExist when the command has taken its request
+// back.
+func (s *Store) AnswerFollow(token string, answer FollowAnswer) error {
+	if !validPathComponent(token) {
+		return fmt.Errorf("%w: invalid control token", ErrInvalidPath)
+	}
+	text := fmt.Sprintf("%s\nstate=%s\n", controlAckHeader, answer.State)
+	if answer.Problem != "" {
+		text += "problem=" + strings.Join(strings.Fields(answer.Problem), " ") + "\n"
+	}
+	if answer.Class != "" {
+		text += "class=" + answer.Class + "\npolicy=" + base64.StdEncoding.EncodeToString(answer.Policy) + "\n"
+	}
+	s.mu.Lock()
+	err := s.checkOpenLocked()
+	if err == nil {
+		_, err = s.confinedFile(filepath.Join("control", token+".request"), true)
+	}
+	if err == nil {
+		err = s.writeControlLocked(token+".ack", text)
+	}
+	s.mu.Unlock()
+	if err != nil || answer.State == FollowWaiting {
+		return err
+	}
+	return s.removeControl(token + ".request")
+}

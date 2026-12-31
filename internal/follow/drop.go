@@ -33,14 +33,6 @@ type eraseResult struct {
 	at time.Time
 }
 
-// WatchDrops applies local drops until stop is called. It is for the time
-// before Run, which does it too: a client that still waits for its feed must
-// also erase what its volunteer drops.
-func (f *Follower) WatchDrops(ctx context.Context) (stop func()) {
-	_, stop = f.startHold(ctx, nil)
-	return stop
-}
-
 // applyDrops stops and erases every dataset in the local drop list that is
 // still here, and answers the commands that wait for it. Only the drop list
 // decides what is erased, so a drop whose command is gone, or that an earlier

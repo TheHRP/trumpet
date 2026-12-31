@@ -27,6 +27,11 @@ type heldLog struct {
 	// outdated reports whether a newer index has arrived since. The hold step
 	// runs beside the feed loop, so that can happen in the middle of it.
 	outdated func() bool
+	// maybeOutdated is outdated for a plan that can come at any time: it does not
+	// wait for a feed check that is running, but then answers yes.
+	maybeOutdated func() bool
+	// byID holds datasets by ID, once holder.byID has made it.
+	byID map[string]index.Dataset
 }
 
 // newHeldLog reports false for a log whose entries the current keys could not
@@ -127,6 +132,9 @@ func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 		}
 		delete(onDisk, id)
 		if takenDown(dataset.Status) {
+			if h.listedElsewhere(id) {
+				continue // the copy stays for that feed
+			}
 			if cancel != nil {
 				// finish plans again when the job has ended.
 				h.takenDown[id] = true
@@ -160,7 +168,7 @@ func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 		h.emit(datasetEvent(EventDatasetRestored, dataset, nil))
 	}
 	for id := range onDisk {
-		if quarantined[id] {
+		if quarantined[id] && !h.maybeListedElsewhere(id) {
 			h.problemOnce(id, errors.New("in quarantine, but not in this feed's index; left alone, not seeded and not erased"))
 		}
 	}
@@ -211,6 +219,27 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 		return waitToErase, time.Time{}, fmt.Errorf("read when its takedown was first seen: %w", err)
 	}
 	action, until := decideOrder(dataset.Status, true, seen, h.log.checked, h.clock.Now(), h.opts.Quarantine)
+	// The latest wait of all feeds that took it down counts, and each needs a
+	// completed check of its own.
+	for _, other := range h.others() {
+		if !other.ready {
+			return waitToErase, until, nil
+		}
+		theirs, exists := other.byID()[dataset.DatasetID]
+		if !exists {
+			continue
+		}
+		if seen, err = h.orderSeen(other.log.orders[dataset.DatasetID]); err != nil {
+			return waitToErase, time.Time{}, fmt.Errorf("read when its takedown in another feed was first seen: %w", err)
+		}
+		next, end := decideOrder(theirs.Status, true, seen, other.completed, h.clock.Now(), other.opts.Quarantine)
+		if end.After(until) {
+			until = end
+		}
+		if next != eraseNow || other.log.maybeOutdated == nil || other.log.maybeOutdated() {
+			action = waitToErase
+		}
+	}
 	return action, until, nil
 }
 
@@ -249,7 +278,9 @@ func (h *holder) erase(dataset index.Dataset) error {
 		return fmt.Errorf("erase after quarantine: %w", err)
 	}
 	h.forget(dataset.DatasetID)
-	delete(h.refused, dataset.DatasetID)
+	for _, feed := range h.feeds {
+		delete(feed.refused, dataset.DatasetID)
+	}
 	event := datasetEvent(EventDatasetErased, dataset, nil)
 	event.Bytes, event.Reason = freed, "its quarantine ended"
 	h.emit(event)

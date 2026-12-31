@@ -27,9 +27,15 @@ type rescue struct {
 // reserve included, beside what fill fetches. A rescue removes nothing.
 func (h *holder) rescues(usage store.DiskUsage, fill place.FillResult, drops map[string]struct{}, summary *HoldSummary) []rescue {
 	candidates := h.candidates(drops)
+	elsewhere := make(map[string]bool)
+	for _, other := range h.others() {
+		for id := range other.candidates(drops) {
+			elsewhere[id] = true
+		}
+	}
 	changed := h.state.KeepRescues(func(id string) bool {
 		_, ok := candidates[id]
-		return ok
+		return ok || elsewhere[id] || !h.listed(id)
 	})
 	now := h.clock.Now()
 	var joining []rescue
@@ -102,10 +108,11 @@ func (h *holder) rescues(usage store.DiskUsage, fill place.FillResult, drops map
 			h.problemOnce(id, errors.New("this rescue is paused, because the budget has no room for the rest of it"))
 		}
 	}
+	downloads := h.downloads()
 	return slices.DeleteFunc(joining, func(r rescue) bool {
 		id := r.dataset.DatasetID
 		_, exists := usage.Datasets[id]
-		_, running := h.active[id]
+		_, running := downloads[id]
 		if exists || running || planned[id] {
 			return true
 		}

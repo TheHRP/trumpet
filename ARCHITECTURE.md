@@ -93,6 +93,8 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 An interrupt stops the client cleanly and releases the data directory. A second interrupt ends the process at once.
 
+If a `follow` already runs on the data directory, step 2 hands the feed to it instead, as [A second `follow`](#a-second-follow) says. Steps 3 to 7 then happen there, and the new command shows what steps 4 to 6 print.
+
 ### Other programs in this repository
 
 This document designs `trumpet`. [Decision 0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) (TOOT-104) says how other programs may be built beside it, and none exists yet. [Decision 0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md) (TOOT-105) designs Trombone. Three things hold whatever is added:
@@ -305,14 +307,30 @@ Both control files are text: a header line, then `name=value` lines in which the
 
 | File | Header | Lines |
 | --- | --- | --- |
-| `<token>.request` | `trumpet-control-request 1` | `dataset=<dataset ID>`; `offset=<n>`, the size of `drops` in bytes once it holds the drop |
-| `<token>.ack` | `trumpet-control-ack 1` | `offset=<n>`, copied from the request; `found=yes` or `no`, whether any file of the dataset was on disk; `freed=<bytes>`; and `problem=<text>` only when the erase failed |
+| `<token>.request` of a drop | `trumpet-control-request 1` | `dataset=<dataset ID>`; `offset=<n>`, the size of `drops` in bytes once it holds the drop |
+| `<token>.ack` of a drop | `trumpet-control-ack 1` | `offset=<n>`, copied from the request; `found=yes` or `no`, whether any file of the dataset was on disk; `freed=<bytes>`; and `problem=<text>` only when the erase failed |
+| `<token>.request` of a follow | `trumpet-control-request 1` | `follow=<feed address>`; `space=<bytes>`; and, only when given, `only=` and `skip=` with collection names separated by spaces, which no name can hold, and `accept-class=<class>` |
+| `<token>.ack` of a follow | `trumpet-control-ack 1` | `state=waiting`, `following` or `refused`; `problem=<text>`, the reason of a wait or a refusal; and `class=<class>` with `policy=<base64>`, the exact bytes of the content policy, once the feed has verified |
 
-A request is not an instruction by itself: the client erases only what `drops` names. The client removes the request it has answered, and the command removes the answer it has read. A command that crashed can leave a file behind, so the client removes files in `control/` that are older than an hour when it starts.
+A request with a `dataset` is a drop, and one with `follow` is a feed. A client that does not know `follow` skips it. A drop request is not an instruction by itself: the client erases only what `drops` names. The client removes the request it has answered, and the command removes the answer it has read. A command that crashed can leave a file behind, so the client removes files in `control/` that are older than an hour when it starts.
 
 The append happens before the erase in both cases. A crash can therefore leave a dropped dataset on disk, but it can never make the client fetch it again. Two concurrent drops append whole lines with one flushed append each. The dataset ID is validated as one dataset ID before any path is built; a path-like ID is refused before anything is written.
 
-A second `follow <address> --space <budget>` while one is running uses the same handoff: it writes a request, the running client adds or updates that feed and acknowledges, and the short-lived process exits. This is how one process follows several feeds without a config file. After a restart the volunteer repeats the `follow` commands; the data directory supplies the history, not the budgets. This handoff is not built yet: a second `follow` on a data directory in use is refused, and one `follow` process follows one feed.
+#### A second `follow`
+
+A second `follow <address> --space <budget>` while one is running uses the same handoff: it writes a request, the running client adds or updates that feed and acknowledges, and the short-lived process exits. This is how one process follows several feeds without a config file. After a restart the volunteer repeats the `follow` commands; the data directory supplies the history, not the budgets.
+
+The details, fixed by TOOT-125:
+
+- **Who does what.** The running client has the swarm client, so it looks the feed up, verifies it and applies the class gate, with the `--accept-class` of the request. The command has the volunteer's terminal, so it shows the class, the whole content policy and the notes of step 6. The policy travels in the answer. The client checks every value of the request again.
+- **Order.** The client writes `following` before it fetches the first dataset. If that answer cannot be written, or the command has taken its request back, the feed is not followed. As with the first feed, the command asks no question.
+- **Time.** The client looks for requests every second, also while it still waits for its first feed. It answers `waiting` at once, and again with each new reason, until the feed is found. The command gives up when there is no answer at all within 30 seconds, for example from an older version. After a first answer it waits until the feed is found or it is interrupted. Either end takes the request back, and the client then drops the lookup.
+- **A client that stops.** While it waits, the command also tries the lock. If the client has stopped, the command follows the feed itself, as a first `follow` does. A request that a starting client removed as old is written again.
+- **A feed that is followed already.** The request replaces its budget and its `--only` and `--skip` lists. Two addresses with the same root statement and another feed key hint name the same feed. A changed budget starts a new eviction-credit epoch, as after a restart. While another command still looks the same feed up, the request waits for that.
+- **What it cannot do.** `--port` has no effect on the running client. No command removes a feed: restart without it.
+- **A feed that fails.** A feed that does not verify, or does not pass the class gate, ends only its own command. The client goes on while it has another feed.
+
+While more than one feed is followed, each reported line begins with the first 8 characters after `trumpet1-` of the feed address, in brackets.
 
 ### More than one feed (question 6)
 
@@ -328,6 +346,11 @@ Under this layout:
 - Each feed has its own `feeds/<feed address>/` for its index, DHT record, key statements and state cache. The index is always held and seeded by every follower, outside scoring.
 - A dataset listed by two feeds is stored once at `<data directory>/<dataset ID>/` and seeded in both swarms. It counts once against each feed's budget. Neither feed subsidises the other, and the sum of budgets is a conservative bound on disk use.
 - A signed delete from one feed marks the dataset deleted for that feed at once. The swarm is per dataset ID, so a copy held for another feed is still seeded and counts for both. The dataset stays active while any other followed feed still lists it. It moves to `quarantine/` only when no followed feed lists it, and then seeding stops. A later entry in any of those feeds, including a fork, moves it back and verifies it before seeding. If several feeds have deletes pending, the physical erase waits for the latest applicable 30-day timer. This can only delay an erase. Local drop still acts at once. An emergency erase acts at once only when no other followed feed lists the dataset or has its own delete of it still waiting (TOOT-72, [Emergency erase and local drop](#emergency-erase-and-local-drop)). If another feed's index cannot be read, the client waits rather than guessing that the dataset is unreferenced.
+- An eviction for one feed never takes a dataset that another followed feed wants. It may take one that others only list. It uses the allowance of the feed it is for.
+- Until a followed feed's index is known in this run, no dataset is quarantined, erased after a delete, or evicted for another feed: it might be listed there. This does not cover a feed whose `follow` command has not been repeated since a restart.
+- The holder samples and the rescue of a dataset that no followed feed lists stay in the state cache, because after a restart its feed may not be followed again yet.
+- Whether a dataset is refused for a bad torrent is decided per feed, because the size in one feed's add entry must not keep another feed from holding the dataset.
+- One hold step serves all feeds. It runs the plan of one feed at a time, so two feeds never decide about the same copy at once. Announces, holder samples, audits, self-checks and stop-and-checks are shared; the 4 download places are per feed.
 - A dataset no longer listed by a feed stays on disk; it is not free space just because an index dropped it. Eviction does not choose it, because it is not served and so cannot pass the stop-and-check. The volunteer can remove it with `trumpet drop`.
 
 ### What the budget counts, and the smallest budget (question 7)
@@ -341,6 +364,8 @@ Counted against a feed's budget:
 - Its index, torrent metadata, DHT record, key statements and per-feed state.
 - A conservative full share of the client-level marker, client ID, logs, ledger and control files. They are tiny, but nothing is silently outside the volunteer's disk allowance.
 - The reserve as unwritten headroom: fill may use at most `budget - reserve`. It is not an extra charge on top of the budget. TOOT-43 fixes the reserve's size.
+
+A log is append-only, so a dataset that a feed listed once stays in its log. "Listed" here therefore means named by any add entry in the log, also when it is deleted now.
 
 Unattributed files found in a marked data directory count as disk use too, because the volunteer's disk is what matters. They are charged in full to every feed and are never deleted just because they are unknown.
 
@@ -776,7 +801,7 @@ The dataset is erased when 30 days have passed both now and at the start of the 
 
 One function erases, and it reads the first-seen time and the clock again just before it does. It erases nothing when a newer index has been adopted since, when another feed check has started since, or when a peer has named one that the client could not get yet. It removes every copy: the quarantine copy, any partial download, and the active folder if it could not be moved. This is not an eviction: it needs no verified holders and uses none of the eviction allowance.
 
-One `follow` process follows one feed, so only that feed's entries count here. A folder under `feeds/` that an earlier run left does not make a feed followed, and does not hold back an erase. A dataset in quarantine that the feed's log does not know is reported once and left alone, with no erase timer.
+With [more than one feed](#more-than-one-feed-question-6), a dataset is taken down only when no followed feed still lists it. It is erased when the wait of every feed that took it down has ended and each of these feeds has completed a check since, with nothing newer known. A folder under `feeds/` that an earlier run left does not make a feed followed, and does not hold back an erase. A dataset in quarantine that no followed feed's log knows is reported once and left alone, with no erase timer.
 
 #### Announces and holder samples
 
@@ -3421,10 +3446,12 @@ Every number below is a first guess to be tuned against a real swarm.
 | Feed-check and publish DHT lookup and put timeout | 60 seconds |
 | Index metadata or payload fetch timeout | 5 minutes; for the payload, started again by each 4 MiB of new data |
 | Retrieve and rebuild stall timeout, per dataset, when the argument is a feed | 5 minutes for the metadata, then 5 minutes without new data |
-| Datasets downloading at once in `follow` | 4 |
+| Datasets downloading at once in `follow` | 4 per feed |
 | Dataset stall timeout in `follow` | 5 minutes for the metadata, then 5 minutes without new verified data |
 | Local-drop check interval in a running client | 1 second |
 | Wait of `trumpet drop` for the running client | 30 seconds |
+| Wait of a second `trumpet follow` for the running client's first answer | 30 seconds |
+| Interval at which a running client looks for follow requests | 1 second |
 | Failed erases before a local drop reports the failure | 3 |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Replaced index version kept open for record messages | 1 minute, only while peers that support the message are connected |

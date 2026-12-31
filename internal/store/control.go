@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// A short-lived command hands a local drop to the client that holds the lock
-// through two files in control/. Both are a header line, then name=value lines
+// A short-lived command hands a local drop, or a feed to follow, to the client that
+// holds the lock through two files in control/. Both are a header line, then name=value lines
 // in which the value runs to the end of the line. Readers ignore names they do
 // not know.
 const (
@@ -46,9 +46,12 @@ type DropAnswer struct {
 // directory. It is used without the lock, so it does only what a short-lived
 // command may do then: append to the drop list and use its own files in
 // control/.
-type DropHandoff struct {
-	store *Store
-	token string
+type DropHandoff struct{ handoff }
+
+// handoff is one request and its answer. text is the request as it was written.
+type handoff struct {
+	store       *Store
+	token, text string
 }
 
 // RequestDrop records a drop in a data directory another process has locked,
@@ -62,7 +65,7 @@ func RequestDrop(path, datasetID string) (*DropHandoff, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &DropHandoff{store: s}
+	h := &DropHandoff{handoff{store: s}}
 	if err := h.request(datasetID); err != nil {
 		h.Close()
 		return nil, err
@@ -105,13 +108,17 @@ func (h *DropHandoff) askLocked(datasetID string) error {
 	if err != nil {
 		return err
 	}
+	return h.writeLocked(fmt.Sprintf("dataset=%s\noffset=%d\n", datasetID, offset))
+}
+
+// writeLocked writes the request with these lines.
+func (h *handoff) writeLocked(lines string) error {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return err
 	}
-	token := hex.EncodeToString(random[:])
-	h.token = token
-	return s.writeControlLocked(token+".request", fmt.Sprintf("%s\ndataset=%s\noffset=%d\n", controlRequestHeader, datasetID, offset))
+	h.token, h.text = hex.EncodeToString(random[:]), controlRequestHeader+"\n"+lines
+	return h.store.writeControlLocked(h.token+".request", h.text)
 }
 
 // Answer returns the running client's answer. ok is false until there is one.
@@ -130,8 +137,9 @@ func (h *DropHandoff) Answer() (answer DropAnswer, ok bool, err error) {
 	return answer, true, nil
 }
 
-// Close removes the handoff's own files in control/. The drop stays recorded.
-func (h *DropHandoff) Close() error {
+// Close removes the handoff's own files in control/. A drop stays recorded, and a
+// feed that the client already follows stays followed.
+func (h *handoff) Close() error {
 	var err error
 	if h.token != "" {
 		err = errors.Join(h.store.removeControl(h.token+".request"), h.store.removeControl(h.token+".ack"))
@@ -145,40 +153,49 @@ func (h *DropHandoff) Close() error {
 func (s *Store) DropRequests() ([]DropRequest, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var requests []DropRequest
+	err := s.eachRequestLocked(func(token string, fields map[string]string) {
+		if !ValidDatasetID(fields["dataset"]) {
+			return
+		}
+		offset, err := parseDecimal(fields["offset"])
+		if err != nil {
+			return
+		}
+		if size, err := s.dropsSizeLocked(); err != nil || size < offset {
+			return
+		}
+		requests = append(requests, DropRequest{Token: token, DatasetID: fields["dataset"], Offset: offset})
+	})
+	return requests, err
+}
+
+// eachRequestLocked shows visit every request that can be read.
+func (s *Store) eachRequestLocked(visit func(token string, fields map[string]string)) error {
 	if err := s.checkOpenLocked(); err != nil {
-		return nil, err
+		return err
 	}
 	dir, err := s.confinedDirectory("control", true)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var requests []DropRequest
 	for _, entry := range entries {
 		token, ok := strings.CutSuffix(entry.Name(), ".request")
 		if !ok || !validPathComponent(token) {
 			continue
 		}
-		fields, err := s.readControlLocked(entry.Name(), controlRequestHeader)
-		if err != nil || !ValidDatasetID(fields["dataset"]) {
-			continue
+		if fields, err := s.readControlLocked(entry.Name(), controlRequestHeader); err == nil {
+			visit(token, fields)
 		}
-		offset, err := parseDecimal(fields["offset"])
-		if err != nil {
-			continue
-		}
-		if size, err := s.dropsSizeLocked(); err != nil || size < offset {
-			continue
-		}
-		requests = append(requests, DropRequest{Token: token, DatasetID: fields["dataset"], Offset: offset})
 	}
-	return requests, nil
+	return nil
 }
 
 // AnswerDrop answers a request and removes it.
