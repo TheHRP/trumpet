@@ -452,6 +452,42 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 		}
 		check(t, a.fork(longer, three.Hash()), index.ForkUnreadable)
 	})
+	t.Run("the old feed's torrent metadata is lost", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		old, err := a.follow.CheckOnce(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.dropSidecars(t, old.IndexInfoHash)
+		b := a.fork(a.versionDir(1), entries[1].Hash())
+		b.follow, b.client = b.reopen(t)
+		check(t, b, index.ForkSeenOnly)
+	})
+	t.Run("two copies of the old feed", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		// The same feed under an address with another feed key hint. That copy
+		// is newer, so the older one must not decide.
+		three := a.entry(entries[1].Hash(), 3)
+		copyTree(t, a.versionDir(1), a.versionDir(2))
+		a.publish(a.versionDir(2), a.log(t, entries, []index.Entry{three}), 2)
+		address, err := keys.NewFeedAddress(a.root.Bytes(), a.operator.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		newer := *a
+		newer.address, newer.opts.Address = address, address.String()
+		newer.hint = a.operator
+		newer.putBootstrap(ctx)
+		newer.follow, newer.client = newer.reopen(t)
+		if _, err := newer.follow.CheckOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		a.opts.Client = newer.client
+		a.client = newer.client
+		if got := check(t, a.fork(a.versionDir(2), three.Hash()), index.ForkMatches); len(got.New) != 0 {
+			t.Errorf("new = %+v", got.New)
+		}
+	})
 	t.Run("a refused fork vouches for no other fork", func(t *testing.T) {
 		a, entries := oldFeed(t, true)
 		if err := os.WriteFile(filepath.Join(a.currentDir(t), "segments", "000001"), []byte("damaged\n"), 0o600); err != nil {

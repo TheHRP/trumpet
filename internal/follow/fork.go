@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/index"
@@ -62,8 +63,8 @@ func (f *Follower) startFollowing() error {
 	return f.recordCandidateFirstSeen(f.held, f.now())
 }
 
-// heldOldFeed returns this client's own copy of the feed with this root Statement
-// ID, with its entries authorized by the statements this client holds. It is empty
+// heldOldFeed returns this client's own copies of the feed with this root Statement
+// ID, with their entries authorized by the statements this client holds. It is empty
 // when there is none. It asks no peer and changes nothing in that feed's folder.
 func (f *Follower) heldOldFeed(rootID string, now time.Time) (old index.OldFeed) {
 	addresses, err := f.opts.Store.FeedAddresses()
@@ -77,10 +78,19 @@ func (f *Follower) heldOldFeed(rootID string, now time.Time) (old index.OldFeed)
 		}
 		held, err := f.readHeldFeed(text, now)
 		old.Err = errors.Join(old.Err, err)
-		// One feed can have two folders, for addresses with different hints.
-		if held != nil && (old.Index == nil || len(held.Log.Entries) > len(old.Index.Log.Entries)) {
-			old.Index = held
+		if held == nil {
+			continue
 		}
+		// One feed can have two folders, for addresses with different hints. A
+		// copy that another one contains is only older, and says nothing more.
+		contains := func(a, b *index.DirectoryVerification) bool {
+			return (&indexVersion{verification: *a}).extends(&indexVersion{verification: *b})
+		}
+		if slices.ContainsFunc(old.Indexes, func(other *index.DirectoryVerification) bool { return contains(other, held) }) {
+			continue
+		}
+		old.Indexes = slices.DeleteFunc(old.Indexes, func(other *index.DirectoryVerification) bool { return contains(held, other) })
+		old.Indexes = append(old.Indexes, held)
 	}
 	return old
 }
@@ -103,20 +113,20 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	if err != nil {
 		return nil, err
 	}
-	// The old address proves the log, but not that every signature line survived.
-	// Without good metadata, a lost line can only make the check refuse.
-	metadata, err := f.opts.Store.LoadIndexVersionTorrent(address, infoHash)
-	if err == nil && swarm.VerifyMetadata(metadata, [20]byte(mustInfoHash(infoHash))) == nil {
-		// An extra file could add entries or statements that were never verified.
-		if err := verifyIndexFileSet(dir, metadata); err != nil {
-			return nil, err
-		}
-		if err := matchesTorrent(dir, infoHash, metadata); err != nil {
-			return nil, err
-		}
-	}
 	old, err := New(Options{Address: address, Client: f.opts.Client, Store: f.opts.Store, Clock: f.clock})
 	if err != nil {
+		return nil, err
+	}
+	// The old address proves the entries that are here, but not that every entry,
+	// signature line and key statement survived, nor that nothing was added.
+	metadata, ok := old.cachedMetadata(infoHash, [20]byte(mustInfoHash(infoHash)))
+	if !ok {
+		return nil, fmt.Errorf("%w: no torrent metadata for %s", ErrUnverifiedIndex, dir)
+	}
+	if err := verifyIndexFileSet(dir, metadata); err != nil {
+		return nil, err
+	}
+	if err := matchesTorrent(dir, infoHash, metadata); err != nil {
 		return nil, err
 	}
 	old.loadCaches(now)
@@ -162,10 +172,11 @@ func (f *Follower) copyAdoptedSegments(dir string, metadata []byte, now time.Tim
 	if !f.haveRoot || !f.root.IsFork() {
 		return
 	}
-	held := f.heldOldFeed(f.root.Adoption.Feed, now).Index
-	if held == nil {
+	copies := f.heldOldFeed(f.root.Adoption.Feed, now).Indexes
+	if len(copies) == 0 {
 		return
 	}
+	held := copies[0]
 	end := 0
 	for _, entry := range held.Log.EntryInfo {
 		if entry.Hash == f.root.Adoption.Cutoff {

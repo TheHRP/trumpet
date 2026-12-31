@@ -82,11 +82,11 @@ func (c ForkCheck) FirstSeen(hash string) time.Time {
 // EntryDifference is one position of the two logs.
 type EntryDifference struct{ Held, Fork LogEntry }
 
-// OldFeed is a client's own copy of a feed that a fork adopts: its verified
-// index, or why the copy that is here cannot be read.
+// OldFeed is what a client has of a feed that a fork adopts: its verified
+// indexes, of which none contains another, or why a copy cannot be read.
 type OldFeed struct {
-	Index *DirectoryVerification
-	Err   error
+	Indexes []*DirectoryVerification
+	Err     error
 }
 
 // CheckFork compares a fork's verified index with the client's own evidence:
@@ -116,8 +116,19 @@ func CheckFork(fork DirectoryVerification, held map[string]OldFeed, seen func(ha
 		check := ForkCheck{OldFeed: feed.Root.StatementID(), Cutoff: cutoff, CutoffSeen: before(cutoff.Hash), before: before}
 		copied := held[check.OldFeed]
 		switch {
-		case copied.Index != nil:
-			check.compare(fork.Log, feed, copied.Index)
+		case len(copied.Indexes) > 0:
+			// Copies that differ from each other cannot all match the fork.
+			blank := check
+			for n, held := range copied.Indexes {
+				one := blank
+				one.compare(fork.Log, feed, held)
+				if n == 0 || one.Result.Refused() {
+					check = one
+				}
+				if one.Result.Refused() {
+					break
+				}
+			}
 		case !check.CutoffSeen.IsZero():
 			// A copy that cannot be read is no worse than one that is gone.
 			check.Result = ForkSeenOnly

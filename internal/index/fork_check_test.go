@@ -15,7 +15,8 @@ func copies(held ...*DirectoryVerification) map[string]OldFeed {
 	feeds := make(map[string]OldFeed)
 	for _, feed := range held {
 		if feed != nil {
-			feeds[feed.Root.StatementID()] = OldFeed{Index: feed}
+			id := feed.Root.StatementID()
+			feeds[id] = OldFeed{Indexes: append(feeds[id].Indexes, feed)}
 		}
 	}
 	return feeds
@@ -85,6 +86,12 @@ func TestCheckFork(t *testing.T) {
 	want(check, ForkLogDiffers, true)
 	if check.Difference.Held.Hash != other.Hash() || check.Difference.Fork.Hash != entries[3].Hash() || len(check.Left) != 1 {
 		t.Errorf("difference = %+v, left out = %+v", check.Difference, check.Left)
+	}
+
+	// Of two copies that differ, the one that disagrees with the fork decides.
+	differs := at(append(slices.Clone(entries[:3]), other))
+	for _, both := range []map[string]OldFeed{copies(&whole, differs), copies(differs, &whole)} {
+		want(CheckFork(forkAt(6), both, seen(10), since), ForkLogDiffers, true)
 	}
 
 	// A signature line that verifies for nobody changes nothing.
