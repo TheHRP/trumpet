@@ -389,18 +389,20 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 }
 
 // countReplacementTry counts a failed try to download, repair or open the
-// replacement. One that brought a new verified piece starts the count again, and one
-// while the client is offline says nothing about the holders.
+// replacement. One that brought a new verified piece starts the count again. One with
+// no completed feed check since the try before it does not count: the client may be
+// offline, which says nothing about the holders.
 func (h *holder) countReplacementTry(verified int64) {
 	tries, most := h.state.ReplacementTries(h.feed)
 	switch {
 	case verified > most:
 		tries, most = 0, verified
-	case h.online:
+	case h.tryCounts:
 		tries++
 	default:
 		return
 	}
+	h.tryCounts = false
 	if err := h.state.SetReplacementTries(h.feed, tries, most); err != nil {
 		h.problem("", fmt.Errorf("record the tries of the replacement: %w", err))
 	}

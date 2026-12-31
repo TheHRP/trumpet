@@ -95,9 +95,10 @@ type holder struct {
 	// failed attempt, so one check tries a dataset once.
 	round int
 	tried map[string]int
-	// online is set when the last feed check completed. Only then does a failed
-	// try count against the replacement.
-	online bool
+	// tryCounts is set by a completed feed check and cleared by the next try of the
+	// replacement that ends. Only a try that finds it set counts as failed. A hold step
+	// for a peer's newer index leaves it alone, so frequent publishing hides no try.
+	tryCounts bool
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
 	// space from the datasets after them.
@@ -334,7 +335,7 @@ func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 // check runs the hold step for a verified log and reports the summary.
 func (h *holder) check(ctx context.Context, log heldLog) {
 	h.log = log
-	h.online = !log.checked.IsZero()
+	h.tryCounts = h.tryCounts || !log.checked.IsZero()
 	h.round++
 	if h.state == nil {
 		state, err := h.store.Rescan(h.clock.Now())

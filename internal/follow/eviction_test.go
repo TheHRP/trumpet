@@ -802,15 +802,51 @@ func TestNewPieceKeepsTheReplacement(t *testing.T) {
 	v := f.volunteer(1, evictionBudget)
 	v.follow(f.datasets)
 	h := v.holder
-	h.online = true
 	f.check(h.state.SetReplacement("feed", f.datasets[0].DatasetID))
 	for _, step := range []struct{ verified, tries, most int64 }{
 		{0, 1, 0}, {holdPiece, 0, holdPiece}, {holdPiece, 1, holdPiece}, {0, 2, holdPiece}, {2 * holdPiece, 0, 2 * holdPiece},
 	} {
+		h.tryCounts = true
 		h.countReplacementTry(step.verified)
 		if tries, most := h.state.ReplacementTries("feed"); tries != step.tries || most != step.most {
 			t.Errorf("after %d verified bytes: %d tries and %d bytes, want %d and %d", step.verified, tries, most, step.tries, step.most)
 		}
+	}
+}
+
+// An index that a peer names can start a hold step at any moment of a try. A feed
+// that publishes all the time must not keep the tries from counting.
+func TestTryCountsWhenAPeerNamesANewerIndex(t *testing.T) {
+	t.Parallel()
+	for _, checkedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("feed check first %v", checkedFirst), func(t *testing.T) {
+			t.Parallel()
+			f := newHoldFixture(t, 14)
+			f.peers(6)
+			v, _ := f.full(evictionBudget)
+			better := f.better(holdSize)
+			f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+			// The try waits in results until settle, so both steps come before its end.
+			for _, checked := range []bool{checkedFirst, !checkedFirst} {
+				log := heldLog{datasets: f.datasets, outdated: func() bool { return false }}
+				if checked {
+					log.checked = f.clock.Now()
+				}
+				v.holder.check(context.Background(), log)
+				if v.holder.jobs[better.DatasetID] == nil {
+					t.Fatal("no try is running")
+				}
+			}
+			v.settle()
+			if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 {
+				t.Fatalf("%d tries, want 1", tries)
+			}
+			// One feed check allows one failed try.
+			v.follow(f.datasets)
+			if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 {
+				t.Errorf("%d tries after a try with no feed check, want 1", tries)
+			}
+		})
 	}
 }
 
