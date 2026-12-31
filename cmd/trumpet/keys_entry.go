@@ -211,7 +211,7 @@ func loadEntrySigner(headPath, keyPath string, previousPaths []string, stderr io
 			}
 		}
 		if previous.Kind == index.KindDelete {
-			// An emergency-erase delete also carries three trustee
+			// An emergency-erase delete also carries trustee
 			// signatures. The offline command cannot check the trustee
 			// set from the handoff; append does that against the key
 			// history.
@@ -342,9 +342,12 @@ func showIndexEntry(entry index.Entry, stdout io.Writer) int {
 		case index.KindAdd, index.KindRetire, index.KindVoid:
 			valid = signers == 1
 		case index.KindDelete:
-			valid = signers == 1 || signers == 4
+			valid = signers == 1
 		}
 		switch {
+		case entry.Kind == index.KindDelete && signers > 1:
+			// This file does not say who the operator and trustees are.
+			fmt.Fprintf(stdout, "valid: co-signed by %d keys; it counts if they are the operator and a majority of the feed's trustees, which publish --append checks\n", signers)
 		case valid:
 			fmt.Fprintln(stdout, "valid: yes")
 		case signers == 0:

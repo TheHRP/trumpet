@@ -605,6 +605,9 @@ func (s Statement) Authorize(currentOperator ed25519.PublicKey, currentTrustees 
 		Kind:         s.Kind,
 		ValidSigners: append([]ed25519.PublicKey(nil), check.Valid...),
 	}
+	// A fork names 3 to 9 trustees, so neither level is a constant.
+	n := len(currentTrustees)
+	majority, fourFifths := n/2+1, (4*n+4)/5
 
 	switch s.Kind {
 	case KindNewFeedKey:
@@ -624,12 +627,12 @@ func (s Statement) Authorize(currentOperator ed25519.PublicKey, currentTrustees 
 		count := s.countTrusteesInCheck(check, currentTrustees)
 		authorization.TrusteeSignatures = count
 		authorization.TrusteeCount = count
-		authorization.RequiredTrustees = 3
-		if count >= 3 {
+		authorization.RequiredTrustees = majority
+		if count >= majority {
 			authorization.Authorized = true
 			return authorization, nil
 		}
-		authorization.Reason = fmt.Sprintf("new trustee: %d trustee signatures, need 3", count)
+		authorization.Reason = fmt.Sprintf("new trustee: %d trustee signatures, need %d", count, majority)
 		return authorization, &AuthorizationError{
 			Kind:   s.Kind,
 			Reason: authorization.Reason,
@@ -641,19 +644,19 @@ func (s Statement) Authorize(currentOperator ed25519.PublicKey, currentTrustees 
 		authorization.TrusteeSignatures = count
 		authorization.TrusteeCount = count
 		switch {
-		case count >= 4:
+		case count >= fourFifths:
 			authorization.Authorized = true
-			authorization.RequiredTrustees = 4
+			authorization.RequiredTrustees = fourFifths
 			authorization.Threshold = TrusteeThresholdImmediate
 			return authorization, nil
-		case count == 3:
+		case count >= majority:
 			authorization.Authorized = true
-			authorization.RequiredTrustees = 3
+			authorization.RequiredTrustees = majority
 			authorization.Threshold = TrusteeThresholdDelayed
 			return authorization, nil
 		default:
-			authorization.RequiredTrustees = 3
-			authorization.Reason = fmt.Sprintf("new operator key: %d trustee signatures, need 3", count)
+			authorization.RequiredTrustees = majority
+			authorization.Reason = fmt.Sprintf("new operator key: %d trustee signatures, need %d", count, majority)
 			return authorization, &AuthorizationError{
 				Kind:   s.Kind,
 				Reason: authorization.Reason,
