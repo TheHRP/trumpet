@@ -1008,6 +1008,12 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 		h.seeding[id] = true
 	}
 	if result.complete {
+		if id == h.state.Replacement(h.feed) {
+			// The tries of its download do not count against a later repair.
+			if err := h.state.SetReplacementTries(h.feed, 0, 0); err != nil {
+				h.problem(id, fmt.Errorf("record the tries of the replacement: %w", err))
+			}
+		}
 		h.record(id, true)
 	}
 	// What failed because the client is stopping, or because the dataset was

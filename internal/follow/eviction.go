@@ -335,13 +335,17 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	tries, _ := h.state.ReplacementTries(h.feed)
 	stalled := tries >= replacementTries
 	bytes, here := usage.Datasets[id]
+	record, _ := h.state.Dataset(id)
+	complete := record.Complete && !h.damaged[id]
 	_, dropped := h.drops[id]
 	switch {
 	case here && (h.refused[id] || dropped || takenDown(replacement.Status)):
 		return false // left alone, or applyDrops or applyOrders has it
 	case here && wanted && !(stalled && h.damaged[id]):
 		return false
-	case here && (!listed || fill.FreeNow >= 0 || !h.damaged[id] && h.holderEstimate(id).BelowFloor()):
+	case here && listed && !complete && !h.damaged[id] && h.tried[id] != h.round:
+		return false // its piece check has not ended, for example after a start
+	case here && (!listed || complete && (fill.FreeNow >= 0 || h.holderEstimate(id).BelowFloor())):
 		// Another feed may list it, it has left the reserve, or a rescue would only
 		// fetch it again.
 		h.setReplacement("")

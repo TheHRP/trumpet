@@ -609,6 +609,26 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 			t.Errorf("staged replacement = %q, served %v; want an ordinary held dataset", got, v.serves(better.DatasetID))
 		}
 	})
+	// Only a copy that has passed its check is worth keeping for its holders, and
+	// after a restart that check has to end first.
+	for _, damaged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("too few holders, unchecked at a start, damaged %v", damaged), func(t *testing.T) {
+			f, v, _, better := stagedReplacement(t)
+			f.check(v.holder.state.SetHolderSamples(store.HolderSamples{
+				DatasetID: better.DatasetID, Start: f.clock.Now().Add(-7 * day), Counts: make([]int, 7)}))
+			v.holder.record(better.DatasetID, false)
+			if damaged {
+				f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+			}
+			retire(f, better.DatasetID)
+			v.restart()
+			v.at("45.34.1.1")
+			v.follow(f.datasets)
+			if got := v.holder.state.Replacement("feed"); got != "" || slices.Contains(v.folders(), better.DatasetID) == damaged {
+				t.Errorf("staged replacement = %q, on disk %v", got, v.folders())
+			}
+		})
+	}
 	// The reserve is free again, so it is an ordinary dataset before it is unwanted.
 	t.Run("complete, outside the reserve", func(t *testing.T) {
 		f, v, worst, better := stagedReplacement(t)
@@ -723,6 +743,34 @@ func TestDamagedReplacementThatNobodyServesIsGivenUp(t *testing.T) {
 	v.wantWaiting(worst, next.DatasetID)
 	if slices.Contains(v.folders(), better.DatasetID) {
 		t.Error("the damaged replacement is still on disk")
+	}
+}
+
+// The failed tries of the download do not count against a later repair.
+func TestCompleteReplacementStartsTheCountAgain(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	peers := f.peers(6)
+	v, worst := f.full(evictionBudget)
+	for _, peer := range peers[4:] {
+		f.check(peer.StopSeeding(datasetInfoHash(worst)))
+	}
+	better := f.better(holdSize)
+	v.client.cut = 1
+	v.feedCheck()
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, holdSize))
+	v.client.cut = 0
+	v.feedCheck()
+	v.wantWaiting(worst, better.DatasetID)
+
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+	v.holder.damage(better)
+	for range 3 {
+		v.feedCheck()
+	}
+	if got := v.holder.state.Replacement("feed"); got != better.DatasetID || !v.holder.damaged[better.DatasetID] {
+		t.Errorf("staged replacement = %q after three failed repairs, want %s", got, better.DatasetID)
 	}
 }
 
