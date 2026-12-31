@@ -326,6 +326,8 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		return false
 	}
 	replacement, listed := h.byID()[id]
+	// A freeze erases nothing, not even a staged copy.
+	listed = listed && !h.log.frozen[id]
 	wanted := listed && slices.Contains(fill.WantedIDs, id)
 	tries, _ := h.state.ReplacementTries(h.feed)
 	stalled := tries >= replacementTries

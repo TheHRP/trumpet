@@ -692,6 +692,13 @@ func printStatementFields(w io.Writer, statement keys.Statement, address string)
 			fmt.Fprintf(w, "operator key: %s\n", keys.EncodePublicKey(statement.Operator))
 			fmt.Fprintf(w, "operator after: %s\n", statement.OperatorAfter)
 		}
+		fmt.Fprintln(w, "meaning: once more than half of the trustees have signed this, every client that sees it at once ignores all entries that the named key signed after the entry given with it. Nothing can undo or veto it, and it erases nothing.")
+		if statement.FeedKey != nil {
+			fmt.Fprintln(w, "meaning: clients also refuse every new index under this feed key, until the operator names another one.")
+		}
+		if statement.Operator != nil {
+			fmt.Fprintln(w, "meaning: deletes that this operator key signed after that entry are undone, and a new-feed-key statement that it signed for a place after the previous statement named here has no effect.")
+		}
 	}
 	for _, field := range statement.ExtraFields {
 		fmt.Fprintf(w, "%s: %s\n", field.Name, field.Value)

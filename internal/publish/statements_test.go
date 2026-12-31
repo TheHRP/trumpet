@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,11 +17,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// testFreeze is a freeze of the feed key by the trustees whose seeds are given.
-// It hangs from previous.
+// testFreeze is a freeze of the operator key by the trustees whose seeds are
+// given. It hangs from previous.
 func testFreeze(t *testing.T, id testIdentity, sequence uint64, previous string, seeds ...byte) keys.Statement {
 	t.Helper()
-	statement, err := keys.NewFreezeStatement(id.root.StatementID(), sequence, previous, id.feed.PublicKey(), id.root.StatementID(), nil, "")
+	statement, err := keys.NewFreezeStatement(id.root.StatementID(), sequence, previous, nil, "", id.operator.PublicKey(), id.root.StatementID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,20 +160,30 @@ func TestNextIndexVersionCarriesHeldStatements(t *testing.T) {
 func TestAppendCarriesHeldStatements(t *testing.T) {
 	id, source, work, published := publishForOnlineTest(t)
 	base := filepath.Dir(source)
-	replacement := filepath.Join(base, "replacement.txt")
-	writeTestFile(t, replacement, testTrusteeStatementChain(t, id, 2, 2, id.statement)[0].Encode(), 0o644)
 	options := id.options(source, work)
-	options.KeyStatementPaths = []string{replacement}
+	for i, replacement := range testTrusteeStatementChain(t, id, 2, 3, id.statement) {
+		path := filepath.Join(base, fmt.Sprintf("replacement-%d.txt", i))
+		writeTestFile(t, path, replacement.Encode(), 0o644)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	}
 	if _, err := Run(context.Background(), options); err != nil {
 		t.Fatal(err)
 	}
 	before := torrentOrder(t, work)
 
-	freeze := testFreeze(t, id, 1, id.root.StatementID(), 1, 2, 3)
-	saveTestItem(t, work, freeze, 1, 5, false)
 	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
 	entryPath := filepath.Join(base, "retire.entry")
-	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	retire := toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator)
+	toot39WriteEntryFile(t, entryPath, retire)
+	// Its cutoff is the new entry, which therefore still counts.
+	freeze, err := keys.NewFreezeStatement(id.root.StatementID(), 2, id.statement.StatementID(), nil, "", id.operator.PublicKey(), retire.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		freeze = freeze.AddSignature(testKey(t, seed))
+	}
+	saveTestItem(t, work, freeze, 1, 5, false)
 	var stderr bytes.Buffer
 	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{entryPath}, NoSeed: true, Now: testNow, Stderr: &stderr}); err != nil {
 		t.Fatalf("Append: %v\n%s", err, stderr.String())
@@ -704,5 +715,71 @@ func TestFeedKeyWithAWrongSequenceHoldsNothingBack(t *testing.T) {
 		if items, err := online.statementItems(); err != nil || len(items) != want {
 			t.Fatalf("sequence %d: statementItems = %d items, %v; want %d", sequence, len(items), err, want)
 		}
+	}
+}
+
+// Clients refuse an index under a frozen feed key, and entries by a frozen operator
+// key do nothing, so neither is published.
+func TestPublishRefusesAFrozenKey(t *testing.T) {
+	id, source, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(source)
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	entryPath := filepath.Join(base, "retire.entry")
+	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	appendEntry := func() error {
+		_, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{entryPath}, NoSeed: true, Now: testNow, Stderr: &bytes.Buffer{}})
+		return err
+	}
+	save := func(freeze keys.Statement, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, seed := range []byte{1, 2, 3} {
+			freeze = freeze.AddSignature(testKey(t, seed))
+		}
+		return saveTestItem(t, work, freeze, 1, 5, false)
+	}
+	before := torrentOrder(t, work)
+
+	path := save(keys.NewFreezeStatement(id.root.StatementID(), 2, id.statement.StatementID(), nil, "", id.operator.PublicKey(), head.Head))
+	if err := appendEntry(); err == nil || !strings.Contains(err.Error(), "append entry 1 would have no effect") {
+		t.Fatalf("Append with a frozen operator key: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	save(keys.NewFreezeStatement(id.root.StatementID(), 2, id.statement.StatementID(), id.feed.PublicKey(), head.Head, nil, ""))
+	if err := appendEntry(); err == nil || !strings.Contains(err.Error(), "froze the current feed key") {
+		t.Fatalf("Append with a frozen feed key: %v", err)
+	}
+	if _, err := Run(context.Background(), id.options(source, work)); err == nil || !strings.Contains(err.Error(), "froze the current feed key") {
+		t.Fatalf("Run with a frozen feed key: %v", err)
+	}
+	if !slices.Equal(torrentOrder(t, work), before) {
+		t.Fatal("a refused publish changed the index")
+	}
+
+	// The operator names a new feed key after the cutoff, and the feed goes on.
+	next := testKey(t, 71)
+	statement, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), next.PublicKey(), head.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statementPath := filepath.Join(base, "next-feed-key.txt")
+	writeTestFile(t, statementPath, statement.AddSignature(id.operator).Encode(), 0o600)
+	options := id.options(source, work)
+	options.FeedKeyPath = filepath.Join(base, "next-feed-key")
+	if err := next.Save(options.FeedKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	options.KeyStatementPaths = []string{statementPath}
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatalf("Run with a new feed key: %v", err)
+	}
+	verified := verifyWorkIndex(t, work, idAddress(t, id))
+	if len(verified.KeySet.Freezes) != 1 || !bytes.Equal(verified.KeySet.FeedKey, next.PublicKey()) || len(verified.IgnoredEntries) != 0 {
+		t.Fatalf("freezes = %d, feed key %s, ignored %v", len(verified.KeySet.Freezes), verified.KeySet.FeedKeyStatus(), verified.IgnoredEntries)
 	}
 }

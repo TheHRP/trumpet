@@ -176,11 +176,12 @@ func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVe
 		// A statement anchored later decides nothing here, and the fork rightly
 		// leaves it out.
 		later := make(map[string]int)
-		for _, statement := range held.KeySet.KeyHistoryStatements {
+		statements := append(slices.Clone(held.KeySet.KeyHistoryStatements), freezeStatements(held.KeySet)...)
+		for _, statement := range statements {
 			later[statementAnchor(statement)] = 0
 		}
 		findEntries(held.Log, later)
-		early := slices.DeleteFunc(slices.Clone(held.KeySet.KeyHistoryStatements), func(statement keys.Statement) bool {
+		early := slices.DeleteFunc(statements, func(statement keys.Statement) bool {
 			return later[statementAnchor(statement)] > check.Cutoff.Position
 		})
 		check.HeldStatements = statementsMissingFrom(early, adopted.Statements)

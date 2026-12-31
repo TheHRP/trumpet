@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 )
@@ -71,9 +72,22 @@ func (t FeedKeyTerm) SignsEntriesAfter() string {
 	return t.Anchor
 }
 
+// KeyFreeze is one key that a freeze in force names. Entries that the key signed
+// after the entry After do not count.
+type KeyFreeze struct {
+	Key ed25519.PublicKey
+	// Operator is set for an operator key. Otherwise Key is a feed key.
+	Operator bool
+	// After is the cutoff: the hash of the last entry that still counts, or the
+	// hash that the first entry of the feed's own log names as previous.
+	After       string
+	Statement   Statement
+	StatementID string
+}
+
 // IgnoredStatement is a statement the resolver did not apply, with a reason a
-// person can read. New-trustee, new-operator-key, freeze and veto statements
-// are reported here as "not applied yet": this version recognises them but does
+// person can read. New-trustee, new-operator-key and veto statements are
+// reported here as "not applied yet": this version recognises them but does
 // not change the key set for them.
 type IgnoredStatement struct {
 	Statement Statement
@@ -104,7 +118,8 @@ func (i IgnoredStatement) String() string {
 // KeySet is the answer to "which keys does this client trust right now, and
 // which key was allowed to sign what?".
 //
-// FeedKey is nil when no feed key has been named yet. OperatorKey and
+// FeedKey is nil when no feed key has been named yet, and when the last one
+// named is frozen: NamesFeedKey tells the two apart. OperatorKey and
 // TrusteeKeys start at the root statement; this version does not apply
 // new-operator-key or new-trustee statements. FeedKeyHistory holds every
 // valid feed-key term in key-history order, so an entry verifier can keep
@@ -116,6 +131,10 @@ type KeySet struct {
 	TrusteeKeys    []ed25519.PublicKey
 	Ignored        []IgnoredStatement
 	FeedKeyHistory []FeedKeyTerm
+	// Freezes holds every freeze in force, one element for each key it names,
+	// ordered by sequence and then by Statement ID. Several can name one key;
+	// the earliest cutoff in the log then counts.
+	Freezes []KeyFreeze
 	// KeyHistoryStatements is every authorized statement that fits the
 	// gapless chain or is an alternative at a fork, in resolver order. It
 	// includes replacement kinds this version does not apply yet, so a
@@ -135,9 +154,57 @@ func (k KeySet) OK() bool {
 	return k.Err == nil
 }
 
-// HasFeedKey reports whether a feed key has been named yet.
+// HasFeedKey reports whether a feed key is current: named, and not frozen.
 func (k KeySet) HasFeedKey() bool {
 	return len(k.FeedKey) == PublicKeySize
+}
+
+// NamesFeedKey reports whether key history names a feed key, frozen or not.
+func (k KeySet) NamesFeedKey() bool {
+	return k.HasFeedKey() || len(k.FeedKeyHistory) > 0
+}
+
+// Cuts reports whether a freeze takes the effect from statement: a frozen
+// operator key signed it, for a place after the statement the freeze hangs from.
+func (k KeySet) Cuts(statement Statement) bool {
+	return cutBy(k.Freezes, statement) != ""
+}
+
+// WithFreezes returns k with these freezes in force instead of its own. Feed-key
+// terms that they cut are gone, and a frozen feed key is not current.
+func (k KeySet) WithFreezes(freezes []KeyFreeze) KeySet {
+	k.Freezes = freezes
+	var terms []FeedKeyTerm
+	for _, term := range k.FeedKeyHistory {
+		if !k.Cuts(term.Statement) {
+			terms = append(terms, term)
+		}
+	}
+	k.FeedKeyHistory = terms
+	k.FeedKey = nil
+	if len(terms) > 0 {
+		if last := terms[len(terms)-1].FeedKey; !k.frozenFeedKey(last) {
+			k.FeedKey = clonePublicKey(last)
+		}
+	}
+	return k
+}
+
+func (k KeySet) frozenFeedKey(public ed25519.PublicKey) bool {
+	return slices.ContainsFunc(k.Freezes, func(freeze KeyFreeze) bool { return !freeze.Operator && bytes.Equal(freeze.Key, public) })
+}
+
+// cutBy returns the Statement ID of a freeze that cuts statement, or "".
+func cutBy(freezes []KeyFreeze, statement Statement) string {
+	if statement.Kind != KindNewFeedKey {
+		return ""
+	}
+	for _, freeze := range freezes {
+		if freeze.Operator && statement.Sequence >= freeze.Statement.Sequence && statement.CheckSignatures().Contains(freeze.Key) {
+			return freeze.StatementID
+		}
+	}
+	return ""
 }
 
 // FeedKeyNamed is an alias for HasFeedKey.
@@ -237,9 +304,14 @@ func (k KeySet) EverFeedKey(public ed25519.PublicKey) bool {
 //     root operator key in this version.
 //   - A statement for another feed, a malformed statement, a statement with
 //     no valid signature, an unauthorised statement and an unknown kind are
-//     ignored with a reason. New-trustee, new-operator-key, freeze and veto
-//     statements are recognised and reported as "not applied yet"; they change
-//     nothing. A freeze or a veto takes no place in key history either.
+//     ignored with a reason. New-trustee, new-operator-key and veto statements
+//     are recognised and reported as "not applied yet"; they change nothing.
+//   - A freeze that a majority of the trustees signed is in force as soon as it
+//     is in the list, whenever that is, and no veto changes that. It hangs from a
+//     statement of the key history, or from the root, and must name a feed or
+//     operator key named there or before. A frozen feed key is not current, and
+//     a new-feed-key that a frozen operator key signed for a later place has no
+//     effect. A freeze or a veto takes no place in key history.
 //   - Every valid feed-key term is kept in FeedKeyHistory with the anchor
 //     after which it signs, so an index verifier can tell which key was
 //     allowed to sign an entry at a given position.
@@ -270,6 +342,16 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 	sort.Slice(resolved, func(i, j int) bool {
 		return resolverCandidateLess(resolved[i], resolved[j])
 	})
+
+	set.Freezes = resolveFreezes(root, resolved)
+	// A cut statement gives way, unless trustees have built on it: it then keeps
+	// its place, without effect.
+	builtOn := make(map[string]bool)
+	for _, candidate := range resolved {
+		if candidate.authorized && !candidate.kind.Side() && !candidate.kind.SignedByOperator() {
+			builtOn[candidate.statement.Previous] = true
+		}
+	}
 
 	// Walk the valid, gapless key history from the root. A statement that is
 	// not the next link cannot extend it, whatever order it arrived in.
@@ -318,6 +400,9 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			} else if candidate.statement.Previous != previousID {
 				continue
 			}
+			if cutBy(set.Freezes, candidate.statement) != "" && !builtOn[candidate.id] {
+				continue
+			}
 			links = append(links, candidate)
 		}
 
@@ -348,9 +433,11 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			// Recognised and reported as "not applied yet" by classify.
 			continue
 		}
+		if cutBy(set.Freezes, link.statement) != "" {
+			continue
+		}
 
 		applied[link] = true
-		set.FeedKey = clonePublicKey(link.statement.FeedKey)
 		anchor := link.statement.After
 		if sequence == 1 {
 			anchor = rootID
@@ -367,6 +454,8 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 		})
 	}
 
+	set = set.WithFreezes(set.Freezes)
+
 	for _, candidate := range resolved {
 		switch {
 		case candidate.reason != "":
@@ -378,7 +467,10 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			})
 		case candidate.kind == KindNewFeedKey && !applied[candidate]:
 			reason := "new feed key: not part of the valid key history"
+			freeze := cutBy(set.Freezes, candidate.statement)
 			switch {
+			case freeze != "":
+				reason = fmt.Sprintf("new feed key: signed by an operator key that freeze %s froze before sequence %d", freeze, candidate.sequence)
 			case forked[candidate]:
 				reason = fmt.Sprintf("new feed key: fork in key history at sequence %d", candidate.sequence)
 			case candidate.sequence == 1 && candidate.statement.Previous != rootID:
@@ -411,6 +503,69 @@ func ResolveKeys(root RootStatement, statements []ObservedStatement, now time.Ti
 // Resolve is an alias for ResolveKeySet.
 func Resolve(root RootStatement, statements []ObservedStatement, now time.Time) KeySet {
 	return ResolveKeySet(root, statements, now)
+}
+
+// resolveFreezes returns the freezes in force. A freeze that is not gets its
+// reason. The order in which statements arrived does not matter, and neither does
+// a fork in key history: a freeze can hang from either branch.
+func resolveFreezes(root RootStatement, resolved []*resolverCandidate) []KeyFreeze {
+	rootID := root.StatementID()
+	chain := make(map[string]Statement)
+	for _, candidate := range resolved {
+		if candidate.authorized && !candidate.kind.Side() {
+			chain[candidate.id] = candidate.statement
+		}
+	}
+	// named returns the feed and operator keys that key history names up to the
+	// statement id, and false if that statement is not linked to the root.
+	named := func(id string, sequence uint64) (feedKeys, operators []ed25519.PublicKey, ok bool) {
+		operators = append(operators, root.OperatorKey)
+		for ; sequence > 0; sequence-- {
+			statement, held := chain[id]
+			if !held || statement.Sequence != sequence || sequence == 1 && statement.Kind != KindNewFeedKey {
+				return nil, nil, false
+			}
+			switch statement.Kind {
+			case KindNewFeedKey:
+				feedKeys = append(feedKeys, statement.FeedKey)
+			case KindNewOperatorKey:
+				operators = append(operators, statement.Operator)
+			}
+			id = statement.Previous
+		}
+		return feedKeys, operators, id == rootID
+	}
+	cutoff := func(after string) string {
+		if after == rootID && root.IsFork() {
+			return root.Adoption.Cutoff // before the fork's own first entry
+		}
+		return after
+	}
+
+	var freezes []KeyFreeze
+	for _, candidate := range resolved {
+		if candidate.kind != KindFreeze || !candidate.authorized {
+			continue
+		}
+		statement := candidate.statement
+		feedKeys, operators, ok := named(statement.Previous, statement.Sequence-1)
+		switch {
+		case !ok:
+			candidate.reason = "freeze: the key statement it hangs from is not in the key history held here"
+			continue
+		case statement.FeedKey != nil && !containsPublicKey(feedKeys, statement.FeedKey),
+			statement.Operator != nil && !containsPublicKey(operators, statement.Operator):
+			candidate.reason = "freeze: names a key that key history does not name at or before the statement it hangs from"
+			continue
+		}
+		if statement.FeedKey != nil {
+			freezes = append(freezes, KeyFreeze{Key: clonePublicKey(statement.FeedKey), After: cutoff(statement.FeedAfter), Statement: statement, StatementID: candidate.id})
+		}
+		if statement.Operator != nil {
+			freezes = append(freezes, KeyFreeze{Key: clonePublicKey(statement.Operator), Operator: true, After: cutoff(statement.OperatorAfter), Statement: statement, StatementID: candidate.id})
+		}
+	}
+	return freezes
 }
 
 type resolverCandidate struct {
@@ -455,7 +610,7 @@ func classifyStatement(root RootStatement, rootID string, observed ObservedState
 	check := statement.CheckSignatures()
 	authorization, err := statement.Authorize(root.OperatorKey, root.TrusteeKeys)
 
-	if statement.Kind != KindNewFeedKey {
+	if statement.Kind != KindNewFeedKey && statement.Kind != KindFreeze {
 		// This version recognises these kinds but does not apply them. Keep the
 		// exact phrase "not applied yet" in every reason for them, and add
 		// the authorization detail so the report is useful to a person.

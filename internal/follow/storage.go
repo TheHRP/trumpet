@@ -171,7 +171,7 @@ func (f *Follower) verifyVersion(ctx context.Context, infoHashHex string, now ti
 		f.root = verification.Root
 		f.haveRoot = true
 	}
-	if directoryErr == nil && !(verification.KeySet.OK() && verification.KeySet.HasFeedKey()) {
+	if directoryErr == nil && !(verification.KeySet.OK() && verification.KeySet.NamesFeedKey()) {
 		directoryErr = feed.ErrNoFeedKeyNamed
 	}
 	if directoryErr == nil {
@@ -313,7 +313,7 @@ func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, 
 	if err != nil {
 		return index.DirectoryVerification{}, err
 	}
-	if len(verification.IgnoredFiles) > 0 || !verification.KeySet.HasFeedKey() {
+	if len(verification.IgnoredFiles) > 0 || !verification.KeySet.NamesFeedKey() {
 		return index.DirectoryVerification{}, ErrUnverifiedIndex
 	}
 	if f.hasHeld && f.held != nil {
@@ -378,7 +378,7 @@ func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
 		f.invalidateHeldVersion(infoHash)
 		return
 	}
-	if !verification.KeySet.HasFeedKey() {
+	if !verification.KeySet.NamesFeedKey() {
 		f.oneShotPointerUnverified = true
 		f.invalidateHeldVersion(infoHash)
 		return
@@ -431,12 +431,12 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 		f.root = verification.Root
 		f.haveRoot = true
 	}
-	if verification.KeySet.OK() && verification.KeySet.HasFeedKey() {
+	if verification.KeySet.OK() && verification.KeySet.NamesFeedKey() {
 		switch {
 		case !f.haveKeySet:
 			f.keySet = verification.KeySet
 			f.haveKeySet = true
-		case verification.KeySet.Forked && f.keySet.HasFeedKey():
+		case verification.KeySet.Forked && f.keySet.NamesFeedKey():
 			// A candidate that carries the fork must not roll the
 			// follower back to the key that was current before the fork.
 			// Keep the newer key and merge the candidate's history so every
@@ -448,6 +448,8 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 			f.keySet = verification.KeySet
 		}
 	}
+	// The index can lack a freeze that this client holds.
+	f.resolveHeld()
 }
 
 func (f *Follower) verifyDirectory(dir string, now time.Time, extend bool) (index.DirectoryVerification, error) {
@@ -580,6 +582,11 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		return nil
 	}
 	entries := verification.Log.Entries
+	log := verification.Log
+	if f.haveKeySet && len(f.keySet.Freezes) > 0 {
+		authorizeHeldLog(&log, f.keySet)
+		f.ignoreNewEntries(&log)
+	}
 	if verification.Root.IsFork() {
 		if !f.following {
 			// Its person may still refuse this fork. Times recorded now would then
@@ -604,7 +611,9 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
 			hash = verification.Log.EntryInfo[i].Hash
 		}
-		if hash == "" {
+		// The 30 days of a delete start when it first counts, not before. So one that
+		// waits for the cutoff of a freeze has no time yet.
+		if hash == "" || log.HeldBack(i+1) {
 			continue
 		}
 		keys = append(keys, entryFirstSeenKey(hash))

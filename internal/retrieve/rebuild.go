@@ -237,7 +237,7 @@ func folderLog(address, from string) (index.Log, error) {
 			failure = err
 		case verified.KeySet.Forked:
 			failure = follow.ErrForkedKeyHistory
-		case !verified.KeySet.HasFeedKey():
+		case !verified.KeySet.NamesFeedKey():
 			failure = feed.ErrNoFeedKeyNamed
 		default:
 			return verified.Log, nil

@@ -448,6 +448,39 @@ func applyIgnoredMarks(statuses []LogEntry, extra any) {
 	}
 }
 
+// FrozenDatasets returns the datasets that only adds ignored for a freeze list. A
+// client can have one on disk from before the freeze. It is no longer listed, so
+// it comes back as retired: not wanted, but held until an eviction. A delete or
+// void of it that counts still gives its status.
+func FrozenDatasets(log Log) []Dataset {
+	statuses := logStatusesForFold(log)
+	frozen := false
+	for i := range statuses {
+		if statuses[i].Frozen && statuses[i].Entry.Kind == KindAdd {
+			statuses[i].Ignored = false
+			frozen = true
+		}
+	}
+	if !frozen {
+		return nil
+	}
+	listed := make(map[string]bool)
+	for _, dataset := range FoldLog(log).Datasets {
+		listed[dataset.DatasetID] = true
+	}
+	var datasets []Dataset
+	for _, dataset := range foldLogStatuses(statuses).Datasets {
+		if listed[dataset.DatasetID] {
+			continue
+		}
+		if dataset.Status == StatusListed {
+			dataset.Status = StatusRetired
+		}
+		datasets = append(datasets, dataset)
+	}
+	return datasets
+}
+
 func foldLogStatuses(statuses []LogEntry) LogState {
 	state := LogState{}
 	datasets := make(map[string]*datasetFold)

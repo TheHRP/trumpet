@@ -21,6 +21,13 @@ type heldLog struct {
 	// orders maps each deleted or voided dataset to the hash of the delete or
 	// void in force. Its first-seen time starts the quarantine.
 	orders map[string]string
+	// paused holds the datasets whose order rests on a key with a freeze whose
+	// cutoff is not in the log. Nobody knows whether the order counts, so the
+	// quarantine goes on.
+	paused map[string]bool
+	// frozen holds the datasets that no entry lists any more because of a freeze.
+	// They look retired in datasets.
+	frozen map[string]bool
 	// checked is when the last feed check started, if it completed. It is zero
 	// after any other check, and then nothing is erased.
 	checked time.Time
@@ -36,11 +43,16 @@ func newHeldLog(log index.Log, checked time.Time) (heldLog, bool) {
 	if !log.OK() || len(log.EntryInfo) != len(log.Entries) {
 		return heldLog{}, false
 	}
-	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), checked: checked}
+	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), paused: make(map[string]bool), frozen: make(map[string]bool), checked: checked}
+	for _, dataset := range index.FrozenDatasets(log) {
+		held.datasets = append(held.datasets, dataset)
+		held.frozen[dataset.DatasetID] = true
+	}
 	for _, dataset := range held.datasets {
 		if takenDown(dataset.Status) {
 			position := max(dataset.DeletePosition, dataset.VoidPosition)
 			held.orders[dataset.DatasetID] = log.Entries[position-1].Hash()
+			held.paused[dataset.DatasetID] = log.RestsOnUnplacedFreeze(position)
 		}
 	}
 	return held, true
@@ -143,6 +155,12 @@ func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 			}
 			continue
 		}
+		if h.log.frozen[id] && h.active[id] > 0 && !h.damaged[id] {
+			// No longer wanted. What it has so far stays in partial/.
+			h.takenDown[id] = true
+			cancel()
+			continue
+		}
 		_, dropped := h.drops[id]
 		if !quarantined[id] || dropped || dropsBlocked || activeErr != nil || h.tried[id] == h.round {
 			continue
@@ -215,7 +233,11 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 	if err != nil {
 		return waitToErase, time.Time{}, fmt.Errorf("read when its takedown was first seen: %w", err)
 	}
-	action, until := decideOrder(dataset.Status, true, seen, h.log.checked, h.clock.Now(), h.opts.Quarantine)
+	checked := h.log.checked
+	if h.log.paused[dataset.DatasetID] {
+		checked = time.Time{}
+	}
+	action, until := decideOrder(dataset.Status, true, seen, checked, h.clock.Now(), h.opts.Quarantine)
 	return action, until, nil
 }
 

@@ -1,6 +1,7 @@
 package index
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -164,9 +165,10 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 			continue
 		}
 		switch statement.Kind {
-		case keys.KindNewFeedKey, keys.KindNewTrustee, keys.KindNewOperatorKey:
+		case keys.KindNewFeedKey, keys.KindNewTrustee, keys.KindNewOperatorKey, keys.KindFreeze:
 			// It has too few signatures or no place in key history, so it
-			// changes nothing in the old feed either.
+			// changes nothing in the old feed either. A freeze in force is not
+			// among the ignored statements.
 			continue
 		}
 		if statement.Kind.Known() && !ignored.Authorized {
@@ -174,14 +176,51 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 		}
 		return nil, refuse(statement, "this release does not apply this kind")
 	}
+	for _, freeze := range freezeStatements(old.KeySet) {
+		before, after := 0, 0
+		for _, named := range old.KeySet.Freezes {
+			if named.StatementID != freeze.StatementID() {
+				continue
+			}
+			position, held := positions[named.After]
+			switch {
+			case !held && named.After != old.Log.StartingHash:
+				return nil, refuse(freeze, "its cutoff is not in the old feed's index")
+			case position > end:
+				after++
+			default:
+				before++
+			}
+		}
+		switch {
+		case before == 0:
+			continue // it changes nothing up to the cutoff
+		case after > 0:
+			return nil, refuse(freeze, "it has one cutoff before the fork's cutoff and one after it")
+		case freeze.Previous != old.Root.StatementID() && !slices.ContainsFunc(adopted, func(link keys.Statement) bool { return link.StatementID() == freeze.Previous }):
+			return nil, refuse(freeze, "it counts before the cutoff but hangs from a statement that is not adopted")
+		}
+		adopted = append(adopted, freeze)
+	}
 	keys.SortStatements(adopted)
 	return adopted, nil
+}
+
+// freezeStatements returns the freezes in force, each once.
+func freezeStatements(set keys.KeySet) []keys.Statement {
+	var statements []keys.Statement
+	for i, freeze := range set.Freezes {
+		if i == 0 || set.Freezes[i-1].StatementID != freeze.StatementID {
+			statements = append(statements, freeze.Statement)
+		}
+	}
+	return statements
 }
 
 // statementAnchor returns the entry a key statement counts after, also for a kind
 // this release does not apply. It is empty when the statement names none.
 func statementAnchor(statement keys.Statement) string {
-	anchor := statement.After
+	anchor := cmp.Or(statement.After, statement.FeedAfter, statement.OperatorAfter)
 	for _, field := range statement.ExtraFields {
 		if field.Name == "after" {
 			anchor = field.Value
@@ -371,6 +410,9 @@ func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds 
 		if err := log.authorizeStretch(base, end, old); err != nil {
 			return fmt.Errorf("adopted log of %s: %w", feed.Root.StatementID(), err)
 		}
+		if len(log.UnplacedFreezes) > 0 {
+			return fmt.Errorf("%w: freeze %s has a cutoff that is not at or before the fork's cutoff", ErrAdoptedStatement, log.UnplacedFreezes[0].StatementID)
+		}
 		base = end
 	}
 	log.adopted = base
@@ -384,6 +426,7 @@ func (l *Log) authorizeStretch(base, end int, set keys.KeySet) error {
 		StartingHash:  l.StartingHash,
 		Entries:       l.Entries[base:end],
 		locations:     l.locations[base:end],
+		earlier:       l.locations[:base],
 		startsAtEntry: base > 0,
 	}
 	if base > 0 {
@@ -392,6 +435,7 @@ func (l *Log) authorizeStretch(base, end int, set keys.KeySet) error {
 	if err := authorizeLogEntries(&part, set); err != nil {
 		return err
 	}
+	l.UnplacedFreezes = part.UnplacedFreezes
 	for _, status := range part.EntryInfo {
 		status.Position += base
 		status.Number += base
@@ -423,7 +467,7 @@ func (l *Log) authorizeAfterCutoff(set keys.KeySet) error {
 func resolveAdoptedKeys(feed AdoptedFeed, now time.Time) (keys.KeySet, error) {
 	observed := make([]keys.ObservedStatement, 0, len(feed.Statements))
 	for _, statement := range feed.Statements {
-		if statement.Kind != keys.KindNewFeedKey {
+		if statement.Kind != keys.KindNewFeedKey && statement.Kind != keys.KindFreeze {
 			return keys.KeySet{}, fmt.Errorf("%w: %s: this release does not apply kind %s", ErrAdoptedStatement, KeyStatementPath(statement), statement.Kind)
 		}
 		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: now})
@@ -437,8 +481,8 @@ func resolveAdoptedKeys(feed AdoptedFeed, now time.Time) (keys.KeySet, error) {
 	}
 	// The fork commits to Statement IDs, which do not cover signature lines. A
 	// statement that no longer counts has lost one, so the copy was altered.
-	if len(set.KeyHistoryStatements) != len(feed.Statements) {
-		return set, fmt.Errorf("%w: %d of the %d adopted statements count", ErrAdoptedStatement, len(set.KeyHistoryStatements), len(feed.Statements))
+	if count := len(set.KeyHistoryStatements) + len(freezeStatements(set)); count != len(feed.Statements) {
+		return set, fmt.Errorf("%w: %d of the %d adopted statements count", ErrAdoptedStatement, count, len(feed.Statements))
 	}
 	return set, nil
 }

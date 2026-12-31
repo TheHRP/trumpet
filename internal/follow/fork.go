@@ -145,7 +145,7 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	old.held, old.hasHeld = &verification, true
 	// A key statement can arrive before the index version that carries it.
 	set := keys.ResolveKeySet(verification.Root, old.heldObserved(), now)
-	if set.OK() && !set.Forked && set.HasFeedKey() && keySetContains(set, verification.KeySet) {
+	if set.OK() && !set.Forked && set.NamesFeedKey() && keySetContains(set, verification.KeySet) {
 		old.keySet, old.haveKeySet = set, true
 	}
 	held := old.currentHeld()

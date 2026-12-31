@@ -29,6 +29,9 @@ var (
 	// ErrNoFeedKeyNamed means the root verified and key history resolved, but
 	// no valid new-feed-key statement names a current feed key.
 	ErrNoFeedKeyNamed = errors.New("no feed key named")
+	// ErrFeedKeyFrozen means the last feed key named is frozen, so no record
+	// counts until the operator names a new one.
+	ErrFeedKeyFrozen = fmt.Errorf("%w since the last one was frozen", ErrNoFeedKeyNamed)
 	// ErrDHTUnavailable means DHT lookups kept failing. It is not evidence
 	// that a feed or statement is absent.
 	ErrDHTUnavailable = errors.New("DHT lookups failed")
@@ -140,6 +143,10 @@ type BootstrapResult struct {
 	// StatementItems holds every fetched item that AcceptStatementItem
 	// accepted, also when a later lookup failed.
 	StatementItems []StatementItem
+	// FreezeAnswers holds the trustees whose freeze slot gave an answer: an item
+	// with a good BEP 44 signature, or "not found". It is set also when a later
+	// lookup failed.
+	FreezeAnswers []ed25519.PublicKey
 }
 
 // Bootstrap takes a volunteer from the text of a feed address to a verified
@@ -230,8 +237,9 @@ func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResul
 	spare := maxOtherSlots - (len(slots) - len(signers.inForce))
 	var observed []bootstrapObserved
 	for len(slots) > 0 {
-		found, malformed, items, err := fetchBootstrapStatements(ctx, dht, result.Address, signers, slots)
+		found, malformed, items, answers, err := fetchBootstrapStatements(ctx, dht, result.Address, signers, slots)
 		result.StatementItems = append(result.StatementItems, items...)
+		result.FreezeAnswers = append(result.FreezeAnswers, answers...)
 		if err != nil {
 			return result, err
 		}
@@ -260,10 +268,13 @@ func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResul
 	}
 	result.Ignored = append(result.Ignored, bootstrapIgnored(set, order)...)
 
-	if !set.HasFeedKey() {
-		return result, ErrNoFeedKeyNamed
+	if set.HasFeedKey() {
+		return result, nil
 	}
-	return result, nil
+	if set.NamesFeedKey() {
+		return result, ErrFeedKeyFrozen
+	}
+	return result, ErrNoFeedKeyNamed
 }
 
 // resolveObserved resolves the statements of order. One that has no first-seen
@@ -320,10 +331,11 @@ type bootstrapAggregate struct {
 
 // fetchBootstrapStatements asks for the item in each of slots. After a
 // failed lookup it still returns what it found before it.
-func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, signers StatementSigners, slots []statementSlot) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
+func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, signers StatementSigners, slots []statementSlot) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, []ed25519.PublicKey, error) {
 	var observed []bootstrapObserved
 	var ignored []IgnoredStatement
 	var items []StatementItem
+	var answers []ed25519.PublicKey
 	for _, query := range slots {
 		source := StatementSource{
 			Origin: StatementFromDHT,
@@ -342,12 +354,17 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 		copy(key[:], query.signer)
 		value, sequence, signature, found, err := getBootstrapStatementItem(ctx, dht, key, salt)
 		if err != nil {
-			return observed, ignored, items, err
+			return observed, ignored, items, answers, err
+		}
+		item := Item{Key: key, Salt: salt, Sequence: sequence, Value: value, Signature: signature}
+		// Junk that the trustee signed says that nothing else is there. An item that
+		// the trustee did not sign says nothing.
+		if query.kind == keys.KindFreeze && (!found || item.Verify()) {
+			answers = append(answers, query.signer)
 		}
 		if !found {
 			continue
 		}
-		item := Item{Key: key, Salt: salt, Sequence: sequence, Value: value, Signature: signature}
 		accepted, err := AcceptStatementItem(item, address.RootHash, signers)
 		if err != nil {
 			ignored = append(ignored, IgnoredStatement{
@@ -359,7 +376,7 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 		observed = append(observed, bootstrapObserved{statement: accepted.Statement, source: source})
 		items = append(items, accepted)
 	}
-	return observed, ignored, items, nil
+	return observed, ignored, items, answers, nil
 }
 
 func getBootstrapStatementItem(ctx context.Context, dht swarm.DHT, key [keys.PublicKeySize]byte, salt []byte) ([]byte, int64, [keys.SignatureSize]byte, bool, error) {

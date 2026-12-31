@@ -1,16 +1,52 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/TheHRP/trumpet/internal/feed"
+	"github.com/TheHRP/trumpet/internal/follow"
+	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
+
+func TestFreezeIsPrinted(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, keys.PublicKeySize)
+	report := follow.FreezeReport{
+		Keys:    []keys.KeyFreeze{{Key: key, Operator: true, After: "the-cutoff", StatementID: "the-freeze"}},
+		Ignored: 2,
+		Changed: []follow.StatusChange{
+			{DatasetID: "d1", Name: "one\x1b", Before: index.StatusDeleted, After: index.StatusListed},
+			{DatasetID: "d2", Name: "two", Before: index.StatusListed},
+		},
+	}
+	show := func() string {
+		var stdout, stderr bytes.Buffer
+		printFollowEvent(follow.Event{Kind: follow.EventFreezeApplied, Freeze: report}, &stdout, &stderr)
+		if stderr.Len() != 0 {
+			t.Errorf("stderr = %q", stderr.String())
+		}
+		return stdout.String()
+	}
+	want := "FREEZE: the trustees froze operator key " + keys.EncodePublicKey(key) + ": nothing it signed after entry the-cutoff counts (statement the-freeze)\n" +
+		"FREEZE: entries now ignored: 2; datasets with another status: 2; a freeze erases nothing\n" +
+		"FREEZE: dataset d1 (one\\u001b): listed, was deleted\n" +
+		"FREEZE: dataset d2 (two): not listed, was listed\n"
+	if got := show(); got != want {
+		t.Errorf("got\n%swant\n%s", got, want)
+	}
+	report.CutoffMissing = true
+	report.Changed = slices.Repeat(report.Changed, maxForkEntries)
+	if got := show(); !strings.Contains(got, "does not have that entry") || !strings.Contains(got, "FREEZE: and 20 more\n") {
+		t.Errorf("got\n%s", got)
+	}
+}
 
 // Three trustees sign one freeze on three machines and each makes an item. A
 // fourth machine, with no key, puts the three into the DHT.
@@ -35,7 +71,8 @@ func TestFreezeIsPutByAMachineWithNoKey(t *testing.T) {
 		path = signed
 	}
 	shown := run("keys", "show", path, "--root", f.rootPath, "--statement", f.statement)
-	for _, want := range []string{"kind: freeze (freeze)", "feed after: ", "operator after: ", "threshold: met (3 trustee signatures, need 3)"} {
+	for _, want := range []string{"kind: freeze (freeze)", "feed after: ", "operator after: ", "threshold: met (3 trustee signatures, need 3)",
+		"ignores all entries that the named key signed after", "refuse every new index under this feed key", "deletes that this operator key signed after that entry are undone"} {
 		if !strings.Contains(shown, want) {
 			t.Fatalf("keys show lacks %q:\n%s", want, shown)
 		}

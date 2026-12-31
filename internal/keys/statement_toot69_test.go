@@ -141,7 +141,7 @@ func TestFreezeFieldForms(t *testing.T) {
 
 // TestSideStatementsDoNotChangeTheKeySet puts authorised side statements at
 // the sequence of the next chain statement. They neither fork key history nor
-// end it.
+// end it. The freeze is of a feed key that has been replaced.
 func TestSideStatementsDoNotChangeTheKeySet(t *testing.T) {
 	root := toot21MustRoot(t)
 	now := time.Unix(1_800_000_000, 0)
@@ -163,12 +163,13 @@ func TestSideStatementsDoNotChangeTheKeySet(t *testing.T) {
 	got := keys.ResolveKeySet(root, append(chain, toot24Observation(freeze, now), toot24Observation(veto, now)), now)
 
 	reasons := toot24Reasons(got)
-	for _, reason := range []string{"freeze: not applied yet", "veto: not applied yet"} {
-		if !slices.Contains(reasons, reason) {
-			t.Errorf("reasons %q have no %q", reasons, reason)
-		}
+	if !slices.Equal(reasons, []string{"veto: not applied yet"}) {
+		t.Errorf("reasons = %q, want only the veto", reasons)
 	}
-	got.Ignored = want.Ignored
+	if len(got.Freezes) != 1 {
+		t.Errorf("%d keys are frozen, want 1", len(got.Freezes))
+	}
+	got.Ignored, got.Freezes = want.Ignored, want.Freezes
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("side statements changed the key set:\n%+v\nwant\n%+v", got, want)
 	}

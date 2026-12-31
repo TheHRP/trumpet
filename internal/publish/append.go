@@ -526,6 +526,14 @@ func (r *appendRun) stage() error {
 	if err := index.CheckAppendOnly(r.verified.Log, staged.Log); err != nil {
 		return fmt.Errorf("publish: new index is not an append-only extension: %w", err)
 	}
+	if err := currentFeedKey(staged.KeySet); err != nil {
+		return err
+	}
+	for i, entry := range staged.Log.EntryInfo[len(r.verified.Log.Entries):] {
+		if !entry.OK() {
+			return fmt.Errorf("publish: append entry %d would have no effect: %s", i+1, entry.Reason)
+		}
+	}
 	r.staged = staged
 	r.finalState = staged.Log.State()
 	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)

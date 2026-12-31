@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -78,6 +79,11 @@ type LogEntry struct {
 	Authorized      bool
 	Ignored         bool
 	Reason          string
+	// Frozen is set on an ignored entry that would count without a freeze.
+	Frozen bool
+
+	// signer is the feed or operator key whose signature the entry rests on.
+	signer ed25519.PublicKey
 }
 
 // VerifiedEntry is an alias for LogEntry.
@@ -140,8 +146,14 @@ type Log struct {
 	Head         string
 	Valid        bool
 	Err          error
+	// UnplacedFreezes holds the freezes whose cutoff is not in this log. The
+	// check does not guess a place, so they make no entry ignored: IgnoreNew and
+	// RestsOnUnplacedFreeze are for the client that knows what it held before.
+	UnplacedFreezes []keys.KeyFreeze
 
 	locations []entryLocation
+	// earlier has the entries before this stretch of a fork's log.
+	earlier []entryLocation
 	// startsAtEntry means StartingHash is an entry of an older stretch of the
 	// same log, as after a fork's cutoff, and not a root Statement ID.
 	startsAtEntry bool
@@ -578,6 +590,7 @@ type logPositionedFeedKey struct {
 func authorizeLogEntries(log *Log, set keys.KeySet) error {
 	log.EntryInfo = nil
 	log.Ignored = nil
+	log.UnplacedFreezes = nil
 	if set.Err != nil {
 		return set.Err
 	}
@@ -587,6 +600,7 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 		return err
 	}
 
+	freezes := log.placeFreezes(set.Freezes)
 	log.EntryInfo = make([]LogEntry, 0, len(log.Entries))
 	log.Ignored = nil
 	for i, entry := range log.Entries {
@@ -609,27 +623,135 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 		}
 
 		reason := entryAuthorizationIgnoredReason(entry, position, terms, set.OperatorKey, set.TrusteeKeys)
-		if reason != "" {
+		if reason == "" {
+			status.Authorized = true
+			status.signer = set.OperatorKey
+			if entry.Kind == KindAdd {
+				status.signer = feedKeyAtLogPosition(terms, position)
+			}
+			for _, freeze := range freezes {
+				if freeze.position < position && status.signedBy(freeze.KeyFreeze) {
+					status.freeze(fmt.Sprintf("%s: signed after the cutoff of a freeze of its key", entry.Kind))
+					break
+				}
+			}
+		} else {
 			status.Ignored = true
 			status.Reason = reason
-			log.Ignored = append(log.Ignored, IgnoredEntry{
-				Entry:           entry,
-				Position:        position,
-				Number:          position,
-				Index:           i,
-				Segment:         status.Segment,
-				SegmentPosition: status.SegmentPosition,
-				Hash:            status.Hash,
-				Reason:          reason,
-			})
-		} else {
-			status.Authorized = true
+		}
+		if status.Ignored {
+			log.Ignored = append(log.Ignored, status.ignoredEntry())
 		}
 		log.EntryInfo = append(log.EntryInfo, status)
 	}
 	log.Valid = true
 	log.Err = nil
 	return nil
+}
+
+func (e LogEntry) ignoredEntry() IgnoredEntry {
+	return IgnoredEntry{
+		Entry:           e.Entry,
+		Position:        e.Position,
+		Number:          e.Number,
+		Index:           e.Index,
+		Segment:         e.Segment,
+		SegmentPosition: e.SegmentPosition,
+		Hash:            e.Hash,
+		Reason:          e.Reason,
+	}
+}
+
+func (e *LogEntry) freeze(reason string) {
+	e.Authorized, e.Ignored, e.Frozen, e.Reason = false, true, true, reason
+}
+
+// signedBy reports whether the entry rests on the key that freeze names.
+func (e LogEntry) signedBy(freeze keys.KeyFreeze) bool {
+	return freeze.Operator == (e.Entry.Kind != KindAdd) && publicKeyBytesEqual(e.signer, freeze.Key)
+}
+
+type placedFreeze struct {
+	keys.KeyFreeze
+	position int // of the cutoff
+}
+
+// placeFreezes finds the cutoff of each freeze, and leaves the freezes without
+// one in UnplacedFreezes. A cutoff before this stretch of the log is at 0.
+func (l *Log) placeFreezes(freezes []keys.KeyFreeze) []placedFreeze {
+	if len(freezes) == 0 {
+		return nil
+	}
+	positions := map[string]int{l.StartingHash: 0}
+	for _, location := range l.earlier {
+		positions[location.hash] = 0
+	}
+	for i, location := range l.locations {
+		positions[location.hash] = i + 1
+	}
+	if len(l.locations) == 0 { // a log built by hand
+		for i, entry := range l.Entries {
+			positions[entry.Hash()] = i + 1
+		}
+	}
+	var placed []placedFreeze
+	for _, freeze := range freezes {
+		if position, ok := positions[freeze.After]; ok {
+			placed = append(placed, placedFreeze{freeze, position})
+		} else {
+			l.UnplacedFreezes = append(l.UnplacedFreezes, freeze)
+		}
+	}
+	return placed
+}
+
+// unplacedFreezes returns the freezes without a place that name the key the entry
+// at a 1-based position rests on.
+func (l Log) unplacedFreezes(position int) []keys.KeyFreeze {
+	status, ok := l.StatusAt(position)
+	if !ok || !status.OK() {
+		return nil
+	}
+	var found []keys.KeyFreeze
+	for _, freeze := range l.UnplacedFreezes {
+		if status.signedBy(freeze) {
+			found = append(found, freeze)
+		}
+	}
+	return found
+}
+
+// RestsOnUnplacedFreeze reports whether the entry at a 1-based position counts
+// only as long as nobody knows on which side of a freeze's cutoff it is.
+func (l Log) RestsOnUnplacedFreeze(position int) bool {
+	return len(l.unplacedFreezes(position)) > 0
+}
+
+// HeldBack reports whether the entry at a 1-based position is one that IgnoreNew
+// ignored. It can still count, once the log has the cutoff.
+func (l Log) HeldBack(position int) bool {
+	status, ok := l.StatusAt(position)
+	return ok && status.Frozen && slices.ContainsFunc(l.UnplacedFreezes, status.signedBy)
+}
+
+// IgnoreNew ignores the entries by a key with an unplaced freeze that isNew
+// reports as new to this client since that freeze. The others keep their effect.
+// It changes l only, not the logs that share its entries.
+func (l *Log) IgnoreNew(isNew func(entryHash string, freeze keys.KeyFreeze) bool) {
+	if len(l.UnplacedFreezes) == 0 {
+		return
+	}
+	l.EntryInfo = slices.Clone(l.EntryInfo)
+	l.Ignored = nil
+	for i := range l.EntryInfo {
+		status := &l.EntryInfo[i]
+		if slices.ContainsFunc(l.unplacedFreezes(i+1), func(freeze keys.KeyFreeze) bool { return isNew(status.Hash, freeze) }) {
+			status.freeze(fmt.Sprintf("%s: new since a freeze of its key whose cutoff is not in this log", status.Entry.Kind))
+		}
+		if status.Ignored {
+			l.Ignored = append(l.Ignored, status.ignoredEntry())
+		}
+	}
 }
 
 func positionFeedKeysForLog(log *Log, set keys.KeySet) ([]logPositionedFeedKey, error) {

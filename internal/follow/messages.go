@@ -835,7 +835,7 @@ func (f *Follower) listen(infoHash [20]byte) {
 
 // syncMessages gives the message side the state a check ended with.
 func (f *Follower) syncMessages() {
-	if f.messages == nil || !f.haveKeySet || !f.keySet.HasFeedKey() {
+	if f.messages == nil || !f.haveKeySet || !f.keySet.NamesFeedKey() {
 		return
 	}
 	var adopted [][20]byte
@@ -870,11 +870,9 @@ func (f *Follower) storePeerStatements(messages *recordMessages) {
 	if len(arrived) > 0 {
 		f.emitUpkeep("record a key statement", f.acceptStatements(items, nil, f.now()))
 	}
-	if len(arrived) > 0 && f.haveRoot {
-		if set := keys.ResolveKeySet(f.root, f.heldObserved(), f.now()); set.OK() {
-			f.applyKeySet(set)
-			f.syncMessages()
-		}
+	if len(arrived) > 0 {
+		f.resolveHeld()
+		f.syncMessages()
 	}
 	f.mu.Unlock()
 	f.flushEvents()
