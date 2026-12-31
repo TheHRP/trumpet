@@ -347,7 +347,8 @@ Under this layout:
 - A dataset listed by two feeds is stored once at `<data directory>/<dataset ID>/` and seeded in both swarms. It counts once against each feed's budget. Neither feed subsidises the other, and the sum of budgets is a conservative bound on disk use.
 - A signed delete from one feed marks the dataset deleted for that feed at once. The swarm is per dataset ID, so a copy held for another feed is still seeded and counts for both. The dataset stays active while any other followed feed still lists it. It moves to `quarantine/` only when no followed feed lists it, and then seeding stops. A later entry in any of those feeds, including a fork, moves it back and verifies it before seeding. If several feeds have deletes pending, the physical erase waits for the latest applicable 30-day timer. This can only delay an erase. Local drop still acts at once. An emergency erase acts at once only when no other followed feed lists the dataset or has its own delete of it still waiting (TOOT-72, [Emergency erase and local drop](#emergency-erase-and-local-drop)). If another feed's index cannot be read, the client waits rather than guessing that the dataset is unreferenced.
 - An eviction for one feed never takes a dataset that another followed feed wants. It may take one that others only list. It uses the allowance of the feed it is for.
-- Until a followed feed's index is known in this run, no dataset is quarantined, erased after a delete, or evicted for another feed: it might be listed there. This does not cover a feed whose `follow` command has not been repeated since a restart.
+- Until a followed feed's index is known in this run, no dataset is quarantined, erased after a delete, or evicted for another feed: it might be listed there.
+- After a start, a feed whose folder is in `feeds/` but whose `follow` command has not been repeated may still come back. For the first hour of a run, while there is such a folder, nothing is erased after a delete and no eviction is started. Otherwise a dataset that only that feed kept could be erased minutes after a restart, because the 30 days of the other feed's delete are long over. After that hour, a feed that is not followed protects nothing. A quarantine still begins at once, and ends when the feed comes back.
 - The holder samples and the rescue of a dataset that no followed feed lists stay in the state cache, because after a restart its feed may not be followed again yet.
 - Whether a dataset is refused for a bad torrent is decided per feed, because the size in one feed's add entry must not keep another feed from holding the dataset.
 - One hold step serves all feeds. It runs the plan of one feed at a time, so two feeds never decide about the same copy at once. Announces, holder samples, audits, self-checks and stop-and-checks are shared; the 4 download places are per feed.
@@ -801,7 +802,7 @@ The dataset is erased when 30 days have passed both now and at the start of the 
 
 One function erases, and it reads the first-seen time and the clock again just before it does. It erases nothing when a newer index has been adopted since, when another feed check has started since, or when a peer has named one that the client could not get yet. It removes every copy: the quarantine copy, any partial download, and the active folder if it could not be moved. This is not an eviction: it needs no verified holders and uses none of the eviction allowance.
 
-With [more than one feed](#more-than-one-feed-question-6), a dataset is taken down only when no followed feed still lists it. It is erased when the wait of every feed that took it down has ended and each of these feeds has completed a check since, with nothing newer known. A folder under `feeds/` that an earlier run left does not make a feed followed, and does not hold back an erase. A dataset in quarantine that no followed feed's log knows is reported once and left alone, with no erase timer.
+With [more than one feed](#more-than-one-feed-question-6), a dataset is taken down only when no followed feed still lists it. It is erased when the wait of every feed that took it down has ended and each of these feeds has completed a check since, with nothing newer known. A folder under `feeds/` that an earlier run left does not make a feed followed, and holds back an erase only in the [first hour](#more-than-one-feed-question-6) of a run. A dataset in quarantine that no followed feed's log knows is reported once and left alone, with no erase timer.
 
 #### Announces and holder samples
 
@@ -3468,6 +3469,7 @@ Every number below is a first guess to be tuned against a real swarm.
 | Wait of `trumpet drop` for the running client | 30 seconds |
 | Wait of a second `trumpet follow` for the running client's first answer | 30 seconds |
 | Interval at which a running client looks for follow requests | 1 second |
+| Wait after a start for feeds that were followed before, before an erase after a delete or an eviction | 1 hour |
 | Failed erases before a local drop reports the failure | 3 |
 | Index-record message send interval | 30 seconds per peer address, newest record coalesced |
 | Replaced index version kept open for record messages | 1 minute, only while peers that support the message are connected |

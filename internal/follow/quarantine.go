@@ -245,6 +245,9 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 			action = waitToErase
 		}
 	}
+	if action == eraseNow && h.awaitsFeeds() {
+		action = waitToErase
+	}
 	return action, until, nil
 }
 

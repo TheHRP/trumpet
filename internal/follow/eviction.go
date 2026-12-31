@@ -78,6 +78,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	if ctx.Err() != nil || len(h.evicting) > 0 || h.stopped != nil && (h.stopped.by != h || h.stopped.ledger == nil) {
 		return fetch, false // one eviction at a time
 	}
+	if h.stopped == nil && h.awaitsFeeds() {
+		return fetch, false // a feed that comes back may want the victim
+	}
 	h.victims = nil
 
 	id := h.state.Replacement(h.feed)

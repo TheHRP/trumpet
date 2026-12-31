@@ -2,6 +2,8 @@ package follow
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -37,6 +39,13 @@ func withStatus(status index.DatasetStatus, datasets ...index.Dataset) heldLog {
 	return log
 }
 
+// sees records when a delete was first seen, as a follower does when it adopts an index.
+func (v *volunteer) sees(log heldLog, id string) {
+	v.f.t.Helper()
+	_, err := v.holder.orderSeen(log.orders[id])
+	v.f.check(err)
+}
+
 // A copy stays while any followed feed lists the dataset, and is erased after the
 // wait of the feed that took it down last.
 func TestADeleteInOneFeedLeavesTheCopyOfAnother(t *testing.T) {
@@ -53,6 +62,7 @@ func TestADeleteInOneFeedLeavesTheCopyOfAnother(t *testing.T) {
 	v.wantHeld(id)
 
 	v.checkFeed(other, checked(listed))
+	v.sees(deleted, id)
 	v.checkFeed(v.holder, checked(deleted))
 	f.clock.Advance(40 * day)
 	v.checkFeed(v.holder, checked(deleted))
@@ -101,6 +111,50 @@ func TestAnotherFeedRestoresAQuarantinedDataset(t *testing.T) {
 	v.wantHeld(id)
 	if len(v.client.fetched) != 1 {
 		t.Errorf("fetched %v, want one download", v.client.fetched)
+	}
+}
+
+// After a restart, a feed whose command has not been given again has an hour to come
+// back before a delete in another feed erases what it lists.
+func TestAnEraseWaitsForAFeedToComeBack(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	deleted := withStatus(index.StatusDeleted, f.datasets...)
+	checked := func() heldLog { deleted.checked = f.clock.Now(); return deleted }
+	for _, feed := range []string{"feed", "second"} {
+		f.check(os.MkdirAll(filepath.Join(v.dir, "feeds", feed), 0o700))
+	}
+	other := v.second(roomForAll)
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets...))
+	v.checkFeed(other, withStatus(index.StatusListed, f.datasets...))
+	v.sees(deleted, id)
+	v.checkFeed(v.holder, checked())
+	f.clock.Advance(40 * day)
+	v.checkFeed(v.holder, checked())
+	v.wantHeld(id)
+
+	// The first feed alone. Its 30 days are long over.
+	v.restart()
+	v.checkFeed(v.holder, checked())
+	v.wantQuarantined(id)
+	f.clock.Advance(FeedReturnWait - time.Second)
+	v.checkFeed(v.holder, checked())
+	v.wantQuarantined(id)
+	v.checkFeed(v.second(roomForAll), withStatus(index.StatusListed, f.datasets...))
+	v.wantHeld(id)
+
+	// When it does not come back, the erase goes on.
+	v.restart()
+	v.checkFeed(v.holder, checked())
+	v.wantQuarantined(id)
+	f.clock.Advance(FeedReturnWait)
+	v.checkFeed(v.holder, checked())
+	if v.onDisk(id) {
+		t.Error("still on disk")
+	}
+	if len(v.client.fetched) != 0 {
+		t.Errorf("fetched %v again", v.client.fetched)
 	}
 }
 
@@ -171,11 +225,13 @@ func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
 		name  string
 		known bool
 		wants bool
+		gone  bool
 		evict bool
 	}{
-		{"not planned yet", false, false, false},
-		{"wanted", true, true, false},
-		{"listed but not wanted", true, false, true},
+		{"not planned yet", false, false, false, false},
+		{"wanted", true, true, false, false},
+		{"not back after a start", true, false, true, false},
+		{"listed but not wanted", true, false, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newHoldFixture(t, 14)
@@ -188,6 +244,10 @@ func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
 			}
 			if test.known {
 				v.checkFeed(other, withStatus(index.StatusListed, dataset))
+			}
+			if test.gone {
+				v.holder.began = f.clock.Now()
+				f.check(os.MkdirAll(filepath.Join(v.dir, "feeds", "third"), 0o700))
 			}
 			f.better(holdSize)
 			v.follow(f.datasets)

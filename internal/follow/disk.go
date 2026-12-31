@@ -14,6 +14,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
+// FeedReturnWait is how long after a start nothing is erased for a delete or evicted
+// while a feed that was followed before is not followed again. Its volunteer may not
+// have given its command yet, and it may list the dataset.
+const FeedReturnWait = time.Hour
+
 // DiskOptions configures a Disk.
 type DiskOptions struct {
 	Client swarm.FollowerClient
@@ -37,6 +42,8 @@ type Disk struct {
 	// feeds holds the followed feeds, and base does what belongs to none of them.
 	feeds []*holder
 	base  *holder
+	// began is when this hold step was made.
+	began time.Time
 	// calls runs a function on the goroutine that owns the fields. done is closed
 	// when that has ended.
 	calls chan func(context.Context)
@@ -105,7 +112,7 @@ func NewDisk(opts DiskOptions) *Disk {
 		opts.Clock = RealClock{}
 	}
 	d := &Disk{
-		store: opts.Store, client: opts.Client, clock: opts.Clock,
+		store: opts.Store, client: opts.Client, clock: opts.Clock, began: opts.Clock.Now(),
 		calls:      make(chan func(context.Context)),
 		done:       make(chan struct{}),
 		damaged:    make(map[string]bool),
@@ -218,6 +225,18 @@ func (d *Disk) listed(id string) bool {
 	return slices.ContainsFunc(d.feeds, func(feed *holder) bool {
 		_, exists := feed.byID()[id]
 		return exists
+	})
+}
+
+// awaitsFeeds reports whether a feed with a folder in feeds/ may still come back
+// after a start. See FeedReturnWait.
+func (d *Disk) awaitsFeeds() bool {
+	if store.ElapsedSince(d.began, d.clock.Now()) >= FeedReturnWait {
+		return false
+	}
+	addresses, err := d.store.FeedAddresses()
+	return err != nil || slices.ContainsFunc(addresses, func(address string) bool {
+		return !slices.ContainsFunc(d.feeds, func(feed *holder) bool { return feed.feed == address })
 	})
 }
 
