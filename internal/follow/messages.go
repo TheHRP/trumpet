@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -14,7 +15,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// The approved limits of the index-swarm record message. They bound parsing
+// The approved limits of the index-swarm messages. They bound parsing
 // and traffic only; nothing else in the client may read them.
 const (
 	// RecordMessageInterval is the least time between two messages from one
@@ -33,20 +34,30 @@ const (
 	// that support the message. A peer that was sent one just before the
 	// adoption can be sent the next inside it, with time left to deliver.
 	RetireDelay = time.Minute
+	// StatementMessages is how many key-statement messages one peer address can
+	// have accepted in a StatementWindow. The rest are dropped.
+	StatementMessages = 64
+	StatementWindow   = 10 * time.Minute
 
 	// recordSendInterval leaves a second for network jitter, so a message sent
 	// on time does not arrive early and get dropped.
 	recordSendInterval = RecordMessageInterval + time.Second
 	// maxQueuedMessages bounds messages that wait for the first check to end.
 	maxQueuedMessages = 64
+	// maxQueuedStatements does the same for key-statement messages, both before
+	// their check and between it and the store. A client restarts among several
+	// peers that each send everything they hold.
+	maxQueuedStatements = 16 * StatementMessages
 	// maxCandidateSources bounds the peers dialled for one candidate.
 	maxCandidateSources = 8
 )
 
-// recordMessages passes the DHT record between the peers of one feed's index
-// swarm. It decides nothing about the feed: a record that passes
-// feed.AcceptRecord becomes the candidate, and Follower.checkPeerRecord treats
-// that as it would one from the DHT.
+// recordMessages passes the DHT record and the key statements between the peers
+// of one feed's index swarm. It decides nothing about the feed: a record that
+// passes feed.AcceptRecord becomes the candidate, and Follower.checkPeerRecord
+// treats that as it would one from the DHT. A statement item that passes
+// feed.AcceptStatementItem is passed on, and goes to Follower.acceptStatements
+// like one from the DHT.
 //
 // The swarm client calls connected and received with its own locks held, so
 // mu is never held while calling the client.
@@ -70,11 +81,25 @@ type recordMessages struct {
 	peers     map[string]*messagePeer
 	candidate *feed.Record
 	sources   []string
+
+	statementQueue chan receivedMessage
+	signers        feed.StatementSigners
+	// items has the newest verified key-statement item of each target.
+	items map[string]feed.StatementItem
+	// verified has the items from peers that Follower.Run has yet to store.
+	verified []peerStatement
 }
 
 type receivedMessage struct {
 	peer    string
 	payload []byte
+	at      time.Time
+}
+
+// peerStatement is a verified key-statement item from a peer, and when it came.
+type peerStatement struct {
+	item feed.StatementItem
+	at   time.Time
 }
 
 // messagePeer is what is remembered about one peer address.
@@ -86,6 +111,12 @@ type messagePeer struct {
 	invalid      []time.Time
 	ignoredUntil time.Time
 	touched      time.Time
+
+	// passed has the signatures of the key-statement items this peer already
+	// has. It is nil until the peer says that it takes them.
+	passed        map[[64]byte]bool
+	statementsIn  []time.Time
+	statementsOut []time.Time
 }
 
 func newRecordMessages(client swarm.FollowerClient, clock Clock, root [32]byte) *recordMessages {
@@ -98,6 +129,9 @@ func newRecordMessages(client swarm.FollowerClient, clock Clock, root [32]byte) 
 		found:  make(chan struct{}, 1),
 		swarms: make(map[[20]byte]bool),
 		peers:  make(map[string]*messagePeer),
+
+		statementQueue: make(chan receivedMessage, maxQueuedStatements),
+		items:          make(map[string]feed.StatementItem),
 	}
 }
 
@@ -113,13 +147,17 @@ func signal(ch chan struct{}) {
 func (m *recordMessages) run(ctx context.Context) {
 	for {
 		var timer <-chan time.Time
-		if wait, waiting := m.sendDue(); waiting {
+		wait, waiting := m.sendDue()
+		if left, limited := m.sendStatements(); limited && (!waiting || left < wait) {
+			wait, waiting = left, true
+		}
+		if waiting {
 			timer = m.clock.After(wait)
 		}
 		m.mu.Lock()
-		var queue chan receivedMessage
+		var queue, statementQueue chan receivedMessage
 		if m.ready {
-			queue = m.queue
+			queue, statementQueue = m.queue, m.statementQueue
 		}
 		m.mu.Unlock()
 		select {
@@ -129,11 +167,13 @@ func (m *recordMessages) run(ctx context.Context) {
 		case <-m.wake:
 		case message := <-queue:
 			m.check(message)
+		case message := <-statementQueue:
+			m.checkStatement(message)
 		}
 	}
 }
 
-// listen registers the message on an index torrent that is about to open.
+// listen registers both messages on an index torrent that is about to open.
 func (m *recordMessages) listen(infoHash [20]byte) {
 	m.mu.Lock()
 	_, listening := m.swarms[infoHash]
@@ -146,7 +186,16 @@ func (m *recordMessages) listen(infoHash [20]byte) {
 			Connected: func(peer string) { m.connected(infoHash, peer) },
 			Received:  m.received,
 		})
+		_ = m.client.HandleMessages(infoHash, feed.StatementMessageName, &swarm.MessageHandler{
+			Connected: func(peer string) { m.takesStatements(infoHash, peer, true) },
+			Received:  m.receivedStatement,
+		})
 	}
+}
+
+func (m *recordMessages) stopListening(infoHash [20]byte) {
+	_ = m.client.HandleMessages(infoHash, feed.RecordMessageName, nil)
+	_ = m.client.HandleMessages(infoHash, feed.StatementMessageName, nil)
 }
 
 // close removes every registration.
@@ -156,7 +205,7 @@ func (m *recordMessages) close() {
 	m.swarms = make(map[[20]byte]bool)
 	m.mu.Unlock()
 	for infoHash := range swarms {
-		_ = m.client.HandleMessages(infoHash, feed.RecordMessageName, nil)
+		m.stopListening(infoHash)
 	}
 }
 
@@ -193,7 +242,12 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	}
 	m.mu.Unlock()
 	for _, infoHash := range closed {
-		_ = m.client.HandleMessages(infoHash, feed.RecordMessageName, nil)
+		m.stopListening(infoHash)
+	}
+	for _, infoHash := range adopted {
+		for _, peer := range m.client.MessagePeers(infoHash, feed.StatementMessageName) {
+			m.takesStatements(infoHash, peer, false)
+		}
 	}
 	if changed {
 		for _, infoHash := range adopted {
@@ -203,6 +257,117 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 		}
 	}
 	signal(m.wake)
+}
+
+// updateStatements takes the items the follower holds and the keys that count
+// as signers. Call it before update.
+func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, signers feed.StatementSigners) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signers = signers
+	for _, item := range items {
+		m.holdItem(item)
+	}
+}
+
+// holdItem keeps item if it is the newest for its target.
+func (m *recordMessages) holdItem(item feed.StatementItem) {
+	target := statementItemKey(item.Item)
+	if held, ok := m.items[target]; !ok || item.Item.Sequence > held.Item.Sequence {
+		m.items[target] = item
+	}
+}
+
+// takesStatements notes that a peer of an adopted index takes key-statement
+// messages. A new connection is sent everything again, because nothing says
+// that the client there still has it.
+func (m *recordMessages) takesStatements(infoHash [20]byte, address string, connected bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.swarms[infoHash] {
+		// update looks for the connected peers once the index is adopted.
+		return
+	}
+	peer := m.peer(address, m.clock.Now())
+	if connected || peer.passed == nil {
+		peer.passed = make(map[[64]byte]bool)
+		signal(m.wake)
+	}
+}
+
+// sendStatements sends each peer the held items it was not sent yet, freezes
+// and vetoes first, inside the number a receiver accepts. It returns the wait
+// until the next is allowed.
+func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
+	type outgoing struct {
+		address string
+		payload []byte
+	}
+	var allowed []outgoing
+	// As in sendDue, a second more than the receiver's window for jitter.
+	const window = StatementWindow + time.Second
+	m.mu.Lock()
+	now := m.clock.Now()
+	items := slices.SortedFunc(maps.Values(m.items), func(a, b feed.StatementItem) int {
+		if a.Kind.Side() != b.Kind.Side() {
+			if a.Kind.Side() {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(a.Item.Signature[:], b.Item.Signature[:])
+	})
+	for address, peer := range m.peers {
+		if peer.passed == nil {
+			continue
+		}
+		recent(&peer.statementsOut, now, window)
+		for _, item := range items {
+			if peer.passed[item.Item.Signature] {
+				continue
+			}
+			if len(peer.statementsOut) >= StatementMessages {
+				if left := window - now.Sub(peer.statementsOut[0]); !waiting || left < wait {
+					wait, waiting = left, true
+				}
+				break
+			}
+			peer.passed[item.Item.Signature] = true
+			if payload, err := feed.EncodeRecordMessage(item.Item); err == nil {
+				peer.statementsOut = append(peer.statementsOut, now)
+				allowed = append(allowed, outgoing{address, payload})
+			}
+		}
+	}
+	adopted := m.adopted()
+	m.mu.Unlock()
+	for _, message := range allowed {
+		m.send(adopted, feed.StatementMessageName, message.address, message.payload)
+	}
+	return wait, waiting
+}
+
+// adopted returns the open index torrents that were adopted. The caller holds
+// mu.
+func (m *recordMessages) adopted() [][20]byte {
+	var adopted [][20]byte
+	for infoHash, isAdopted := range m.swarms {
+		if isAdopted {
+			adopted = append(adopted, infoHash)
+		}
+	}
+	return adopted
+}
+
+// send sends one message to a peer. One peer can be in the old and the new
+// index swarm, and one message is enough. A peer in neither has gone, and gets
+// one if it comes back.
+func (m *recordMessages) send(adopted [][20]byte, name, address string, payload []byte) {
+	for _, infoHash := range adopted {
+		if m.client.SendMessage(infoHash, name, address, payload) == nil {
+			return
+		}
+	}
 }
 
 // connected makes the current record due to a peer of an adopted index.
@@ -240,21 +405,10 @@ func (m *recordMessages) sendDue() (wait time.Duration, waiting bool) {
 			allowed = append(allowed, address)
 		}
 	}
-	var adopted [][20]byte
-	for infoHash, isAdopted := range m.swarms {
-		if isAdopted {
-			adopted = append(adopted, infoHash)
-		}
-	}
+	adopted := m.adopted()
 	m.mu.Unlock()
 	for _, address := range allowed {
-		// One peer can be in the old and the new index swarm. One message is
-		// enough. A peer in neither has gone, and gets one if it comes back.
-		for _, infoHash := range adopted {
-			if m.client.SendMessage(infoHash, feed.RecordMessageName, address, payload) == nil {
-				break
-			}
-		}
+		m.send(adopted, feed.RecordMessageName, address, payload)
 	}
 	return wait, waiting
 }
@@ -286,6 +440,81 @@ func (m *recordMessages) received(address string, payload []byte) {
 	default:
 		// Too many peers at once. Another message or the DHT will do.
 	}
+}
+
+// receivedStatement is received for a key-statement message.
+func (m *recordMessages) receivedStatement(address string, payload []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.clock.Now()
+	peer := m.peer(address, now)
+	if now.Before(peer.ignoredUntil) {
+		return
+	}
+	if recent(&peer.statementsIn, now, StatementWindow); len(peer.statementsIn) >= StatementMessages {
+		return
+	}
+	peer.statementsIn = append(peer.statementsIn, now)
+	if len(payload) > feed.MaxRecordMessageSize {
+		peer.countInvalid(now)
+		return
+	}
+	select {
+	case m.statementQueue <- receivedMessage{peer: address, payload: payload, at: now}:
+	default:
+	}
+}
+
+// checkStatement decodes one key-statement message and runs the acceptance
+// check of an item from the DHT on it. An accepted one is passed on, if it is
+// the newest for its target, and left for Follower.Run to store.
+func (m *recordMessages) checkStatement(message receivedMessage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.clock.Now()
+	peer := m.peer(message.peer, now)
+	item, err := feed.DecodeRecordMessage(message.payload)
+	if err == nil {
+		held := m.items[statementItemKey(item)].Item
+		if held.Sequence == item.Sequence && held.Signature == item.Signature && bytes.Equal(held.Value, item.Value) {
+			if peer.passed != nil {
+				peer.passed[item.Signature] = true
+			}
+			return
+		}
+	}
+	var accepted feed.StatementItem
+	if err == nil {
+		accepted, err = feed.AcceptStatementItem(item, m.root, m.signers)
+	}
+	if err != nil {
+		// An honest peer can know a trustee this client has not heard of, or a
+		// newer statement format.
+		if !errors.Is(err, feed.ErrUnknownSigner) && !errors.Is(err, keys.ErrStatementVersion) {
+			peer.countInvalid(now)
+		}
+		return
+	}
+	if len(m.verified) >= maxQueuedStatements {
+		// Only the holder of a named key can fill this. The item is not passed
+		// on either, so a peer never gets one this client has not kept.
+		return
+	}
+	m.holdItem(accepted)
+	if peer.passed != nil {
+		peer.passed[item.Signature] = true
+	}
+	m.verified = append(m.verified, peerStatement{item: accepted, at: message.at})
+	signal(m.found)
+}
+
+// takeStatements returns the verified items from peers and forgets them.
+func (m *recordMessages) takeStatements() []peerStatement {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	verified := m.verified
+	m.verified = nil
+	return verified
 }
 
 // check decodes one message and runs the acceptance check of a record from
@@ -384,14 +613,21 @@ func (p *messagePeer) countInvalid(now time.Time) {
 // strike adds one to the strikes still in the window and reports whether that
 // makes enough of them.
 func strike(strikes *[]time.Time, now time.Time) bool {
-	*strikes = slices.DeleteFunc(*strikes, func(at time.Time) bool {
-		return now.Sub(at) >= MessageStrikeWindow
-	})
+	recent(strikes, now, MessageStrikeWindow)
 	*strikes = append(*strikes, now)
 	return len(*strikes) >= MessageStrikes
 }
 
-// PassRecords registers the record message on every index torrent opened from
+// recent drops the times that are no longer in the window before now. A time
+// after now is from before the clock was set back.
+func recent(times *[]time.Time, now time.Time, window time.Duration) {
+	*times = slices.DeleteFunc(*times, func(at time.Time) bool {
+		elapsed := now.Sub(at)
+		return elapsed < 0 || elapsed >= window
+	})
+}
+
+// PassRecords registers the record and key-statement messages on every index torrent opened from
 // now on. Run does this itself. Call it before a CheckOnce that Run will
 // follow: a connection made before the registration never carries the message.
 // Nothing is sent or read until Run starts.
@@ -430,7 +666,7 @@ func (f *Follower) startMessages(ctx context.Context) (*recordMessages, func()) 
 	}
 }
 
-// listen registers the record message on an index torrent before it opens.
+// listen registers the messages on an index torrent before it opens.
 // One-shot checks, and single checks without PassRecords, pass no records.
 func (f *Follower) listen(infoHash [20]byte) {
 	if f.messages != nil {
@@ -450,7 +686,20 @@ func (f *Follower) syncMessages() {
 	for infoHash := range f.retiring {
 		adopted = append(adopted, infoHash)
 	}
+	f.messages.updateStatements(f.statementItems, feed.SignersOf(f.root, f.keySet))
 	f.messages.update(f.keySet, f.keyCurrentRecord(), f.usableRecord(), adopted)
+}
+
+// storePeerStatements stores the verified statements that peers sent, each with
+// the time it arrived. A running check can hold it up; the statements were
+// already passed on by then.
+func (f *Follower) storePeerStatements(messages *recordMessages) {
+	f.mu.Lock()
+	for _, received := range messages.takeStatements() {
+		f.emitUpkeep("store a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
+	}
+	f.mu.Unlock()
+	f.flushEvents()
 }
 
 // checkPeerRecord adopts the index named by the newest record a peer sent. The

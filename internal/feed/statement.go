@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -67,14 +68,8 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 	}
 
 	public := key.PublicKey()
-	body := statement.SignedBytes()
 	var own, others []keys.Signature
-	seen := make(map[string]bool)
-	for _, signature := range statement.Signatures {
-		if signature.Err != nil || seen[string(signature.Signer)] || !keys.Verify(signature.Signer, body, signature.Bytes) {
-			continue
-		}
-		seen[string(signature.Signer)] = true
+	for _, signature := range validSignatures(statement) {
 		if bytes.Equal(signature.Signer, public) {
 			own = append(own, signature)
 		} else {
@@ -87,7 +82,6 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 	bySigner := func(s []keys.Signature) func(i, j int) bool {
 		return func(i, j int) bool { return bytes.Compare(s[i].Signer, s[j].Signer) < 0 }
 	}
-	sort.Slice(others, bySigner(others))
 
 	// Count up, so a file with many signature lines costs only the few
 	// encodings that fit.
@@ -115,6 +109,181 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 	return item, nil
 }
 
+// StatementSigners are the keys that count as signers of a feed's key
+// statements: the operator and trustee keys in force, then every other one the
+// root or key history names, the last named first. A key that was replaced can
+// still sign a valid freeze or veto.
+type StatementSigners struct {
+	Operators []ed25519.PublicKey
+	Trustees  []ed25519.PublicKey
+
+	seats int // how many of Trustees are in force
+}
+
+// SignersOf returns the statement signers of the feed with this root. The keys
+// in force are those of the first set, or the root's when there is none.
+func SignersOf(root keys.RootStatement, sets ...keys.KeySet) StatementSigners {
+	var signers StatementSigners
+	add := func(to *[]ed25519.PublicKey, public ed25519.PublicKey) {
+		if len(public) == keys.PublicKeySize && !hasKey(*to, public) {
+			*to = append(*to, public)
+		}
+	}
+	for _, set := range sets {
+		add(&signers.Operators, set.OperatorKey)
+		for _, trustee := range set.TrusteeKeys {
+			add(&signers.Trustees, trustee)
+		}
+	}
+	for _, set := range sets {
+		for _, statement := range slices.Backward(set.KeyHistoryStatements) {
+			switch statement.Kind {
+			case keys.KindNewOperatorKey:
+				add(&signers.Operators, statement.Operator)
+			case keys.KindNewTrustee:
+				add(&signers.Trustees, statement.Trustee)
+			}
+		}
+	}
+	add(&signers.Operators, root.OperatorKey)
+	for _, trustee := range root.TrusteeKeys {
+		add(&signers.Trustees, trustee)
+	}
+	signers.seats = len(root.TrusteeKeys)
+	return signers
+}
+
+func hasKey(publicKeys []ed25519.PublicKey, wanted []byte) bool {
+	return slices.ContainsFunc(publicKeys, func(public ed25519.PublicKey) bool { return bytes.Equal(public, wanted) })
+}
+
+// allowed reports whether public can sign a statement of kind. Nothing says
+// who signs an unknown kind, so any named key can.
+func (s StatementSigners) allowed(kind keys.StatementKind, public []byte) bool {
+	return (kind.SignedByOperator() || !kind.Known()) && hasKey(s.Operators, public) ||
+		!kind.SignedByOperator() && hasKey(s.Trustees, public)
+}
+
+// maxOtherSlots is the most lookups one feed check spends on keys that are not
+// in force.
+const maxOtherSlots = 8
+
+// statementSlot is one key-statement target: a signer and a kind.
+type statementSlot struct {
+	signer ed25519.PublicKey
+	kind   keys.StatementKind
+}
+
+// slots returns the targets one feed check looks up: every slot of the keys in
+// force, and up to maxOtherSlots of the other keys, which take turns.
+func (s StatementSigners) slots(turn int64) []statementSlot {
+	var current, others []statementSlot
+	add := func(publicKeys []ed25519.PublicKey, inForce int, kinds ...keys.StatementKind) {
+		for i, public := range publicKeys {
+			for _, kind := range kinds {
+				if i < inForce {
+					current = append(current, statementSlot{public, kind})
+				} else {
+					others = append(others, statementSlot{public, kind})
+				}
+			}
+		}
+	}
+	add(s.Operators, 1, keys.KindNewFeedKey, keys.KindVeto)
+	add(s.Trustees, s.seats, keys.KindNewTrustee, keys.KindNewOperatorKey, keys.KindFreeze)
+	for i := range min(maxOtherSlots, len(others)) {
+		next := (turn%int64(len(others))*maxOtherSlots + int64(i)) % int64(len(others))
+		current = append(current, others[next])
+	}
+	return current
+}
+
+// CheckStatement is the test every key statement passes before a client stores
+// it, whatever brought it: it is for the feed with this root, and a key named
+// for its kind has validly signed it. It does not ask for enough signatures,
+// because the rest can arrive later. The returned copy keeps one valid
+// signature line of each such key, sorted by signer, so nobody else can make a
+// stored statement grow.
+func CheckStatement(statement keys.Statement, root [32]byte, signers StatementSigners) (keys.Statement, error) {
+	if statement.StatementID() == "" {
+		return keys.Statement{}, keys.ErrStatementFormat
+	}
+	if statement.Feed != encodeItemBase32(root[:]) {
+		return keys.Statement{}, ErrStatementFeed
+	}
+	valid := validSignatures(statement)
+	if len(valid) == 0 {
+		return keys.Statement{}, keys.ErrSignatureInvalid
+	}
+	statement.Signatures = slices.DeleteFunc(valid, func(signature keys.Signature) bool {
+		return !signers.allowed(statement.Kind, signature.Signer)
+	})
+	if len(statement.Signatures) == 0 {
+		return keys.Statement{}, ErrUnknownSigner
+	}
+	return statement, nil
+}
+
+// validSignatures returns the first valid signature line of each signer, sorted
+// by signer.
+func validSignatures(statement keys.Statement) []keys.Signature {
+	body := statement.SignedBytes()
+	seen := make(map[string]bool)
+	var valid []keys.Signature
+	for _, signature := range statement.Signatures {
+		if signature.Err != nil || seen[string(signature.Signer)] || !keys.Verify(signature.Signer, body, signature.Bytes) {
+			continue
+		}
+		seen[string(signature.Signer)] = true
+		valid = append(valid, signature)
+	}
+	slices.SortFunc(valid, func(a, b keys.Signature) int { return bytes.Compare(a.Signer, b.Signer) })
+	return valid
+}
+
+// AcceptStatementItem runs the checks on a key-statement item from the DHT or a
+// peer: the BEP 44 signature before anything else, then the salt, the file, that
+// the item's own signer signed the statement, and CheckStatement. A kind this
+// version does not know is accepted under a kind code it does not know.
+// ErrUnknownSigner and keys.ErrStatementVersion are the two errors an honest
+// client that knows more than this one can cause.
+func AcceptStatementItem(item Item, root [32]byte, signers StatementSigners) (StatementItem, error) {
+	if !item.Verify() {
+		return StatementItem{}, ErrBadSignature
+	}
+	prefix := append([]byte(StatementSaltPrefix), root[:]...)
+	if len(item.Salt) != StatementSaltSize || !bytes.HasPrefix(item.Salt, prefix) {
+		return StatementItem{}, ErrWrongSalt
+	}
+	if item.Sequence < 1 {
+		return StatementItem{}, fmt.Errorf("%w: sequence %d", ErrInvalidItem, item.Sequence)
+	}
+	file, err := ParseStatementValue(item.Value)
+	if err != nil {
+		return StatementItem{}, err
+	}
+	statement, err := keys.ParseStatement(file)
+	if err != nil {
+		return StatementItem{}, err
+	}
+	code := item.Salt[StatementSaltSize-1]
+	if want, known := StatementKindCode(statement.Kind); known && want != code || !known && code <= lastKindCode {
+		return StatementItem{}, fmt.Errorf("%w: a %q statement under kind code %d", ErrWrongSalt, string(statement.Kind), code)
+	}
+	if !statement.CheckSignatures().Contains(item.Key[:]) {
+		return StatementItem{}, ErrNotSigner
+	}
+	if !signers.allowed(statement.Kind, item.Key[:]) {
+		return StatementItem{}, ErrUnknownSigner
+	}
+	statement, err = CheckStatement(statement, root, signers)
+	if err != nil {
+		return StatementItem{}, err
+	}
+	item = item.Clone()
+	return StatementItem{Item: item, Statement: statement, Signer: item.Key[:], Kind: statement.Kind}, nil
+}
+
 // PutStatementItem puts a ready-made key-statement item. It needs no private
 // key: the offline signer already signed both the statement file and the
 // BEP 44 item. Verification of the statement itself stays in internal/keys.
@@ -138,7 +307,7 @@ func PutStatementItem(ctx context.Context, dht swarm.DHT, item Item) error {
 // the feed whose root Statement ID is root and returns the parsed statements.
 // With no kinds it queries every version-1 kind; a caller following the
 // lookup plan passes the kind or kinds that signer can publish: new-feed-key
-// for the operator, and new-trustee and new-operator-key for a trustee. A
+// and veto for the operator, and the other three for a trustee. A
 // missing item is skipped. Statement authorization and key-history checks
 // stay in internal/keys.
 func GetStatementItems(ctx context.Context, dht swarm.DHT, root [32]byte, signer ed25519.PublicKey, kinds ...keys.StatementKind) ([]keys.Statement, error) {
@@ -153,6 +322,8 @@ func GetStatementItems(ctx context.Context, dht swarm.DHT, root [32]byte, signer
 			keys.KindNewFeedKey,
 			keys.KindNewTrustee,
 			keys.KindNewOperatorKey,
+			keys.KindFreeze,
+			keys.KindVeto,
 		}
 	}
 	var statements []keys.Statement

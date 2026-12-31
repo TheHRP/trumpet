@@ -295,8 +295,8 @@ func TestRunFollowsTheFeedEveryThirtyMinutes(t *testing.T) {
 	f.requireOnlyVersion(t, secondHash)
 	client.set(func(c *loopClient) {
 		// One operator item, two items for each of five trustees, one record.
-		if c.gets != 12 {
-			t.Errorf("one interval made %d lookups, want 12", c.gets)
+		if c.gets != 18 {
+			t.Errorf("one interval made %d lookups, want 18", c.gets)
 		}
 	})
 

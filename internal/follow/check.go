@@ -343,7 +343,7 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		err    error
 	)
 	if f.haveRoot {
-		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now)
+		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.checks)
 	} else {
 		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}
@@ -364,13 +364,6 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 			}
 		}
 	}
-	flushErr := f.flushStagedFirstSeen(staged, now)
-	if err == nil {
-		err = flushErr
-	} else if flushErr != nil {
-		err = errors.Join(err, flushErr)
-	}
-
 	// A root and root item remain usable even if a later bootstrap step (for
 	// example, no feed key named) fails.
 	if len(result.Root.Bytes()) > 0 && keys.VerifyRootStatement(f.address, result.Root.Bytes()) {
@@ -388,20 +381,17 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		if result.KeySet.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
 			f.keySet = mergeForkedKeySet(f.keySet, result.KeySet)
 			if errors.Is(err, feed.ErrNoFeedKeyNamed) {
-				err = flushErr
+				err = nil
 			}
 		} else {
 			f.keySet = result.KeySet
 		}
 		f.haveKeySet = true
 		f.noteKeyHistory()
-		for _, statement := range f.keySet.KeyHistoryStatements {
-			if statement.BelongsToFeed(f.address) {
-				f.saveStatementText(f.rememberStatement(statement))
-			}
-		}
 	}
-	f.saveStatementItems(result.StatementItems)
+	if acceptErr := f.acceptStatements(result.StatementItems, nil, now); acceptErr != nil {
+		err = errors.Join(err, acceptErr)
+	}
 
 	// The root item is a rebuildable locator cache. Recover it best-effort
 	// without making its absence block the key refresh above.

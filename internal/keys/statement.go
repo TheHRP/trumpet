@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,7 +74,7 @@ var (
 	ErrSignatureInvalid = errors.New("keys: signature does not verify")
 )
 
-// StatementKind is the kind field of a key statement. Only the three
+// StatementKind is the kind field of a key statement. Only the five
 // version-1 kinds have a meaning; an unknown kind is preserved, reported and
 // never acted on.
 type StatementKind string
@@ -85,7 +87,32 @@ const (
 	// KindNewOperatorKey names a new operator key. Three trustee keys give the
 	// delayed form; four or more give the immediate form.
 	KindNewOperatorKey StatementKind = "new-operator-key"
+	// KindFreeze freezes the feed key, the operator key or both from a cutoff
+	// entry on. It needs a majority of the trustee keys.
+	KindFreeze StatementKind = "freeze"
+	// KindVeto cancels the delayed statement its previous field names. It
+	// needs one operator key.
+	KindVeto StatementKind = "veto"
 )
+
+// Side reports whether k is a side statement. A side statement carries the
+// sequence after the statement its previous field names, but takes no place in
+// the chain: several may hang from one statement, and the next chain statement
+// ignores them.
+func (k StatementKind) Side() bool {
+	return k == KindFreeze || k == KindVeto
+}
+
+// SignedByOperator reports whether k is authorised by an operator key rather
+// than by trustee keys.
+func (k StatementKind) SignedByOperator() bool {
+	return k == KindNewFeedKey || k == KindVeto
+}
+
+// Majority returns how many of a feed's trustees sign a freeze.
+func Majority(trustees int) int {
+	return trustees/2 + 1
+}
 
 // String returns the exact kind value used in the statement body.
 func (k StatementKind) String() string {
@@ -95,7 +122,7 @@ func (k StatementKind) String() string {
 // Known reports whether k is one of the version-1 kinds.
 func (k StatementKind) Known() bool {
 	switch k {
-	case KindNewFeedKey, KindNewTrustee, KindNewOperatorKey:
+	case KindNewFeedKey, KindNewTrustee, KindNewOperatorKey, KindFreeze, KindVeto:
 		return true
 	default:
 		return false
@@ -117,6 +144,10 @@ func (k StatementKind) Name() string {
 		return "new trustee"
 	case KindNewOperatorKey:
 		return "new operator key"
+	case KindFreeze:
+		return "freeze"
+	case KindVeto:
+		return "veto"
 	default:
 		return "unknown kind"
 	}
@@ -184,13 +215,17 @@ type Statement struct {
 	Previous string
 	Kind     StatementKind
 
-	// Kind-specific fields. Only the fields for Kind have a meaning.
-	FeedKey    ed25519.PublicKey
-	After      string
-	Trustee    ed25519.PublicKey
-	Replaces   ed25519.PublicKey
-	Operator   ed25519.PublicKey
-	Activation Activation
+	// Kind-specific fields. Only the fields for Kind have a meaning. A freeze
+	// names FeedKey, Operator or both, each with its cutoff: the last entry
+	// that key may have signed.
+	FeedKey       ed25519.PublicKey
+	After         string
+	Trustee       ed25519.PublicKey
+	Replaces      ed25519.PublicKey
+	Operator      ed25519.PublicKey
+	Activation    Activation
+	FeedAfter     string
+	OperatorAfter string
 
 	// ExtraFields holds fields this version does not define for Kind, in their
 	// original order. They are ignored for authorization and preserved for
@@ -354,6 +389,32 @@ func NewOperatorKeyStatement(feed string, sequence uint64, previous string, oper
 		return Statement{}, err
 	}
 	return statement, nil
+}
+
+// NewFreezeStatement builds an unsigned freeze that hangs from previous, the
+// last key statement its signers trust, whose sequence is sequence - 1. Either
+// key, with its cutoff, may be left out, but not both.
+func NewFreezeStatement(feed string, sequence uint64, previous string, feedKey ed25519.PublicKey, feedAfter string, operator ed25519.PublicKey, operatorAfter string) (Statement, error) {
+	statement, err := NewStatement(KindFreeze, feed, sequence, previous)
+	if err != nil {
+		return Statement{}, err
+	}
+	statement.FeedKey = clonePublicKey(feedKey)
+	statement.FeedAfter = feedAfter
+	statement.Operator = clonePublicKey(operator)
+	statement.OperatorAfter = operatorAfter
+	if err := validateStatementKindFields(statement); err != nil {
+		return Statement{}, err
+	}
+	return statement, nil
+}
+
+// NewVetoStatement builds an unsigned veto of the statement given.
+func NewVetoStatement(vetoed Statement) (Statement, error) {
+	if vetoed.Sequence == math.MaxUint64 {
+		return Statement{}, fmt.Errorf("%w: no sequence follows %d", ErrStatementSequence, vetoed.Sequence)
+	}
+	return NewStatement(KindVeto, vetoed.Feed, vetoed.Sequence+1, vetoed.StatementID())
 }
 
 // SignedBytes returns the exact statement body: the version line, the body
@@ -607,13 +668,13 @@ func (s Statement) Authorize(currentOperator ed25519.PublicKey, currentTrustees 
 	}
 
 	switch s.Kind {
-	case KindNewFeedKey:
+	case KindNewFeedKey, KindVeto:
 		authorization.RequiredTrustees = 0
 		if containsPublicKey(check.Valid, currentOperator) {
 			authorization.Authorized = true
 			return authorization, nil
 		}
-		authorization.Reason = "new feed key: operator signature required"
+		authorization.Reason = s.Kind.Name() + ": operator signature required"
 		return authorization, &AuthorizationError{
 			Kind:   s.Kind,
 			Reason: authorization.Reason,
@@ -659,6 +720,22 @@ func (s Statement) Authorize(currentOperator ed25519.PublicKey, currentTrustees 
 				Reason: authorization.Reason,
 				Err:    ErrUnauthorized,
 			}
+		}
+
+	case KindFreeze:
+		count := s.countTrusteesInCheck(check, currentTrustees)
+		authorization.TrusteeSignatures = count
+		authorization.TrusteeCount = count
+		authorization.RequiredTrustees = Majority(len(currentTrustees))
+		if count >= authorization.RequiredTrustees {
+			authorization.Authorized = true
+			return authorization, nil
+		}
+		authorization.Reason = fmt.Sprintf("freeze: %d trustee signatures, need %d", count, authorization.RequiredTrustees)
+		return authorization, &AuthorizationError{
+			Kind:   s.Kind,
+			Reason: authorization.Reason,
+			Err:    ErrUnauthorized,
 		}
 
 	default:
@@ -998,9 +1075,44 @@ func (s *Statement) parseKindFields(fields []StatementField) (int, error) {
 		s.Activation = activation
 		return 2, nil
 
+	case KindFreeze:
+		count := 0
+		pair := func(keyName, afterName string) (ed25519.PublicKey, string, error) {
+			if len(fields) < count+2 || fields[count].Name != keyName || fields[count+1].Name != afterName {
+				return nil, "", nil
+			}
+			public, err := ParsePublicKey(fields[count].Value)
+			if err != nil {
+				return nil, "", fmt.Errorf("%w: freeze %s: %v", ErrStatementFieldOrder, keyName, err)
+			}
+			after, err := parseStatementIDField(fields[count+1].Value)
+			if err != nil {
+				return nil, "", fmt.Errorf("%w: freeze %s: %v", ErrStatementAfter, afterName, err)
+			}
+			count += 2
+			return public, after, nil
+		}
+		var err error
+		if s.FeedKey, s.FeedAfter, err = pair("feed-key", "feed-after"); err != nil {
+			return 0, err
+		}
+		if s.Operator, s.OperatorAfter, err = pair("operator", "operator-after"); err != nil {
+			return 0, err
+		}
+		if count == 0 {
+			return 0, fmt.Errorf("%w: freeze needs feed-key and feed-after, or operator and operator-after", ErrStatementFieldOrder)
+		}
+		for _, field := range fields[count:] {
+			if freezeFields[field.Name] {
+				return 0, fmt.Errorf("%w: freeze %s", ErrStatementFieldOrder, field.Name)
+			}
+		}
+		return count, nil
+
 	default:
-		// An unknown kind has no known kind-specific fields. Everything after
-		// the common fields is unknown and stays signed.
+		// A veto has no kind-specific fields, and an unknown kind has none this
+		// version knows. Everything after the common fields is unknown and
+		// stays signed.
 		return 0, nil
 	}
 }
@@ -1106,6 +1218,13 @@ func (s Statement) bodyBytes() ([]byte, error) {
 		body.WriteString(EncodePublicKey(s.Operator))
 		body.WriteString(" activation=")
 		body.WriteString(string(s.Activation))
+	case KindFreeze:
+		if len(s.FeedKey) != 0 {
+			fmt.Fprintf(&body, " feed-key=%s feed-after=%s", EncodePublicKey(s.FeedKey), s.FeedAfter)
+		}
+		if len(s.Operator) != 0 {
+			fmt.Fprintf(&body, " operator=%s operator-after=%s", EncodePublicKey(s.Operator), s.OperatorAfter)
+		}
 	}
 	for _, field := range s.ExtraFields {
 		body.WriteByte(' ')
@@ -1181,9 +1300,31 @@ func validateStatementKindFields(statement Statement) error {
 		if !statement.Activation.valid() {
 			return fmt.Errorf("%w: %q", ErrStatementActivation, string(statement.Activation))
 		}
+	case KindFreeze:
+		if len(statement.FeedKey) == 0 && len(statement.Operator) == 0 {
+			return fmt.Errorf("%w: freeze names no key", ErrStatementFieldOrder)
+		}
+		for _, frozen := range []struct {
+			name  string
+			key   ed25519.PublicKey
+			after string
+		}{{"feed", statement.FeedKey, statement.FeedAfter}, {"operator", statement.Operator, statement.OperatorAfter}} {
+			if len(frozen.key) == 0 && frozen.after == "" {
+				continue
+			}
+			if len(frozen.key) != PublicKeySize {
+				return fmt.Errorf("%w: freeze %s key must be %d bytes, got %d", ErrStatementFieldOrder, frozen.name, PublicKeySize, len(frozen.key))
+			}
+			if _, err := parseStatementIDField(frozen.after); err != nil {
+				return fmt.Errorf("%w: freeze %s-after: %v", ErrStatementAfter, frozen.name, err)
+			}
+		}
 	}
 	return nil
 }
+
+// freezeFields are the kind-specific fields of a freeze.
+var freezeFields = map[string]bool{"feed-key": true, "feed-after": true, "operator": true, "operator-after": true}
 
 func validateStatementExtraFields(statement Statement) error {
 	known := map[string]bool{
@@ -1202,6 +1343,8 @@ func validateStatementExtraFields(statement Statement) error {
 	case KindNewOperatorKey:
 		known["operator"] = true
 		known["activation"] = true
+	case KindFreeze:
+		maps.Copy(known, freezeFields)
 	}
 	seen := make(map[string]bool, len(statement.ExtraFields))
 	for _, field := range statement.ExtraFields {

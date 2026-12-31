@@ -341,8 +341,11 @@ type Follower struct {
 
 	statementItems map[string]feed.StatementItem
 	statements     map[string]keys.Statement
-	rejected       map[[20]byte]error
-	firstSeen      map[store.FirstSeenKey]time.Time
+	// unsavedStatements has the IDs in statements whose file is not yet
+	// written, or lacks a signature line.
+	unsavedStatements map[string]bool
+	rejected          map[[20]byte]error
+	firstSeen         map[store.FirstSeenKey]time.Time
 	// lastPut holds the time of each DHT item's last successful put, by the
 	// item's signature, which covers its salt, sequence and value.
 	lastPut map[[64]byte]time.Time
@@ -391,16 +394,17 @@ func New(opts Options) (*Follower, error) {
 	canonical := address.String()
 	opts.Address = canonical
 	return &Follower{
-		opts:           opts,
-		clock:          clock,
-		address:        address,
-		storeAddress:   canonical,
-		statementItems: make(map[string]feed.StatementItem),
-		statements:     make(map[string]keys.Statement),
-		rejected:       make(map[[20]byte]error),
-		firstSeen:      make(map[store.FirstSeenKey]time.Time),
-		lastPut:        make(map[[64]byte]time.Time),
-		retiring:       make(map[[20]byte]retiringIndex),
+		opts:              opts,
+		clock:             clock,
+		address:           address,
+		storeAddress:      canonical,
+		statementItems:    make(map[string]feed.StatementItem),
+		statements:        make(map[string]keys.Statement),
+		unsavedStatements: make(map[string]bool),
+		rejected:          make(map[[20]byte]error),
+		firstSeen:         make(map[store.FirstSeenKey]time.Time),
+		lastPut:           make(map[[64]byte]time.Time),
+		retiring:          make(map[[20]byte]retiringIndex),
 	}, nil
 }
 

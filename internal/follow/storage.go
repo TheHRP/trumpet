@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -173,12 +174,9 @@ func (f *Follower) verifyVersion(ctx context.Context, infoHashHex string, now ti
 	}
 	if directoryErr == nil {
 		// Each statement carries its own signatures, so it can serve key
-		// refresh while the directory as a whole is still unproven.
-		for _, statement := range verification.KeyStatements {
-			if statement.BelongsToFeed(f.address) {
-				f.rememberStatement(statement)
-			}
-		}
+		// refresh while the directory as a whole is still unproven. A failed
+		// write is tried again when the version is adopted.
+		_ = f.acceptStatements(nil, verification.KeyStatements, now, verification.KeySet)
 	}
 
 	metadata, ok := f.cachedMetadata(infoHashHex, version.infoHash)
@@ -408,19 +406,11 @@ func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
 			return
 		}
 		f.oneShotAnchor = &clean
-		for _, statement := range clean.KeyStatements {
-			if statement.BelongsToFeed(f.address) {
-				f.rememberStatement(statement)
-			}
-		}
+		_ = f.acceptStatements(nil, clean.KeyStatements, now, clean.KeySet)
 		return
 	}
 	f.oneShotAnchor = &verification
-	for _, statement := range verification.KeyStatements {
-		if statement.BelongsToFeed(f.address) {
-			f.rememberStatement(statement)
-		}
-	}
+	_ = f.acceptStatements(nil, verification.KeyStatements, now, verification.KeySet)
 	copy(f.oneShotBaselineHash[:], hash[:])
 	f.oneShotBaseline = &verification
 	f.oneShotBaselineMetadata = metadata
@@ -438,11 +428,6 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 	if verification.Root.StatementID() != "" {
 		f.root = verification.Root
 		f.haveRoot = true
-	}
-	for _, statement := range verification.KeyStatements {
-		if statement.BelongsToFeed(f.address) {
-			f.rememberStatement(statement)
-		}
 	}
 	if verification.KeySet.OK() && verification.KeySet.HasFeedKey() {
 		switch {
@@ -495,8 +480,7 @@ func entryFirstSeenKey(hash string) store.FirstSeenKey {
 }
 
 // stagedFirstSeen lets feed bootstrap resolve key history without writing the
-// durable log once per statement. flushStaged writes every new time in one
-// batch.
+// durable log. acceptStatements writes the times of the statements it stores.
 type stagedFirstSeen struct {
 	follower *Follower
 	times    map[store.FirstSeenKey]time.Time
@@ -589,43 +573,14 @@ func (f *Follower) recordFirstSeenKeys(keys []store.FirstSeenKey, now time.Time)
 	return nil
 }
 
-func (f *Follower) flushStagedFirstSeen(staged *stagedFirstSeen, now time.Time) error {
-	if staged == nil || len(staged.times) == 0 {
-		return nil
-	}
-	keys := sortedFirstSeenKeys(staged.times)
-	if err := f.recordFirstSeenKeys(keys, now); err != nil {
-		return err
-	}
-	for key, seen := range staged.times {
-		if _, ok := f.firstSeen[key]; !ok {
-			f.firstSeen[key] = seen
-		}
-	}
-	return nil
-}
-
 func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerification, now time.Time) error {
 	if verification == nil {
 		return nil
 	}
-	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(verification.Log.Entries))
-	seen := make(map[store.FirstSeenKey]bool)
-	for _, statement := range verification.KeyStatements {
-		if !statement.BelongsToFeed(f.address) {
-			continue
-		}
-		id := statement.StatementID()
-		if id == "" {
-			continue
-		}
-		key := statementFirstSeenKey(id)
-		if _, exists := f.firstSeen[key]; exists || seen[key] {
-			continue
-		}
-		seen[key] = true
-		keys = append(keys, key)
+	if err := f.acceptStatements(nil, verification.KeyStatements, now, verification.KeySet); err != nil {
+		return err
 	}
+	keys := make([]store.FirstSeenKey, 0, len(verification.Log.Entries))
 	for i, entry := range verification.Log.Entries {
 		hash := entry.Hash()
 		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
@@ -834,71 +789,75 @@ func (f *Follower) loadStatementFiles() {
 	}
 }
 
-func (f *Follower) saveStatementText(statement keys.Statement) {
-	id := statement.StatementID()
-	if id == "" || !statement.BelongsToFeed(f.address) {
-		return
+// acceptStatements verifies key statements and stores the ones that pass: the
+// text in key-statements, which this client never deletes, the time each was
+// first seen, and the DHT item so that it can be re-put and passed on. Every
+// route ends here: items from the DHT and from peers, and the statements of an
+// index. sets are key sets besides the follower's own whose keys count as
+// signers, such as a candidate index's.
+//
+// What fails a check is left out silently. The error is a failed write; the
+// statement is then still used, and written at the next call.
+func (f *Follower) acceptStatements(items []feed.StatementItem, statements []keys.Statement, now time.Time, sets ...keys.KeySet) error {
+	if !f.haveRoot {
+		return nil
 	}
-	_ = f.opts.Store.SaveKeyStatement(f.storeAddress, id, statement.Encode())
-}
-
-func (f *Follower) saveStatementItems(items []feed.StatementItem) {
-	if len(items) == 0 {
-		return
+	if f.haveKeySet {
+		sets = append([]keys.KeySet{f.keySet}, sets...)
 	}
-	dir, err := f.opts.Store.KeyStatementItemsDir(f.storeAddress)
-	if err != nil {
-		return
-	}
-	if err := f.opts.Store.MakeDir(dir); err != nil {
-		return
-	}
+	signers := feed.SignersOf(f.root, sets...)
+	statements = slices.Clone(statements)
 	for _, item := range items {
-		if !item.Statement.BelongsToFeed(f.address) {
-			continue
-		}
-		if item.Kind != "" && item.Statement.Kind != item.Kind {
-			continue
-		}
-		if !item.Item.Verify() {
-			continue
-		}
-		id := item.Statement.StatementID()
-		if id == "" {
-			continue
-		}
-		key := statementItemKey(item.Item)
-		path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key)
+		accepted, err := feed.AcceptStatementItem(item.Item, f.address.RootHash, signers)
 		if err != nil {
 			continue
 		}
-		// Keep the verified transport item unless the new one is newer.
-		// Equal sequences must carry the same value; a conflict never
-		// replaces the held item by arrival order.
-		writeTransport := true
-		if existing, loadErr := feed.LoadItem(path); loadErr == nil {
-			switch {
-			case existing.Sequence > item.Item.Sequence:
-				writeTransport = false
-			case existing.Sequence == item.Item.Sequence:
-				if !bytes.Equal(existing.Value, item.Item.Value) {
-					// Keep the verified transport item, but still remember
-					// the statement: it may be a valid replacement or a
-					// fork alternative that must survive a restart.
-					writeTransport = false
-				} else {
-					writeTransport = false
-				}
-			}
+		f.holdStatementItem(accepted)
+		statements = append(statements, accepted.Statement)
+	}
+	for _, statement := range statements {
+		statement, err := feed.CheckStatement(statement, f.address.RootHash, signers)
+		if err != nil {
+			continue
 		}
-		if writeTransport {
-			f.statementItems[key] = item
-			if err := f.opts.Store.MakeDir(filepath.Dir(path)); err == nil {
-				_ = feed.SaveItem(path, item.Item)
-			}
+		id := statement.StatementID()
+		held, known := f.statements[id]
+		if merged := f.rememberStatement(statement); !known || len(merged.Signatures) > len(held.Signatures) {
+			f.unsavedStatements[id] = true
 		}
-		merged := f.rememberStatement(item.Statement)
-		f.saveStatementText(merged)
+	}
+	var failed error
+	for id := range f.unsavedStatements {
+		if err := f.opts.Store.SaveKeyStatement(f.storeAddress, id, f.statements[id].Encode()); err != nil {
+			failed = errors.Join(failed, err)
+			continue
+		}
+		delete(f.unsavedStatements, id)
+	}
+	// Every held statement, so that one whose time was lost gets a new one.
+	unseen := make(map[store.FirstSeenKey]time.Time)
+	for id := range f.statements {
+		key := statementFirstSeenKey(id)
+		if _, seen := f.firstSeen[key]; !seen {
+			unseen[key] = now
+		}
+	}
+	return errors.Join(failed, f.recordFirstSeenKeys(sortedFirstSeenKeys(unseen), now))
+}
+
+// holdStatementItem keeps the newest verified item of each target, in memory
+// and in a cache on disk. An equal sequence with another value is a conflict,
+// which arrival order must not settle.
+func (f *Follower) holdStatementItem(item feed.StatementItem) {
+	key := statementItemKey(item.Item)
+	if held, ok := f.statementItems[key]; ok && held.Item.Sequence >= item.Item.Sequence {
+		return
+	}
+	f.statementItems[key] = item
+	if path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key); err == nil {
+		if err := f.opts.Store.MakeDir(filepath.Dir(path)); err == nil {
+			_ = feed.SaveItem(path, item.Item)
+		}
 	}
 }
 

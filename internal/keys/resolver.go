@@ -71,9 +71,9 @@ func (t FeedKeyTerm) SignsEntriesAfter() string {
 }
 
 // IgnoredStatement is a statement the resolver did not apply, with a reason a
-// person can read. New-trustee and new-operator-key statements are reported
-// here as "not applied yet": this version recognises them but does not
-// change the key set for them.
+// person can read. New-trustee, new-operator-key, freeze and veto statements
+// are reported here as "not applied yet": this version recognises them but does
+// not change the key set for them.
 type IgnoredStatement struct {
 	Statement Statement
 	Reason    string
@@ -236,8 +236,9 @@ func (k KeySet) EverFeedKey(public ed25519.PublicKey) bool {
 //     root operator key in this version.
 //   - A statement for another feed, a malformed statement, a statement with
 //     no valid signature, an unauthorised statement and an unknown kind are
-//     ignored with a reason. New-trustee and new-operator-key statements are
-//     recognised and reported as "not applied yet"; they change nothing.
+//     ignored with a reason. New-trustee, new-operator-key, freeze and veto
+//     statements are recognised and reported as "not applied yet"; they change
+//     nothing. A freeze or a veto takes no place in key history either.
 //   - Every valid feed-key term is kept in FeedKeyHistory with the anchor
 //     after which it signs, so an index verifier can tell which key was
 //     allowed to sign an entry at a given position.
@@ -303,7 +304,9 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 
 		var links []*resolverCandidate
 		for _, candidate := range group {
-			if !candidate.authorized {
+			if !candidate.authorized || candidate.kind.Side() {
+				// A side statement takes no place in the chain, so it neither
+				// extends key history nor forks it.
 				continue
 			}
 			if sequence == 1 {
@@ -448,8 +451,8 @@ func classifyStatement(root RootStatement, rootID string, observed ObservedState
 	check := statement.CheckSignatures()
 	authorization, err := statement.Authorize(root.OperatorKey, root.TrusteeKeys)
 
-	if statement.Kind == KindNewTrustee || statement.Kind == KindNewOperatorKey {
-		// TOOT-24 recognises these kinds but does not apply them. Keep the
+	if statement.Kind != KindNewFeedKey {
+		// This version recognises these kinds but does not apply them. Keep the
 		// exact phrase "not applied yet" in every reason for them, and add
 		// the authorization detail so the report is useful to a person.
 		switch {
