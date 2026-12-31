@@ -180,12 +180,12 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 
 ## Open votes
 
-Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ballot-box-feeds.md). Every term here is proposed. None of this is built, and the note recommends building it later, if at all. `trumpet` never reads or writes any of it.
+Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ballot-box-feeds.md). Every term here is proposed. None of this is built, and the note recommends building it later, if at all. `trumpet` never parses any of it or acts on it: to `trumpet`, a ballot is a file in a dataset.
 
 | Term | Meaning |
 | --- | --- |
 | **Assembly** | The voters that one set of keepers keeps a voter list for. The club or co-op behind it is a group in the everyday sense; the thing the files name is the assembly. |
-| **Assembly ID** | SHA-256 of the unsigned assembly file, which names the keepers' keys and the ballot boxes. Everything a count uses verifies back to it. |
+| **Assembly ID** | SHA-256 of the unsigned assembly file, which names the keepers' keys and each ballot box by its root Statement ID. Everything a count uses verifies back to it. |
 | **Keeper** | One of the parties, five to start with, who sign each voter list, open a vote and close it. Each act needs a majority. A keeper is not a trustee and uses no trustee key. |
 | **Voter** | A person whose voting key is on a vote's voter list. |
 | **Voting key** | The key a voter signs with, made for one assembly. It is never a family, module, feed, operator or trustee key. |
@@ -194,15 +194,15 @@ Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ba
 | **Vote ID** | The Statement ID of the statement that opens a vote. |
 | **Topic** | A label that a vote carries and a delegation names. |
 | **Ballot** | A voter's signed choice in one vote: an option, `abstain`, or `none` to take an earlier ballot back. |
-| **Delegation** | A voter's signed statement that, on one topic and until a stated time, their vote follows another voter's. |
+| **Delegation** | A voter's signed statement that, on one topic and until a stated time, their vote follows another voter's. A later one that names `none` withdraws it. |
 | **Delegate** | The voter that a delegation names. |
 | **Ballot box** | An ordinary open feed that an assembly names as a place where ballots and delegations count. |
 | **Box keeper** | The party that runs a ballot box: it takes statements from voters and publishes them in its feed. |
-| **Promise** | A box keeper's signed answer that it holds a statement and will publish it in one of the next two datasets it adds. With a log that lacks the statement, it is proof against that box keeper. |
+| **Promise** | A box keeper's signed answer that it holds a signed statement file and that one of its next two index versions after a named entry will add it. It is proof against that box keeper only when the box's log has those two index versions without the file, or does not contain the named entry. It says nothing about a vote's cutoff. |
 | **Closing statement** | The statement, signed by a majority of keepers, that ends a vote. It names a cutoff in each ballot box. |
 | **Count** | The result of the counting rule for one vote: for each voter the path of their vote, and the totals. Anyone can make it again, and nothing signs it. |
 | **Provisional count** | A count made before a closing statement exists, on the ballot boxes as they are. |
-| **Not cast** | Said of a voter whose vote reaches no ballot: no ballot and no delegation, an expired delegation, a delegate who is not on the list, or a loop. It is not an abstention. |
+| **Not cast** | Said of a voter whose vote reaches no ballot: no ballot and no delegation, a withdrawn or expired delegation, a delegate who is not on the list, or a loop. It is not an abstention. |
 | **Votes carried** | The number of voters whose vote ends at one ballot, its own voter included. |
 
 ## Which word wins

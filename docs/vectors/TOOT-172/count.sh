@@ -27,7 +27,7 @@ BEGIN {
 }
 FNR == NR { listed[$1] = 1; voter[++voters] = $1; next }
 { who = value($3); seq = value($4) }
-!(who in listed) { next }
+!(who in listed) || seq !~ /^[1-9][0-9]*$/ { next }
 $1 == "ballot" && value($2) == vote && (value($5) in allowed) {
 	if (!(who in ballot) || later(seq, $0, ballotseq[who], ballot[who])) {
 		ballot[who] = $0; ballotseq[who] = seq; choice[who] = value($5)

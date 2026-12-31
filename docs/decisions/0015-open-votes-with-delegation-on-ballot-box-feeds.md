@@ -15,7 +15,7 @@ This is the TOOT-172 design. It contains no production code and starts none. It 
 
 1. **Every ballot and every delegation is public and permanent.** Anyone can see how each voter voted, whom they followed and each time they changed their mind. Copies cannot be called back.
 2. **This is not for government elections or any other high-stakes vote.** Such a vote needs a secret ballot, and this design has none. [Sources](#not-for-elections).
-3. **The result is advice.** It deletes nothing, changes no key and moves no data. `trumpet` never reads it.
+3. **The result is advice.** It deletes nothing, changes no key and moves no data. `trumpet` never parses it or acts on it.
 4. **Whoever keeps the voter list decides who the voters are.** Keys are free to make. No signature, log or count can tell one person with ten keys from ten people.
 
 ## Context
@@ -58,15 +58,20 @@ flowchart LR
 | **Box keeper**, three to start with | Runs one ballot box: takes statements from voters, answers each with a promise, and publishes them in a feed of their own | The feed's keys as today, and a box keeper key for promises |
 | **Anyone** | Follows the ballot boxes, checks them, counts | Nothing |
 
-An **assembly** is the voters that one set of keepers keeps a list for. An unsigned assembly file names the keepers' keys and the ballot boxes. Its hash is the Assembly ID, as a root statement's hash is a feed's identity. Everything a count uses must verify back to that hash.
+An **assembly** is the voters that one set of keepers keeps a list for. An unsigned assembly file names the keepers' keys and, for each ballot box, the feed and its box keeper's key. Its hash is the Assembly ID, as a root statement's hash is a feed's identity. Everything a count uses must verify back to that hash.
 
 ### The files
 
 Every key is a composite key and every signature a composite signature, as TOOT-159 defines them ([pull request 109](https://github.com/TheHRP/trumpet/pull/109), approved and not yet merged). Every file uses the common statement encoding. The lines below are **sketches for sizing and for the counting rule. They are not formats of record.** The first build ticket proposes exact bytes in ARCHITECTURE.md, as rule 10 requires. Each sketch shows the magic line and the body line. The signature lines that follow are left out.
 
+Two things in the sketches are for that ticket to settle:
+
+- **Repeated fields.** `keeper`, `box`, `option` and `cutoff` occur more than once, as `trustee` does in a root statement. The common encoding allows that for `trustee` only. The format ticket either widens that exception or names a list file by its hash.
+- **A box is named by its root Statement ID**, not by its whole feed address. The feed key hint in an address can be replaced, and the Assembly ID must not change when it is. People pass the full address beside the assembly file; the hint finds the box and is trusted for nothing.
+
 ```text
 brass-assembly 1
-keeper=<key name> keeper=... box=<feed address>,<box keeper key name> box=...
+keeper=<key name> keeper=... box=<the box's root Statement ID>,<box keeper key name> box=...
 
 brass-voter-list 1
 assembly=<Assembly ID> sequence=<n> previous=<List ID or none> voters=<SHA-256 of the voters file>
@@ -81,23 +86,23 @@ brass-delegation 1
 assembly=<Assembly ID> voter=<key name> sequence=<n> topic=<label> delegate=<key name or none> until=<Unix seconds>
 
 brass-promise 1
-statement=<Statement ID> box=<the box's root Statement ID> head=<entry hash>
+file=<SHA-256 of the whole signed file> box=<the box's root Statement ID> head=<entry hash>
 
 brass-close 1
-vote=<Vote ID> cutoff=<entry hash> cutoff=<entry hash> cutoff=<entry hash>
+vote=<Vote ID> cutoff=<the box's root Statement ID>,<entry hash> cutoff=... cutoff=...
 ```
 
 | File | Signed by | Lives in | About |
 | --- | --- | --- | ---: |
-| Assembly file | Nobody. Its hash is the identity | Every ballot box, and passed by hand | 0.9 kB |
+| Assembly file | Nobody. Its hash is the identity | Every ballot box, and passed by hand | 0.6 kB |
 | Voter list statement | A majority of keepers | Every ballot box | 16.6 kB |
 | The `voters` file: one key name on each line | Pinned by the list statement | Every ballot box | 53 B a voter |
 | A voter's public key file | Pinned by its name | Every ballot box | 3,341 B a voter |
 | Vote statement, and the question text | A majority of keepers | Every ballot box | 16.6 kB |
 | Ballot | Its voter | Each box that took it | 5,615 B |
 | Delegation | Its voter | Each box that took it | 5,709 B |
-| Promise | The box keeper | With the voter | 5,655 B |
-| Closing statement | A majority of keepers | Every ballot box, after the cutoffs | 16.6 kB |
+| Promise | The box keeper | With the voter | 5,650 B |
+| Closing statement | A majority of keepers | Every ballot box, after the cutoffs | 16.8 kB |
 
 A composite signature line is 5,461 bytes. It is 97% of a ballot.
 
@@ -105,7 +110,7 @@ A composite signature line is 5,461 bytes. It is 97% of a ballot.
 
 | Question | Recommended | Not chosen, and why |
 | --- | --- | --- |
-| 1. Many writers | Three ballot boxes run by independent box keepers. A statement counts if **any** box published it before that box's cutoff. A box answers with a signed promise | One box: its keeper can leave ballots out and nobody can show it. Each voter writes to the DHT: 100,000 slots to look up, and still nobody fixes the set |
+| 1. Many writers | Three ballot boxes run by independent box keepers. A statement counts if **any** box published it before that box's cutoff. A box answers with a signed promise to publish | One box: its keeper can leave ballots out and nobody can show it. Each voter writes to the DHT: 100,000 slots to look up, and still nobody fixes the set |
 | 2. Who may vote | A voter list signed by a majority of keepers. Each vote pins one version of it | Open sign-up: one person, many votes. Votes by disk space held: it would pay people to fake the evidence that eviction relies on |
 | 3. Delegation | By topic, passed on, with an end date. A direct ballot always wins. Loops and dead ends are not cast | Not passed on: simpler, but it is plain proxy voting. A general delegation for everything: too much power from one signature |
 | 4. Closing | A closing statement, signed by a majority of keepers, names one cutoff in each box. A keeper signs only what their own program held before the announced time | A box keeper closes its own box: one party decides. An outside time service: a new network to depend on |
@@ -134,11 +139,14 @@ A statement counts if any one box published it before that box's cutoff. So one 
 
 **Proving that it was left out.** This is the limit, and Certificate Transparency has the same one. A CT log answers a submission with a signed promise to include it, and that promise is what makes a broken one provable. Nothing in CT lets a submitter prove that a log refused: we found no such mechanism in RFC 6962, RFC 9162 or the browser log policies.
 
-- A box keeper answers each statement it takes with a **promise**: "I hold this statement. It will be in one of the next two datasets I add after entry `head`." If the box's log later has two more datasets and the statement is in neither, the promise and the log together are proof against that box keeper. Anyone can check it.
+- A box keeper answers each statement it takes with a **promise**: "I hold this file. `head` is the last entry of my index now. One of my next two index versions will add a dataset with this file in it." One `publish` run makes one index version, however many datasets it adds.
+- **The promise names the hash of the whole signed file**, not the Statement ID. A Statement ID does not cover the signature lines, so a box could otherwise publish the body with the signature cut off and seem to have kept its word. For the same reason a box stores each statement under the hash of the whole file, and that is the name a voter looks for.
+- **A promise is broken in two cases**, and each is proof against that box keeper that anyone can check: the box's log has two index versions after `head` and neither adds the file; or `head` is not in the box's log at all, which means the box showed the voter another history.
 - A box keeper that **refuses**, or does not answer, leaves the voter with no proof. The voter has the other boxes.
 - A box keeper that **stops publishing** breaks no promise. Everyone can see that it stopped.
+- A box keeper that **publishes late**, after the cutoff but inside its two index versions, breaks no promise either. The ballot is in the log and does not count. A promise is about the log, not about the deadline, because the box does not set the cutoff. Like a refusal, this leaves no proof, and the voter has the other boxes and the advice to vote early.
 
-**Two views of one box.** A box keeper could show one log to a voter and another to the keepers. Every follower already refuses an index that does not extend the log it holds, and a closing statement names each cutoff by its hash, which fixes the whole log before it. So a count stands on one log for each box. A voter who was shown another one holds a promise that the counted log breaks.
+**Two views of one box.** A box keeper could show one log to a voter and another to the keepers. Every follower already refuses an index that does not extend the log it holds, and a closing statement names each cutoff by its hash, which fixes the whole log before it. So a count stands on one log for each box. A voter who was shown another one holds a promise whose `head` that log does not contain.
 
 ### 2. Who may vote
 
@@ -155,9 +163,11 @@ A key costs nothing. Douceur showed in 2002 that without "a logically centralize
 
 **Recommended.** The voter list is a file with one key name on each line. A voter list statement pins it and is signed by a majority of keepers. Each version names the one before it, so the lists form a chain, and `diff` shows who was added and who was left out. A vote pins one version by its ID, so **the list cannot change while a vote runs**.
 
-**How a key gets on the list.** The keepers decide, and the note cannot decide it for them. The honest minimum is that a keeper has met the person, or the person is on a register the group already trusts. The software can only make the list public so that the group can look for names it does not know.
+**How a key gets on the list.** The keepers decide, and the note cannot decide it for them. The honest minimum is that a keeper has met the person, or the person is on a register the group already trusts.
 
-**What keepers can do wrong.** Add keys for people who do not exist. Leave real people out. Drop opponents from the list just before a vote. All three are visible in the public diff, and none can be proved false by any program. The voters' remedy is the one every Trumpet user has: stop trusting those keys and start again elsewhere, here with a new assembly file.
+**What the public list shows, and what it does not.** The list holds key names and nothing else. `diff` shows that keys were added or left out. It does not show whose they are. A voter can check that their own key is there, and the keys of people they have compared keys with in person. A thousand new keys look like a thousand new voters to everyone who has not met them. So **the keepers' vetting cannot be audited from the list alone**. A group that wants that publishes its register of who holds which key, and pays for it in privacy. This note does not choose that for them.
+
+**What keepers can do wrong.** Add keys for people who do not exist. Leave real people out. Drop opponents from the list just before a vote. A change in the number of keys is visible. Whether a change was honest is not, and no program can prove it false. The voters' remedy is the one every Trumpet user has: stop trusting those keys and start again elsewhere, here with a new assembly file.
 
 **Not by disk space.** It is tempting to give each volunteer votes for the data they hold, because disk costs something. This note rejects it. A client's audits are its own evidence and cannot be shown to anyone else. More important, rule 6 lets eviction rest on those audits. If answering audits also bought votes, people would have a reason to fake being a holder, and the evidence that protects the data would get worse.
 
@@ -184,7 +194,7 @@ A key costs nothing. Douceur showed in 2002 that without "a logically centralize
 
 **Lost key.** The voter cannot sign any more, so their old delegations go on counting until `until` passes or the keepers sign a list with a new key in place of the old one. Statements by a key that is not on a vote's list never count, and a delegation **to** such a key is a dead end.
 
-**Stolen key.** The thief can vote and delegate as the voter. Both can sign higher sequence numbers, and whichever statement is last before the cutoff wins. Everyone can see the changes. Inside a running vote nothing stops it, because the list is pinned. The next list does.
+**Stolen key.** The thief can vote and delegate as the voter. Both can sign higher sequence numbers. Ballots and delegations are numbered apart, and a direct ballot beats any delegation. So a voter who finds a thief's ballot must answer with a **ballot** that has a greater number: their own choice, or `none` to fall back on their delegation. A new delegation alone changes nothing. Whichever ballot is the latest before the cutoff wins. Everyone can see the changes. Inside a running vote nothing stops it, because the list is pinned. The next list does.
 
 **A delegate with too much power.** Kling and others studied 13,836 users of the German Pirate Party's LiquidFeedback. Received delegations became more concentrated over time, and 38 voters held more than 100 each. They also found that these voters "vote in favour of proposals with the majority of voters in many cases", and that 84.9% of results would have been the same without delegation. They credit "the social control in an enforced public voting and the risk of the immediate loss of voting power by recall of delegations". Kahng, Mackenzie and Procaccia show, for questions with one correct answer, that no delegation rule which looks only at each voter's neighbours is always at least as good as voting directly. Gölz and others propose letting a voter name several delegates so that the system can spread the load. This note takes the cheap measures: topic scope, the end date, recall at any time and a public number for each ballot. It does not take a cap, because a cap silently drops the votes above it.
 
@@ -203,7 +213,7 @@ There is no trusted clock, so **nothing can prove that a ballot was in time**. S
 
 | Who | How | What limits it |
 | --- | --- | --- |
-| A box keeper | Holds statements back until after the cutoff | The other boxes. A broken promise, if it gave one |
+| A box keeper | Holds statements back until after the cutoff | The other boxes. A promise does not help: the box can keep it and still publish too late |
 | A box keeper with a friend | Publishes the friend's ballot after `closes` and hopes the keepers accept it | Each keeper's own record of when the entry arrived |
 | A majority of keepers | Sign a cutoff that is too early and drops real ballots, or too late | Anyone who followed the boxes has their own record and can object. That record convinces nobody else |
 | The last voter | Looks at the provisional count and votes at the last moment | Nothing. In an open vote the last mover always knows the standing |
@@ -215,8 +225,8 @@ LiquidFeedback's authors name the same two problems for a decentralized version:
 
 A count takes the assembly file, one vote statement, the voter list it pins, one closing statement and each box's log up to its cutoff. It uses nothing else, and no clock.
 
-1. **Collect.** Take every ballot and delegation in a dataset that a box added at or before that box's cutoff. Count the same file once, however many boxes hold it.
-2. **Drop** a statement if any of these holds: it does not parse; its signature does not verify against the public key file of its `voter`; its voter is not on the pinned list; it is a ballot for another vote; its choice is not one of the vote's options, `abstain` or `none`; it is a delegation for another assembly or another topic; it delegates to its own voter.
+1. **Collect.** Take every ballot and delegation file in a dataset that a box added at or before that box's cutoff. The same bytes in several boxes are one file. A box's cutoff is the one that the closing statement gives for that box's root Statement ID; a closing statement that does not name every box of the assembly exactly once closes nothing.
+2. **Drop** a statement if any of these holds: it does not parse; its sequence is not a decimal number from 1 upward with no leading zero; its signature does not verify against the public key file of its `voter`; its voter is not on the pinned list; it is a ballot for another vote; its choice is not one of the vote's options, `abstain` or `none`; it is a delegation for another assembly or another topic; it delegates to its own voter.
 3. **Latest.** For each voter, keep one ballot and one delegation: the one with the greatest sequence number. If two have the same number, keep the one whose body line sorts last in byte order. Only the key's holder can cause such a tie.
 4. **Expire.** A kept delegation whose `until` is not later than the vote's `closes` is expired.
 5. **Follow.** For each voter on the list, start at that voter and repeat:
@@ -232,7 +242,7 @@ The rule names no winner. A vote on two options ends in two numbers, and a tie s
 
 #### Worked example
 
-[`docs/vectors/TOOT-172/`](../vectors/TOOT-172/) holds a list of 13 voters, 26 statements and the count, in 60 lines of `sh`, `sort` and `awk`:
+[`docs/vectors/TOOT-172/`](../vectors/TOOT-172/) holds a list of 13 voters, 27 statements and the count, in 60 lines of `sh`, `sort` and `awk`:
 
 ```text
 sh docs/vectors/TOOT-172/count.sh | diff - docs/vectors/TOOT-172/expected.txt
@@ -245,7 +255,7 @@ The example starts after step 2's signature check: `statements.txt` has one body
 | ana | Delegates to ben | ana, ben | yes |
 | ben | Ballots 1 (yes), 9 (no) and 10 (yes). 10 is the greatest, although "9" sorts after "10" as text | ben | yes |
 | cai | Delegates to ana. A ballot for `maybe`, which is not an option, is dropped | cai, ana, ben | yes |
-| dee | Ballot 1 (yes), then ballot 2 (no) | dee | no |
+| dee | Ballot 1 (yes), then ballot 2 (no). A ballot numbered `03` is dropped for its leading zero | dee | no |
 | eli and fay | Delegate to each other | A loop | not cast |
 | gus | Delegates to ben, and votes no directly | gus | no |
 | hal | Delegates to ben, then withdraws it | hal | not cast |
@@ -270,7 +280,7 @@ Ben's ballot carries three votes and dee's two.
 
 ### 6. Where things live
 
-**In the swarm, as ordinary files.** A box keeper's program writes each statement it accepted into a folder, as one small text file named by its Statement ID. The box keeper's person runs `trumpet publish` on that folder, by hand or on a timer. Each run adds a dataset with the new files and a `manifest` in `sha256sum` format. Volunteers hold and audit those datasets like any others. Recovery needs a BitTorrent client and `cat`.
+**In the swarm, as ordinary files.** A box keeper's program writes each statement it accepted into a folder that its person names, as one small text file named by the hash of the whole file. That folder is outside the program's data directory, because `trumpet` never opens another module's directory. The box keeper's person runs `trumpet publish` on that folder, by hand or on a timer. Each run adds a dataset with the new files and a `manifest` in `sha256sum` format. Volunteers hold and audit those datasets like any others. Recovery needs a BitTorrent client and `cat`.
 
 **In the DHT, nothing new.** A ballot box puts what every feed puts: its root item, its record and its key statements. There is no item for a voter, a ballot or a vote. So a DHT node near a lookup learns that someone reads a ballot box. It does not learn which voter they are or whose ballot they want. A ballot would not fit anyway: with a composite signature it needs six carrier items, and each may expire after two hours unless someone puts it again.
 
@@ -287,7 +297,7 @@ Ben's ballot carries three votes and dee's two.
 - With three boxes, a volunteer who follows all of them stores three times this. At 100,000 voters, that is 4.4 GB for the lists, one full vote and one delegation each, and 1.7 GB more for each further vote.
 - A dataset holds at most 10,000 files, so 100,000 ballots need at least ten datasets. The 10 GB size cap is far away.
 - Checking one composite signature took 0.14 ms in TOOT-159's measurement, so 100,000 ballots take about 14 seconds on that machine.
-- Each `publish` run costs one index entry and one run signature, about 5.7 kB. A box that publishes every hour for two weeks adds about 2 MB to its index.
+- Each `publish` run with new files adds at least two entries to the index, one for the dataset and one for its catalog, and in the TOOT-159 design one signature for the run: about 6 kB. A box that publishes every hour for two weeks adds about 2 MB to its index.
 
 **What does not scale.** Every voter connects to each box keeper's program. A few hundred voters are no load. At 100,000, a rush in the last hour before the close would overwhelm one machine on a home line. Passing statements from peer to peer would spread that load. It is not designed here.
 
@@ -386,11 +396,11 @@ Both keep ballots secret, so neither is a base for this design. Both say things 
 
 | Who or what | What limits it | What remains |
 | --- | --- | --- |
-| **A dishonest box keeper** | It cannot forge or alter a statement. The other boxes take what it leaves out. A promise it breaks is proof against it | It can refuse without leaving proof, stop publishing, and learn which address sent which voter's statement |
+| **A dishonest box keeper** | It cannot forge or alter a statement. The other boxes take what it leaves out. A promise it breaks is proof against it | It can refuse, stop publishing or publish after the cutoff, all without leaving proof. It learns which address sent which voter's statement |
 | **All box keepers together** | Nothing inside the design | They can leave any voter out. Those voters hold their signed statements and can show them, but not that they were in time |
-| **A dishonest list keeper**: a majority of keepers who sign a false list | Every version is public, and `diff` shows each change. A vote pins one version | They choose the voters, so they choose the result. Only a new assembly with other keepers helps |
-| **Fake voters**: one person, many keys | The keepers' vetting, and a public list that the group can read | Nothing technical. A key that a keeper was fooled into listing votes like any other |
-| **A stolen voter key** | Every statement it signs is public. The next voter list leaves the key out | In a running vote the thief and the voter race, and the last statement before the cutoff wins. A standing delegation made by the thief counts until the keepers act or `until` passes |
+| **A dishonest list keeper**: a majority of keepers who sign a false list | Every version is public, and `diff` shows which keys changed, though not whose they are. A vote pins one version | They choose the voters, so they choose the result. Only a new assembly with other keepers helps |
+| **Fake voters**: one person, many keys | The keepers' vetting. Each voter can check the keys of the people they have met | Nothing technical. A key that a keeper was fooled into listing votes like any other, and the list alone does not show it |
+| **A stolen voter key** | Every statement it signs is public. The next voter list leaves the key out | In a running vote the thief and the voter race, and the latest ballot before the cutoff wins. A standing delegation made by the thief counts until the keepers act or `until` passes |
 | **A lost voter key** | `until` ends its delegations. The next list replaces it | Until then its old delegations go on counting, and the voter cannot withdraw them |
 | **A delegate with too much power** | Topic scope. `until`. Recall at any time. The count shows the votes each ballot carries. The delegate's own ballot is public | No cap. Many voters may leave their vote with one person and not look again. That person can change their ballot in the last minute |
 | **Pressure on voters, and vote buying** | Nothing. The design makes both easier than a show of hands, because the record is exact and permanent | People stay away or follow. [Privacy](#8-privacy) says for which questions that is tolerable |
@@ -413,9 +423,9 @@ Both keep ballots secret, so neither is a base for this design. Both say things 
 | A second repository | Rejected for the same reason as in [decision 0008](0008-brass-family-one-repository-several-static-binaries.md#alternatives-considered) |
 | **Nothing in this repository but a guide** | **Until someone needs more.** See the [trial by hand](#recommendation-build-later) |
 
-If it is built, the module follows decision 0008: its own process, its own data directory, its own keys. The guard test that keeps Trombone out of `trumpet` gets a second package name. Unlike Trombone, it needs **no exception to any rule**: it talks to BitTorrent peers and the DHT only, starts no process, and erases no archive data. A ballot box is a feed that `trumpet` already publishes, follows, audits and rebuilds, without knowing what is in it.
+If it is built, the module follows decision 0008: its own process, its own data directory, its own keys. The guard test that keeps Trombone out of `trumpet` gets a second package name. Unlike Trombone, it needs no exception to rules 1, 2 or 5: it talks to BitTorrent peers and the DHT only, starts no process, and erases no archive data. It needs **one output exception under rule 7**, of the kind a conductor's export already has: a box keeper's program writes accepted statements to the folder its person names, through confined paths, and never replaces a file there. That has to be written into rule 7 in the change that builds it. A ballot box is a feed that `trumpet` already publishes, follows, audits and rebuilds, without knowing what is in it.
 
-Two things in standalone `trumpet` stay exactly as they are, and this note depends on that: it never reads a vote, and it never sends a voter's statement.
+Two things in standalone `trumpet` stay exactly as they are, and this note depends on that: it never parses a vote or acts on one, and it never sends a voter's statement. To `trumpet`, a ballot is a file in a dataset like any other.
 
 **TOOT-103 and governance.** TOOT-103 defers governance, and [decision 0009](0009-trombone-workstreams-membership-and-task-lifecycle.md) lists it as deferred, "including any rule that binds a conductor". **That should not change.** An advisory vote binds nobody, so it is a tool for asking, not governance. The day someone proposes that a count should bind an operator, a conductor or a client, it becomes governance, and this note recommends against it.
 
@@ -463,7 +473,7 @@ If this note is accepted as proposed:
 3. The module's skeleton: its program, data directory and keys, and the guard test that keeps it out of `trumpet`.
 4. Count: an offline command that is a pure function of its input files, tested against the vectors and against the stock-tools script.
 5. Keepers' offline commands: sign a voter list, open a vote, close a vote.
-6. Box keeper: take statements over the swarm, answer with promises, write the folder that `trumpet publish` reads.
+6. Box keeper: take statements over the swarm, answer with promises, write the folder that `trumpet publish` reads. This change adds the output exception to rule 7.
 7. Voter: make a voting key, sign and send statements, check that they are in, show the path of the voter's own vote and warn before the close.
 8. An end-to-end test on a loopback swarm: three boxes, a vote, a box keeper that leaves a ballot out and a broken promise.
 
@@ -472,7 +482,7 @@ If this note is accepted as proposed:
 Each has a recommended answer, which the text above already uses.
 
 1. **Build later, under the three conditions, or drop?** Recommended: build later. Dropping would leave this note as the record of why.
-2. **Is the result advice only, for good, and never read by `trumpet`?** Recommended: yes.
+2. **Is the result advice only, for good, and never parsed or acted on by `trumpet`?** Recommended: yes.
 3. **Is the trial by hand wanted as a ticket of its own now, after the first release?** Recommended: only when a group asks.
 4. **One set of keepers for the list, the opening and the close, with a majority for each?** Recommended: yes. The alternative is separate list keepers and closers, which is more people to vet.
 5. **Delegation by topic only, passed on, with an end date and no cap?** Recommended: yes. The main alternative is delegation that is not passed on.
