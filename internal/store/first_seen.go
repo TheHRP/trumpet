@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -323,6 +325,44 @@ func (s *Store) RecordFirstSeenBatch(keys []FirstSeenKey, now time.Time) (map[Fi
 		return nil, err
 	}
 	return records, nil
+}
+
+// ForgetFirstSeen takes back records that were written for a feed that is not
+// followed after all. Never use it for anything else: a lost time cannot be found
+// again.
+func (s *Store) ForgetFirstSeen(keys []FirstSeenKey, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return err
+	}
+	path, err := resolvePath(s.root, "first-seen")
+	if err != nil {
+		return err
+	}
+	contents, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) || len(keys) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	forget := make(map[string]bool)
+	for _, key := range keys {
+		forget[string(key.Kind)+"="+key.Hash] = true
+	}
+	var kept []byte
+	for line := range bytes.Lines(contents) {
+		if !slices.ContainsFunc(strings.Split(strings.TrimSuffix(string(line), "\n"), "\t"), func(field string) bool { return forget[field] }) {
+			kept = append(kept, line...)
+		}
+	}
+	s.firstSeenCache.valid = false
+	return s.replaceFileLocked("first-seen", "first-seen.tmp", kept)
 }
 
 // RecordFirstSeen records the injected clock's time the first time hash is

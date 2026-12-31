@@ -22,8 +22,9 @@ import (
 // store.ErrDirectoryGone, and the caller must stop the client.
 // It also returns at once when it holds a fork's index and cannot record when its entries
 // were first seen.
+// With Options.Disk the feed stays part of that hold step after Run has returned.
 func (f *Follower) Run(ctx context.Context) error {
-	if err := f.startFollowing(); err != nil {
+	if err := f.StartFollowing(nil); err != nil {
 		return err
 	}
 	messages, stop := f.startMessages(ctx)
@@ -66,6 +67,36 @@ func (f *Follower) Run(ctx context.Context) error {
 				f.flushEvents()
 			}
 		}
+	}
+}
+
+// Leave closes the feed's index in the swarm client, stops listening for records and
+// takes the feed out of Options.Disk, which must be running. Its files stay. It is
+// for a feed that was looked up and is not followed after all, or whose Run has
+// failed, while the client goes on for other feeds. Do not call it during Run.
+func (f *Follower) Leave() {
+	f.holdMu.Lock()
+	h := f.holder
+	f.holder = nil
+	if f.expected {
+		f.expected = false
+		f.opts.Disk.expected.Add(-1)
+	}
+	f.holdMu.Unlock()
+	if h != nil {
+		h.do(context.Background(), func(context.Context) { h.leave() })
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.messages != nil {
+		f.messages.close()
+		f.messages = nil
+	}
+	if f.hasHeld {
+		_ = f.release(f.heldInfoHash, f.heldDir)
+	}
+	for infoHash, retired := range f.retiring {
+		_ = f.release(infoHash, retired.dir)
 	}
 }
 

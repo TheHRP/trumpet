@@ -710,7 +710,7 @@ func TestFailedSaveIsRepeated(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				v.holder.run(ctx, nil)
+				v.holder.run(ctx)
 			}()
 			if when == "every minute" {
 				for deadline := time.Now().Add(30 * time.Second); !saved() && time.Now().Before(deadline); {
@@ -809,10 +809,10 @@ func TestRunAudits(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	logs, done := make(chan heldLog), make(chan struct{})
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		v.holder.run(ctx, logs)
+		v.holder.run(ctx)
 	}()
 	defer func() {
 		cancel()
@@ -821,7 +821,7 @@ func TestRunAudits(t *testing.T) {
 	deadline := time.After(30 * time.Second)
 	for ; ; f.clock.Advance(swarmRound) {
 		select {
-		case logs <- heldLog{datasets: f.datasets}:
+		case v.holder.calls <- func(ctx context.Context) { v.holder.check(ctx, heldLog{datasets: f.datasets}) }:
 		case <-deadline:
 			t.Fatal("the loop takes no index")
 		}

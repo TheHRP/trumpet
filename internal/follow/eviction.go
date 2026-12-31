@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -39,6 +38,8 @@ const (
 // stopCheck is the stop-and-check of one victim. It lives in memory only, so a
 // restart serves the victim again and needs a new one.
 type stopCheck struct {
+	// by is the feed that wants to evict the victim.
+	by      *holder
 	dataset index.Dataset
 	// ledger holds only audits that started after this client stopped serving the
 	// victim. Nil until the round has ended.
@@ -74,8 +75,11 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		h.problemOnce("", fmt.Errorf("no eviction: %w", err))
 		return fetch, false
 	}
-	if ctx.Err() != nil || len(h.evicting) > 0 || h.stopped != nil && h.stopped.ledger == nil {
+	if ctx.Err() != nil || len(h.evicting) > 0 || h.stopped != nil && (h.stopped.by != h || h.stopped.ledger == nil) {
 		return fetch, false // one eviction at a time
+	}
+	if h.stopped == nil && h.awaitsFeeds() {
+		return fetch, false // a feed that comes back may want the victim
 	}
 	h.victims = nil
 
@@ -176,6 +180,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	case h.stopped != nil && !stopped:
 		return fetch, false // the plan has changed; finishStopCheck serves the old victim first
 	case !stopped:
+		if h.outdated() {
+			return fetch, false // a newer index may want the victim
+		}
 		// A wait longer than the longest comes from a clock that was set back.
 		if wait := h.state.EvictionRetry(worst.DatasetID).Sub(now); wait <= 0 || wait > maxEvictionRetry {
 			h.stopAndCheck(ctx, worst, now)
@@ -199,6 +206,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		h.refusedEviction(replacement, worst, decision, note)
 		return fetch, false
 	}
+	if h.awaitsFeeds() || h.outdated() || h.othersOutdated() {
+		return fetch, false // the victim is served again, and the next plan knows more
+	}
 	if h.commitEviction(worst, now) {
 		batch.evicted = append(batch.evicted, place.EvictionRecord{Time: now, Bytes: worst.Size})
 		h.batch = batch
@@ -213,7 +223,8 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 // evictable returns the datasets that an eviction may take, from those fill does
 // not want, worst score first. One that is damaged, dropped or refused is not a
 // copy this client holds, one in quarantine is not in a dataset folder, and one that
-// is not served cannot be stopped for its check.
+// is not served cannot be stopped for its check. One that another feed wants, or may
+// want, stays for that feed.
 func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
 	byID := make(map[string]index.Dataset)
 	for _, dataset := range unwanted {
@@ -224,7 +235,7 @@ func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
 		id := infoHashText(held.DatasetID)
 		_, dropped := h.drops[id]
 		served := h.seeding[id] || h.stopped != nil && h.stopped.dataset.DatasetID == id
-		if dataset, ok := byID[id]; ok && served && !dropped && !h.refused[id] && !h.damaged[id] {
+		if dataset, ok := byID[id]; ok && served && !dropped && !h.refused[id] && !h.damaged[id] && !h.wantedElsewhere(id) {
 			result = append(result, dataset)
 		}
 	}
@@ -342,12 +353,12 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		return false
 	case here && listed && !complete && !h.damaged[id] && h.tried[id] != h.round:
 		return false // its piece check has not ended, for example after a start
-	case here && (!listed || complete && (fill.FreeNow >= 0 || h.holderEstimate(id).BelowFloor())):
-		// Another feed may list it, it has left the reserve, or a rescue would only
+	case here && (!listed || h.listedElsewhere(id) || complete && (fill.FreeNow >= 0 || h.holderEstimate(id).BelowFloor())):
+		// Another feed lists it, or may, it has left the reserve, or a rescue would only
 		// fetch it again.
 		h.setReplacement("")
 		return false
-	case here && complete && !wanted && now.Sub(since) < replacementWait && (!h.logChecked || h.log.outdated()):
+	case here && complete && !wanted && now.Sub(since) < replacementWait && (!h.logChecked || h.log.maybeOutdated()):
 		h.replacementWaits = since
 		return false
 	case !here && wanted:
@@ -363,7 +374,12 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		h.replacementWaits = since
 		return false
 	}
-	if cancel := h.jobs[id]; cancel != nil {
+	if h.awaitsFeeds() || h.othersOutdated() {
+		h.replacementWaits = since // another feed may list it by now
+		return false
+	}
+	_, own := h.active[id]
+	if cancel := h.jobs[id]; cancel != nil && (own || !h.listedElsewhere(id)) {
 		h.takenDown[id] = true     // finish plans again when the job has ended
 		h.replacementWaits = since // or a wait that is over would start again
 		cancel()
@@ -390,7 +406,7 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	// The partial download of a deleted dataset follows the quarantine clock, one
 	// that another feed lists is not this feed's to discard, and a rescue goes on
 	// with its own.
-	case listed && !takenDown(replacement.Status) && h.state.Rescue(id).Joined != store.RescueJoining:
+	case listed && !takenDown(replacement.Status) && !h.listedElsewhere(id) && h.state.Rescue(id).Joined != store.RescueJoining:
 		if err := h.store.DiscardPartial(id); err != nil {
 			// Not tried again before a restart, so it does not block the next one.
 			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
@@ -513,7 +529,7 @@ func (h *holder) stopAndCheck(ctx context.Context, victim index.Dataset, now tim
 	if !due {
 		return // the clock is not set
 	}
-	h.stopped = &stopCheck{dataset: victim}
+	h.stopped = &stopCheck{by: h, dataset: victim}
 	// The torrent stays open, because the audits compare with this copy.
 	err := h.client.StopSeeding(infoHash)
 	delete(h.seeding, id)
@@ -532,7 +548,7 @@ func (h *holder) stopAndCheck(ctx context.Context, victim index.Dataset, now tim
 			runner := auditround.Runner{Client: h.client, Clock: h.clock}
 			result.err = runner.Run(ctx, &round, local, func(r audit.Result) { result.audits = append(result.audits, r) })
 		}
-		h.results <- result
+		h.report(result)
 	}()
 }
 
@@ -590,7 +606,7 @@ func (h *holder) resume(ctx context.Context) {
 	h.stopped = nil
 	_, dropped := h.drops[id]
 	_, deleted := h.log.orders[id]
-	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted {
+	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted || !h.live(id) {
 		return
 	}
 	torrent, found, err := h.client.Metadata(datasetInfoHash(id))
@@ -751,9 +767,9 @@ func (h *holder) evictionWaits(replacement, victim, reason, text string) {
 }
 
 // downloading maps each download that has its full size reserved to that size: the
-// running ones, and a staged replacement also while it is idle.
+// running ones that this feed is charged for, and a staged replacement also while it is idle.
 func (h *holder) downloading(usage store.DiskUsage, listed map[string]index.Dataset) map[string]int64 {
-	sizes := maps.Clone(h.active)
+	sizes := h.downloads()
 	id := h.state.Replacement(h.feed)
 	_, here := usage.Datasets[id]
 	if dataset, ok := listed[id]; ok && !here && sizes[id] == 0 && !h.refused[id] && !takenDown(dataset.Status) {

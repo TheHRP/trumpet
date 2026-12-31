@@ -590,7 +590,7 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 	if verification.Root.IsFork() {
 		if !f.following {
 			// Its person may still refuse this fork. Times recorded now would then
-			// vouch for the next fork with the same log. See startFollowing.
+			// vouch for the next fork with the same log. See StartFollowing.
 			entries = nil
 		}
 		// A clock that was set back must not date these entries before the fork.

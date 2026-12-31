@@ -12,13 +12,17 @@ import (
 
 // DiskUsage is logical disk use in bytes. Total covers every file in the data
 // directory, including metadata, state and unknown files. Datasets has one
-// entry per active, validly named dataset folder, and Partials one per
-// in-progress download folder. Symbolic links are never followed; a link
+// entry per active, validly named dataset folder, Partials one per in-progress
+// download folder, Quarantined one per folder in quarantine/, Metadata one per
+// cached dataset torrent, and Feeds one per folder in feeds/. Symbolic links are never followed; a link
 // contributes only its own logical size.
 type DiskUsage struct {
-	Total    int64
-	Datasets map[string]int64
-	Partials map[string]int64
+	Total       int64
+	Datasets    map[string]int64
+	Partials    map[string]int64
+	Quarantined map[string]int64
+	Metadata    map[string]int64
+	Feeds       map[string]int64
 }
 
 // DiskUsage measures logical file sizes, matching the budget accounting rule.
@@ -42,13 +46,29 @@ func (s *Store) DiskUsage() (DiskUsage, error) {
 }
 
 func (s *Store) walkUsage() (DiskUsage, error) {
-	usage := DiskUsage{Datasets: make(map[string]int64), Partials: make(map[string]int64)}
+	usage := DiskUsage{
+		Datasets: make(map[string]int64), Partials: make(map[string]int64), Quarantined: make(map[string]int64),
+		Metadata: make(map[string]int64), Feeds: make(map[string]int64),
+	}
 	total, err := walkBytes(s.root, func(relative string, isDir bool, size int64) {
 		folder, rest, below := strings.Cut(filepath.ToSlash(relative), "/")
 		folders := usage.Datasets
-		if folder == "partial" && below {
-			folders = usage.Partials
-			folder, _, below = strings.Cut(rest, "/")
+		if below {
+			switch folder {
+			case "partial":
+				folders = usage.Partials
+				folder, _, below = strings.Cut(rest, "/")
+			case "quarantine":
+				folders = usage.Quarantined
+				folder, _, below = strings.Cut(rest, "/")
+			case "torrents":
+				folders = usage.Metadata
+				folder, below = strings.CutSuffix(rest, ".torrent")
+			case "feeds":
+				feed, _, _ := strings.Cut(rest, "/")
+				usage.Feeds[feed] += size
+				return
+			}
 		}
 		if (isDir || below) && ValidDatasetID(folder) {
 			folders[folder] += size

@@ -205,16 +205,19 @@ func TestHoldLoopRunsTheRounds(t *testing.T) {
 	announced := make(chan string, 1)
 	v.client.onAnnounce = announced
 	ctx, cancel := context.WithCancel(t.Context())
-	logs, done := make(chan heldLog), make(chan struct{})
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		v.holder.run(ctx, logs)
+		v.holder.run(ctx)
 	}()
 	defer func() {
 		cancel()
 		<-done
 	}()
-	logs <- heldLog{datasets: f.datasets}
+	v.holder.do(ctx, func(ctx context.Context) {
+		v.holder.check(ctx, heldLog{datasets: f.datasets})
+		v.holder.swarmUpkeep(ctx)
+	})
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		select {
 		case id := <-announced:

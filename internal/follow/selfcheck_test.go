@@ -468,10 +468,10 @@ func TestHoldChargesAPartialBesideARepair(t *testing.T) {
 	v.follow(f.datasets)
 	id, other := f.datasets[0].DatasetID, f.datasets[1].DatasetID
 	v.holder.opts.Budget = 100 // with the reserve of 10, fill may use 90 bytes
-	v.holder.log.datasets = []index.Dataset{
+	v.holder.log = heldLog{datasets: []index.Dataset{
 		{DatasetID: id, Size: 60, Collection: "data", Weight: 1, Status: index.StatusListed},
 		{DatasetID: other, Size: 30, Collection: "data", Weight: 1, Status: index.StatusListed},
-	}
+	}}
 	v.holder.record(id, false)
 	v.holder.damaged[id] = true
 	v.holder.active = map[string]int64{id: 60}
