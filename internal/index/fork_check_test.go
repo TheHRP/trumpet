@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +9,17 @@ import (
 	"testing"
 	"time"
 )
+
+// copies makes the client's copies of old feeds. A nil one is no copy.
+func copies(held ...*DirectoryVerification) map[string]OldFeed {
+	feeds := make(map[string]OldFeed)
+	for _, feed := range held {
+		if feed != nil {
+			feeds[feed.Root.StatementID()] = OldFeed{Index: feed}
+		}
+	}
+	return feeds
+}
 
 func TestCheckFork(t *testing.T) {
 	old, entries := oldTenEntries(t)
@@ -45,7 +57,7 @@ func TestCheckFork(t *testing.T) {
 	}
 	whole := old.verify(t)
 
-	check := CheckFork(forkAt(6), &whole, seen(10), since)
+	check := CheckFork(forkAt(6), copies(&whole), seen(10), since)
 	want(check, ForkMatches, false)
 	if check.Cutoff.Position != 6 || !check.CutoffSeen.Equal(since.Add(-6*time.Hour)) || len(check.Signatures) != 0 {
 		t.Errorf("cutoff = %+v, seen %v, signatures %v", check.Cutoff, check.CutoffSeen, check.Signatures)
@@ -55,21 +67,21 @@ func TestCheckFork(t *testing.T) {
 	}
 
 	// The held log is the beginning of the adopted one, or empty.
-	check = CheckFork(forkAt(10), at(entries[:4]), seen(4), since)
+	check = CheckFork(forkAt(10), copies(at(entries[:4])), seen(4), since)
 	want(check, ForkAhead, false)
 	if len(check.New) != 6 || check.New[0].Position != 5 || len(check.Left) != 0 || !check.CutoffSeen.IsZero() {
 		t.Errorf("new = %+v, left out = %+v", check.New, check.Left)
 	}
 
-	want(CheckFork(forkAt(6), nil, seen(6), since), ForkSeenOnly, false)
-	want(CheckFork(forkAt(6), nil, seen(5), since), ForkUnknown, false)
+	want(CheckFork(forkAt(6), copies(nil), seen(6), since), ForkSeenOnly, false)
+	want(CheckFork(forkAt(6), copies(nil), seen(5), since), ForkUnknown, false)
 	// Following the fork records its entries too. That is no evidence.
 	fromFork := func(string) (time.Time, bool) { return since, true }
-	want(CheckFork(forkAt(6), nil, fromFork, since), ForkUnknown, false)
+	want(CheckFork(forkAt(6), copies(nil), fromFork, since), ForkUnknown, false)
 
 	// Another entry 4 in the held log.
 	other := addEntry(t, entries[2].Hash(), 9, old.feedKey)
-	check = CheckFork(forkAt(6), at(append(slices.Clone(entries[:3]), other)), nothing, since)
+	check = CheckFork(forkAt(6), copies(at(append(slices.Clone(entries[:3]), other))), nothing, since)
 	want(check, ForkLogDiffers, true)
 	if check.Difference.Held.Hash != other.Hash() || check.Difference.Fork.Hash != entries[3].Hash() || len(check.Left) != 1 {
 		t.Errorf("difference = %+v, left out = %+v", check.Difference, check.Left)
@@ -81,7 +93,7 @@ func TestCheckFork(t *testing.T) {
 	changed.Entry = changed.Entry.clone()
 	changed.Entry.raw = nil
 	changed.Entry.Signatures = append(changed.Entry.Signatures, entries[2].Signatures[0])
-	check = CheckFork(fork, &whole, seen(10), since)
+	check = CheckFork(fork, copies(&whole), seen(10), since)
 	want(check, ForkMatches, false)
 	if len(check.Signatures) != 1 || check.Signatures[0].Position != 2 {
 		t.Errorf("signature lines that differ = %+v", check.Signatures)
@@ -97,7 +109,7 @@ func TestCheckForkWithOtherStatements(t *testing.T) {
 	forkCheck(t, os.Remove(filepath.Join(copied, KeyStatementPath(old.statements[1]))))
 	fork, _ := newFork(t, "fork", copied, entries[8].Hash())
 	held := old.verify(t)
-	check := CheckFork(fork.verify(t), &held, func(string) (time.Time, bool) { return time.Time{}, false }, forkNow)
+	check := CheckFork(fork.verify(t), copies(&held), func(string) (time.Time, bool) { return time.Time{}, false }, forkNow)
 	if check.Result != ForkEffectDiffers || !check.Result.Refused() || len(check.Effects) == 0 {
 		t.Fatalf("check = %+v", check)
 	}
@@ -124,13 +136,13 @@ func TestCheckForkComparesEmergencyErases(t *testing.T) {
 	fork, _ := newFork(t, "fork", old.dir, erase.Hash())
 	verified := fork.verify(t)
 	never := func(string) (time.Time, bool) { return time.Time{}, false }
-	if check := CheckFork(verified, &held, never, forkNow); check.Result != ForkMatches {
+	if check := CheckFork(verified, copies(&held), never, forkNow); check.Result != ForkMatches {
 		t.Fatalf("the same erase: %+v", check)
 	}
 	mine := &held.Log.EntryInfo[10]
 	mine.Entry = mine.Entry.clone()
 	mine.Entry.Signatures = mine.Entry.Signatures[:1]
-	check := CheckFork(verified, &held, never, forkNow)
+	check := CheckFork(verified, copies(&held), never, forkNow)
 	if check.Result != ForkEffectDiffers || check.Effects[0].String() != "here: counts; in the fork: emergency erase" {
 		t.Fatalf("check = %+v", check)
 	}
@@ -148,8 +160,20 @@ func TestCheckForkLooksThroughAForkOfAFork(t *testing.T) {
 	first.write(t, []Entry{own})
 	second, _ := newFork(t, "second fork", first.dir, own.Hash())
 	held := old.verify(t)
-	check := CheckFork(second.verify(t), &held, func(string) (time.Time, bool) { return time.Time{}, false }, forkNow)
+	check := CheckFork(second.verify(t), copies(&held), func(string) (time.Time, bool) { return time.Time{}, false }, forkNow)
 	if check.Result != ForkLogDiffers || check.OldFeed != old.root.StatementID() || check.Difference.Held.Position != 4 || check.Cutoff.Position != 4 {
+		t.Fatalf("check = %+v", check)
+	}
+	// A copy of the feed in between, from a fork that was refused, vouches for
+	// nothing, and one that cannot be read is no reason to look past it.
+	between := first.verify(t)
+	never := func(string) (time.Time, bool) { return time.Time{}, false }
+	if check := CheckFork(second.verify(t), copies(&between, &held), never, forkNow); check.Result != ForkLogDiffers || check.OldFeed != old.root.StatementID() {
+		t.Fatalf("check = %+v", check)
+	}
+	broken := map[string]OldFeed{first.root.StatementID(): {Err: errors.New("damaged")}}
+	oldSeen := func(hash string) (time.Time, bool) { return forkNow.Add(-time.Hour), hash == between.Entries[3].Hash() }
+	if check := CheckFork(second.verify(t), broken, oldSeen, forkNow); check.Result != ForkUnreadable || check.OldFeed != first.root.StatementID() {
 		t.Fatalf("check = %+v", check)
 	}
 	// With the old feed's folder gone, its first-seen times still count.
@@ -158,7 +182,7 @@ func TestCheckForkLooksThroughAForkOfAFork(t *testing.T) {
 	own = addEntry(t, entries[2].Hash(), 5, third.feedKey)
 	third.write(t, []Entry{own})
 	fourth, _ := newFork(t, "second fork", third.dir, own.Hash())
-	if check := CheckFork(fourth.verify(t), nil, seen, forkNow); check.Result != ForkSeenOnly || check.OldFeed != old.root.StatementID() {
+	if check := CheckFork(fourth.verify(t), copies(nil), seen, forkNow); check.Result != ForkSeenOnly || check.OldFeed != old.root.StatementID() {
 		t.Fatalf("check = %+v", check)
 	}
 }

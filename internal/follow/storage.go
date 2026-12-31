@@ -626,7 +626,13 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		seen[key] = true
 		keys = append(keys, key)
 	}
-	for i, entry := range verification.Log.Entries {
+	entries := verification.Log.Entries
+	if verification.Root.IsFork() && !f.following {
+		// Its person may still refuse this fork. Times recorded now would then
+		// vouch for the next fork with the same log. See startFollowing.
+		entries = nil
+	}
+	for i, entry := range entries {
 		hash := entry.Hash()
 		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
 			hash = verification.Log.EntryInfo[i].Hash

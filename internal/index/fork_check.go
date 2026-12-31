@@ -41,8 +41,8 @@ func (r ForkResult) Refused() bool {
 // ForkCheck is the result of CheckFork.
 type ForkCheck struct {
 	Result ForkResult
-	// OldFeed is the root Statement ID of the feed compared: the one the fork
-	// adopts, or an older one that that feed adopted itself.
+	// OldFeed is the root Statement ID of the feed the result is about: the one
+	// the fork adopts, or an older one that that feed adopted itself.
 	OldFeed string
 	// Cutoff is that feed's last adopted entry, as the fork carries it.
 	Cutoff LogEntry
@@ -82,12 +82,24 @@ func (c ForkCheck) FirstSeen(hash string) time.Time {
 // EntryDifference is one position of the two logs.
 type EntryDifference struct{ Held, Fork LogEntry }
 
+// OldFeed is a client's own copy of a feed that a fork adopts: its verified
+// index, or why the copy that is here cannot be read.
+type OldFeed struct {
+	Index *DirectoryVerification
+	Err   error
+}
+
 // CheckFork compares a fork's verified index with the client's own evidence:
-// held is the old feed's index as this client has it, or nil, and seen gives the
-// first-seen times of entries. Times at or after since came from the fork
-// itself and prove nothing. fork must be a fork's index. It uses no claim of the fork about the old feed's
-// history: that would be the thief's word.
-func CheckFork(fork DirectoryVerification, held *DirectoryVerification, seen func(hash string) (time.Time, bool), since time.Time) ForkCheck {
+// held gives its copy of each adopted feed, by root Statement ID, and seen the
+// first-seen times of entries. Times at or after since came from the fork itself
+// and prove nothing. It uses no claim of the fork about the old feed's history:
+// that would be the thief's word.
+//
+// A fork of a fork adopts several feeds, and each is checked. A refusal for any of
+// them refuses the fork, so a rewritten log cannot hide behind a feed in between,
+// not even one this client has a copy of from a fork that it refused. With no
+// refusal, the newest feed that there is evidence about gives the result.
+func CheckFork(fork DirectoryVerification, held map[string]OldFeed, seen func(hash string) (time.Time, bool), since time.Time) ForkCheck {
 	positions := entryPositions(fork.Log.Entries)
 	// before returns when the client saw an entry, if that was before the fork.
 	before := func(hash string) time.Time {
@@ -96,45 +108,42 @@ func CheckFork(fork DirectoryVerification, held *DirectoryVerification, seen fun
 		}
 		return time.Time{}
 	}
-	// cutoff returns the last entry adopted from the feed at i.
-	cutoff := func(i int) LogEntry {
-		child := fork.Root
-		if i > 0 {
-			child = fork.Adopted[i-1].Root
-		}
-		entry, _ := fork.Log.StatusAt(positions[child.Adoption.Cutoff])
-		return entry
-	}
-	// A fork of a fork adopts several feeds. The newest one that this client
-	// has evidence about is compared, so that a fork cannot hide a rewritten
-	// log behind an old feed this client never followed.
-	at := slices.IndexFunc(fork.Adopted, func(feed AdoptedFeed) bool {
-		return held != nil && feed.Root.StatementID() == held.Root.StatementID()
-	})
-	matched := at >= 0
-	for i := 0; at < 0 && i < len(fork.Adopted); i++ {
-		if !before(cutoff(i).Hash).IsZero() {
-			at = i
-		}
-	}
-	adopted := fork.Adopted[max(at, 0)]
-	check := ForkCheck{OldFeed: adopted.Root.StatementID(), Cutoff: cutoff(max(at, 0)), before: before}
-	check.CutoffSeen = before(check.Cutoff.Hash)
-	if !matched {
-		if at >= 0 {
+	var result ForkCheck
+	child := fork.Root
+	for i, feed := range fork.Adopted {
+		cutoff, _ := fork.Log.StatusAt(positions[child.Adoption.Cutoff])
+		child = feed.Root
+		check := ForkCheck{OldFeed: feed.Root.StatementID(), Cutoff: cutoff, CutoffSeen: before(cutoff.Hash), before: before}
+		copied := held[check.OldFeed]
+		switch {
+		case copied.Index != nil:
+			check.compare(fork.Log, feed, copied.Index)
+		case !check.CutoffSeen.IsZero():
+			// A copy that cannot be read is no worse than one that is gone.
 			check.Result = ForkSeenOnly
+		case copied.Err != nil:
+			check.Result, check.Err = ForkUnreadable, copied.Err
 		}
-		return check
+		if check.Result.Refused() {
+			return check
+		}
+		if i == 0 || result.Result == ForkUnknown && check.Result != ForkUnknown {
+			result = check
+		}
 	}
+	return result
+}
 
-	mine, theirs := held.Log.EntryInfo, fork.Log.EntryInfo[:check.Cutoff.Position]
+// compare compares the log adopted from feed, up to the cutoff, with the held one.
+func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVerification) {
+	mine, theirs := held.Log.EntryInfo, fork.EntryInfo[:check.Cutoff.Position]
 	shared := min(len(mine), len(theirs))
 	for i := range shared {
 		if mine[i].Hash != theirs[i].Hash {
 			check.Result = ForkLogDiffers
 			check.Difference = EntryDifference{Held: mine[i], Fork: theirs[i]}
 			check.Left = mine[i:]
-			return check
+			return
 		}
 		if entryEffect(mine[i]) != entryEffect(theirs[i]) {
 			check.Effects = append(check.Effects, EntryDifference{Held: mine[i], Fork: theirs[i]})
@@ -159,11 +168,12 @@ func CheckFork(fork DirectoryVerification, held *DirectoryVerification, seen fun
 	default:
 		check.Result = ForkMatches
 	}
-	return check
 }
 
 // entryEffect is what an entry does under the keys its log was read with:
-// nothing, what its kind says, or an emergency erase.
+// nothing, what its kind says, or an emergency erase. The approved design compares
+// the last one too, although no release carries out an emergency erase before
+// TOOT-73: a fork accepted now must not turn a delete into one later.
 func entryEffect(entry LogEntry) string {
 	switch {
 	case !entry.OK():

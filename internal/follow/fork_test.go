@@ -16,6 +16,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/place"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -31,7 +32,7 @@ func (f *fixture) fork(oldDir, cutoff string, own ...func(previous string, feedK
 		}
 	}
 	key := func(role string) keys.Key {
-		seed := sha256.Sum256([]byte("trumpet TOOT-75 test: " + role))
+		seed := sha256.Sum256([]byte("trumpet TOOT-75 test: " + role + " of a fork of " + f.root.StatementID()))
 		key, err := keys.NewFromSeed(seed[:])
 		check(err)
 		return key
@@ -382,10 +383,15 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 
 	t.Run("a new volunteer", func(t *testing.T) {
 		a, entries := oldFeed(t, false)
+		a.opts.Hold = &HoldOptions{Budget: 1_000_000}
 		b := a.fork(a.versionDir(1), entries[1].Hash())
 		check(t, b, index.ForkUnknown)
-		// Following the fork has now recorded its entries as seen. A later
-		// start must not take that for a history of the old feed.
+		// Following the fork records its entries as seen. A later start must
+		// not take that for a history of the old feed.
+		b.runUntil(func(event Event) bool { return event.Kind == EventHoldSummary })
+		if _, seen, err := b.store.FirstSeen(store.FirstSeenEntry, entries[1].Hash()); !seen || err != nil {
+			t.Fatalf("a followed fork's entry has a first-seen time: %v, %v", seen, err)
+		}
 		b.clock.Advance(day)
 		b.follow, b.client = b.reopen(t)
 		check(t, b, index.ForkUnknown)
@@ -420,6 +426,37 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a line of the old feed's log is damaged", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		statement := filepath.Join(a.currentDir(t), filepath.FromSlash(index.KeyStatementPath(a.statement)))
+		data, err := os.ReadFile(statement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statement, append(data, "signature x\n"...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(t, a.fork(a.versionDir(1), entries[1].Hash()), index.ForkSeenOnly)
+	})
+	t.Run("a refused fork vouches for no other fork", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		if err := os.WriteFile(filepath.Join(a.currentDir(t), "segments", "000001"), []byte("damaged\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(a.store.Root(), "first-seen")); err != nil {
+			t.Fatal(err)
+		}
+		first := a.fork(a.versionDir(1), entries[1].Hash())
+		check(t, first, index.ForkUnreadable)
+		if _, seen, _ := a.store.FirstSeen(store.FirstSeenEntry, entries[1].Hash()); seen {
+			t.Error("a fork that is only checked records when its entries were seen")
+		}
+		a.clock.Advance(time.Hour)
+		second := first.fork(filepath.Join(first.sourceRoot, "work"), entries[1].Hash())
+		if got := check(t, second, index.ForkUnreadable); got.OldFeed != a.root.StatementID() {
+			t.Errorf("check = %+v", got)
+		}
+	})
 	t.Run("rewritten history", func(t *testing.T) {
 		a, entries := oldFeed(t, true)
 		rewritten := filepath.Join(t.TempDir(), "rewritten")

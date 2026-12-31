@@ -1,6 +1,7 @@
 package follow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
 // CheckFork compares the held index of a fork with what this client saw of the
@@ -29,65 +31,62 @@ func (f *Follower) CheckFork() (index.ForkCheck, bool, error) {
 		return index.ForkCheck{}, true, fmt.Errorf("follow: read when entries were first seen: %w", err)
 	}
 	// Following the fork records its entries too, the adopted ones included. Its
-	// key statements are always recorded first, so only an entry seen before them
-	// is this client's own evidence.
+	// own key statements are always recorded first, so only an entry seen before
+	// them is this client's own evidence.
 	var since time.Time
 	for _, statement := range fork.KeyStatements {
-		if seen, ok := records[statementFirstSeenKey(statement.StatementID())]; ok && (since.IsZero() || seen.Before(since)) {
+		if seen, ok := records[statementFirstSeenKey(statement.StatementID())]; ok && statement.BelongsToFeed(f.address) && (since.IsZero() || seen.Before(since)) {
 			since = seen
 		}
 	}
-	var oldFeeds []string
+	held := make(map[string]index.OldFeed)
 	for _, feed := range fork.Adopted {
-		oldFeeds = append(oldFeeds, feed.Root.StatementID())
+		id := feed.Root.StatementID()
+		held[id] = f.heldOldFeed(id, now)
 	}
-	held, heldErr := f.heldOldFeed(oldFeeds, now)
-	check := index.CheckFork(*fork, held, func(hash string) (time.Time, bool) {
+	return index.CheckFork(*fork, held, func(hash string) (time.Time, bool) {
 		seen, ok := records[entryFirstSeenKey(hash)]
 		return seen, ok
-	}, since)
-	// A copy that cannot be read is no worse than one that is gone, if this client
-	// saw the cutoff. If it did not, nothing vouches for the fork.
-	if heldErr != nil && check.Result == index.ForkUnknown {
-		check.Result, check.Err = index.ForkUnreadable, heldErr
-	}
-	return check, true, nil
+	}, since), true, nil
 }
 
-// heldOldFeed returns this client's own copy of the first of these feeds, named by
-// their root Statement IDs, that it has one of, with its entries authorized by the statements this client holds. It
-// is nil when there is none. An error means that a copy is here and cannot be
-// read. It asks no peer and changes nothing in the old feed's folder.
-func (f *Follower) heldOldFeed(rootIDs []string, now time.Time) (*index.DirectoryVerification, error) {
+// startFollowing records when a held fork's entries were first seen. A check
+// leaves that out, because its person may refuse the fork.
+func (f *Follower) startFollowing() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.following = true
+	if !f.hasHeld || !f.held.Root.IsFork() {
+		return nil
+	}
+	return f.recordCandidateFirstSeen(f.held, f.now())
+}
+
+// heldOldFeed returns this client's own copy of the feed with this root Statement
+// ID, with its entries authorized by the statements this client holds. It is empty
+// when there is none. It asks no peer and changes nothing in that feed's folder.
+func (f *Follower) heldOldFeed(rootID string, now time.Time) (old index.OldFeed) {
 	addresses, err := f.opts.Store.FeedAddresses()
 	if err != nil {
-		return nil, err
+		return index.OldFeed{Err: err}
 	}
-	for _, rootID := range rootIDs {
-		var longest *index.DirectoryVerification
-		var errs error
-		for _, text := range addresses {
-			address, err := keys.ParseFeedAddress(text)
-			if err != nil || address.RootStatementID() != rootID {
-				continue
-			}
-			held, err := f.readHeldFeed(text, now)
-			errs = errors.Join(errs, err)
-			// One feed can have two folders, for addresses with different hints.
-			if held != nil && (longest == nil || len(held.Log.Entries) > len(longest.Log.Entries)) {
-				longest = held
-			}
+	for _, text := range addresses {
+		address, err := keys.ParseFeedAddress(text)
+		if err != nil || address.RootStatementID() != rootID {
+			continue
 		}
-		if longest != nil || errs != nil {
-			return longest, errs
+		held, err := f.readHeldFeed(text, now)
+		old.Err = errors.Join(old.Err, err)
+		// One feed can have two folders, for addresses with different hints.
+		if held != nil && (old.Index == nil || len(held.Log.Entries) > len(old.Index.Log.Entries)) {
+			old.Index = held
 		}
 	}
-	return nil, nil
+	return old
 }
 
-// readHeldFeed verifies another feed's current index in this data directory. The
-// old address proves it, so its pieces need no check. It returns nil when that
-// feed never had an index here.
+// readHeldFeed verifies another feed's current index in this data directory. It
+// returns nil when that feed never had an index here.
 func (f *Follower) readHeldFeed(address string, now time.Time) (*index.DirectoryVerification, error) {
 	infoHash, found, err := f.opts.Store.ReadCurrentIndex(address)
 	if err != nil {
@@ -103,6 +102,14 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	dir, err := f.opts.Store.IndexVersionDir(address, infoHash)
 	if err != nil {
 		return nil, err
+	}
+	// The old address proves the log, but not that every signature line survived.
+	// Without good metadata, a lost line can only make the check refuse.
+	metadata, err := f.opts.Store.LoadIndexVersionTorrent(address, infoHash)
+	if err == nil && swarm.VerifyMetadata(metadata, [20]byte(mustInfoHash(infoHash))) == nil {
+		if err := matchesTorrent(dir, infoHash, metadata); err != nil {
+			return nil, err
+		}
 	}
 	old, err := New(Options{Address: address, Client: f.opts.Client, Store: f.opts.Store, Clock: f.clock})
 	if err != nil {
@@ -126,6 +133,23 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	return held, nil
 }
 
+// matchesTorrent reads every file of an index version and checks it against the
+// info hash, without opening it in the swarm client.
+func matchesTorrent(dir, infoHash string, metadata []byte) error {
+	info, err := swarm.ReadMetadata(metadata)
+	if err != nil {
+		return err
+	}
+	built, err := swarm.BuildOrderedTorrent(context.Background(), dir, info.Name, info.PieceLength, info.Files)
+	if err != nil {
+		return err
+	}
+	if infoHashText(built.InfoHash) != infoHash {
+		return fmt.Errorf("%w: %s", ErrHeldIndexDamaged, dir)
+	}
+	return nil
+}
+
 // copyAdoptedSegments copies the whole segments that a fork adopts from this
 // client's copy of the old feed into a new version directory, so that they are not
 // downloaded again. It only saves a download: whatever it cannot copy is fetched,
@@ -134,7 +158,7 @@ func (f *Follower) copyAdoptedSegments(dir string, metadata []byte, now time.Tim
 	if !f.haveRoot || !f.root.IsFork() {
 		return
 	}
-	held, _ := f.heldOldFeed([]string{f.root.Adoption.Feed}, now)
+	held := f.heldOldFeed(f.root.Adoption.Feed, now).Index
 	if held == nil {
 		return
 	}

@@ -20,7 +20,11 @@ import (
 // index already held at the start and again after each check. Only a data
 // directory that has disappeared ends the loop: Run then returns
 // store.ErrDirectoryGone, and the caller must stop the client.
+// It also returns at once when it cannot record when a fork's entries were seen.
 func (f *Follower) Run(ctx context.Context) error {
+	if err := f.startFollowing(); err != nil {
+		return err
+	}
 	messages, stop := f.startMessages(ctx)
 	defer stop()
 	hold, stopHold := f.startHold(ctx, messages)
