@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -397,18 +398,15 @@ func TestBootstrapStatementSignedOutsideRootKeysIsIgnoredAndListed(t *testing.T)
 	if !errors.Is(err, ErrNoFeedKeyNamed) {
 		t.Fatalf("error = %v, want ErrNoFeedKeyNamed", err)
 	}
-	if len(result.Statements) != 1 || result.Statements[0].Statement.StatementID() != statement.StatementID() {
-		t.Fatalf("statements = %v, want the fetched statement", result.Statements)
+	if len(result.Statements) != 0 || len(result.StatementItems) != 0 {
+		t.Fatalf("statements = %v, items = %v, want none", result.Statements, result.StatementItems)
 	}
 	if len(result.Ignored) != 1 {
 		t.Fatalf("ignored = %d, want 1", len(result.Ignored))
 	}
 	ignored := result.Ignored[0]
-	if ignored.Statement.StatementID() != statement.StatementID() {
-		t.Fatalf("ignored statement = %s, want %s", ignored.Statement.StatementID(), statement.StatementID())
-	}
-	if ignored.Reason == "" {
-		t.Fatal("ignored statement has no reason")
+	if ignored.Reason != ErrNotSigner.Error() {
+		t.Fatalf("ignored reason = %q, want %q", ignored.Reason, ErrNotSigner)
 	}
 	if len(ignored.Sources) != 1 || ignored.Sources[0].Origin != StatementFromDHT {
 		t.Fatalf("ignored sources = %v, want the DHT source", ignored.Sources)
@@ -563,7 +561,7 @@ func TestRefreshKeySetUsesRootBytesNotMutableFields(t *testing.T) {
 
 	mutated := root
 	mutated.OperatorKey = testKey(t, testStrangerSeed).PublicKey()
-	result, err := RefreshKeySet(ctx, address, mutated, fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	result, err := RefreshKeySet(ctx, address, mutated, fake, nil, newFakeFirstSeen(), testBootstrapTime, 0)
 	if err != nil {
 		t.Fatalf("RefreshKeySet with mutated parsed fields: %v", err)
 	}
@@ -584,7 +582,7 @@ func TestRefreshKeySetRejectsInvalidRootBeforeLookup(t *testing.T) {
 	address := keys.FeedAddress{RootHash: emptyHash, FeedKeyHint: feedKey.PublicKey()}
 	fake := &countingDHT{inner: swarm.NewFake()}
 
-	_, err := RefreshKeySet(context.Background(), address, keys.RootStatement{}, fake, nil, newFakeFirstSeen(), testBootstrapTime)
+	_, err := RefreshKeySet(context.Background(), address, keys.RootStatement{}, fake, nil, newFakeFirstSeen(), testBootstrapTime, 0)
 	if err == nil {
 		t.Fatal("invalid root was accepted")
 	}
@@ -602,8 +600,8 @@ func TestBootstrapStatementItemsExcludeUnauthorizedAndSequenceZero(t *testing.T)
 	putBootstrapRoot(t, ctx, fake, address, root, feedKey)
 
 	feedKeyStatement := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
-	// A sequence-0 transport item is not a version-1 item the follower may
-	// cache, even though the statement inside is valid.
+	// A sequence-0 transport item is not a version-1 item, even though the
+	// statement inside is valid.
 	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 0, feedKeyStatement)
 
 	trusteeStatement, err := keys.NewTrusteeStatement(
@@ -620,16 +618,16 @@ func TestBootstrapStatementItemsExcludeUnauthorizedAndSequenceZero(t *testing.T)
 	putBootstrapStatement(t, ctx, fake, address.RootHash, trustees[0], keys.KindNewTrustee, 1, trusteeStatement)
 
 	result, err := Bootstrap(ctx, address.String(), fake, nil, newFakeFirstSeen(), testBootstrapTime)
-	if err != nil {
-		t.Fatalf("Bootstrap: %v", err)
+	if !errors.Is(err, ErrNoFeedKeyNamed) {
+		t.Fatalf("Bootstrap: %v, want ErrNoFeedKeyNamed", err)
 	}
 	for _, item := range result.StatementItems {
 		id := item.Statement.StatementID()
 		if id == trusteeStatement.StatementID() {
-			t.Fatal("unauthorized trustee statement was exposed for caching")
+			t.Fatal("a statement its item's signer did not sign was accepted")
 		}
 		if id == feedKeyStatement.StatementID() {
-			t.Fatal("sequence-0 transport item was exposed for caching")
+			t.Fatal("a sequence-0 transport item was accepted")
 		}
 	}
 }
@@ -677,7 +675,7 @@ func TestBootstrapStatementItemsIncludeValidAuthorizedReplacement(t *testing.T) 
 	}
 }
 
-func TestBootstrapStatementItemsExcludeAuthorizedStatementOutsideHistory(t *testing.T) {
+func TestBootstrapStatementItemsIncludeStatementOutsideHistory(t *testing.T) {
 	ctx := context.Background()
 	feedKey := testKey(t, testFeedKey1Seed)
 	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
@@ -708,10 +706,10 @@ func TestBootstrapStatementItemsExcludeAuthorizedStatementOutsideHistory(t *test
 	if err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
-	for _, item := range result.StatementItems {
-		if item.Statement.StatementID() == outside.StatementID() {
-			t.Fatal("out-of-history statement was exposed for caching")
-		}
+	if !slices.ContainsFunc(result.StatementItems, func(item StatementItem) bool {
+		return item.Statement.StatementID() == outside.StatementID()
+	}) {
+		t.Fatal("out-of-history statement was not returned, so a client would lose it")
 	}
 	var found bool
 	for _, ignored := range result.Ignored {

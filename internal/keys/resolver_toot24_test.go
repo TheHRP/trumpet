@@ -291,7 +291,7 @@ func TestTOOT24TrusteeAndOperatorStatementsAreNotAppliedYet(t *testing.T) {
 
 func TestTOOT24UnknownKindIsIgnored(t *testing.T) {
 	root := toot21MustRoot(t)
-	statement, err := keys.NewStatement(keys.StatementKind("freeze"), root.StatementID(), 1, root.StatementID())
+	statement, err := keys.NewStatement(keys.StatementKind("future-kind"), root.StatementID(), 1, root.StatementID())
 	if err != nil {
 		t.Fatalf("NewStatement: %v", err)
 	}

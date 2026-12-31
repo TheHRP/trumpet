@@ -28,10 +28,7 @@ func (c *FakeClient) handler(infoHash [20]byte, name string) (MessageHandler, bo
 // the torrent are supported on the connection.
 func (c *FakeClient) meet(infoHash [20]byte) {
 	c.mu.RLock()
-	var names []string
-	for name := range c.handlers[infoHash] {
-		names = append(names, name)
-	}
+	names := registered(c.handlers[infoHash])
 	c.mu.RUnlock()
 	c.swarm.mu.RLock()
 	var others []*FakeClient

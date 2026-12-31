@@ -1,7 +1,6 @@
 package feed
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -100,8 +99,8 @@ type FoundStatement struct {
 }
 
 // IgnoredStatement is a statement the resolver did not apply, with every
-// source and a reason a person can read. A statement that could not be parsed
-// at all has a zero Statement and carries the parse failure in Reason.
+// source and a reason a person can read. An item that AcceptStatementItem
+// refused has a zero Statement and carries its error in Reason.
 type IgnoredStatement struct {
 	Statement keys.Statement
 	FirstSeen time.Time
@@ -138,9 +137,8 @@ type BootstrapResult struct {
 	KeySet     keys.KeySet
 	Class      string
 	PolicyHash []byte
-	// StatementItems holds the complete transport items whose statements are
-	// eligible for caching or keyless re-put after key-history resolution. It
-	// is empty when no fetched item is eligible.
+	// StatementItems holds every fetched item that AcceptStatementItem
+	// accepted, also when a later lookup failed.
 	StatementItems []StatementItem
 }
 
@@ -153,9 +151,9 @@ type BootstrapResult struct {
 //  1. parse the address; a bad prefix or checksum stops before any lookup;
 //  2. fetch the root item under the address's feed key hint and root salt,
 //     and accept it only if its exact bytes hash to the address;
-//  3. fetch new-feed-key items under the root operator key and
-//     new-trustee/new-operator-key items under each root trustee key, then
-//     merge the statements passed in from disk;
+//  3. fetch the key-statement items under the operator key and the trustee
+//     keys, then under keys that those statements name, and merge the
+//     statements passed in from disk;
 //  4. run the key-set resolver with the injected clock and the first-seen
 //     times from the store.
 //
@@ -183,14 +181,17 @@ func Bootstrap(ctx context.Context, addressText string, dht swarm.DHT, held []ke
 	result.Class = root.Class
 	result.PolicyHash = append([]byte(nil), root.PolicyHash...)
 
-	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now, 0)
 }
 
 // RefreshKeySet is the steady-state form of Bootstrap. A returning follower
 // already holds the verified root statement, so this skips the root-item
 // lookup and performs only the key-statement lookups. It uses the same merge
-// and resolver rules: a missing item never erases a held statement.
-func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
+// and resolver rules: a missing item never erases a held statement. turn counts
+// the refreshes, so that keys which are not in force take turns. known are key
+// sets whose keys are asked too: after a fork, the resolver no longer names the
+// keys of the branch that the follower keeps.
+func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64, known ...keys.KeySet) (BootstrapResult, error) {
 	if !keys.VerifyRootStatement(address, root.Bytes()) {
 		return BootstrapResult{}, ErrRootMismatch
 	}
@@ -207,90 +208,76 @@ func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.Root
 		Class:      parsed.Class,
 		PolicyHash: append([]byte(nil), parsed.PolicyHash...),
 	}
-	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now)
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now, turn, known...)
 }
 
 // Refresh is an alias for RefreshKeySet.
-func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
-	return RefreshKeySet(ctx, address, root, dht, held, firstSeen, now)
+func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64) (BootstrapResult, error) {
+	return RefreshKeySet(ctx, address, root, dht, held, firstSeen, now, turn)
 }
 
-// eligibleStatementItems keeps only complete transport items that carry a
-// statement the resolver found valid, with a transport sequence the item-file
-// format accepts. Unauthorized statements and statements outside the valid
-// key history stay out of the follower's cache and re-put set.
-func eligibleStatementItems(address keys.FeedAddress, items []StatementItem, set keys.KeySet) []StatementItem {
-	if !set.OK() {
-		return nil
-	}
-	keyHistory := make(map[string]bool)
-	for _, statement := range set.KeyHistoryStatements {
-		if id := statement.StatementID(); id != "" {
-			keyHistory[id] = true
-		}
-	}
-	eligible := make([]StatementItem, 0, len(items))
-	for _, item := range items {
-		statement := item.Statement
-		id := statement.StatementID()
-		if id == "" || item.Item.Sequence < 1 || !item.Item.Verify() {
-			continue
-		}
-		if !statement.BelongsToFeed(address) || item.Kind != statement.Kind {
-			continue
-		}
-		if len(item.Signer) != 0 && !bytes.Equal(item.Signer, item.Item.Key[:]) {
-			continue
-		}
-		if !keyHistory[id] {
-			continue
-		}
-		switch statement.Kind {
-		case keys.KindNewFeedKey, keys.KindNewTrustee, keys.KindNewOperatorKey:
-		default:
-			continue
-		}
-		eligible = append(eligible, item)
-	}
-	return eligible
-}
-
-func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time) (BootstrapResult, error) {
-	address := result.Address
+func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64, known ...keys.KeySet) (BootstrapResult, error) {
 	root := result.Root
 
-	observed, malformed, items, err := fetchBootstrapStatements(ctx, dht, address, root)
-	if err != nil {
-		return result, err
+	// The keys that the found statements name are asked too, inside what the
+	// turn left of maxOtherSlots.
+	_, order := mergeBootstrapStatements(held, nil)
+	signersNow := func() StatementSigners {
+		return SignersOf(root, append([]keys.KeySet{resolveObserved(root, order, now)}, known...)...)
 	}
-	result.Ignored = append(result.Ignored, malformed...)
-
-	_, order := mergeBootstrapStatements(held, observed)
+	signers := signersNow()
+	slots := signers.slots(turn)
+	spare := maxOtherSlots - (len(slots) - len(signers.inForce))
+	var observed []bootstrapObserved
+	for len(slots) > 0 {
+		found, malformed, items, err := fetchBootstrapStatements(ctx, dht, result.Address, signers, slots)
+		result.StatementItems = append(result.StatementItems, items...)
+		if err != nil {
+			return result, err
+		}
+		result.Ignored = append(result.Ignored, malformed...)
+		observed = append(observed, found...)
+		_, order = mergeBootstrapStatements(held, observed)
+		if spare == 0 {
+			break
+		}
+		next := signersNow()
+		slots = next.newlyNamed(signers)
+		slots = slots[:min(spare, len(slots))]
+		spare -= len(slots)
+		signers = next
+	}
 	statements, err := recordBootstrapFirstSeen(order, firstSeen, now)
 	if err != nil {
 		return result, err
 	}
 	result.Statements = statements
 
-	observedForResolver := make([]keys.ObservedStatement, 0, len(order))
-	for _, aggregate := range order {
-		observedForResolver = append(observedForResolver, keys.ObservedStatement{
-			Statement: aggregate.statement,
-			FirstSeen: aggregate.firstSeen,
-		})
-	}
-	set := keys.ResolveKeySet(root, observedForResolver, now)
+	set := resolveObserved(root, order, now)
 	result.KeySet = set
 	if !set.OK() {
 		return result, set.Err
 	}
-	result.StatementItems = eligibleStatementItems(address, items, set)
 	result.Ignored = append(result.Ignored, bootstrapIgnored(set, order)...)
 
 	if !set.HasFeedKey() {
 		return result, ErrNoFeedKeyNamed
 	}
 	return result, nil
+}
+
+// resolveObserved resolves the statements of order. One that has no first-seen
+// time yet counts as seen now.
+func resolveObserved(root keys.RootStatement, order []*bootstrapAggregate, now time.Time) keys.KeySet {
+	observed := make([]keys.ObservedStatement, 0, len(order))
+	for _, aggregate := range order {
+		seen := aggregate.firstSeen
+		if seen.IsZero() {
+			seen = now
+		}
+		observed = append(observed, keys.ObservedStatement{Statement: aggregate.statement, FirstSeen: seen})
+	}
+	return keys.ResolveKeySet(root, observed, now)
 }
 
 // BootstrapFromAddress is an alias for Bootstrap.
@@ -331,27 +318,13 @@ type bootstrapAggregate struct {
 	sources   []StatementSource
 }
 
-// fetchBootstrapStatements asks the operator key for new-feed-key items and
-// each trustee key for the two trustee-kind items, exactly as the lookup
-// order names them.
-func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, root keys.RootStatement) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
-	type query struct {
-		signer ed25519.PublicKey
-		kind   keys.StatementKind
-	}
-	queries := make([]query, 0, 1+2*len(root.TrusteeKeys))
-	queries = append(queries, query{signer: root.OperatorKey, kind: keys.KindNewFeedKey})
-	for _, trustee := range root.TrusteeKeys {
-		queries = append(queries,
-			query{signer: trustee, kind: keys.KindNewTrustee},
-			query{signer: trustee, kind: keys.KindNewOperatorKey},
-		)
-	}
-
+// fetchBootstrapStatements asks for the item in each of slots. After a
+// failed lookup it still returns what it found before it.
+func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, signers StatementSigners, slots []statementSlot) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
 	var observed []bootstrapObserved
 	var ignored []IgnoredStatement
 	var items []StatementItem
-	for _, query := range queries {
+	for _, query := range slots {
 		source := StatementSource{
 			Origin: StatementFromDHT,
 			Signer: append(ed25519.PublicKey(nil), query.signer...),
@@ -369,20 +342,13 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 		copy(key[:], query.signer)
 		value, sequence, signature, found, err := getBootstrapStatementItem(ctx, dht, key, salt)
 		if err != nil {
-			return nil, nil, nil, err
+			return observed, ignored, items, err
 		}
 		if !found {
 			continue
 		}
 		item := Item{Key: key, Salt: salt, Sequence: sequence, Value: value, Signature: signature}
-		if !item.Verify() {
-			ignored = append(ignored, IgnoredStatement{
-				Sources: []StatementSource{source},
-				Reason:  "key statement item: BEP 44 signature does not verify",
-			})
-			continue
-		}
-		statementBytes, err := ParseStatementValue(value)
+		accepted, err := AcceptStatementItem(item, address.RootHash, signers)
 		if err != nil {
 			ignored = append(ignored, IgnoredStatement{
 				Sources: []StatementSource{source},
@@ -390,21 +356,8 @@ func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.F
 			})
 			continue
 		}
-		statement, err := keys.ParseStatement(statementBytes)
-		if err != nil {
-			ignored = append(ignored, IgnoredStatement{
-				Sources: []StatementSource{source},
-				Reason:  fmt.Sprintf("key statement: %v", err),
-			})
-			continue
-		}
-		observed = append(observed, bootstrapObserved{statement: statement, source: source})
-		items = append(items, StatementItem{
-			Item:      item.Clone(),
-			Statement: statement,
-			Signer:    append(ed25519.PublicKey(nil), query.signer...),
-			Kind:      query.kind,
-		})
+		observed = append(observed, bootstrapObserved{statement: accepted.Statement, source: source})
+		items = append(items, accepted)
 	}
 	return observed, ignored, items, nil
 }

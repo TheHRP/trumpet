@@ -2,6 +2,7 @@ package publish
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1318,14 +1320,18 @@ func (o *Online) putRecord(ctx context.Context) {
 	o.recordPut = true
 }
 
-// statementItems reads the ready-made key-statement items at the root of
-// the work directory. It selects the newest statement per signer and kind
-// among items that belong to this feed, are signed by that signer, and are
-// carried by the verified index. Superseded items are not re-put. An error
-// means some item files could not be listed; the items returned with it are
-// still valid.
+// statementItems returns the ready-made key-statement items of the work
+// directory to put again, at most one for each target: the one with the
+// greatest transport sequence, but in key history the latest statement goes
+// first, whichever order the signer numbered the items in. A freeze, a veto and
+// an unknown kind are always put. A statement that takes a place in key history
+// is put while it is the newest of its signer and kind that the verified index
+// carries, so a superseded item is not. A trustee-signed one that is ahead of
+// the index is put too, because its other signatures may still be on their way.
+// An error means some item files could not be listed; the items returned with it
+// are still valid.
 func (o *Online) statementItems() ([]feed.Item, error) {
-	paths, pathsErr := o.statementItemPaths()
+	held, heldErr := workStatementItems(o.work, o.root, o.verified.KeySet, o.stderr)
 	type group struct {
 		signer string
 		kind   keys.StatementKind
@@ -1340,7 +1346,9 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 	// statement alive after the newer one expires, and an ignored
 	// statement must not suppress a valid one.
 	newest := make(map[group]newestStatement)
+	last := uint64(0)
 	for _, statement := range o.authorizedStatements() {
+		last = max(last, statement.Sequence)
 		if !statement.Kind.Known() {
 			continue
 		}
@@ -1356,59 +1364,61 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 			}
 		}
 	}
-	type candidate struct {
-		item      feed.Item
-		transport int64
+	carried := make(map[string]bool)
+	for _, statement := range o.verified.KeyStatements {
+		carried[statement.StatementID()] = true
 	}
-	selected := make(map[group]candidate)
-	for _, path := range paths {
-		name := filepath.Base(path)
-		item, err := feed.LoadItem(path)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
+	// follows has the last statements of the history and the held ones that
+	// continue it, link by link. Another could never apply, and must not take
+	// the slot of one that can.
+	follows := make(map[string]uint64)
+	for _, statement := range o.authorizedStatements() {
+		if statement.Sequence == last && !o.verified.KeySet.Forked {
+			follows[statement.StatementID()] = last
+		}
+	}
+	slices.SortStableFunc(held, func(a, b feed.StatementItem) int {
+		return cmp.Compare(a.Statement.Sequence, b.Statement.Sequence)
+	})
+	// Of two rivals for one place neither is put ahead of the index, as neither
+	// goes into it. One that would put another feed key in force is not either:
+	// this archive still signs its record with the key in force now.
+	enough := rivals(joinStatements(held), o.verified.KeySet)
+	for _, item := range held {
+		id, at := item.Statement.StatementID(), place{item.Statement.Previous, item.Statement.Sequence}
+		parent, ok := follows[at.previous]
+		if !ok || !item.Kind.Known() || item.Kind.Side() || at.sequence != parent+1 {
 			continue
 		}
-		statementBytes, err := feed.ParseStatementValue(item.Value)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
+		if ids := enough[at]; len(ids) > 1 || len(ids) == 1 && ids[0] != id || o.leadsToFeedKey(id, at.sequence) {
 			continue
 		}
-		statement, err := keys.ParseStatement(statementBytes)
-		if err != nil {
-			fmt.Fprintf(o.stderr, "trumpet publish: %s: %v\n", name, err)
+		follows[id] = at.sequence
+	}
+	selected := make(map[string]feed.StatementItem)
+	for _, item := range held {
+		id := item.Statement.StatementID()
+		want := newest[group{signer: keys.EncodePublicKey(item.Signer), kind: item.Kind}]
+		switch {
+		case item.Kind.Side() || !item.Kind.Known():
+		case want.id == id && !want.ambiguous:
+		case item.Kind != keys.KindNewFeedKey && !carried[id] && follows[id] > last:
+		default:
 			continue
 		}
-		if statement.Feed != o.root.StatementID() {
-			continue
+		target := string(item.Item.Key[:]) + string(item.Item.Salt)
+		current, ok := selected[target]
+		later := cmp.Compare(item.Item.Sequence, current.Item.Sequence)
+		if item.Kind.Known() && !item.Kind.Side() {
+			later = cmp.Or(cmp.Compare(item.Statement.Sequence, current.Statement.Sequence), later)
 		}
-		salt, err := feed.StatementSalt(o.root.RootHash(), statement.Kind)
-		if err != nil || !bytes.Equal(item.Salt, salt) {
-			continue
-		}
-		signer := keys.EncodePublicKey(item.Key[:])
-		signed := false
-		for _, valid := range statement.ValidSigners() {
-			if keys.EncodePublicKey(valid) == signer {
-				signed = true
-				break
-			}
-		}
-		if !signed {
-			continue
-		}
-		key := group{signer: signer, kind: statement.Kind}
-		want, ok := newest[key]
-		if !ok || want.ambiguous || want.id != statement.StatementID() {
-			continue
-		}
-		current, ok := selected[key]
-		if !ok || item.Sequence > current.transport {
-			selected[key] = candidate{item: item.Clone(), transport: item.Sequence}
+		if !ok || later > 0 {
+			selected[target] = item
 		}
 	}
 	items := make([]feed.Item, 0, len(selected))
-	for _, candidate := range selected {
-		items = append(items, candidate.item)
+	for _, item := range selected {
+		items = append(items, item.Item)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if c := bytes.Compare(items[i].Key[:], items[j].Key[:]); c != 0 {
@@ -1416,7 +1426,31 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		}
 		return bytes.Compare(items[i].Salt, items[j].Salt) < 0
 	})
-	return items, pathsErr
+	return items, heldErr
+}
+
+// leadsToFeedKey reports whether the index already carries a new-feed-key that
+// waits, itself or through other statements, only for the one with this ID and
+// sequence. One that lacks signatures or has a wrong sequence waits for nothing.
+func (o *Online) leadsToFeedKey(id string, sequence uint64) bool {
+	carried := make(map[string]keys.Statement, len(o.verified.KeyStatements))
+	for _, statement := range o.verified.KeyStatements {
+		carried[statement.StatementID()] = statement
+	}
+	enough := rivals(carried, o.verified.KeySet)
+	for reached := []string{id}; len(reached) > 0; {
+		var next []string
+		for _, id := range reached {
+			for _, following := range enough[place{id, sequence + 1}] {
+				if carried[following].Kind == keys.KindNewFeedKey {
+					return true
+				}
+				next = append(next, following)
+			}
+		}
+		reached, sequence = next, sequence+1
+	}
+	return false
 }
 
 // authorizedStatements returns the statements the key resolver accepted:
@@ -1436,40 +1470,6 @@ func (o *Online) authorizedStatements() []keys.Statement {
 		}
 	}
 	return statements
-}
-
-// statementItemPaths returns the ready-made item files directly in the work
-// directory and in its optional dht-items directory, in a stable order. A
-// missing file or directory is normal; any other read failure is returned
-// with the paths that could be listed.
-func (o *Online) statementItemPaths() ([]string, error) {
-	var paths []string
-	var errs []error
-	for _, dir := range []string{o.work.Root, filepath.Join(o.work.Root, "dht-items")} {
-		entries, err := os.ReadDir(dir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), statementItemSuffix) {
-				continue
-			}
-			path := filepath.Join(dir, entry.Name())
-			info, err := os.Lstat(path)
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					errs = append(errs, err)
-				}
-				continue
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			paths = append(paths, path)
-		}
-	}
-	sort.Strings(paths)
-	return paths, errors.Join(errs...)
 }
 
 func (o *Online) printStatus() {

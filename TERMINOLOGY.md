@@ -73,6 +73,7 @@ Use these words exactly, in code, comments, commit messages and documents. Where
 | **Catalog** | A dataset in the reserved `catalog` collection that holds copies of the manifests and wholes files of one index segment's datasets, so paths can be searched. |
 | **DHT record** | The feed key's signed BEP 44 mutable item. It holds a sequence number and the info hash of the current index torrent. |
 | **Record message** | The BitTorrent extension message `tr_dht_record`, with which peers of the index swarm pass the DHT record to each other. It carries the whole signed item and gets the same checks as one from the DHT. |
+| **Key-statement message** | The BitTorrent extension message `tr_key_statement`, with which peers of the index swarm pass key-statement items to each other, in the same form and with the same checks as a record message. |
 | **Weight** | A decimal integer from 1 through 1,000,000 on an add entry. A collection at weight 2 gets about twice the copies. |
 
 ## Client behaviour

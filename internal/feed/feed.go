@@ -62,6 +62,11 @@ var (
 	// ErrNotSigner means the key asked to sign a key-statement item has no
 	// valid signature in the statement.
 	ErrNotSigner = errors.New("feed: the key has not validly signed this statement")
+	// ErrStatementFeed means a key statement is for another feed.
+	ErrStatementFeed = errors.New("feed: key statement is for another feed")
+	// ErrUnknownSigner means a key statement is validly signed, but by no key
+	// that this feed's root or key history names for its kind.
+	ErrUnknownSigner = errors.New("feed: no key named for this feed has signed this key statement")
 	// ErrInvalidItem means a ready-to-put item file is malformed.
 	ErrInvalidItem = errors.New("feed: malformed DHT item file")
 	// ErrItemVersion means a ready-to-put item file has another version.
@@ -101,6 +106,9 @@ func RecordSalt(root [32]byte) []byte {
 	return salt
 }
 
+// lastKindCode is the highest kind code this version knows.
+const lastKindCode = 0x05
+
 // StatementKindCode returns the version-1 DHT kind code for kind.
 func StatementKindCode(kind keys.StatementKind) (byte, bool) {
 	switch kind {
@@ -110,6 +118,10 @@ func StatementKindCode(kind keys.StatementKind) (byte, bool) {
 		return 0x02, true
 	case keys.KindNewOperatorKey:
 		return 0x03, true
+	case keys.KindFreeze:
+		return 0x04, true
+	case keys.KindVeto:
+		return 0x05, true
 	default:
 		return 0, false
 	}

@@ -2,9 +2,12 @@ package swarm
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 
@@ -21,11 +24,14 @@ import (
 // must not call the client back.
 type MessageHandler struct {
 	// Connected is called when a peer has said that it supports the message,
-	// so it can be sent one.
+	// so it can be sent one. For a peer that supports several, the calls come in
+	// the order the messages were registered in.
 	Connected func(peer string)
 	// Received is called with each payload, which the handler may keep. The
 	// payload is whatever the peer sent: it has been checked for nothing.
 	Received func(peer string, payload []byte)
+
+	order int // of registration on the torrent
 }
 
 // messageConn is one open connection on a torrent with a registered message.
@@ -102,13 +108,13 @@ func (m *extensionMessages) handshake(pc *torrent.PeerConn, message *pp.Extended
 		conn.peer = dialAddress(pc, message.Port)
 	}
 	var connected []func(string)
-	for name, handler := range m.handlers[conn.infoHash] {
+	for _, name := range registered(m.handlers[conn.infoHash]) {
 		id, stated := message.M[pp.ExtensionName(name)]
 		if !stated {
 			continue
 		}
 		if id != 0 && !conn.names[name] {
-			connected = append(connected, handler.Connected)
+			connected = append(connected, m.handlers[conn.infoHash][name].Connected)
 		}
 		conn.names[name] = id != 0
 	}
@@ -166,7 +172,16 @@ func setHandler(handlers map[[20]byte]map[string]MessageHandler, infoHash [20]by
 	if handlers[infoHash] == nil {
 		handlers[infoHash] = make(map[string]MessageHandler)
 	}
-	handlers[infoHash][name] = *handler
+	added := *handler
+	added.order = len(handlers[infoHash])
+	handlers[infoHash][name] = added
+}
+
+// registered lists the messages of one torrent in the order of registration.
+func registered(handlers map[string]MessageHandler) []string {
+	return slices.SortedFunc(maps.Keys(handlers), func(a, b string) int {
+		return cmp.Compare(handlers[a].order, handlers[b].order)
+	})
 }
 
 // supporting returns the open connections of a torrent whose peer supports

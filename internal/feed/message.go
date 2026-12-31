@@ -14,14 +14,18 @@ const (
 	// passes the DHT record between peers of the index swarm. The name is the
 	// version: an incompatible payload gets a new name.
 	RecordMessageName = "tr_dht_record"
-	// MaxRecordMessageSize is the largest record message payload. A larger one
+	// StatementMessageName is the BEP 10 extension name of the message that
+	// passes one key-statement item between peers of the index swarm. Its payload
+	// has the same form and the same size limit as a record message.
+	StatementMessageName = "tr_key_statement"
+	// MaxRecordMessageSize is the largest payload of either message. A larger one
 	// is dropped before parsing.
 	MaxRecordMessageSize = 1280
 )
 
-// ErrInvalidMessage means a record message payload is too large or is not one
+// ErrInvalidMessage means a message payload is too large or is not one
 // canonical bencoded BEP 44 item.
-var ErrInvalidMessage = errors.New("feed: malformed record message")
+var ErrInvalidMessage = errors.New("feed: malformed index-swarm message")
 
 // EncodeRecordMessage returns the message payload for a complete signed item:
 // one bencoded dictionary with the keys k, salt, seq, sig and v.
@@ -37,7 +41,7 @@ func EncodeRecordMessage(item Item) ([]byte, error) {
 
 // DecodeRecordMessage reads the item in a message payload. Unknown fields are
 // ignored. It checks the form only: nothing in the item may be used until
-// AcceptRecord has accepted it.
+// AcceptRecord or AcceptStatementItem has accepted it.
 func DecodeRecordMessage(payload []byte) (Item, error) {
 	if len(payload) > MaxRecordMessageSize {
 		return Item{}, fmt.Errorf("%w: %d bytes", ErrInvalidMessage, len(payload))
