@@ -294,16 +294,16 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 		err = saveFollowChoices(s.data, cfg, s.stderr)
 	}
 	if err == nil {
-		err = f.follower.StartFollowing()
-	}
-	if err == nil {
 		// Before the first dataset is fetched, so that the command shows the policy
 		// first. A command that has gone has shown nothing, so nothing is followed.
-		err = s.answer(lookup, request.Token, f.answer(store.FollowAnswer{State: store.FollowAccepted}))
-	} else if lookup.Err() == nil {
-		refuse(f, err)
+		err = f.follower.StartFollowing(func() error {
+			return s.answer(lookup, request.Token, f.answer(store.FollowAnswer{State: store.FollowAccepted}))
+		})
 	}
 	if err != nil {
+		if !errors.Is(err, errCommandEnded) {
+			refuse(f, err) // does nothing when the command has gone
+		}
 		if ctx.Err() == nil {
 			fmt.Fprintf(s.stderr, "trumpet follow: the feed %s is not followed: %s\n", cfg.address, printable(err.Error()))
 		}

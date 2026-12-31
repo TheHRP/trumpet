@@ -180,6 +180,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	case h.stopped != nil && !stopped:
 		return fetch, false // the plan has changed; finishStopCheck serves the old victim first
 	case !stopped:
+		if h.outdated() {
+			return fetch, false // a newer index may want the victim
+		}
 		// A wait longer than the longest comes from a clock that was set back.
 		if wait := h.state.EvictionRetry(worst.DatasetID).Sub(now); wait <= 0 || wait > maxEvictionRetry {
 			h.stopAndCheck(ctx, worst, now)
@@ -203,7 +206,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		h.refusedEviction(replacement, worst, decision, note)
 		return fetch, false
 	}
-	if h.awaitsFeeds() || h.othersOutdated() {
+	if h.awaitsFeeds() || h.outdated() || h.othersOutdated() {
 		return fetch, false // the victim is served again, and the next plan knows more
 	}
 	if h.commitEviction(worst, now) {
@@ -595,7 +598,7 @@ func (h *holder) resume(ctx context.Context) {
 	h.stopped = nil
 	_, dropped := h.drops[id]
 	_, deleted := h.log.orders[id]
-	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted || !h.listed(id) {
+	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted || !h.live(id) {
 		return
 	}
 	torrent, found, err := h.client.Metadata(datasetInfoHash(id))

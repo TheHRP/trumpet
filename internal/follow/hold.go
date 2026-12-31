@@ -106,6 +106,9 @@ type holder struct {
 	// replacementWaits is since when a complete replacement that log does not want is
 	// kept, because a newer index may want it. Zero when none is.
 	replacementWaits time.Time
+	// behind is since when the end of every feed check has left a newer index that
+	// could not be had. Zero when the last one left none.
+	behind time.Time
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
 	// space from the datasets after them. It is per feed, because the size in one
@@ -195,14 +198,13 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		}
 	})
 	f.holder = h
-	expected := f.expected
-	f.expected = false
-	disk.do(ctx, func(context.Context) {
-		disk.feeds = append(disk.feeds, h)
-		if expected {
-			disk.expected.Add(-1)
-		}
-	})
+	disk.do(ctx, func(context.Context) { disk.feeds = append(disk.feeds, h) })
+	// The hold step has the feed now, or never will. Nothing can be erased between,
+	// because the goroutine that took the call is the one that erases.
+	if f.expected {
+		f.expected = false
+		disk.expected.Add(-1)
+	}
 	return func(checked time.Time, check int64) {
 		held, ok := f.CurrentIndex()
 		if !ok {
@@ -266,6 +268,11 @@ func (f *Follower) outdatedLocked(held index.DirectoryVerification, check int64,
 func (h *holder) check(ctx context.Context, log heldLog) {
 	h.log, h.ready, h.completed = log, true, log.checked
 	h.logChecked = !log.checked.IsZero()
+	if log.maybeOutdated == nil || !log.maybeOutdated() {
+		h.behind = time.Time{}
+	} else if h.behind.IsZero() {
+		h.behind = h.clock.Now()
+	}
 	h.tryCounts = h.tryCounts || h.logChecked
 	h.round++
 	if h.state == nil {
@@ -944,7 +951,7 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	}
 	if result.seeding {
 		h.seeding[id] = true
-		if !h.ready && !h.listed(id) { // this feed has left
+		if !h.ready && !h.live(id) { // this feed has left
 			if err := h.stopSeeding(id); err != nil {
 				h.problem(id, err)
 			}

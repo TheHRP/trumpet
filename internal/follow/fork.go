@@ -61,15 +61,48 @@ func (f *Follower) forkSince(statements []keys.Statement, records map[store.Firs
 
 // StartFollowing records when a held fork's entries were first seen. A check
 // leaves that out, because its person may refuse the fork. Run does it too; call it
-// first to learn of a failure before Run.
-func (f *Follower) StartFollowing() error {
+// first to learn of a failure before Run. accept, if not nil, has the last word
+// after that: when it fails the fork is not followed, and the times are taken back.
+func (f *Follower) StartFollowing(accept func() error) error {
+	undo, err := f.recordForkEntries()
+	if err == nil && accept != nil {
+		err = accept()
+	}
+	if err != nil {
+		return errors.Join(err, undo())
+	}
+	return nil
+}
+
+// recordForkEntries returns undo also when it fails, because the times may be
+// written by then.
+func (f *Follower) recordForkEntries() (undo func() error, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	undo = func() error { return nil }
 	f.following = true
 	if !f.hasHeld || !f.held.Root.IsFork() {
+		return undo, nil
+	}
+	before, _, err := f.opts.Store.LoadFirstSeenSnapshot(f.now())
+	if err != nil {
+		return undo, fmt.Errorf("follow: read when entries were first seen: %w", err)
+	}
+	entries := f.held.Log.Entries
+	undo = func() error {
+		var added []store.FirstSeenKey
+		for _, entry := range entries {
+			key := entryFirstSeenKey(entry.Hash())
+			if _, known := before[key]; !known {
+				added = append(added, key)
+			}
+		}
+		if err := f.opts.Store.ForgetFirstSeen(added, f.now()); err != nil {
+			return fmt.Errorf("follow: take back when the fork's entries were first seen: %w", err)
+		}
 		return nil
 	}
-	return f.recordCandidateFirstSeen(f.held, f.now())
+	return undo, f.recordCandidateFirstSeen(f.held, f.now())
 }
 
 // heldOldFeed returns this client's own copies of the feed with this root Statement

@@ -231,6 +231,14 @@ func (d *Disk) listed(id string) bool {
 	})
 }
 
+// live reports whether a followed feed lists the dataset and has not taken it down.
+func (d *Disk) live(id string) bool {
+	return slices.ContainsFunc(d.feeds, func(feed *holder) bool {
+		dataset, exists := feed.byID()[id]
+		return exists && !takenDown(dataset.Status)
+	})
+}
+
 // awaitsFeeds reports whether a feed is being looked up, or one with a folder in
 // feeds/ may still come back after a start. See FeedReturnWait.
 func (d *Disk) awaitsFeeds() bool {
@@ -251,20 +259,21 @@ func (d *Disk) anyChecking() bool {
 }
 
 // leave takes a feed out of the hold step. What it held stays on disk. As after a
-// restart without the feed, what no other feed lists is not served any more.
+// restart without the feed, what no other feed lists, or only as deleted, is not served
+// any more.
 func (h *holder) leave() {
 	h.feeds = h.others()
 	listed := h.byID()
 	h.ready, h.log, h.queue = false, heldLog{}, nil
 	for id, cancel := range h.jobs {
 		_, own := h.active[id]
-		if _, exists := listed[id]; own || exists && !h.listed(id) {
+		if _, exists := listed[id]; own || exists && !h.live(id) {
 			h.takenDown[id] = true
 			cancel() // finish stops the seeding if the job still began it
 		}
 	}
 	for id := range listed {
-		if h.seeding[id] && !h.listed(id) {
+		if h.seeding[id] && !h.live(id) {
 			if err := h.stopSeeding(id); err != nil {
 				h.problem(id, err)
 			}
@@ -303,6 +312,14 @@ func (h *holder) maybeListedElsewhere(id string) bool {
 		_, exists := other.byID()[id]
 		return !other.ready || exists
 	})
+}
+
+// outdated reports whether this feed may have a newer index than the one it plans
+// with. After replacementWait it does not count any more: a record whose index nobody
+// serves would otherwise block every eviction.
+func (h *holder) outdated() bool {
+	return h.log.maybeOutdated != nil && h.log.maybeOutdated() &&
+		(h.behind.IsZero() || store.ElapsedSince(h.behind, h.clock.Now()) < replacementWait)
 }
 
 // othersOutdated reports whether another followed feed may have a newer index than

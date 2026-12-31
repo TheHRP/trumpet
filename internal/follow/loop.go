@@ -24,7 +24,7 @@ import (
 // were first seen.
 // With Options.Disk the feed stays part of that hold step after Run has returned.
 func (f *Follower) Run(ctx context.Context) error {
-	if err := f.StartFollowing(); err != nil {
+	if err := f.StartFollowing(nil); err != nil {
 		return err
 	}
 	messages, stop := f.startMessages(ctx)

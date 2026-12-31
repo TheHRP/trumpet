@@ -2,6 +2,7 @@ package follow
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -275,6 +276,46 @@ func TestAFeedThatLeaves(t *testing.T) {
 	}
 }
 
+// What the remaining feed has taken down is not served for the feed that has left.
+func TestAFeedThatLeavesADatasetDeletedElsewhere(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	served, opening := f.datasets[0].DatasetID, f.datasets[1].DatasetID
+	v := f.volunteer(1, roomForAll)
+	other := v.second(roomForAll)
+	v.checkFeed(other, withStatus(index.StatusListed, f.datasets[0]))
+	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets...))
+	other.check(context.Background(), withStatus(index.StatusListed, f.datasets...))
+	if !v.holder.seeding[served] || v.holder.jobs[opening] == nil {
+		t.Fatalf("seeding %v, jobs %v", v.holder.seeding, v.holder.jobs)
+	}
+	other.leave()
+	if v.holder.seeding[served] {
+		t.Error("the deleted dataset is still served")
+	}
+	// The job ends after the feed has left, and had already begun to serve.
+	v.holder.finish(context.Background(), holdResult{kind: opened, dataset: f.datasets[1], seeding: true, by: other})
+	if v.holder.seeding[opening] {
+		t.Error("the deleted dataset that was being opened is served")
+	}
+}
+
+// A feed whose start is cancelled does not hold back every erase from then on.
+func TestAFeedThatNeverStarts(t *testing.T) {
+	f := newFixture(t)
+	disk := NewDisk(DiskOptions{Client: f.client, Store: f.store, Clock: f.clock})
+	f.opts.Disk, f.opts.Hold = disk, &HoldOptions{Budget: 1_000_000}
+	follower, err := New(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	follower.startHold(ctx, nil) // nothing takes its call
+	if got := disk.expected.Load(); got != 0 {
+		t.Errorf("%d feeds are still being looked up", got)
+	}
+}
+
 // Each feed fills its own budget. A shared dataset is stored once and counts in
 // both, and what only one feed lists counts in that feed alone.
 func TestEachFeedHasItsOwnBudget(t *testing.T) {
@@ -376,6 +417,50 @@ func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
 			v.follow(f.datasets)
 			if got := slices.Contains(v.evictions(), worst); got != test.evict {
 				t.Errorf("evicted %v, want %s among them: %v\nevents: %+v", v.evictions(), worst, test.evict, v.events)
+			}
+		})
+	}
+}
+
+// A feed whose own index may be out of date evicts nothing: the newer one may want
+// the victim.
+func TestEvictionWaitsForTheFeedsOwnIndex(t *testing.T) {
+	t.Parallel()
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("found out after the stop: %v", late), func(t *testing.T) {
+			f := newHoldFixture(t, 14)
+			f.peers(5)
+			v, worst := f.full(evictionBudget)
+			better := f.better(holdSize)
+			outdated := heldLog{datasets: f.datasets, maybeOutdated: func() bool { return true }}
+			if late {
+				gate := make(chan struct{})
+				v.untilStopped(gate)
+				v.holder.log.maybeOutdated = outdated.maybeOutdated
+				close(gate)
+				v.settle()
+			} else {
+				v.client.onBlock = func(string, string) {
+					if v.holder.stopped != nil {
+						t.Error("the victim was stopped")
+					}
+				}
+				v.checkFeed(v.holder, outdated)
+				v.client.onBlock = nil
+			}
+			v.wantWaiting(worst, better.DatasetID)
+			if late {
+				v.follow(f.datasets)
+			} else {
+				// A newer index that nobody serves does not block evictions for good.
+				f.clock.Advance(replacementWait - time.Minute)
+				v.checkFeed(v.holder, outdated)
+				v.wantWaiting(worst, better.DatasetID)
+				f.clock.Advance(time.Minute)
+				v.checkFeed(v.holder, outdated)
+			}
+			if got := v.evictions(); !slices.Equal(got, []string{worst}) {
+				t.Errorf("evicted %v afterwards, want %s\nevents: %+v", got, worst, v.events)
 			}
 		})
 	}
