@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -144,7 +145,8 @@ func (s *Store) FollowRequests() ([]FollowRequest, error) {
 
 // AnswerFollow answers a request, and removes it unless the answer is
 // FollowWaiting. The error is fs.ErrNotExist when the command has taken its request
-// back.
+// back. Once the command can read the answer there is no error, also when something
+// after that failed: the command acts on it.
 func (s *Store) AnswerFollow(token string, answer FollowAnswer) error {
 	if !validPathComponent(token) {
 		return fmt.Errorf("%w: invalid control token", ErrInvalidPath)
@@ -169,10 +171,14 @@ func (s *Store) AnswerFollow(token string, answer FollowAnswer) error {
 	}
 	if err == nil {
 		err = s.writeControlLocked(token+".ack", text)
+		if written, readErr := os.ReadFile(filepath.Join(s.root, "control", token+".ack")); readErr == nil && string(written) == text {
+			err = nil
+		}
 	}
 	s.mu.Unlock()
-	if err != nil || answer.State == FollowWaiting {
-		return err
+	if err == nil && answer.State != FollowWaiting {
+		// The command removes it too.
+		_ = s.removeControl(token + ".request")
 	}
-	return s.removeControl(token + ".request")
+	return err
 }

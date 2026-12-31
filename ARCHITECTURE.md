@@ -323,14 +323,14 @@ A second `follow <address> --space <budget>` while one is running uses the same 
 The details, fixed by TOOT-125:
 
 - **Who does what.** The running client has the swarm client, so it looks the feed up, verifies it and applies the class gate and the fork check, with the `--accept-class` and `--accept-fork-history` of the request. The command has the volunteer's terminal, so it shows the class, the whole content policy, the result of the fork check and the notes of step 6. All of these but the notes travel in the answer. The client checks every value of the request again.
-- **Order.** The client writes `following` before it fetches the first dataset. If that answer cannot be written, or the command has taken its request back, the feed is not followed. As with the first feed, the command asks no question.
+- **Order.** The client writes `following` before it fetches the first dataset. If the command has taken its request back by then, the feed is not followed. A final answer that cannot be written is tried again for as long as the command waits. As with the first feed, the command asks no question.
 - **Time.** The client looks for requests every second, also while it still waits for its first feed. It answers `waiting` at once, and again with each new reason, until the feed is found. The command gives up when there is no answer at all within 30 seconds, for example from an older version. After a first answer it waits until the feed is found or it is interrupted. Either end takes the request back, and the client then drops the lookup.
 - **A client that stops.** While it waits, the command also tries the lock. If the client has stopped, the command follows the feed itself, as a first `follow` does. A request that a starting client removed as old is written again.
 - **A feed that is followed already.** The request replaces its budget and its `--only` and `--skip` lists. Two addresses with the same root statement and another feed key hint name the same feed. A changed budget starts a new eviction-credit epoch, as after a restart. While another command still looks the same feed up, the request waits for that.
 - **What it cannot do.** `--port` has no effect on the running client. No command removes a feed: restart without it.
 - **A feed that fails.** A feed that does not verify, or does not pass the class gate or the fork check, ends only its own command. The client goes on while it has another feed.
 
-While more than one feed is followed, each reported line begins with the first 8 characters after `trumpet1-` of the feed address, in brackets.
+While more than one feed is followed, each line about one feed begins with the first 8 characters after `trumpet1-` of its address, in brackets. Lines about the handoff itself name the whole address instead.
 
 ### More than one feed (question 6)
 

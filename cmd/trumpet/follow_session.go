@@ -23,8 +23,6 @@ const (
 	// answer. Once there is one, it waits until the feed is found.
 	followAnswerWait   = 30 * time.Second
 	followPollInterval = dropPollInterval
-	// followAnswerTries is how often the running client tries to write one answer.
-	followAnswerTries = 3
 )
 
 const followNotes = `before you follow this feed:
@@ -61,8 +59,8 @@ type followedFeed struct {
 	// class and policy are set by begin. The address fixes both.
 	class  string
 	policy []byte
-	// report and warnings hold what the fork check of a handed feed printed. The
-	// command shows them.
+	// report and warnings hold what the fork check printed, for the terminal of the
+	// command that asked for the feed.
 	report, warnings bytes.Buffer
 	// looping is set once the feed has passed the class gate.
 	looping        atomic.Bool
@@ -120,21 +118,21 @@ func (s *followSession) begin(ctx context.Context, f *followedFeed, onWait func(
 		return err
 	}
 	f.class, f.policy = held.Class, held.Policy
-	var report, warnings io.Writer = &f.report, &f.warnings
-	if onWait == nil {
-		report, warnings = s.stdout, s.stderr
-		printFeed(s.stdout, f.cfg.address, f.class, f.policy)
-	}
-	if err := checkClass(f.class, f.cfg.acceptClass); err != nil {
-		return err
-	}
-	if err := checkFork(f.follower, f.cfg.acceptForkHistory, report, warnings); err != nil {
-		return err
+	err = checkClass(f.class, f.cfg.acceptClass)
+	if err == nil {
+		err = checkFork(f.follower, f.cfg.acceptForkHistory, &f.report, &f.warnings)
 	}
 	if onWait == nil {
-		fmt.Fprint(s.stdout, followNotes)
+		var shown bytes.Buffer
+		printFeed(&shown, f.cfg.address, f.class, f.policy)
+		shown.Write(f.report.Bytes())
+		if err == nil {
+			shown.WriteString(followNotes)
+		}
+		_, _ = f.stdout.Write(shown.Bytes())
+		_, _ = f.stderr.Write(f.warnings.Bytes())
 	}
-	return nil
+	return err
 }
 
 // run starts the feed loop. A data directory that has gone ends it early, and that
@@ -324,51 +322,59 @@ func (s *followSession) update(ctx, lookup context.Context, f *followedFeed, cfg
 	fmt.Fprintf(s.stdout, "the feed %s now has a budget of %d bytes\n", cfg.address, cfg.budget)
 }
 
-// answer writes one answer. A command may have the file open at that moment, which
-// stops the write on Windows, so a failure is tried again.
+// errCommandEnded means that a command has taken its request back.
+var errCommandEnded = errors.New("the command that asked for it has ended")
+
+// answer writes one answer. A final answer that cannot be written is tried again for
+// as long as the command waits, because it would wait for ever. ctx ends when it no
+// longer does.
 func (s *followSession) answer(ctx context.Context, token string, answer store.FollowAnswer) error {
-	for try := 1; ; try++ {
-		if err := ctx.Err(); err != nil {
-			return errors.New("the command that asked for it has ended")
-		}
+	for warned := false; ctx.Err() == nil; {
 		err := s.data.AnswerFollow(token, answer)
 		if err == nil {
 			return nil
 		}
 		if errors.Is(err, fs.ErrNotExist) {
-			return errors.New("the command that asked for it has ended")
+			break
 		}
-		if try == followAnswerTries {
+		if !warned {
+			warned = true
 			fmt.Fprintf(s.stderr, "trumpet follow: warning: answer the command that asked for a feed: %s\n", printable(err.Error()))
-			return err
+		}
+		if answer.State == store.FollowWaiting {
+			return nil // another answer follows
 		}
 		select {
 		case <-ctx.Done():
 		case <-followClock.After(followPollInterval):
 		}
 	}
+	return errCommandEnded
 }
 
 // labelled names the feed in front of each line while more than one is followed.
-// Every line is written at once.
+// Each Write holds whole lines, and is written at once.
 type labelled struct {
 	session *followSession
 	address string
 	w       io.Writer
 }
 
-func (l labelled) Write(line []byte) (int, error) {
+func (l labelled) Write(lines []byte) (int, error) {
 	l.session.mu.Lock()
 	several := len(l.session.feeds) > 1
 	l.session.mu.Unlock()
 	if !several {
-		return l.w.Write(line)
+		return l.w.Write(lines)
 	}
-	name := l.address[len(keys.FeedAddressPrefix)+1:][:8]
-	if _, err := l.w.Write(append([]byte("["+name+"] "), line...)); err != nil {
+	var text []byte
+	for line := range bytes.Lines(lines) {
+		text = fmt.Appendf(text, "[%s] %s", l.address[len(keys.FeedAddressPrefix)+1:][:8], line)
+	}
+	if _, err := l.w.Write(text); err != nil {
 		return 0, err
 	}
-	return len(line), nil
+	return len(lines), nil
 }
 
 // handOffFollow has the client that runs on the data directory follow the feed,

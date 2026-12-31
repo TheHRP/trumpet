@@ -212,3 +212,71 @@ func TestFollowHandoffWithoutAnAnswer(t *testing.T) {
 		t.Errorf("left %+v, %v", left, err)
 	}
 }
+
+func TestLabelledNamesTheFeedOnEachLine(t *testing.T) {
+	var out bytes.Buffer
+	session := &followSession{feeds: map[string]*followedFeed{"a": nil}}
+	w := labelled{session, "trumpet1-abcdefghij", &out}
+	_, _ = w.Write([]byte("one\ntwo\n"))
+	session.feeds["b"] = nil
+	if n, err := w.Write([]byte("one\ntwo\n")); n != 8 || err != nil {
+		t.Errorf("Write = %d, %v", n, err)
+	}
+	if want := "one\ntwo\n[abcdefgh] one\n[abcdefgh] two\n"; out.String() != want {
+		t.Errorf("wrote %q, want %q", out.String(), want)
+	}
+}
+
+// A final answer that cannot be written is tried again until it can, and then counts
+// even if the request cannot be removed any more.
+func TestFollowAnswerIsTriedAgain(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	client, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	handoff, err := store.RequestFollow(dir, store.FollowRequest{Address: testFeedAddress(t), Budget: 10_000_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handoff.Close()
+	requests, err := client.FollowRequests()
+	if err != nil || len(requests) != 1 {
+		t.Fatalf("requests = %+v, %v", requests, err)
+	}
+	// A folder in the place of the answer stops the write.
+	blocked := filepath.Join(dir, "control", requests[0].Token+".ack")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := followClock
+	defer func() { followClock = old }()
+	waits := 0
+	followClock = follow.ClockFunc{NowFunc: time.Now, AfterFunc: func(time.Duration) <-chan time.Time {
+		if waits++; waits == 5 {
+			if err := os.Remove(blocked); err != nil {
+				t.Error(err)
+			}
+		}
+		fired := make(chan time.Time, 1)
+		fired <- time.Time{}
+		return fired
+	}}
+	var stderr bytes.Buffer
+	session := &followSession{data: client, stderr: &stderr}
+	if err := session.answer(t.Context(), requests[0].Token, store.FollowAnswer{State: store.FollowAccepted}); err != nil || waits != 5 {
+		t.Errorf("answer = %v after %d waits", err, waits)
+	}
+	if strings.Count(stderr.String(), "\n") != 1 {
+		t.Errorf("stderr = %q, want one warning", stderr.String())
+	}
+	if answer, ok, err := handoff.Answer(); !ok || err != nil || answer.State != store.FollowAccepted {
+		t.Errorf("the command reads %+v, %v, %v", answer, ok, err)
+	}
+	// The command has read it and gone.
+	handoff.Close()
+	if err := session.answer(t.Context(), requests[0].Token, store.FollowAnswer{State: store.FollowAccepted}); err != errCommandEnded {
+		t.Errorf("answer = %v, want %v", err, errCommandEnded)
+	}
+}
