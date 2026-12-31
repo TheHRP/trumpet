@@ -265,6 +265,37 @@ func TestFailedStatementWriteIsRetried(t *testing.T) {
 	f.requireStored(t, follower, freeze, seen)
 }
 
+// A freeze by a trustee this client has not heard of is checked again once the
+// trustee is named. The same waiting item is queued once.
+func TestStatementByANewSignerIsCheckedAgain(t *testing.T) {
+	m := newStatementFixture(t)
+	f := m.f
+	trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{0x92}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := signedItem(t, f.freeze(t).AddSignature(trustee), trustee, 1)
+	m.deliverStatement("p", statementPayload(t, item))
+	if len(m.takeStatements()) != 0 || m.invalidCount("p") != 0 {
+		t.Fatal("a freeze by an unknown signer was stored, or is a strike")
+	}
+	m.updateStatements(nil, feed.SignersOf(f.root, keys.KeySet{
+		OperatorKey: f.root.OperatorKey, TrusteeKeys: f.root.TrusteeKeys,
+		KeyHistoryStatements: []keys.Statement{{Kind: keys.KindNewTrustee, Trustee: trustee.PublicKey()}},
+	}))
+	m.checkStatement(<-m.statementQueue)
+	if _, held := m.items[statementItemKey(item)]; !held {
+		t.Fatal("the freeze was not checked again")
+	}
+	older := signedItem(t, f.freeze(t), f.trustees[0], 1)
+	for _, next := range []feed.Item{signedItem(t, f.freeze(t), f.trustees[0], 2), older, older} {
+		m.deliverStatement("p", statementPayload(t, next))
+	}
+	if stored := m.takeStatements(); len(stored) != 3 {
+		t.Fatalf("%d statements wait to be stored, want 3", len(stored))
+	}
+}
+
 func TestEachRefreshTakesTheNextTurn(t *testing.T) {
 	f := newFixture(t)
 	f.adoptOne(t)

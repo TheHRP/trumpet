@@ -48,6 +48,9 @@ const (
 	// their check and between it and the store. A client restarts among several
 	// peers that each send everything they hold.
 	maxQueuedStatements = 16 * StatementMessages
+	// maxUnknownStatements bounds the messages kept for a signer that may be
+	// named later: what one peer can send at once.
+	maxUnknownStatements = StatementMessages
 	// maxCandidateSources bounds the peers dialled for one candidate.
 	maxCandidateSources = 8
 )
@@ -88,6 +91,9 @@ type recordMessages struct {
 	items map[string]feed.StatementItem
 	// verified has the items from peers that Follower.Run has yet to store.
 	verified []peerStatement
+	// unknown has the last messages whose signer this client had not heard of.
+	// The statement that names the signer can come right behind.
+	unknown []receivedMessage
 }
 
 type receivedMessage struct {
@@ -260,7 +266,8 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 }
 
 // updateStatements takes the items the follower holds and the keys that count
-// as signers. Call it before update.
+// as signers, and has the messages by unknown signers checked again. Call it
+// before update.
 func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, signers feed.StatementSigners) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -268,6 +275,18 @@ func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, s
 	for _, item := range items {
 		m.holdItem(item)
 	}
+	for _, message := range m.unknown {
+		select {
+		case m.statementQueue <- message:
+		default:
+		}
+	}
+	m.unknown = nil
+}
+
+func sameItem(a, b feed.Item) bool {
+	return a.Key == b.Key && a.Sequence == b.Sequence && a.Signature == b.Signature &&
+		bytes.Equal(a.Salt, b.Salt) && bytes.Equal(a.Value, b.Value)
 }
 
 // holdItem keeps item if it is the newest for its target.
@@ -489,8 +508,8 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 	peer := m.peer(message.peer, now)
 	item, err := feed.DecodeRecordMessage(message.payload)
 	if err == nil {
-		held := m.items[statementItemKey(item)].Item
-		if held.Sequence == item.Sequence && held.Signature == item.Signature && bytes.Equal(held.Value, item.Value) {
+		waiting := func(p peerStatement) bool { return sameItem(p.item.Item, item) }
+		if sameItem(m.items[statementItemKey(item)].Item, item) || slices.ContainsFunc(m.verified, waiting) {
 			if peer.passed != nil {
 				peer.passed[item.Signature] = true
 			}
@@ -504,7 +523,10 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 	if err != nil {
 		// An honest peer can know a trustee this client has not heard of, or a
 		// newer statement format.
-		if !errors.Is(err, feed.ErrUnknownSigner) && !errors.Is(err, keys.ErrStatementVersion) {
+		if errors.Is(err, feed.ErrUnknownSigner) {
+			m.unknown = append(m.unknown, message)
+			m.unknown = m.unknown[max(0, len(m.unknown)-maxUnknownStatements):]
+		} else if !errors.Is(err, keys.ErrStatementVersion) {
 			peer.countInvalid(now)
 		}
 		return

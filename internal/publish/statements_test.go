@@ -196,12 +196,31 @@ func TestSuppliedStatementNeedsItsSignatures(t *testing.T) {
 	id, source, work, _ := publishForOnlineTest(t)
 	replacement := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
 	replacement.Signatures = replacement.Signatures[:2]
-	for _, statement := range []keys.Statement{testFreeze(t, id, 2, id.statement.StatementID(), 1, 2), replacement} {
+	foreignID := id
+	foreign, err := keys.NewRootStatement(id.root.TrusteeKeys, id.root.OperatorKey, "open", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignID.root = foreign
+	unsigned, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 60).PublicKey(), id.root.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		statement keys.Statement
+		want      string
+	}{
+		{testFreeze(t, id, 2, id.statement.StatementID(), 1, 2), "2 trustee signatures, need 3"},
+		{replacement, "2 trustee signatures, need 3"},
+		{testFreeze(t, foreignID, 2, id.statement.StatementID(), 1, 2, 3), feed.ErrStatementFeed.Error()},
+		{unsigned, keys.ErrSignatureInvalid.Error()},
+	} {
+		statement := test.statement
 		path := filepath.Join(filepath.Dir(source), "statement.txt")
 		writeTestFile(t, path, statement.Encode(), 0o644)
 		options := id.options(source, work)
 		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
-		if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "2 trustee signatures, need 3") {
+		if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("%s: Run = %v, want a refusal", statement.Kind, err)
 		}
 	}
@@ -320,15 +339,18 @@ func rootHash(id testIdentity) []byte {
 func TestStatementAheadOfTheIndexIsPut(t *testing.T) {
 	id, _, work, _ := publishForOnlineTest(t)
 	ahead := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	ahead.Signatures = ahead.Signatures[:1]
 	stale, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 1, id.root.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveTestItem(t, work, ahead, 1, 5, true)
+	saveTestItem(t, work, ahead, 1, 5, false)
+	// The same slot, a later transport sequence, and a place it cannot take.
+	saveTestItem(t, work, testTrusteeStatementChain(t, id, 3, 3, id.statement)[0], 1, 9, false)
 	saveTestItem(t, work, stale.AddSignature(testKey(t, 2)), 2, 5, false)
 	online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verifyWorkIndex(t, work, idAddress(t, id))}
 	items, err := online.statementItems()
-	if err != nil || len(items) != 1 || !bytes.Equal(items[0].Key[:], testKey(t, 1).PublicKey()) {
+	if err != nil || len(items) != 1 || !bytes.Equal(items[0].Value, feed.EncodeStatementValue(ahead.Encode())) {
 		t.Fatalf("statementItems = %d items, %v; want the one ahead of the index", len(items), err)
 	}
 }

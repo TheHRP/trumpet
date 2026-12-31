@@ -2,6 +2,7 @@ package publish
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1365,6 +1367,23 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 	for _, statement := range o.verified.KeyStatements {
 		carried[statement.StatementID()] = true
 	}
+	// follows has the last statements of the history and the held ones that
+	// continue it, link by link. Another could never apply, and must not take
+	// the slot of one that can.
+	follows := make(map[string]uint64)
+	for _, statement := range o.authorizedStatements() {
+		if statement.Sequence == last {
+			follows[statement.StatementID()] = last
+		}
+	}
+	slices.SortStableFunc(held, func(a, b feed.StatementItem) int {
+		return cmp.Compare(a.Statement.Sequence, b.Statement.Sequence)
+	})
+	for _, item := range held {
+		if parent, ok := follows[item.Statement.Previous]; ok && item.Kind.Known() && !item.Kind.Side() && item.Statement.Sequence == parent+1 {
+			follows[item.Statement.StatementID()] = item.Statement.Sequence
+		}
+	}
 	selected := make(map[string]feed.Item)
 	for _, item := range held {
 		id := item.Statement.StatementID()
@@ -1372,7 +1391,7 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		switch {
 		case item.Kind.Side() || !item.Kind.Known():
 		case want.id == id && !want.ambiguous:
-		case item.Kind != keys.KindNewFeedKey && !carried[id] && item.Statement.Sequence > last:
+		case item.Kind != keys.KindNewFeedKey && !carried[id] && follows[id] > last:
 		default:
 			continue
 		}

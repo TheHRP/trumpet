@@ -608,6 +608,14 @@ func (r *publishRun) verifyExisting() error {
 	return r.resolveKeys(verified.KeyStatements)
 }
 
+func (r *publishRun) resolveStatements() keys.KeySet {
+	observed := make([]keys.ObservedStatement, 0, len(r.statements))
+	for _, statement := range r.statements {
+		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: r.now})
+	}
+	return keys.ResolveKeySet(r.root, observed, r.now)
+}
+
 func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 	existingNames := make(map[string]bool, len(existing))
 	for _, statement := range existing {
@@ -631,15 +639,17 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 			}
 		}
 	}
+	signers := feed.SignersOf(r.root, r.resolveStatements())
+	for _, statement := range r.newStmts {
+		if _, err := feed.CheckStatement(statement, r.root.RootHash(), signers); err != nil {
+			return fmt.Errorf("publish: key statement %s cannot go into the index: %w", statement.StatementID(), err)
+		}
+	}
 	held := heldStatements(r.work, r.root, r.statements, r.now, r.stderr)
 	r.statements = append(r.statements, held...)
 	r.newStmts = append(r.newStmts, held...)
 
-	observed := make([]keys.ObservedStatement, 0, len(r.statements))
-	for _, statement := range r.statements {
-		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: r.now})
-	}
-	set := keys.ResolveKeySet(r.root, observed, r.now)
+	set := r.resolveStatements()
 	if set.Err != nil {
 		return fmt.Errorf("publish: resolve key history: %w", set.Err)
 	}
