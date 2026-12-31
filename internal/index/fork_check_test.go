@@ -94,6 +94,15 @@ func TestCheckFork(t *testing.T) {
 		want(CheckFork(forkAt(6), both, seen(10), since), ForkLogDiffers, true)
 	}
 
+	// A second copy that cannot be read could hide another history, unless this
+	// client saw the cutoff itself.
+	short := copies(at(entries[:4]))
+	short[old.root.StatementID()] = OldFeed{Indexes: short[old.root.StatementID()].Indexes, Err: errors.New("damaged")}
+	want(CheckFork(forkAt(6), short, seen(4), since), ForkUnreadable, true)
+	if check = CheckFork(forkAt(6), short, seen(6), since); check.Result != ForkAhead || check.Err == nil {
+		t.Errorf("check = %+v", check)
+	}
+
 	// A signature line that verifies for nobody changes nothing.
 	fork := forkAt(6)
 	changed := &fork.Log.EntryInfo[1]
@@ -202,6 +211,7 @@ func TestVerifyAuthorizationKeepsTheAdoptedPart(t *testing.T) {
 	fork.write(t, []Entry{addEntry(t, entries[5].Hash(), 4, fork.feedKey)})
 	verified := fork.verify(t)
 	log := verified.Log
+	log.Valid = false
 	forkCheck(t, VerifyAuthorization(&log, verified.KeySet))
 	if len(log.EntryInfo) != 7 || len(log.Ignored) != 0 || !log.OK() {
 		t.Fatalf("%d statuses, ignored = %v", len(log.EntryInfo), log.Ignored)

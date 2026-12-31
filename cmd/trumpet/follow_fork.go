@@ -53,6 +53,9 @@ func printForkCheck(check index.ForkCheck, stdout, stderr io.Writer) (refusal st
 			fmt.Fprintf(stdout, "and %d more\n", more)
 		}
 	}
+	if check.Err != nil && check.Result != index.ForkUnreadable {
+		warn("a copy of the old feed's log on this computer cannot be read: %s", printable(check.Err.Error()))
+	}
 	switch check.Result {
 	case index.ForkMatches:
 		fmt.Fprintf(stdout, "the fork agrees with the old feed's log on this computer; this client first saw entry %d %s\n", check.Cutoff.Position, seenText(check.CutoffSeen))
@@ -100,8 +103,9 @@ func printStatements(stdout io.Writer, label string, statements []keys.Statement
 	}
 }
 
+// countDeletes counts the deletes that have an effect where they are.
 func countDeletes(entries []index.LogEntry) int {
-	return len(slices.DeleteFunc(slices.Clone(entries), func(entry index.LogEntry) bool { return entry.Entry.Kind != index.KindDelete }))
+	return len(slices.DeleteFunc(slices.Clone(entries), func(entry index.LogEntry) bool { return entry.Entry.Kind != index.KindDelete || !entry.OK() }))
 }
 
 func seenText(at time.Time) string {

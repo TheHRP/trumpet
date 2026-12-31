@@ -130,9 +130,9 @@ func TestPrintForkCheck(t *testing.T) {
 	}{
 		"leaves out": {index.ForkCheck{Result: index.ForkMatches, Cutoff: at(6, true), CutoffSeen: seen, Left: many, Signatures: many[:1]}, "",
 			[]string{"first saw entry 6 on 2027-01-02 03:04 UTC", "signature lines in the fork, but the same effect: 1\n7 ", "leaves out: 23, deletes among them: 23\n7 ", " delete ", "\n26 ", "\nand 3 more\n"}, ""},
-		"behind": {index.ForkCheck{Result: index.ForkAhead, Cutoff: at(9, true), New: many[:2]}, "", nil, "2 entries that the fork adopts, 2 of them deletes, are new to it"},
-		"folder gone": {index.ForkCheck{Result: index.ForkSeenOnly, Cutoff: at(6, true), CutoffSeen: seen}, "", nil,
-			"first saw entry 6 on 2027-01-02 03:04 UTC, but has no readable copy of the old feed's log, so signatures and key statements could not be compared"},
+		"behind": {index.ForkCheck{Result: index.ForkAhead, Cutoff: at(9, true), New: []index.LogEntry{at(10, true), at(11, false)}}, "", nil, "2 entries that the fork adopts, 1 of them deletes, are new to it"},
+		"folder gone": {index.ForkCheck{Result: index.ForkSeenOnly, Cutoff: at(6, true), CutoffSeen: seen, Err: errors.New("bad pointer")}, "", nil,
+			"cannot be read: bad pointer\ntrumpet follow: warning: this client first saw entry 6 on 2027-01-02 03:04 UTC, but has no readable copy of the old feed's log, so signatures and key statements could not be compared"},
 		"effects": {index.ForkCheck{Result: index.ForkEffectDiffers, Cutoff: at(6, true), Effects: []index.EntryDifference{{Held: at(3, true), Fork: at(3, false)}}, HeldStatements: []keys.Statement{statement}}, "reads some of them differently",
 			[]string{"here: 1\n3 ", "ignored there: no such key; here: counts; in the fork: ignored\n", "key statement only here: 1 new-feed-key " + statement.StatementID(), "leaves out: 0"}, ""},
 		"unreadable": {index.ForkCheck{Result: index.ForkUnreadable, Err: errors.New("bad segment")}, "cannot be read, so the fork could not be checked: bad segment", nil, ""},

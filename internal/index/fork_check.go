@@ -64,7 +64,7 @@ type ForkCheck struct {
 	HeldStatements, ForkStatements []keys.Statement
 	// Difference is the first entry that differs. It is set for ForkLogDiffers.
 	Difference EntryDifference
-	// Err says why the old feed's log could not be read.
+	// Err says why a copy of the old feed's log could not be read.
 	Err error
 
 	before func(hash string) time.Time
@@ -100,7 +100,11 @@ type OldFeed struct {
 // not even one this client has a copy of from a fork that it refused. With no
 // refusal, the newest feed that there is evidence about gives the result.
 func CheckFork(fork DirectoryVerification, held map[string]OldFeed, seen func(hash string) (time.Time, bool), since time.Time) ForkCheck {
-	positions := entryPositions(fork.Log.Entries)
+	cutoffs := map[string]int{fork.Root.Adoption.Cutoff: 0}
+	for _, feed := range fork.Adopted {
+		cutoffs[feed.Root.Adoption.Cutoff] = 0
+	}
+	findEntries(fork.Log, cutoffs)
 	// before returns when the client saw an entry, if that was before the fork.
 	before := func(hash string) time.Time {
 		if at, ok := seen(hash); ok && at.Before(since) {
@@ -111,7 +115,7 @@ func CheckFork(fork DirectoryVerification, held map[string]OldFeed, seen func(ha
 	var result ForkCheck
 	child := fork.Root
 	for i, feed := range fork.Adopted {
-		cutoff, _ := fork.Log.StatusAt(positions[child.Adoption.Cutoff])
+		cutoff, _ := fork.Log.StatusAt(cutoffs[child.Adoption.Cutoff])
 		child = feed.Root
 		check := ForkCheck{OldFeed: feed.Root.StatementID(), Cutoff: cutoff, CutoffSeen: before(cutoff.Hash), before: before}
 		copied := held[check.OldFeed]
@@ -130,10 +134,13 @@ func CheckFork(fork DirectoryVerification, held map[string]OldFeed, seen func(ha
 				}
 			}
 		case !check.CutoffSeen.IsZero():
-			// A copy that cannot be read is no worse than one that is gone.
 			check.Result = ForkSeenOnly
-		case copied.Err != nil:
-			check.Result, check.Err = ForkUnreadable, copied.Err
+		}
+		check.Err = copied.Err
+		// A copy that cannot be read could show another history. Only a cutoff that
+		// this client saw itself makes up for it.
+		if copied.Err != nil && check.CutoffSeen.IsZero() && !check.Result.Refused() {
+			check.Result = ForkUnreadable
 		}
 		if check.Result.Refused() {
 			return check
@@ -158,7 +165,7 @@ func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVe
 		}
 		if entryEffect(mine[i]) != entryEffect(theirs[i]) {
 			check.Effects = append(check.Effects, EntryDifference{Held: mine[i], Fork: theirs[i]})
-		} else if !bytes.Equal(mine[i].Entry.Encode(), theirs[i].Entry.Encode()) {
+		} else if !sameEntryBytes(mine[i].Entry, theirs[i].Entry) {
 			check.Signatures = append(check.Signatures, theirs[i])
 		}
 	}
@@ -168,7 +175,11 @@ func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVe
 		check.Result = ForkEffectDiffers
 		// A statement anchored later decides nothing here, and the fork rightly
 		// leaves it out.
-		later := entryPositions(held.Log.Entries)
+		later := make(map[string]int)
+		for _, statement := range held.KeySet.KeyHistoryStatements {
+			later[statementAnchor(statement)] = 0
+		}
+		findEntries(held.Log, later)
 		early := slices.DeleteFunc(slices.Clone(held.KeySet.KeyHistoryStatements), func(statement keys.Statement) bool {
 			return later[statementAnchor(statement)] > check.Cutoff.Position
 		})
@@ -179,6 +190,23 @@ func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVe
 	default:
 		check.Result = ForkMatches
 	}
+}
+
+// findEntries sets the position of each entry whose hash is a key of positions. A
+// map of every entry would be too large for a small computer.
+func findEntries(log Log, positions map[string]int) {
+	for _, entry := range log.EntryInfo {
+		if _, wanted := positions[entry.Hash]; wanted {
+			positions[entry.Hash] = entry.Position
+		}
+	}
+}
+
+func sameEntryBytes(a, b Entry) bool {
+	if len(a.raw) > 0 && len(b.raw) > 0 {
+		return bytes.Equal(a.raw, b.raw)
+	}
+	return bytes.Equal(a.Encode(), b.Encode())
 }
 
 // entryEffect is what an entry does under the keys its log was read with:

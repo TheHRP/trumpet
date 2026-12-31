@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -388,7 +389,10 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 		check(t, b, index.ForkUnknown)
 		// Following the fork records its entries as seen. A later start must
 		// not take that for a history of the old feed.
+		// That holds with a clock that was set back in between, too.
+		b.clock.Advance(-day)
 		b.runUntil(func(event Event) bool { return event.Kind == EventHoldSummary })
+		b.clock.Advance(day)
 		if _, seen, err := b.store.FirstSeen(store.FirstSeenEntry, entries[1].Hash()); !seen || err != nil {
 			t.Fatalf("a followed fork's entry has a first-seen time: %v, %v", seen, err)
 		}
@@ -421,7 +425,7 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 				}
 			}
 			got := check(t, a.fork(a.versionDir(1), entries[1].Hash()), want)
-			if (got.Err != nil) != (want == index.ForkUnreadable) || got.Result.Refused() != (want == index.ForkUnreadable) {
+			if got.Err == nil || got.Result.Refused() != (want == index.ForkUnreadable) {
 				t.Errorf("check = %+v", got)
 			}
 		})
@@ -437,6 +441,14 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, a.fork(a.versionDir(1), entries[1].Hash()), index.ForkSeenOnly)
+	})
+	t.Run("a file in the place of the old feed's folder", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		dir := feedDir(t, a)
+		if err := errors.Join(os.RemoveAll(dir), os.WriteFile(dir, nil, 0o600), os.Remove(filepath.Join(a.store.Root(), "first-seen"))); err != nil {
+			t.Fatal(err)
+		}
+		check(t, a.fork(a.versionDir(1), entries[1].Hash()), index.ForkUnreadable)
 	})
 	t.Run("a file was added to the old feed's index", func(t *testing.T) {
 		a, entries := oldFeed(t, true)

@@ -609,7 +609,19 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 	if verification == nil {
 		return nil
 	}
-	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(verification.Log.Entries))
+	entries := verification.Log.Entries
+	if verification.Root.IsFork() {
+		if !f.following {
+			// Its person may still refuse this fork. Times recorded now would then
+			// vouch for the next fork with the same log. See startFollowing.
+			entries = nil
+		}
+		// A clock that was set back must not date these entries before the fork.
+		if since := f.forkSince(verification.KeyStatements, f.firstSeen); since.After(now) {
+			now = since
+		}
+	}
+	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(entries))
 	seen := make(map[store.FirstSeenKey]bool)
 	for _, statement := range verification.KeyStatements {
 		if !statement.BelongsToFeed(f.address) {
@@ -625,12 +637,6 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		}
 		seen[key] = true
 		keys = append(keys, key)
-	}
-	entries := verification.Log.Entries
-	if verification.Root.IsFork() && !f.following {
-		// Its person may still refuse this fork. Times recorded now would then
-		// vouch for the next fork with the same log. See startFollowing.
-		entries = nil
 	}
 	for i, entry := range entries {
 		hash := entry.Hash()

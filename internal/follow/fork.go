@@ -11,6 +11,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -34,12 +35,7 @@ func (f *Follower) CheckFork() (index.ForkCheck, bool, error) {
 	// Following the fork records its entries too, the adopted ones included. Its
 	// own key statements are always recorded first, so only an entry seen before
 	// them is this client's own evidence.
-	var since time.Time
-	for _, statement := range fork.KeyStatements {
-		if seen, ok := records[statementFirstSeenKey(statement.StatementID())]; ok && statement.BelongsToFeed(f.address) && (since.IsZero() || seen.Before(since)) {
-			since = seen
-		}
-	}
+	since := f.forkSince(fork.KeyStatements, records)
 	held := make(map[string]index.OldFeed)
 	for _, feed := range fork.Adopted {
 		id := feed.Root.StatementID()
@@ -49,6 +45,18 @@ func (f *Follower) CheckFork() (index.ForkCheck, bool, error) {
 		seen, ok := records[entryFirstSeenKey(hash)]
 		return seen, ok
 	}, since), true, nil
+}
+
+// forkSince returns when this client first saw one of the fork's own key statements,
+// or zero when it has no time for any.
+func (f *Follower) forkSince(statements []keys.Statement, records map[store.FirstSeenKey]time.Time) (since time.Time) {
+	for _, statement := range statements {
+		seen, ok := records[statementFirstSeenKey(statement.StatementID())]
+		if ok && statement.BelongsToFeed(f.address) && (since.IsZero() || seen.Before(since)) {
+			since = seen
+		}
+	}
+	return since
 }
 
 // startFollowing records when a held fork's entries were first seen. A check

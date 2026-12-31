@@ -335,6 +335,7 @@ func VerifyAuthorization(log *Log, set keys.KeySet) error {
 		log.Err = err
 		return err
 	}
+	log.Valid = true
 	return nil
 }
 

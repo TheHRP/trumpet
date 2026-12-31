@@ -361,7 +361,8 @@ func (s *Store) IndexVersionNames(feedAddress string) ([]string, error) {
 	return names, nil
 }
 
-// FeedAddresses lists the feeds that have a folder in this data directory.
+// FeedAddresses lists the names in feeds/. It also names a file or a link: leaving
+// it out would hide that a feed's folder cannot be read.
 func (s *Store) FeedAddresses() ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -379,9 +380,7 @@ func (s *Store) FeedAddresses() ([]string, error) {
 	}
 	var addresses []string
 	for _, entry := range entries {
-		if entry.IsDir() {
-			addresses = append(addresses, entry.Name())
-		}
+		addresses = append(addresses, entry.Name())
 	}
 	return addresses, err
 }
