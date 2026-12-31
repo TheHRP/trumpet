@@ -340,6 +340,83 @@ func TestPublishRefusesAForkOfItsOwn(t *testing.T) {
 	}
 }
 
+// The resolver stops at the gap and does not see the two statements behind it.
+func TestPublishRefusesARivalBehindAGap(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	chain := testTrusteeStatementChain(t, id, 2, 3, id.statement)
+	rival, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 3, chain[0].StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		rival = rival.AddSignature(testKey(t, seed))
+	}
+	publish := func(statement keys.Statement) error {
+		path := filepath.Join(filepath.Dir(source), "statement.txt")
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		options := id.options(source, work)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+		_, err := Run(context.Background(), options)
+		return err
+	}
+	if err := publish(chain[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(rival); err == nil || !strings.Contains(err.Error(), "same place in key history, sequence 3") {
+		t.Fatalf("Run = %v, want a refusal", err)
+	}
+	// A freeze takes no place, so it can name the same one.
+	if err := publish(testFreeze(t, id, 3, chain[0].StatementID(), 1, 2, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(chain[0]); err != nil {
+		t.Fatal(err)
+	}
+	if set := verifyWorkIndex(t, work, idAddress(t, id)).KeySet; set.Forked || len(set.KeyHistoryStatements) != 3 {
+		t.Fatalf("forked = %v with %d statements in the key history, want 3", set.Forked, len(set.KeyHistoryStatements))
+	}
+}
+
+// Append goes online at once. An item by a key that the new version names is put
+// then, not only after a restart.
+func TestAppendPutsItemsByAKeyItAdds(t *testing.T) {
+	id, _, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(work)
+	operator := testKey(t, 60)
+	replacement, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), operator.PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		replacement = replacement.AddSignature(testKey(t, seed))
+	}
+	saveTestItem(t, work, replacement, 1, 5, false)
+	veto, err := keys.NewVetoStatement(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveTestItem(t, work, veto.AddSignature(operator), 60, 5, false)
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head.txt"))
+	entryPath := filepath.Join(base, "retire.entry")
+	toot39WriteEntryFile(t, entryPath, toot39SignOperatorEntry(t, index.KindRetire, head.Head, published.Datasets[0].ID, id.operator))
+	client := swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})
+	defer client.Close()
+	var stderr bytes.Buffer
+	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{entryPath}, FeedKeyPath: id.keyPath, Client: client, SeedIndex: toot39SeedIndex(nil), Now: testNow, Stderr: &stderr}); err != nil {
+		t.Fatalf("Append: %v\n%s", err, stderr.String())
+	}
+	if !slices.Contains(indexStatementIDs(t, work, id), replacement.StatementID()) {
+		t.Fatalf("the index does not carry the replacement\n%s", stderr.String())
+	}
+	salt, err := feed.StatementSalt(id.root.RootHash(), keys.KindVeto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := client.GetMutable(context.Background(), [32]byte(operator.PublicKey()), salt); err != nil {
+		t.Fatalf("the veto was not put: %v\n%s", err, stderr.String())
+	}
+}
+
 // An items folder that cannot be read is reported, and the items beside it
 // still go into the index.
 func TestUnreadableItemsFolderDoesNotStopPublish(t *testing.T) {
@@ -445,6 +522,19 @@ func TestPutItemsAndPutThemAgain(t *testing.T) {
 		}
 	}
 
+	// Two statements of one signer for one place are a fork, and the later item
+	// does not decide between them.
+	rival, err := keys.NewTrusteeStatement(id.root.StatementID(), 3, chain[0].StatementID(), testKey(t, 61).PublicKey(), testKey(t, 4).PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rivalPath := saveTestItem(t, older, rival.AddSignature(testKey(t, 1)), 1, 6, false)
+	for _, order := range [][]string{{laterPath, rivalPath}, {rivalPath, laterPath}} {
+		if stdout, err := put("", order...); err == nil || !strings.Contains(err.Error(), "that is a fork") || stdout != "" {
+			t.Fatalf("PutItems = %v, want a refusal\n%s", err, stdout)
+		}
+	}
+
 	// One bad file stops everything, and so does another feed's work directory.
 	dht = swarm.NewFake()
 	root := filepath.Join(base, "root"+statementItemSuffix)
@@ -545,4 +635,37 @@ func TestStatementAheadOfTheIndexIsPut(t *testing.T) {
 	put(rival)
 	saveTestItem(t, work, testTrusteeStatementChain(t, id, 2, 2, id.statement)[0], 1, 5, false)
 	put()
+}
+
+// The signer numbered the items of two linked statements in the wrong order.
+func TestLaterStatementIsPutWhateverItsTransportSequence(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	chain := testTrusteeStatementChain(t, id, 2, 3, id.statement)
+	saveTestItem(t, work, chain[0], 1, 10, false)
+	saveTestItem(t, work, chain[1], 1, 5, false)
+	online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verifyWorkIndex(t, work, idAddress(t, id))}
+	items, err := online.statementItems()
+	if err != nil || len(items) != 1 || !bytes.Contains(items[0].Value, chain[1].SignedBytes()) {
+		t.Fatalf("statementItems = %d items, %v; want the later statement", len(items), err)
+	}
+}
+
+// A new-feed-key in the index that can never follow a statement does not stop
+// that one from being put.
+func TestFeedKeyWithAWrongSequenceHoldsNothingBack(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	ahead := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	saveTestItem(t, work, ahead, 1, 5, false)
+	verified := verifyWorkIndex(t, work, idAddress(t, id))
+	for sequence, want := range map[uint64]int{3: 0, 4: 1} {
+		rotation, err := keys.NewFeedKeyStatement(id.root.StatementID(), sequence, ahead.StatementID(), testKey(t, 60).PublicKey(), id.root.StatementID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verified}
+		online.verified.KeyStatements = append(slices.Clone(verified.KeyStatements), rotation.AddSignature(id.operator))
+		if items, err := online.statementItems(); err != nil || len(items) != want {
+			t.Fatalf("sequence %d: statementItems = %d items, %v; want %d", sequence, len(items), err, want)
+		}
+	}
 }

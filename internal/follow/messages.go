@@ -2,6 +2,7 @@ package follow
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -35,8 +36,11 @@ const (
 	// adoption can be sent the next inside it, with time left to deliver.
 	RetireDelay = time.Minute
 	// StatementMessages is how many key-statement messages one peer address can
-	// have accepted in a StatementWindow. The rest are dropped.
+	// have checked in a StatementWindow, without those this client already
+	// holds: a peer that restarted sends everything again. StatementCopies is
+	// the limit with them. The rest are dropped.
 	StatementMessages = 64
+	StatementCopies   = 4 * StatementMessages
 	StatementWindow   = 10 * time.Minute
 
 	// recordSendInterval leaves a second for network jitter, so a message sent
@@ -47,7 +51,7 @@ const (
 	// maxQueuedStatements does the same for key-statement messages, both before
 	// their check and between it and the store. A client restarts among several
 	// peers that each send everything they hold.
-	maxQueuedStatements = 16 * StatementMessages
+	maxQueuedStatements = 16 * StatementCopies
 	// maxUnknownStatements bounds the messages kept of one peer for signers that
 	// may be named later.
 	maxUnknownStatements = 16
@@ -76,6 +80,7 @@ type recordMessages struct {
 	ready   bool // the key set is resolved, so records can be checked
 	feedKey ed25519.PublicKey
 	oldKeys []ed25519.PublicKey
+	history map[string]bool // the Statement IDs of the key history
 	held    *feed.Record
 	payload []byte
 	// swarms has every torrent with a registered handler. The value is true
@@ -105,6 +110,7 @@ type receivedMessage struct {
 	peer    string
 	payload []byte
 	at      time.Time
+	counted bool // against StatementMessages
 }
 
 // peerStatement is a verified key-statement item from a peer, and when it came.
@@ -125,7 +131,10 @@ type messagePeer struct {
 
 	// passed has the signatures of the key-statement items this peer already
 	// has. It is nil until the peer says that it takes them.
-	passed        map[[64]byte]bool
+	passed map[[64]byte]bool
+	// refused is set when the last send of an item failed.
+	refused       bool
+	copiesIn      []time.Time
 	statementsIn  []time.Time
 	statementsOut []time.Time
 	// unknown has the peer's last messages whose signer this client had not
@@ -161,8 +170,9 @@ func signal(ch chan struct{}) {
 func (m *recordMessages) run(ctx context.Context) {
 	for {
 		var timer <-chan time.Time
-		wait, waiting := m.sendDue()
-		if left, limited := m.sendStatements(); limited && (!waiting || left < wait) {
+		// A record is refused by a peer that has not heard of its key.
+		wait, waiting := m.sendStatements()
+		if left, limited := m.sendDue(); limited && (!waiting || left < wait) {
 			wait, waiting = left, true
 		}
 		if waiting {
@@ -205,13 +215,15 @@ func (m *recordMessages) listen(infoHash [20]byte) {
 	}
 	m.mu.Unlock()
 	if !listening {
-		_ = m.client.HandleMessages(infoHash, feed.RecordMessageName, &swarm.MessageHandler{
-			Connected: func(peer string) { m.connected(infoHash, peer) },
-			Received:  m.received,
-		})
+		// In this order, so that a peer is known to take statements before a
+		// record is due to it.
 		_ = m.client.HandleMessages(infoHash, feed.StatementMessageName, &swarm.MessageHandler{
 			Connected: func(peer string) { m.takesStatements(infoHash, peer, true) },
 			Received:  m.receivedStatement,
+		})
+		_ = m.client.HandleMessages(infoHash, feed.RecordMessageName, &swarm.MessageHandler{
+			Connected: func(peer string) { m.connected(infoHash, peer) },
+			Received:  m.received,
 		})
 	}
 }
@@ -253,6 +265,10 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	m.oldKeys = nil
 	for _, term := range set.FeedKeyHistory {
 		m.oldKeys = append(m.oldKeys, term.FeedKey)
+	}
+	m.history = make(map[string]bool)
+	for _, statement := range set.KeyHistoryStatements {
+		m.history[statement.StatementID()] = true
 	}
 	m.keysMayChange = len(m.verified) > 0
 	m.held = held
@@ -348,9 +364,21 @@ func (m *recordMessages) takesStatements(infoHash [20]byte, address string, conn
 	}
 }
 
-// sendStatements sends each peer the held items it was not sent yet, freezes
-// and vetoes first, inside the number a receiver accepts. It returns the wait
-// until the next is allowed.
+// historyItems returns the signatures of the held items of the key history. A
+// peer needs those before it can accept a record. The caller holds mu.
+func (m *recordMessages) historyItems() map[[64]byte]bool {
+	needed := make(map[[64]byte]bool)
+	for _, item := range m.items {
+		if m.history[item.Statement.StatementID()] {
+			needed[item.Item.Signature] = true
+		}
+	}
+	return needed
+}
+
+// sendStatements sends each peer the held items it was not sent yet, inside the
+// number a receiver accepts: those of the key history first, then freezes and
+// vetoes. It returns the wait until the next is allowed.
 func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	type outgoing struct {
 		address   string
@@ -366,14 +394,18 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	for _, received := range slices.Concat(m.verified, m.taken) {
 		items = append(items, received.item)
 	}
-	slices.SortFunc(items, func(a, b feed.StatementItem) int {
-		if a.Kind.Side() != b.Kind.Side() {
-			if a.Kind.Side() {
-				return -1
-			}
+	needed := m.historyItems()
+	rank := func(item feed.StatementItem) int {
+		switch {
+		case needed[item.Item.Signature]:
+			return 0
+		case item.Kind.Side():
 			return 1
 		}
-		return bytes.Compare(a.Item.Signature[:], b.Item.Signature[:])
+		return 2
+	}
+	slices.SortFunc(items, func(a, b feed.StatementItem) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), bytes.Compare(a.Item.Signature[:], b.Item.Signature[:]))
 	})
 	for address, peer := range m.peers {
 		if peer.passed == nil {
@@ -387,6 +419,7 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 			}
 		}
 		recent(&peer.statementsOut, now, window)
+		peer.refused = false
 		for _, item := range items {
 			if peer.passed[item.Item.Signature] {
 				continue
@@ -415,6 +448,7 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 		m.mu.Lock()
 		if peer := m.peers[message.address]; peer != nil {
 			delete(peer.passed, message.signature)
+			peer.refused = true
 			if n := len(peer.statementsOut); n > 0 {
 				peer.statementsOut = peer.statementsOut[:n-1]
 			}
@@ -424,8 +458,9 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	return wait, waiting
 }
 
-// adopted returns the open index torrents that were adopted. The caller holds
-// mu.
+// adopted returns the open index torrents that were adopted, always in one
+// order, so that both messages to a peer take the same connection. The caller
+// holds mu.
 func (m *recordMessages) adopted() [][20]byte {
 	var adopted [][20]byte
 	for infoHash, isAdopted := range m.swarms {
@@ -433,6 +468,7 @@ func (m *recordMessages) adopted() [][20]byte {
 			adopted = append(adopted, infoHash)
 		}
 	}
+	slices.SortFunc(adopted, func(a, b [20]byte) int { return bytes.Compare(a[:], b[:]) })
 	return adopted
 }
 
@@ -462,14 +498,26 @@ func (m *recordMessages) connected(infoHash [20]byte, address string) {
 
 // sendDue sends the newest record to each peer that is due one and was not
 // sent one in the last interval. It returns the wait until the next is allowed.
+// A record waits for the items of the key history that sendStatements could not
+// send yet, unless the peer does not take them.
 func (m *recordMessages) sendDue() (wait time.Duration, waiting bool) {
 	m.mu.Lock()
 	now := m.clock.Now()
 	payload := m.payload
+	needed := m.historyItems()
 	var allowed []string
 	for address, peer := range m.peers {
 		if !peer.due {
 			continue
+		}
+		if peer.passed != nil && !peer.refused {
+			behind := false
+			for signature := range needed {
+				behind = behind || !peer.passed[signature]
+			}
+			if behind {
+				continue
+			}
 		}
 		if left := recordSendInterval - now.Sub(peer.sent); payload != nil && left > 0 && left <= recordSendInterval {
 			if !waiting || left < wait {
@@ -529,10 +577,10 @@ func (m *recordMessages) receivedStatement(address string, payload []byte) {
 	if now.Before(peer.ignoredUntil) {
 		return
 	}
-	if recent(&peer.statementsIn, now, StatementWindow); len(peer.statementsIn) >= StatementMessages {
+	if recent(&peer.copiesIn, now, StatementWindow); len(peer.copiesIn) >= StatementCopies {
 		return
 	}
-	peer.statementsIn = append(peer.statementsIn, now)
+	peer.copiesIn = append(peer.copiesIn, now)
 	if len(payload) > feed.MaxRecordMessageSize {
 		peer.countInvalid(now)
 		return
@@ -560,6 +608,15 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 			}
 			return
 		}
+	}
+	if !message.counted {
+		// By the time it came: the first check can hold up the queue for longer
+		// than a window.
+		if recent(&peer.statementsIn, message.at, StatementWindow); len(peer.statementsIn) >= StatementMessages {
+			return
+		}
+		peer.statementsIn = append(peer.statementsIn, message.at)
+		message.counted = true
 	}
 	var accepted feed.StatementItem
 	if err == nil {

@@ -259,6 +259,9 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 			if other.Item.Sequence == item.Sequence && !bytes.Equal(other.Item.Value, item.Value) {
 				return fmt.Errorf("publish: item %q: %q is of the same signer and kind and has the same transport sequence %d", path, options.Paths[i], item.Sequence)
 			}
+			if older := other.Statement; accepted.Kind.Known() && !accepted.Kind.Side() && older.Sequence == accepted.Statement.Sequence && older.StatementID() != accepted.Statement.StatementID() {
+				return fmt.Errorf("publish: items %q and %q carry different statements with sequence %d; that is a fork", options.Paths[i], path, older.Sequence)
+			}
 			// As in keys item: only a freeze can go over a later statement.
 			older, newer := other, accepted
 			if older.Item.Sequence > newer.Item.Sequence {

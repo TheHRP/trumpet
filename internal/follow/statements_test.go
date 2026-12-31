@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -409,6 +410,15 @@ func TestRecordByANewKeyFromAPeerWaitsForItsStatement(t *testing.T) {
 // Two linked statements in one slot arrive from a peer in the wrong order. The
 // item of the later one is kept.
 func TestLinkedStatementsFromAPeerInAnyOrder(t *testing.T) {
+	// The signer can have numbered the later statement's item too low.
+	for _, transport := range []int64{3, 1} {
+		for _, lastFirst := range []bool{true, false} {
+			testLinkedStatementsFromAPeer(t, transport, lastFirst)
+		}
+	}
+}
+
+func testLinkedStatementsFromAPeer(t *testing.T, transport int64, lastFirst bool) {
 	f := newFixture(t)
 	first, _, _ := f.adoptOne(t)
 	m := &messageFixture{f: f, recordMessages: newRecordMessages(f.client, f.clock, f.address.RootHash)}
@@ -419,12 +429,21 @@ func TestLinkedStatementsFromAPeerInAnyOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := signedItem(t, third.AddSignature(f.operator), f.operator, 3)
-	m.deliverStatement("p", statementPayload(t, last))
-	m.deliverStatement("p", statementPayload(t, signedItem(t, second, f.operator, 2)))
+	last := signedItem(t, third.AddSignature(f.operator), f.operator, transport)
+	arriving := []feed.Item{last, signedItem(t, second, f.operator, 2)}
+	if !lastFirst {
+		slices.Reverse(arriving)
+	}
+	for _, item := range arriving {
+		m.deliverStatement("p", statementPayload(t, item))
+		if !lastFirst {
+			// Each in its own batch.
+			f.follow.checkPeerRecord(context.Background(), m.recordMessages)
+		}
+	}
 	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
 	if held := f.follow.statementItems[statementItemKey(last)]; !sameItem(held.Item, last) {
-		t.Fatalf("the slot has transport sequence %d, want 3", held.Item.Sequence)
+		t.Fatalf("the slot has transport sequence %d, want %d", held.Item.Sequence, transport)
 	}
 }
 
@@ -652,26 +671,58 @@ func TestStatementMessagesAreLimited(t *testing.T) {
 	m := newStatementFixture(t)
 	f := m.f
 	freeze := f.freeze(t)
-	accepted := 0
+	deliver := func(peer string, transport int) (accepted bool) {
+		before := len(m.verified)
+		m.deliverStatement(peer, statementPayload(t, signedItem(t, freeze, f.trustees[0], int64(transport))))
+		return len(m.verified) > before
+	}
 	for i := range 3 * StatementMessages {
-		if m.deliverStatement("p", statementPayload(t, signedItem(t, freeze, f.trustees[0], int64(i+1)))) {
-			accepted++
-		}
+		deliver("p", i+1)
 	}
-	if accepted != StatementMessages {
-		t.Fatalf("%d messages were checked, want %d", accepted, StatementMessages)
+	if len(m.verified) != StatementMessages {
+		t.Fatalf("%d messages were accepted, want %d", len(m.verified), StatementMessages)
 	}
-	next := statementPayload(t, signedItem(t, freeze, f.trustees[0], 1000))
-	if !m.deliverStatement("other", next) {
+	if !deliver("other", 1000) {
 		t.Fatal("one peer used up another's limit")
 	}
 	f.clock.Advance(StatementWindow - time.Second)
-	if m.deliverStatement("p", next) {
+	if deliver("p", 1001) {
 		t.Fatal("the limit ended early")
 	}
 	f.clock.Advance(time.Second)
-	if !m.deliverStatement("p", next) || m.invalidCount("p") != 0 {
+	if !deliver("p", 1001) || m.invalidCount("p") != 0 {
 		t.Fatal("the peer is still limited after the window, or has a strike")
+	}
+
+	// A peer that restarts sends everything again. What this client has already
+	// does not count, so the new statement still gets in, up to a limit.
+	for range 3 {
+		for i := range StatementMessages {
+			deliver("restarted", i+1)
+		}
+	}
+	if !deliver("restarted", 1002) {
+		t.Fatal("the statement of a peer that restarted was dropped")
+	}
+	for range StatementCopies {
+		deliver("restarted", 1)
+	}
+	if deliver("restarted", 1003) || len(m.peers["restarted"].copiesIn) != StatementCopies {
+		t.Fatal("copies are not limited")
+	}
+
+	// The first check can hold the queue up for longer than a window. The
+	// messages count for when they came.
+	for i := range StatementMessages {
+		m.receivedStatement("early", statementPayload(t, signedItem(t, freeze, f.trustees[0], int64(2000+i))))
+	}
+	f.clock.Advance(StatementWindow - time.Second)
+	for range StatementMessages {
+		m.checkStatement(<-m.statementQueue)
+	}
+	f.clock.Advance(time.Second)
+	if !deliver("early", 3000) {
+		t.Fatal("messages count from when they were checked")
 	}
 
 	// The sender keeps inside that limit, and freezes and vetoes go first.
@@ -728,4 +779,122 @@ func TestStatementMessagesAreLimited(t *testing.T) {
 	if sender.sendStatements(); len(peer.passed) != StatementMessages {
 		t.Fatalf("sent %d to the restarted client, want %d", len(peer.passed), StatementMessages)
 	}
+}
+
+// recordingClient takes messages for any peer and notes their names. It refuses
+// key-statement messages when refuse is set.
+type recordingClient struct {
+	swarm.FollowerClient
+	refuse bool
+
+	mu    sync.Mutex
+	names []string
+}
+
+func (c *recordingClient) SendMessage(_ [20]byte, name, _ string, _ []byte) error {
+	if c.refuse && name == feed.StatementMessageName {
+		return swarm.ErrNoMessagePeer
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.names = append(c.names, name)
+	return nil
+}
+
+// A peer refuses a record by a key it has not heard of, and is not sent it
+// again. So the items of the key history go first, and the record waits for them.
+func TestARecordWaitsForTheKeyHistoryItems(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	client := &recordingClient{FollowerClient: f.client}
+	m := newRecordMessages(client, f.clock, f.address.RootHash)
+	f.follow.messages = m
+	infoHash := f.follow.heldInfoHash
+	m.swarms[infoHash] = false
+	f.follow.syncMessages()
+	if len(m.historyItems()) != 1 {
+		t.Fatalf("%d items of the key history, want 1", len(m.historyItems()))
+	}
+	for i := range StatementMessages {
+		item := feed.StatementItem{Kind: keys.KindFreeze}
+		item.Item.Key[0], item.Item.Key[1] = byte(i), 1
+		item.Item.Signature[1] = byte(i + 1)
+		item.Item.Salt, item.Item.Value = []byte{4}, []byte{1}
+		m.items[statementItemKey(item.Item)] = item
+	}
+	// connect is what a new connection does, and turn what run does next.
+	connect := func() *messagePeer {
+		client.names = nil
+		m.takesStatements(infoHash, "p", true)
+		m.connected(infoHash, "p")
+		return m.peers["p"]
+	}
+	turn := func() { m.sendStatements(); m.sendDue() }
+
+	peer := connect()
+	peer.statementsOut = slices.Repeat([]time.Time{f.clock.Now()}, StatementMessages)
+	if turn(); len(client.names) != 0 || !peer.due {
+		t.Fatalf("sent %q before there was room for the statement", client.names)
+	}
+	f.clock.Advance(StatementWindow + time.Second)
+	turn()
+	if len(client.names) != StatementMessages+1 || client.names[StatementMessages] != feed.RecordMessageName || peer.due {
+		t.Fatalf("%d messages were sent, want the statements and then the record", len(client.names))
+	}
+	for signature := range m.historyItems() {
+		if !peer.passed[signature] {
+			t.Fatal("freezes went before the statement the record needs")
+		}
+	}
+
+	// A peer that no longer takes statements gets the record all the same.
+	f.clock.Advance(StatementWindow + time.Second)
+	client.refuse = true
+	connect()
+	if turn(); !slices.Equal(client.names, []string{feed.RecordMessageName}) {
+		t.Fatalf("sent %q, want the record", client.names)
+	}
+
+	// One turn of run is enough: nothing else may come to wake it.
+	f.clock.Advance(StatementWindow + time.Second)
+	client.refuse = false
+	connect().refused = false
+	<-m.wake
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.run(ctx) }()
+	eventually(t, "the record is sent", func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return slices.Contains(client.names, feed.RecordMessageName)
+	})
+	cancel()
+	<-done
+}
+
+// B cannot reach the DHT. It hears of the new feed key, and of the first record
+// under it, from A alone.
+func TestNewFeedKeyReachesAClientWithoutTheDHT(t *testing.T) {
+	f := newFixture(t)
+	first := f.entry(f.root.StatementID(), 1)
+	firstHash := f.publish(f.versionDir(1), f.log(t, []index.Entry{first}), 1)
+	a, b := f.startMember(t, "10.0.0.1"), f.startMember(t, "10.0.0.2")
+	for _, m := range []*member{a, b} {
+		if !m.holds(firstHash) {
+			t.Fatal("version 1 was not adopted")
+		}
+		m.clock.Advance(2 * RecordMessageInterval)
+	}
+	b.client.change(func(client *memberClient) { client.dhtErr = errors.New("DHT blocked") })
+
+	newKey, rotation := f.putRotation(first.Hash())
+	second, err := index.NewAdd(first.Hash(), strings.Repeat("2", 40), "data-000002", 1002, "data", 1, newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	secondHash := f.publishIndex(f.versionDir(2), []keys.Statement{f.statement, rotation}, f.log(t, []index.Entry{first}, []index.Entry{second}), 1, newKey)
+	a.clock.Advance(DefaultCheckInterval)
+	eventually(t, "A adopts from the DHT", func() bool { return a.holds(secondHash) })
+	eventually(t, "B adopts from A's messages", func() bool { return b.holds(secondHash) })
 }

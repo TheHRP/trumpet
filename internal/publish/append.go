@@ -137,6 +137,7 @@ type appendRun struct {
 	stderr  io.Writer
 
 	verified  index.DirectoryVerification
+	staged    index.DirectoryVerification // the new version
 	address   keys.FeedAddress
 	rootBytes []byte
 	feedKey   keys.Key
@@ -525,6 +526,7 @@ func (r *appendRun) stage() error {
 	if err := index.CheckAppendOnly(r.verified.Log, staged.Log); err != nil {
 		return fmt.Errorf("publish: new index is not an append-only extension: %w", err)
 	}
+	r.staged = staged
 	r.finalState = staged.Log.State()
 	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)
 
@@ -808,7 +810,7 @@ func (r *appendRun) onlineItems() *Online {
 		feedKey:  r.feedKey,
 		address:  r.address,
 		root:     r.verified.Root,
-		verified: r.verified,
+		verified: r.staged,
 		clock:    r.clock,
 		stderr:   r.stderr,
 		saveItem: func(work *WorkDir, name string, item feed.Item) error {

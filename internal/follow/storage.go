@@ -899,8 +899,7 @@ func (f *Follower) holdStatementItem(item feed.StatementItem, history func() []k
 			if saved, err := feed.LoadItem(path); err == nil && sameItem(saved, item.Item) {
 				return // else an earlier write failed
 			}
-		} else if leavesHistory(held.Statement, item.Statement, history) ||
-			held.Item.Sequence >= item.Item.Sequence && !leavesHistory(item.Statement, held.Statement, history) {
+		} else if !replacesItem(held, item, history) {
 			return
 		}
 	}
@@ -912,13 +911,21 @@ func (f *Follower) holdStatementItem(item feed.StatementItem, history func() []k
 	f.emitUpkeep("store a key-statement item", err)
 }
 
-// leavesHistory reports whether held is part of the key history and next, a
-// statement of the same kind, is not.
-func leavesHistory(held, next keys.Statement, history func() []keys.Statement) bool {
-	if next.Kind.Side() || !next.Kind.Known() || held.StatementID() == next.StatementID() {
-		return false
+// replacesItem reports whether next takes the slot of held, an item of the same
+// signer and kind. The greater transport sequence wins, but for a kind of the key
+// history a statement in it goes before one outside it, and of two in it the
+// later one does, whichever order the signer numbered the items in.
+func replacesItem(held, next feed.StatementItem, history func() []keys.Statement) bool {
+	if a, b := held.Statement, next.Statement; next.Kind.Known() && !next.Kind.Side() && a.StatementID() != b.StatementID() {
+		heldIn, nextIn := hasStatementID(history(), a.StatementID()), hasStatementID(history(), b.StatementID())
+		if heldIn != nextIn {
+			return nextIn
+		}
+		if nextIn && a.Sequence != b.Sequence {
+			return b.Sequence > a.Sequence
+		}
 	}
-	return hasStatementID(history(), held.StatementID()) && !hasStatementID(history(), next.StatementID())
+	return next.Item.Sequence > held.Item.Sequence
 }
 
 type metadataClient interface {

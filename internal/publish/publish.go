@@ -674,6 +674,19 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 	if set.Forked && !wasForked {
 		return fmt.Errorf("publish: two of the key statements have the same place in key history, sequence %d; new clients would stop there", set.ForkSequence)
 	}
+	// The resolver stops at a gap or an earlier fork, and does not see a rival
+	// behind one.
+	all := make(map[string]keys.Statement, len(r.statements))
+	for _, statement := range r.statements {
+		all[statement.StatementID()] = statement
+	}
+	enough := rivals(all, set)
+	for _, statement := range r.newStmts {
+		ids := enough[place{statement.Previous, statement.Sequence}]
+		if len(ids) > 1 && slices.Contains(ids, statement.StatementID()) {
+			return fmt.Errorf("publish: key statements %s have the same place in key history, sequence %d; new clients would stop there", strings.Join(ids, " and "), statement.Sequence)
+		}
+	}
 	if !set.HasFeedKey() {
 		return errors.New("publish: key statements do not name a current feed key")
 	}

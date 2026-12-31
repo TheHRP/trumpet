@@ -1322,13 +1322,14 @@ func (o *Online) putRecord(ctx context.Context) {
 
 // statementItems returns the ready-made key-statement items of the work
 // directory to put again, at most one for each target: the one with the
-// greatest transport sequence. A freeze, a veto and an unknown kind are always
-// put. A statement that takes a place in key history is put while it is the
-// newest of its signer and kind that the verified index carries, so a
-// superseded item is not. A trustee-signed one that is ahead of the index is
-// put too, because its other signatures may still be on their way. An error
-// means some item files could not be listed; the items returned with it are
-// still valid.
+// greatest transport sequence, but in key history the latest statement goes
+// first, whichever order the signer numbered the items in. A freeze, a veto and
+// an unknown kind are always put. A statement that takes a place in key history
+// is put while it is the newest of its signer and kind that the verified index
+// carries, so a superseded item is not. A trustee-signed one that is ahead of
+// the index is put too, because its other signatures may still be on their way.
+// An error means some item files could not be listed; the items returned with it
+// are still valid.
 func (o *Online) statementItems() ([]feed.Item, error) {
 	held, heldErr := workStatementItems(o.work, o.root, o.verified.KeySet, o.stderr)
 	type group struct {
@@ -1389,12 +1390,12 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		if !ok || !item.Kind.Known() || item.Kind.Side() || at.sequence != parent+1 {
 			continue
 		}
-		if ids := enough[at]; len(ids) > 1 || len(ids) == 1 && ids[0] != id || o.leadsToFeedKey(id) {
+		if ids := enough[at]; len(ids) > 1 || len(ids) == 1 && ids[0] != id || o.leadsToFeedKey(id, at.sequence) {
 			continue
 		}
 		follows[id] = at.sequence
 	}
-	selected := make(map[string]feed.Item)
+	selected := make(map[string]feed.StatementItem)
 	for _, item := range held {
 		id := item.Statement.StatementID()
 		want := newest[group{signer: keys.EncodePublicKey(item.Signer), kind: item.Kind}]
@@ -1406,13 +1407,18 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 			continue
 		}
 		target := string(item.Item.Key[:]) + string(item.Item.Salt)
-		if current, ok := selected[target]; !ok || item.Item.Sequence > current.Sequence {
-			selected[target] = item.Item
+		current, ok := selected[target]
+		later := cmp.Compare(item.Item.Sequence, current.Item.Sequence)
+		if item.Kind.Known() && !item.Kind.Side() {
+			later = cmp.Or(cmp.Compare(item.Statement.Sequence, current.Statement.Sequence), later)
+		}
+		if !ok || later > 0 {
+			selected[target] = item
 		}
 	}
 	items := make([]feed.Item, 0, len(selected))
 	for _, item := range selected {
-		items = append(items, item)
+		items = append(items, item.Item)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if c := bytes.Compare(items[i].Key[:], items[j].Key[:]); c != 0 {
@@ -1424,19 +1430,25 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 }
 
 // leadsToFeedKey reports whether the index already carries a new-feed-key that
-// waits, itself or through other statements, only for the one with this ID.
-func (o *Online) leadsToFeedKey(id string) bool {
-	carried := slices.Clone(o.verified.KeyStatements)
-	keys.SortStatements(carried)
-	reached := map[string]bool{id: true}
-	for _, statement := range carried {
-		if !statement.Kind.Known() || statement.Kind.Side() || !reached[statement.Previous] {
-			continue
+// waits, itself or through other statements, only for the one with this ID and
+// sequence. One that lacks signatures or has a wrong sequence waits for nothing.
+func (o *Online) leadsToFeedKey(id string, sequence uint64) bool {
+	carried := make(map[string]keys.Statement, len(o.verified.KeyStatements))
+	for _, statement := range o.verified.KeyStatements {
+		carried[statement.StatementID()] = statement
+	}
+	enough := rivals(carried, o.verified.KeySet)
+	for reached := []string{id}; len(reached) > 0; {
+		var next []string
+		for _, id := range reached {
+			for _, following := range enough[place{id, sequence + 1}] {
+				if carried[following].Kind == keys.KindNewFeedKey {
+					return true
+				}
+				next = append(next, following)
+			}
 		}
-		if statement.Kind == keys.KindNewFeedKey {
-			return true
-		}
-		reached[statement.StatementID()] = true
+		reached, sequence = next, sequence+1
 	}
 	return false
 }
