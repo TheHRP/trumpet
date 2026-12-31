@@ -143,13 +143,7 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 	left := false
 	for _, statement := range old.KeySet.KeyHistoryStatements {
 		if statement.Sequence > 1 {
-			anchor := statement.After
-			for _, field := range statement.ExtraFields {
-				if field.Name == "after" {
-					anchor = field.Value
-				}
-			}
-			if positions[anchor] > end {
+			if positions[statementAnchor(statement)] > end {
 				left = true
 				continue
 			}
@@ -182,6 +176,18 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 	}
 	keys.SortStatements(adopted)
 	return adopted, nil
+}
+
+// statementAnchor returns the entry a key statement counts after, also for a kind
+// this release does not apply. It is empty when the statement names none.
+func statementAnchor(statement keys.Statement) string {
+	anchor := statement.After
+	for _, field := range statement.ExtraFields {
+		if field.Name == "after" {
+			anchor = field.Value
+		}
+	}
+	return anchor
 }
 
 // entryPositions maps each entry hash to its 1-based position.
@@ -334,48 +340,18 @@ func existingAdoptedFeeds(root *os.Root) ([]AdoptedFeed, error) {
 // keys decide only its own stretch: from the cutoff it was forked at, up to
 // and including the cutoff at which the next feed forked it.
 func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds []AdoptedFeed, now time.Time) error {
-	whole := *log
 	log.EntryInfo, log.Ignored = nil, nil
 	// Only the cutoffs are looked up, so a large log needs no map of its own.
 	cutoffs := map[string]int{root.Adoption.Cutoff: 0}
 	for _, feed := range feeds {
 		cutoffs[feed.Root.Adoption.Cutoff] = 0
 	}
-	for i, location := range whole.locations {
+	for i, location := range log.locations {
 		if _, wanted := cutoffs[location.hash]; wanted {
 			cutoffs[location.hash] = i + 1
 		}
 	}
 	base := 0
-	stretch := func(end int, set keys.KeySet) error {
-		part := Log{
-			StartingHash:  whole.StartingHash,
-			Entries:       whole.Entries[base:end],
-			locations:     whole.locations[base:end],
-			startsAtEntry: base > 0,
-		}
-		if base > 0 {
-			part.StartingHash = whole.locations[base-1].hash
-		}
-		if err := authorizeLogEntries(&part, set); err != nil {
-			return err
-		}
-		for _, status := range part.EntryInfo {
-			status.Position += base
-			status.Number += base
-			status.Index += base
-			log.EntryInfo = append(log.EntryInfo, status)
-		}
-		for _, entry := range part.Ignored {
-			entry.Position += base
-			entry.Number += base
-			entry.Index += base
-			log.Ignored = append(log.Ignored, entry)
-		}
-		base = end
-		return nil
-	}
-
 	for i, feed := range slices.Backward(feeds) {
 		fork := root
 		if i > 0 {
@@ -392,11 +368,54 @@ func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds 
 		if err != nil {
 			return err
 		}
-		if err := stretch(end, old); err != nil {
+		if err := log.authorizeStretch(base, end, old); err != nil {
 			return fmt.Errorf("adopted log of %s: %w", feed.Root.StatementID(), err)
 		}
+		base = end
 	}
-	return stretch(len(whole.Entries), set)
+	log.adopted = base
+	return log.authorizeStretch(base, len(log.Entries), set)
+}
+
+// authorizeStretch authorizes the entries after position base, up to and
+// including position end, and adds their statuses to the log's.
+func (l *Log) authorizeStretch(base, end int, set keys.KeySet) error {
+	part := Log{
+		StartingHash:  l.StartingHash,
+		Entries:       l.Entries[base:end],
+		locations:     l.locations[base:end],
+		startsAtEntry: base > 0,
+	}
+	if base > 0 {
+		part.StartingHash = l.locations[base-1].hash
+	}
+	if err := authorizeLogEntries(&part, set); err != nil {
+		return err
+	}
+	for _, status := range part.EntryInfo {
+		status.Position += base
+		status.Number += base
+		status.Index += base
+		l.EntryInfo = append(l.EntryInfo, status)
+	}
+	for _, entry := range part.Ignored {
+		entry.Position += base
+		entry.Number += base
+		entry.Index += base
+		l.Ignored = append(l.Ignored, entry)
+	}
+	return nil
+}
+
+// authorizeAfterCutoff applies a fork's own keys again, after its cutoff only.
+// What the adopted entries do was decided by the old feed's keys and is kept.
+func (l *Log) authorizeAfterCutoff(set keys.KeySet) error {
+	if l.adopted > min(len(l.Entries), len(l.EntryInfo)) {
+		return errors.New("index: a fork's log has lost the statuses of its adopted entries")
+	}
+	l.EntryInfo = slices.Clone(l.EntryInfo[:l.adopted])
+	l.Ignored = slices.DeleteFunc(slices.Clone(l.Ignored), func(entry IgnoredEntry) bool { return entry.Position > l.adopted })
+	return l.authorizeStretch(l.adopted, len(l.Entries), set)
 }
 
 // resolveAdoptedKeys works out an old feed's keys from exactly the statements
