@@ -284,6 +284,64 @@ func TestFollowAnswerIsTriedAgain(t *testing.T) {
 	}
 }
 
+// A request counts only while its command lives, and until it has its final answer.
+func TestFollowRequestsOfCommandsThatHaveDied(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	client, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	handoff, err := store.RequestFollow(dir, store.FollowRequest{Address: testFeedAddress(t), Budget: 10_000_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handoff.Close()
+	tokens := func() (tokens []string) {
+		t.Helper()
+		requests, err := client.FollowRequests()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, request := range requests {
+			tokens = append(tokens, request.Token)
+		}
+		return tokens
+	}
+	waiting := tokens()
+	if len(waiting) != 1 {
+		t.Fatalf("requests = %v", waiting)
+	}
+	path := filepath.Join(dir, "control", waiting[0]+".request")
+	request, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if left := tokens(); len(left) != 0 {
+		t.Errorf("the request of a dead command is listed: %v", left)
+	}
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []store.FollowState{store.FollowWaiting, store.FollowAccepted} {
+		if err := client.AnswerFollow(waiting[0], store.FollowAnswer{State: state}); err != nil {
+			t.Fatal(err)
+		}
+		// As when the client dies before it has removed the request.
+		if err := os.WriteFile(path, request, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if listed := len(tokens()) == 1; listed != (state == store.FollowWaiting) {
+			t.Errorf("after the answer %q, listed = %v", state, listed)
+		}
+	}
+}
+
 // Without its data directory the client cannot answer anything, so the session ends
 // although a feed is still being looked up.
 func TestFollowSessionEndsWithoutItsDataDirectory(t *testing.T) {

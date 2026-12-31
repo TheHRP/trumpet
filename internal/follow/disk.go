@@ -250,14 +250,25 @@ func (d *Disk) anyChecking() bool {
 	return slices.ContainsFunc(d.feeds, func(feed *holder) bool { return feed.checking })
 }
 
-// leave takes a feed out of the hold step. Its running jobs end, and what it held
-// stays on disk.
+// leave takes a feed out of the hold step. What it held stays on disk. As after a
+// restart without the feed, what no other feed lists is not served any more.
 func (h *holder) leave() {
 	h.feeds = h.others()
+	listed := h.byID()
 	h.ready, h.log, h.queue = false, heldLog{}, nil
-	for id := range h.active {
-		h.takenDown[id] = true
-		h.jobs[id]()
+	for id, cancel := range h.jobs {
+		_, own := h.active[id]
+		if _, exists := listed[id]; own || exists && !h.listed(id) {
+			h.takenDown[id] = true
+			cancel() // finish stops the seeding if the job still began it
+		}
+	}
+	for id := range listed {
+		if h.seeding[id] && !h.listed(id) {
+			if err := h.stopSeeding(id); err != nil {
+				h.problem(id, err)
+			}
+		}
 	}
 }
 

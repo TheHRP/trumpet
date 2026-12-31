@@ -203,7 +203,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		h.refusedEviction(replacement, worst, decision, note)
 		return fetch, false
 	}
-	if h.othersOutdated() {
+	if h.awaitsFeeds() || h.othersOutdated() {
 		return fetch, false // the victim is served again, and the next plan knows more
 	}
 	if h.commitEviction(worst, now) {
@@ -363,7 +363,7 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 			return false
 		}
 	}
-	if h.othersOutdated() {
+	if h.awaitsFeeds() || h.othersOutdated() {
 		h.replacementWaits = since // another feed may list it by now
 		return false
 	}
@@ -595,7 +595,7 @@ func (h *holder) resume(ctx context.Context) {
 	h.stopped = nil
 	_, dropped := h.drops[id]
 	_, deleted := h.log.orders[id]
-	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted {
+	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted || !h.listed(id) {
 		return
 	}
 	torrent, found, err := h.client.Metadata(datasetInfoHash(id))

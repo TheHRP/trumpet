@@ -62,8 +62,10 @@ type followedFeed struct {
 	// report and warnings hold what the fork check printed, for the terminal of the
 	// command that asked for the feed.
 	report, warnings bytes.Buffer
-	// looping is set once the feed has passed the class gate.
+	// looping is set once the feed has passed the class gate. updating lets one later
+	// command at a time change the feed.
 	looping        atomic.Bool
+	updating       sync.Mutex
 	stdout, stderr io.Writer
 }
 
@@ -314,6 +316,8 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 
 // update gives a followed feed the budget and collections of a later command.
 func (s *followSession) update(ctx, lookup context.Context, f *followedFeed, cfg followConfig, token string, refuse func(*followedFeed, error)) {
+	f.updating.Lock()
+	defer f.updating.Unlock()
 	if err := checkClass(f.class, cfg.acceptClass); err != nil {
 		refuse(f, err)
 		return
@@ -404,13 +408,14 @@ func handOffFollow(ctx context.Context, cfg followConfig, stdout, stderr io.Writ
 	defer handoff.Close()
 	fmt.Fprintln(stdout, "a client already runs on this data directory; asking it to follow the feed")
 	timeout := followClock.After(followAnswerWait)
-	timedOut := false
+	timedOut, everAnswered := false, false
 	waited := ""
 	for {
 		answer, answered, err := handoff.Answer()
 		if err != nil {
 			return fail(1, "read the running client's answer: %v", err)
 		}
+		everAnswered = everAnswered || answered
 		if answered && answer.State != store.FollowWaiting {
 			return nil, showFollowAnswer(cfg, answer, stdout, stderr)
 		}
@@ -425,7 +430,7 @@ func handOffFollow(ctx context.Context, cfg followConfig, stdout, stderr io.Writ
 		if !errors.Is(err, store.ErrAlreadyInUse) {
 			return fail(1, "%v", err)
 		}
-		if timedOut && !answered {
+		if timedOut && !everAnswered {
 			return fail(1, "the client running on this data directory did not answer in %s, so the feed is not followed; it may be an older version", followAnswerWait)
 		}
 		select {

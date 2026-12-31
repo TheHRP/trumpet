@@ -8,6 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+)
+
+const (
+	// A command that waits for its feed touches its request this often, and one that
+	// was not touched for followRequestAge belongs to a command that has died. Both
+	// are real time, because the file system gives the other half.
+	followRequestTouch = 10 * time.Second
+	followRequestAge   = time.Minute
 )
 
 // FollowRequest is one waiting command's request to follow a feed. The client that
@@ -52,7 +61,10 @@ type FollowAnswer struct {
 // FollowHandoff is a feed that waits for the client running on the same data
 // directory. It is used without the lock, and writes only its own files in
 // control/.
-type FollowHandoff struct{ handoff }
+type FollowHandoff struct {
+	handoff
+	touched time.Time
+}
 
 // RequestFollow asks the process that has locked the data directory to follow a
 // feed. Close must be called.
@@ -77,7 +89,7 @@ func RequestFollow(path string, request FollowRequest) (*FollowHandoff, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &FollowHandoff{handoff{store: s}}
+	h := &FollowHandoff{handoff: handoff{store: s}, touched: time.Now()}
 	s.mu.Lock()
 	if err = s.checkOpenLocked(); err == nil {
 		err = h.writeLocked(lines)
@@ -91,6 +103,7 @@ func RequestFollow(path string, request FollowRequest) (*FollowHandoff, error) {
 }
 
 // Answer returns the running client's newest answer. ok is false until there is one.
+// Call it often: it also shows the client that the command still waits.
 // A client that starts removes old requests, so one that is gone without a final
 // answer is written again.
 func (h *FollowHandoff) Answer() (answer FollowAnswer, ok bool, err error) {
@@ -119,14 +132,16 @@ func (h *FollowHandoff) Answer() (answer FollowAnswer, ok bool, err error) {
 		}
 		ok = true
 	}
-	if errors.Is(requestErr, fs.ErrNotExist) {
+	if errors.Is(requestErr, fs.ErrNotExist) || time.Since(h.touched) >= followRequestTouch {
+		h.touched = time.Now()
 		return answer, ok, s.writeControlLocked(h.token+".request", h.text)
 	}
 	return answer, ok, nil
 }
 
-// FollowRequests lists the feeds that commands wait for. A request without an
-// address or a readable budget is skipped.
+// FollowRequests lists the feeds that commands wait for. It skips a request without
+// an address or a readable budget, one whose command has died, and one that has its
+// final answer already.
 func (s *Store) FollowRequests() ([]FollowRequest, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -134,6 +149,13 @@ func (s *Store) FollowRequests() ([]FollowRequest, error) {
 	err := s.eachRequestLocked(func(token string, fields map[string]string) {
 		budget, err := parseDecimal(fields["space"])
 		if err != nil || fields["follow"] == "" {
+			return
+		}
+		info, err := os.Lstat(filepath.Join(s.root, "control", token+".request"))
+		if err != nil || time.Since(info.ModTime()) >= followRequestAge {
+			return
+		}
+		if ack, err := s.readControlLocked(token+".ack", controlAckHeader); err == nil && FollowState(ack["state"]) != FollowWaiting {
 			return
 		}
 		requests = append(requests, FollowRequest{

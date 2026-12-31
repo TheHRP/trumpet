@@ -217,17 +217,58 @@ func TestSharedSamplingUsesTheClientID(t *testing.T) {
 	}
 }
 
-// A feed that has left takes no part any more, and holds back no delete.
+// A feed that is looked up while a victim is stopped, or while a replacement is given
+// up, may list either.
+func TestAFeedThatIsLookedUpKeepsWhatIsAboutToGo(t *testing.T) {
+	t.Parallel()
+	t.Run("victim", func(t *testing.T) {
+		f := newHoldFixture(t, 14)
+		f.peers(5)
+		v, worst := f.full(evictionBudget)
+		better := f.better(holdSize)
+		gate := make(chan struct{})
+		v.untilStopped(gate)
+		v.holder.expected.Add(1)
+		close(gate)
+		v.settle()
+		v.wantWaiting(worst, better.DatasetID)
+		v.holder.expected.Add(-1)
+		v.follow(f.datasets)
+		if got := v.evictions(); !slices.Equal(got, []string{worst}) {
+			t.Errorf("evicted %v afterwards, want %s", got, worst)
+		}
+	})
+	t.Run("replacement", func(t *testing.T) {
+		f, v, worst, better := stagedReplacement(t)
+		i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+		f.datasets[i].Status = index.StatusRetired
+		v.holder.expected.Add(1)
+		v.feedCheck()
+		v.wantWaiting(worst, better.DatasetID)
+		v.holder.expected.Add(-1)
+		v.feedCheck()
+		if slices.Contains(v.folders(), better.DatasetID) {
+			t.Error("it is still held afterwards")
+		}
+	})
+}
+
+// A feed that has left takes no part any more, and holds back no delete. What only it
+// listed stays on disk, but is not served.
 func TestAFeedThatLeaves(t *testing.T) {
-	f := newHoldFixture(t, 1)
-	id := f.datasets[0].DatasetID
+	f := newHoldFixture(t, 3)
+	id, only, opening := f.datasets[0].DatasetID, f.datasets[1].DatasetID, f.datasets[2].DatasetID
 	v := f.volunteer(1, roomForAll)
 	other := v.second(roomForAll)
-	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets...))
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[0]))
+	v.checkFeed(other, withStatus(index.StatusListed, f.datasets[:2]...))
 	other.check(context.Background(), withStatus(index.StatusListed, f.datasets...))
 	other.leave()
 	v.settle()
-	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets...))
+	if !v.holder.seeding[id] || v.holder.seeding[only] || v.holder.seeding[opening] || !v.onDisk(only) {
+		t.Errorf("seeding %v, and %s on disk: %v", v.holder.seeding, only, v.onDisk(only))
+	}
+	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets[0]))
 	v.wantQuarantined(id)
 	if len(v.holder.feeds) != 1 {
 		t.Errorf("%d feeds", len(v.holder.feeds))

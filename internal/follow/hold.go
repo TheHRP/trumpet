@@ -944,6 +944,11 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	}
 	if result.seeding {
 		h.seeding[id] = true
+		if !h.ready && !h.listed(id) { // this feed has left
+			if err := h.stopSeeding(id); err != nil {
+				h.problem(id, err)
+			}
+		}
 	}
 	if (result.complete || result.seeding) && id == h.state.Replacement(h.feed) {
 		// The tries until now do not count against a later repair.

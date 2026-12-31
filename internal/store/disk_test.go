@@ -1,6 +1,7 @@
 package store
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,10 +18,30 @@ func TestDiskUseCountsLogicalFileSizes(t *testing.T) {
 	writeTestFile(t, filepath.Join(s.Root(), second, "manifest"), 7)
 	writeTestFile(t, filepath.Join(s.Root(), "feeds", "feed", "state"), 11)
 	writeTestFile(t, filepath.Join(s.Root(), "unknown"), 5)
+	writeTestFile(t, filepath.Join(s.Root(), "feeds", "feed", "index", first, "entry"), 13)
+	writeTestFile(t, filepath.Join(s.Root(), "feeds", "other", "state"), 17)
+	writeTestFile(t, filepath.Join(s.Root(), "partial", first, "file"), 19)
+	writeTestFile(t, filepath.Join(s.Root(), "quarantine", second, "ab", "file"), 23)
+	writeTestFile(t, filepath.Join(s.Root(), "torrents", first+".torrent"), 29)
+	writeTestFile(t, filepath.Join(s.Root(), "torrents", "unknown"), 31)
 
 	usage, err := s.DiskUsage()
 	if err != nil {
 		t.Fatalf("DiskUsage: %v", err)
+	}
+	for _, test := range []struct {
+		name string
+		got  map[string]int64
+		want map[string]int64
+	}{
+		{"Partials", usage.Partials, map[string]int64{first: 19}},
+		{"Quarantined", usage.Quarantined, map[string]int64{second: 23}},
+		{"Metadata", usage.Metadata, map[string]int64{first: 29}},
+		{"Feeds", usage.Feeds, map[string]int64{"feed": 24, "other": 17}},
+	} {
+		if !maps.Equal(test.got, test.want) {
+			t.Errorf("%s = %v, want %v", test.name, test.got, test.want)
+		}
 	}
 	if got, want := usage.Datasets[first], int64(350); got != want {
 		t.Errorf("dataset %s bytes = %d, want %d", first, got, want)
@@ -31,7 +52,7 @@ func TestDiskUseCountsLogicalFileSizes(t *testing.T) {
 	if len(usage.Datasets) != 2 {
 		t.Errorf("Datasets has %d entries, want 2: %v", len(usage.Datasets), usage.Datasets)
 	}
-	wantTotal := int64(len(MarkerContents)) + 350 + 7 + 11 + 5 // lock is empty
+	wantTotal := int64(len(MarkerContents)) + 350 + 7 + 11 + 5 + 13 + 17 + 19 + 23 + 29 + 31 // lock is empty
 	if usage.Total != wantTotal {
 		t.Errorf("total bytes = %d, want %d", usage.Total, wantTotal)
 	}
