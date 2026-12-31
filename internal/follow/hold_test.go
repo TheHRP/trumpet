@@ -231,6 +231,7 @@ func (c *holdClient) Fetch(ctx context.Context, infoHash [20]byte, dir string, f
 	}
 	if c.trustPartial {
 		c.trustPartial = false
+		progress(swarm.FetchProgress{BytesCompleted: holdSize, BytesTotal: holdSize})
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)

@@ -813,6 +813,46 @@ func TestNewPieceKeepsTheReplacement(t *testing.T) {
 	}
 }
 
+// Bytes that fail the piece check are not progress. Counted, they would also hide
+// the real progress after them.
+func TestBadPiecesAreNoProgress(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.feedCheck()
+	v.client.cut = 0
+	before, _ := v.holder.state.ReplacementTries("feed")
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	v.client.trustPartial = true
+	v.feedCheck()
+	if tries, most := v.holder.state.ReplacementTries("feed"); tries != before+1 || most != 0 {
+		t.Errorf("%d tries and %d bytes, want %d and 0", tries, most, before+1)
+	}
+}
+
+// Its torrent file cannot be written, so its files are never asked for.
+func TestReplacementWhoseMetadataCannotBeSavedIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	f.check(os.MkdirAll(filepath.Join(v.dir, "torrents", better.DatasetID+".torrent", "in the way"), 0o700))
+	v.feedCheck()
+	if tries, _ := v.holder.state.ReplacementTries("feed"); tries != 1 || v.holder.state.Replacement("feed") != better.DatasetID {
+		t.Fatalf("%d tries of %q, want 1 of %s\nevents: %+v", tries, v.holder.state.Replacement("feed"), better.DatasetID, v.events)
+	}
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, 0))
+	next := f.better(holdSize)
+	v.feedCheck()
+	if !slices.Contains(v.folders(), next.DatasetID) {
+		t.Errorf("the next replacement %s was not staged: %v", next.DatasetID, v.folders())
+	}
+}
+
 // Junk that was given up takes its next turn after everything else, whatever it
 // scores.
 func TestGivenUpReplacementsTakeTurns(t *testing.T) {

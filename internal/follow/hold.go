@@ -738,6 +738,7 @@ func (h *holder) fetchPieces(ctx context.Context, infoHash [20]byte, dir string)
 		if bad, err = h.client.Verify(ctx, infoHash); err != nil || len(bad) == 0 {
 			return verified, err
 		}
+		verified = 0 // it counted the bad pieces; the next Fetch reports without them
 	}
 	return verified, fmt.Errorf("%d pieces failed their check", len(bad))
 }
@@ -1122,6 +1123,9 @@ func (h *holder) saveMetadata(dataset index.Dataset, metadata []byte) {
 		h.refuse(dataset, err)
 	} else if err := h.store.SaveDatasetTorrent(dataset.DatasetID, metadata); err != nil {
 		h.tried[dataset.DatasetID] = h.round
+		if dataset.DatasetID == h.state.Replacement(h.feed) {
+			h.countReplacementTry(0)
+		}
 		h.emit(datasetEvent(EventDatasetStalled, dataset, err))
 	}
 }
