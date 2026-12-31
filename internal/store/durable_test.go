@@ -452,6 +452,38 @@ func TestEvictionLossNeverShortensExistingBlock(t *testing.T) {
 	}
 }
 
+// A crash while a lost ledger is written again must not leave one that looks empty,
+// so the damaged file is replaced and never written into.
+func TestLostEvictionLedgerIsReplacedAtomically(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := s.EvictionsPath()
+	damaged := evictionsHeader + "\nnot-valid\n"
+	if err := os.WriteFile(path, []byte(damaged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A second name for the damaged file shows what happens to it.
+	old := filepath.Join(t.TempDir(), "old")
+	if err := os.Link(path, old); err != nil {
+		t.Skip("cannot make a hard link here")
+	}
+	if _, status, err := s.LoadEvictions(now); err != nil || !status.Lost {
+		t.Fatalf("status = %+v, %v, want lost", status, err)
+	}
+	if contents, err := os.ReadFile(old); err != nil || string(contents) != damaged {
+		t.Errorf("the damaged file was written in place: %q, %v", contents, err)
+	}
+	if _, status, err := s.LoadEvictions(now); err != nil || !status.Valid || !evictionBlockActive(now, status.BlockedUntil) {
+		t.Errorf("after the loss: %+v, %v, want a block", status, err)
+	}
+	if _, err := os.Lstat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("temporary file: %v", err)
+	}
+}
+
 // An eviction in the ledger stays unfinished until its erase is recorded, also
 // across a reopen, and the second line counts no bytes.
 func TestUnfinishedEvictions(t *testing.T) {

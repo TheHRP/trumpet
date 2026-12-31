@@ -142,7 +142,8 @@ func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, 
 	for _, feed := range slices.Sorted(maps.Keys(feeds)) {
 		contents += fmt.Sprintf("blocked-until=%d\tfeed=%s\n", feeds[feed].Unix(), feed)
 	}
-	if writeErr := s.writeFileDirectLocked("evictions", []byte(contents), false); writeErr != nil {
+	// Atomic: a file cut short after its header would pass for an empty ledger.
+	if writeErr := s.replaceFileLocked("evictions", "evictions.tmp", []byte(contents)); writeErr != nil {
 		return nil, status, errors.Join(err, writeErr)
 	}
 	return nil, status, nil

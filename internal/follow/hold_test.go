@@ -112,6 +112,8 @@ type holdClient struct {
 	v *volunteer
 	// metadata replaces what FetchMetadata returns for a dataset.
 	metadata map[string][]byte
+	// metadataErr fails Metadata.
+	metadataErr error
 	// cut ends each Fetch after this many progress reports; 0 never does.
 	cut int
 	// hang makes Fetch wait for its context.
@@ -141,6 +143,13 @@ type holdClient struct {
 	hashed    []string
 	lookups   int
 	announces map[string]int
+}
+
+func (c *holdClient) Metadata(infoHash [20]byte) (swarm.Torrent, bool, error) {
+	if c.metadataErr != nil {
+		return swarm.Torrent{}, false, c.metadataErr
+	}
+	return c.FakeClient.Metadata(infoHash)
 }
 
 func (c *holdClient) FindPeers(ctx context.Context, infoHash [20]byte) ([]string, error) {
