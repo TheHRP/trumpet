@@ -100,7 +100,8 @@ func newWorld(t *testing.T) *world {
 		t.Fatalf("start the DHT bootstrap node: %v", err)
 	}
 	t.Cleanup(stop)
-	w := &world{t: t, base: base, start: time.Now(), ctx: ctx, epoch: time.Now(), nextPort: 20_000 + os.Getpid()%5_000}
+	// Runs at the same time get ports of their own.
+	w := &world{t: t, base: base, start: time.Now(), ctx: ctx, epoch: time.Now(), nextPort: 20_000 + os.Getpid()*50%10_000}
 	if folder := os.Getenv(logsEnv); folder != "" {
 		if err := os.MkdirAll(folder, 0o755); err != nil {
 			t.Fatal(err)

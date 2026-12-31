@@ -53,7 +53,17 @@ func NewE2ENode() (address netip.AddrPort, stop func(), err error) {
 		StartingNodes: func() ([]dht.Addr, error) { return nil, nil },
 	}
 	configureE2EDHT(config)
-	server, err := dht.NewServer(config)
+	// It names only nodes that have answered it, as a public bootstrap node does,
+	// so it asks everyone who asks it. Otherwise a new process would know this
+	// node only, and this node misses some puts, as any node does.
+	var server *dht.Server
+	config.OnQuery = func(query *krpc.Msg, source net.Addr) bool {
+		if address, ok := source.(*net.UDPAddr); ok && !query.ReadOnly {
+			go server.Ping(address)
+		}
+		return true
+	}
+	server, err = dht.NewServer(config)
 	if err != nil {
 		conn.Close()
 		return address, nil, err
@@ -64,6 +74,9 @@ func NewE2ENode() (address netip.AddrPort, stop func(), err error) {
 func configureE2EDHT(config *dht.ServerConfig) {
 	// Node IDs are derived from the IP address, which all nodes share.
 	config.NoSecurity = true
+	// A process that starts again on its port is the same node, not one more
+	// beside a dead one.
+	config.NodeId = dht.MakeDeterministicNodeID(config.Conn.LocalAddr())
 	config.PeerStore = &portPeerStore{peers: make(map[peer_store.InfoHash]map[netip.AddrPort]krpc.NodeAddr)}
 	// How long a query waits for its answer: the library sends each query once.
 	// Shorter, and a busy machine loses the answers of running nodes. Longer, and
