@@ -336,7 +336,16 @@ func existingAdoptedFeeds(root *os.Root) ([]AdoptedFeed, error) {
 func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds []AdoptedFeed, now time.Time) error {
 	whole := *log
 	log.EntryInfo, log.Ignored = nil, nil
-	positions := entryPositions(whole.Entries)
+	// Only the cutoffs are looked up, so a large log needs no map of its own.
+	cutoffs := map[string]int{root.Adoption.Cutoff: 0}
+	for _, feed := range feeds {
+		cutoffs[feed.Root.Adoption.Cutoff] = 0
+	}
+	for i, location := range whole.locations {
+		if _, wanted := cutoffs[location.hash]; wanted {
+			cutoffs[location.hash] = i + 1
+		}
+	}
 	base := 0
 	stretch := func(end int, set keys.KeySet) error {
 		part := Log{
@@ -372,7 +381,7 @@ func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds 
 		if i > 0 {
 			fork = feeds[i-1].Root
 		}
-		end := positions[fork.Adoption.Cutoff]
+		end := cutoffs[fork.Adoption.Cutoff]
 		if end == 0 {
 			return fmt.Errorf("%w: %s", ErrCutoffNotInLog, fork.Adoption.Cutoff)
 		}

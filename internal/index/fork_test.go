@@ -289,7 +289,7 @@ func TestForkOfAFork(t *testing.T) {
 	if _, err := Adopt(dir, entries[7].Hash(), forkNow); !errors.Is(err, ErrAdoption) {
 		t.Fatalf("a ninth adopted feed: %v", err)
 	}
-	if err := WriteDirectory(t.TempDir(), last.root, last.statements, dir29ImplPolicy, make([]AdoptedFeed, MaxAdoptedDepth+1)); !errors.Is(err, ErrAdoption) {
+	if err := WriteDirectory(t.TempDir(), last.root, last.statements, dir29ImplPolicy, make([]AdoptedFeed, MaxAdoptedDepth+1)); !errors.Is(err, ErrAdoption) || !strings.Contains(err.Error(), "more than 8 adopted folders") {
 		t.Fatalf("writing nine adopted feeds: %v", err)
 	}
 	// Before it, the older feed is the one to fork.
