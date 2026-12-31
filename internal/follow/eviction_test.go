@@ -546,6 +546,26 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 			t.Errorf("partial downloads = %v, %v; evicted %v", partials, err, v.evictions())
 		}
 	})
+	// Its files cannot be removed, but it does not keep its place.
+	t.Run("not removable", func(t *testing.T) {
+		f := newHoldFixture(t, 14)
+		f.peers(6)
+		v, _ := f.full(evictionBudget)
+		better := f.better(holdSize)
+		v.client.cut = 3
+		v.follow(f.datasets)
+		partial := filepath.Join(v.dir, "partial", better.DatasetID)
+		f.check(os.RemoveAll(partial))
+		if err := os.Symlink(t.TempDir(), partial); err != nil {
+			t.Skip("cannot make a symbolic link here")
+		}
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		if got := v.holder.state.Replacement("feed"); got != "" {
+			t.Errorf("staged replacement = %s", got)
+		}
+		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "discard the partial download")
+	})
 	// Held, so it stays under the ordinary rules, and nothing is evicted for it.
 	t.Run("complete", func(t *testing.T) {
 		f := newHoldFixture(t, 14)
@@ -649,11 +669,22 @@ func TestNewCreditEpochBlocksEviction(t *testing.T) {
 // More would be evicted for it than it needs.
 func TestReplacementSmallerThanItsEntryIsRefused(t *testing.T) {
 	t.Parallel()
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata cached %v", cached), func(t *testing.T) { smallReplacement(t, cached) })
+	}
+}
+
+func smallReplacement(t *testing.T, cached bool) {
 	f := newHoldFixture(t, 14)
 	f.peers(6)
 	v, worst := f.full(evictionBudget)
 	better := f.better(holdSize - 100)
 	f.datasets[len(f.datasets)-1].Size = holdSize
+	if cached {
+		torrent, err := v.client.FetchMetadata(context.Background(), datasetInfoHash(better.DatasetID))
+		f.check(err)
+		f.check(v.store.SaveDatasetTorrent(better.DatasetID, torrent.Metadata))
+	}
 	v.follow(f.datasets)
 	v.follow(f.datasets)
 	if len(v.evictions()) != 0 || slices.Contains(v.folders(), better.DatasetID) || !v.serves(worst) {
@@ -704,6 +735,50 @@ func TestOnlyAServedDatasetIsAVictim(t *testing.T) {
 	want(ranked[0])
 	v.holder.stopped = &stopCheck{dataset: index.Dataset{DatasetID: ranked[1]}}
 	want(ranked[1], ranked[0])
+
+	// Only the victim is left out of the holder samples.
+	delete(v.holder.seeding, ranked[0])
+	before := v.holder.state.HolderSamples(ranked[1])
+	for range 15 {
+		f.clock.Advance(day)
+		v.holder.sampleHolders(context.Background())
+		v.settle()
+	}
+	if after := v.holder.state.HolderSamples(ranked[1]); !reflect.DeepEqual(after, before) || len(v.holder.state.HolderSamples(ranked[0]).Counts) == 0 {
+		t.Errorf("samples of the victim %+v, before %+v; of the other %+v", after, before, v.holder.state.HolderSamples(ranked[0]))
+	}
+}
+
+func TestVictimsFreeTheSpaceOnDisk(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, evictionBudget)
+	better := f.better(holdSize)
+	usage := store.DiskUsage{Datasets: map[string]int64{f.datasets[0].DatasetID: 4000, f.datasets[1].DatasetID: holdSize}}
+	if victims, freed := v.holder.chooseVictims(better, f.datasets[:2], usage, 5000); len(victims) != 2 || freed != 4000+holdSize {
+		t.Errorf("%d victims free %d bytes", len(victims), freed)
+	}
+}
+
+// Six holders passed, but the round could not read this client's own copy.
+func TestCheckThatEndsWithAnErrorCountsNothing(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	better := f.better(holdSize)
+	gate := make(chan struct{})
+	v.untilStopped(gate)
+	close(gate)
+	result := <-v.holder.results
+	if len(result.audits) != 6 || result.err != nil {
+		t.Fatalf("%d audits, %v", len(result.audits), result.err)
+	}
+	result.err = errors.New("read error")
+	v.holder.finish(context.Background(), result)
+	v.settle()
+	v.wantWaiting(worst, better.DatasetID)
+	wantReason(t, v.reasons(EventHoldProblem), worst, "read error")
 }
 
 // Its partial folder is a link, which is never followed or removed, so the next

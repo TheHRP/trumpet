@@ -76,8 +76,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	}
 	staged = staged && h.wanted[id] && !h.refused[id]
 	record, _ := h.state.Dataset(replacement.DatasetID)
-	if staged && record.Complete && free >= 0 {
-		// The reserve is free again, so the replacement is an ordinary dataset.
+	if staged && record.Complete && (free >= 0 || h.checkReplacementSize(replacement) != nil) {
+		// The reserve is free again, or nothing may be evicted for it. Either way it
+		// is an ordinary dataset from now on.
 		h.setReplacement("")
 		staged = false
 	}
@@ -107,7 +108,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		needed = plan.VictimBytes
 	}
 
-	victims, total := h.chooseVictims(replacement, unwanted, needed)
+	victims, total := h.chooseVictims(replacement, unwanted, usage, needed)
 	if total >= needed {
 		h.victims = make(map[string]bool)
 		for _, victim := range victims {
@@ -132,7 +133,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	// gate asks the rules function about one victim. Before the replacement is
 	// staged it answers as if that were verified: it then decides only whether to
 	// download.
-	batch := h.batchFor(replacement.DatasetID, total, limits, now)
+	batch := h.batchFor(replacement.DatasetID, victims, limits, now)
 	gate := func(victim index.Dataset, count audit.VerifiedHolderCount) place.EvictionDecision {
 		pair := place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, []index.Dataset{victim})
 		inWindow, _ := place.EvictedBytesInWindow(batch.evicted, now, place.DefaultEvictionWindow)
@@ -170,6 +171,10 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	}
 	switch {
 	case !staged:
+		if err := h.checkReplacementSize(replacement); err != nil {
+			h.refuse(replacement, err)
+			return fetch, false
+		}
 		if !h.setReplacement(replacement.DatasetID) {
 			return fetch, false // unsaved, a restart would not know why the reserve is used
 		}
@@ -232,22 +237,27 @@ func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
 	return result
 }
 
-// chooseVictims takes datasets from evictable until they free the bytes needed.
-// Each must score worse than the replacement.
-func (h *holder) chooseVictims(replacement index.Dataset, unwanted []index.Dataset, needed int64) (victims []index.Dataset, total int64) {
+// chooseVictims takes datasets from evictable until their folders free the bytes
+// needed. A folder can be smaller than the size in the add entry, which is what the
+// allowance counts. Each must score worse than the replacement.
+func (h *holder) chooseVictims(replacement index.Dataset, unwanted []index.Dataset, usage store.DiskUsage, needed int64) (victims []index.Dataset, total int64) {
 	for i, victim := range unwanted {
 		if total >= needed || !place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, unwanted[i:i+1]).OK {
 			break
 		}
 		victims = append(victims, victim)
-		total += victim.Size
+		total += usage.Datasets[victim.DatasetID]
 	}
 	return victims, total
 }
 
 // batchFor returns the batch in progress, or a new one when the plan is not the
 // rest of it.
-func (h *holder) batchFor(replacement string, left int64, limits evictionLimits, now time.Time) *evictionBatch {
+func (h *holder) batchFor(replacement string, victims []index.Dataset, limits evictionLimits, now time.Time) *evictionBatch {
+	left := int64(0)
+	for _, victim := range victims {
+		left += victim.Size
+	}
 	if b := h.batch; b != nil && b.replacement == replacement && b.bytes == left+sumBytes(b.evicted) {
 		return b
 	}
@@ -312,8 +322,8 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	// one that another feed lists is not this feed's to discard.
 	if listed && !takenDown(replacement.Status) {
 		if err := h.store.DiscardPartial(id); err != nil {
-			h.problemOnce(id, fmt.Errorf("discard the partial download: %w", err))
-			return false
+			// Not tried again before a restart, so it does not block the next one.
+			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
 		}
 	}
 	h.setReplacement("")
@@ -389,9 +399,10 @@ func (h *holder) finishStopCheck(ctx context.Context, result holdResult) {
 		h.problem(id, fmt.Errorf("the check before its eviction did not finish: %w", result.err))
 	}
 	if h.stopped != nil {
-		// Without this computer's addresses nothing can be counted.
+		// Nothing counts after a round that ended with an error, or without this
+		// computer's addresses.
 		h.stopped.ledger = audit.NewLedger(nil, nil)
-		if h.updateLedger(h.clock.Now()) {
+		if h.updateLedger(h.clock.Now()) && result.err == nil {
 			h.stopped.ledger = h.ledger.Fresh()
 			for _, r := range result.audits {
 				h.recordAudit(h.stopped.ledger, r)
