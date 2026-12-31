@@ -400,9 +400,13 @@ func cleanStop(ctx context.Context, err error) bool {
 // serveOnline runs the online half. Only a cancelled context is a clean stop:
 // a real failure is returned even when an interrupt arrived meanwhile.
 func serveOnline(ctx context.Context, options publish.OnlineOptions) error {
-	options.Clock = publishClock
-	options.ClientFactory = func() (swarm.Client, error) {
-		return openPublishClient(options.WorkDir, options.Port)
+	if options.Clock == nil {
+		options.Clock = publishClock
+	}
+	if options.ClientFactory == nil {
+		options.ClientFactory = func() (swarm.Client, error) {
+			return openPublishClient(options.WorkDir, options.Port)
+		}
 	}
 	online, err := publish.OpenOnlineContext(ctx, options)
 	if cleanStop(ctx, err) {
