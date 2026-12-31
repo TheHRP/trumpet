@@ -156,6 +156,8 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"eviction-retry " + id + "\ttime=1",
 		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=no",
 		"eviction-replacement feed\tdataset=" + id,
+		"eviction-replacement other\tdataset=" + id + "\ttries=2\tbytes=1000",
+		"eviction-given-up " + id + "\ttime=1",
 	}
 	if _, err := parseState([]byte(stateHeader + "\n" + strings.Join(good, "\n") + "\n")); err != nil {
 		t.Fatal(err)
@@ -191,6 +193,10 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"eviction-credit feed\tstart=0\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=no",
 		"eviction-replacement feed",
 		"eviction-replacement feed\tdataset=x",
+		"eviction-replacement feed\tdataset=" + id + "\ttries=-1\tbytes=0",
+		"eviction-replacement feed\tdataset=" + id + "\ttries=0\tbytes=x",
+		"eviction-given-up x\ttime=1",
+		"eviction-given-up " + id,
 	} {
 		if _, err := parseState([]byte(stateHeader + "\n" + line + "\n")); err == nil {
 			t.Errorf("accepted %q", line)
@@ -225,7 +231,8 @@ func TestEvictionRecordsAreKept(t *testing.T) {
 	if _, known := state.EvictionCredit("feed"); known || state.Replacement("feed") != "" || !state.EvictionRetry(id).IsZero() {
 		t.Error("a new state has eviction records")
 	}
-	if err := errors.Join(state.SetEvictionCredit("feed", credit), state.SetReplacement("feed", id), state.SetEvictionRetry(id, at)); err != nil {
+	if err := errors.Join(state.SetEvictionCredit("feed", credit), state.SetReplacement("feed", id), state.SetReplacementTries("feed", 2, 1000),
+		state.SetEvictionRetry(id, at), state.SetReplacementGivenUp(id, at)); err != nil {
 		t.Fatal(err)
 	}
 	contents, err := state.MarshalText()
@@ -239,6 +246,15 @@ func TestEvictionRecordsAreKept(t *testing.T) {
 	got, known := read.EvictionCredit("feed")
 	if !known || got != credit || read.Replacement("feed") != id || !read.EvictionRetry(id).Equal(at) {
 		t.Errorf("read back %+v, %q, %v", got, read.Replacement("feed"), read.EvictionRetry(id))
+	}
+	if tries, bytes := read.ReplacementTries("feed"); tries != 2 || bytes != 1000 || !read.ReplacementGivenUp(id).Equal(at) {
+		t.Errorf("read back %d tries, %d bytes, given up %v", tries, bytes, read.ReplacementGivenUp(id))
+	}
+	if err := read.SetReplacement("feed", strings.Repeat("b", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if tries, bytes := read.ReplacementTries("feed"); tries != 0 || bytes != 0 {
+		t.Errorf("another replacement starts with %d tries and %d bytes", tries, bytes)
 	}
 	if err := read.SetReplacement("feed", ""); err != nil || read.Replacement("feed") != "" {
 		t.Errorf("the replacement is still recorded: %v", err)

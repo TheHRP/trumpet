@@ -45,6 +45,7 @@ Seed-and-leave pays the same per dataset before the archive can leave: normally 
 ## Consequences
 
 - Eviction and seed-and-leave gain a final check that old ledger entries cannot satisfy. The pure `MayEvict` gate is unchanged; its caller must supply the count from the current post-stop audit round.
-- A failed check can delay eviction by up to seven days. The replacement remains staged, so it also blocks a further eviction replacement, as the existing refused-pair rule says.
+- A failed check can delay eviction by up to seven days. The replacement remains staged, so it also blocks a further eviction replacement, as the existing refused-pair rule says, until it is given up.
+- A staged replacement that is given up is erased without a stop-and-check, also when it is complete. The maintainer decided this in TOOT-149; ARCHITECTURE.md question 10 gives the rule and its cost.
 - The archive may take longer to leave, especially with many datasets. It stays online until every dataset passes; it must not go offline on stale ledger entries.
 - TOOT-60 implements the eviction order and TOOT-61 implements the seed-and-leave report.
