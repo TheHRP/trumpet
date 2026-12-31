@@ -11,7 +11,7 @@ The complete files of the worked example in [ARCHITECTURE.md](../../../ARCHITECT
 | `feed-key-1.private.txt` | A private key file |
 | `record.dht-item`, `keys.dht-item` | Ready-to-put items: the record with its carriers, and the key item |
 | `freeze/` | A freeze of feed key 1 after entry 1, and trustee 1's item for it |
-| `check-signature.sh` | Checks one statement with OpenSSL 3.5 or later |
+| `check-signature.sh` | Checks one signature of a statement with OpenSSL 3.5 or later |
 
 For example, the operator's signature on the first key statement:
 
@@ -19,4 +19,4 @@ For example, the operator's signature on the first key statement:
 sh check-signature.sh index/keys/owukniv5fd6pdpbcbekln24znouo23zcdamyetiuclaohtnbyvdq.txt index/key-statements/1-*.txt "$(mktemp -d)/work"
 ```
 
-The last argument is a folder that the script creates. Set `OPENSSL` to use another `openssl` than the one in the path. The script reads files that start with a two-line signed body: key statements and the index-version statement. A run's signers sign the run message instead, which no file holds.
+It checks the line of the signer whose key file it gets, so a freeze with three signatures takes three runs. The last argument is a folder that the script creates. Set `OPENSSL` to use another `openssl` than the one in the path. The script reads files that start with a two-line signed body: key statements and the index-version statement. A run's signers sign the run message instead, which no file holds.

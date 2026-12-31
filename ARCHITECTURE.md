@@ -3344,7 +3344,7 @@ This section is the TOOT-159 design. It becomes settled when the maintainer appr
 
 On 2026-12-30 NIST [deprecated Ed25519](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition). Signing with it is disallowed after 2027-12-31, except as [one component of a dual signature](https://csrc.nist.gov/projects/crypto-transitions/timelines) with at least one other component that is approved. Both pages were read on 2026-12-31. NIST says it will update the schedule.
 
-**In short.** Every feed, operator and trustee key becomes a **composite key**: one ML-DSA-65 key and one Ed25519 key. A signature counts only when both halves verify. The formats name a key by a hash that is as long as today's public key, so the root statement, the feed address and every threshold stay as they are. The large parts, public keys and signatures, travel in the index, in the index-swarm messages and in extra DHT items. Ed25519 alone is left in one place, the BEP 44 envelope, where it only finds things.
+**In short.** Every feed, operator and trustee key becomes a **composite key**: one ML-DSA-65 key and one Ed25519 key. A signature counts only when both halves verify. The formats name a key by a hash that is as long as today's public key, so the root statement, the feed address and every threshold stay as they are. The large parts, public keys and signatures, travel in the index, in the index-swarm messages and in extra DHT items. Ed25519 alone is left in one place, the BEP 44 envelope, where it only finds things. NIST's exception does not cover that use, and BEP 44 allows nothing else.
 
 Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only what a key and a signature are.
 
@@ -3426,7 +3426,7 @@ signature <52-character key name> <5397-character composite signature>
 
 All the rules for signature lines stay. A line whose key file the reader does not have cannot be checked, so it does not count.
 
-**The locator key** is a plain Ed25519 key that signs BEP 44 items and nothing else. Each composite key has one. Its signature shows which slot an item belongs to. It never authorizes anything. NIST's rule is about signatures that protect something; BEP 44 fixes this one, and Trumpet does not rely on it.
+**The locator key** is a plain Ed25519 key that signs BEP 44 items and nothing else. Each composite key has one. Its signature shows which slot an item belongs to. It never authorizes anything. It is still a new signature by Ed25519 alone, and no exception we found in the NIST pages covers it after 2027. BEP 44 leaves no choice. So the honest claim is: everything that carries authority meets the rule, and the DHT envelope does not.
 
 **The private key file** holds three independent random seeds:
 
@@ -3441,6 +3441,8 @@ key=<key name>
 The reader derives the public keys and rejects the file if the name does not match. The other rules in [Private key files](#private-key-files) stay: mode 0600, no passphrase, never overwritten.
 
 **Commands.** `keys new --out <private key file> --public <public key file>` writes both files, refuses if either exists, and prints the key name. Both flags are required, so the command writes only to files the user named. Where a command takes a public key today, it takes a public key file: `keys root --trustee`, `--operator` and `--feed-key`, and `--new` of `keys statement`. `keys show` prints the name of a key file. People compare names, 52 characters as before, and send the files.
+
+A signature line holds only its signer's name, so checking one offline needs that signer's key file. `keys show`, `keys sign` and `keys entry cosign` take `--keys <folder>`, a folder of public key files such as the `keys/` folder of an index. Files whose name does not match their content are refused. A signature whose key file is missing is shown as "not checked", never as valid, and does not count.
 
 ### Key statements and public keys in the index
 
@@ -3505,8 +3507,11 @@ An honest publish and a thief's publish are never in the same run, because a run
 | 1,000 | 0.37 MB | 5.7 MB | 0.75 MB | 0.25 MB | 0.21 MB | 0.21 MB |
 | 10,000 | 3.7 MB | 56.6 MB | 7.5 MB | 2.5 MB | 2.1 MB | 2.0 MB |
 | 100,000 | 36.7 MB | 566 MB | 74.6 MB | 25.5 MB | 20.5 MB | 20.0 MB |
+| 1,000,000 | 367 MB | 5,661 MB | **746 MB** | 255 MB | 205 MB | 200 MB |
 
 A publish makes at least two runs, one for its data and one for its catalogs, so an archive that publishes 20 datasets a day is near the "runs of 10" column. Its index is about twice as large as today. One that publishes 200 at a time gets a smaller index than today.
+
+**The 512 MiB index limit** stays, but it is no longer above every index of 1,000,000 entries. Runs of 10 reach it at about 720,000 entries, which is more than 90 years of 20 datasets a day. Runs of 1 reach it at about 95,000 entries: an archive that publishes one dataset every hour, with its catalog, gets there in five to six years. So `publish` warns when the index passes half the limit, says how many entries each run holds on average, and refuses to write an index above the limit, because followers would reject it. The way out is to publish larger batches. Raising the limit is possible in a later release, but not free: checking 1,000,000 entries already took 5.25 GiB of memory in the TOOT-78 measurements.
 
 **What signing only the head would lose.** The feed key makes the head, so one signature by an online key would stand for everything below it. A delete by a thief who holds only the feed key would look like the operator's. A freeze could not tell which entries the frozen key made. An emergency erase would have no place for its co-signatures. Each of these would need signatures on some entries again, which is what a run is.
 
@@ -3519,7 +3524,7 @@ A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. 
 - The mutable item's `v` lists the targets in order: `d1:cl20:<target>20:<target>...ee`. A record also keeps its BEP 46 field: `d1:cl...e2:ih20:<info hash>e`. A generic BEP 46 tool still finds `ih`.
 - A file has at most 12 carriers, so at most 11,952 bytes. The largest one defined, a `new-trustee` with eight `includes`, has 9,625 bytes and 10 carriers.
 
-A client fetches carriers only when the list differs from the one it holds. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing. Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
+A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks, at every check, until it has them all. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing. A slot whose carriers have not all arrived has given no answer, so it ends no wait. Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
 
 Each signer's item holds that signer's line only. This replaces the packing rule under [How statements travel](#how-statements-travel); the client still joins the lines it finds under the different signers.
 
@@ -3609,16 +3614,19 @@ If instead **ML-DSA-65 is broken** and Ed25519 is not, nothing can be forged and
 | Option | Effect |
 | --- | --- |
 | A. Keep the rule | No change. After an Ed25519 break, a hidden freeze can lead to an erasure and a hidden veto to a false succession |
-| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because a freeze is in the slot of each of its signers. Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze |
+| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because a freeze is in the slot of each of its signers. Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too, because `keys item` would reuse the existing item for an unchanged statement |
+| B2. B, and a composite signature over each item's sequence | Also closes the gap that B leaves, below. Each statement item carries a second signature: about 12 carriers for a freeze instead of 6, and more than 12 for a replacement, so the limits rise |
 | C. All junk is "no answer" | One stolen trustee key could stop every erasure for good, which is why the rule exists |
 
-B changes a rule about waits, which this ticket was told to leave alone, so it is not part of the design above. Until the maintainer answers, A stands. B does not cover an older real statement put over a newer one.
+B changes a rule about waits, which this ticket was told to leave alone, so it is not part of the design above. Until the maintainer answers, A stands, and after an Ed25519 break a client that no peer reaches can lose data to a hidden freeze.
+
+B leaves one gap: a client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority. B2 closes the gap at twice the traffic for every freeze.
 
 ### Checking a signature with stock tools
 
 Getting the data back needs no signature check and no Trumpet. That does not change: datasets, manifests and [the recovery guide](docs/recovery-without-trumpet.md) stay as they are, and `scripts/recover.sh` skips signature lines.
 
-A signature can be checked by hand with OpenSSL 3.5 or later, SHA-256 and a base32 decoder. [The script beside the vectors](docs/vectors/TOOT-159/check-signature.sh) does it for a statement in 20 lines. It was run on macOS with OpenSSL 3.6.4 and 4.1.1, where it accepted the statements in the worked example and refused a changed one.
+A signature can be checked by hand with OpenSSL 3.5 or later, SHA-256 and a base32 decoder. [The script beside the vectors](docs/vectors/TOOT-159/check-signature.sh) does it for one signature of a statement. It was run on macOS with OpenSSL 3.6.4 and 4.1.1, where it accepted the statements in the worked example and refused a changed one.
 
 | Target | Tool | State on 2026-12-31 |
 | --- | --- | --- |
@@ -3653,9 +3661,9 @@ Two things cannot change this way. The root's own keys stay named in the root fo
 | Release signature | Its own ticket: TOOT-76 | It protects the binary, not a feed. Ed25519 through `minisign`, `signify` or older `ssh-keygen` is disallowed for new signatures after 2027. Candidates that pass: OpenSSL 3.5 with ML-DSA, or OpenSSH 10.6 and later with `ssh-mldsa44-ed25519` |
 | Confirmation key ([decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md)) | Its own ticket: TOOT-168 | Not built and not in the first release. The key has no authority, but a composite signature does not fit the note's 1,280-byte message and makes its 128 MB store several times larger |
 | Family key and module key (decisions [0008](docs/decisions/0008-brass-family-one-repository-several-static-binaries.md) and [0009](docs/decisions/0009-trombone-workstreams-membership-and-task-lifecycle.md)) | The same ticket: TOOT-168 | Not built. Their byte formats are still open. TLS in Go 1.27 can use ML-DSA certificates |
-| SHA-1 in BitTorrent v1 info hashes and pieces | Accepted | Rule 8 keeps datasets readable by stock clients. To replace data someone else published, an attacker needs a second preimage, and none is known for SHA-1. Someone who prepares a file can make two versions with the same piece hashes. `retrieve` and `rebuild` catch that, because the manifest gives SHA-256. NIST deprecates SHA-1 for uses other than signatures through 2030 and disallows it after that, so look at BitTorrent v2 before then |
+| SHA-1 in BitTorrent v1 info hashes and pieces | Accepted | Rule 8 keeps datasets readable by stock clients. To replace data someone else published, an attacker needs a second preimage, and none is known for SHA-1. Someone who prepares a file for the archive can make two versions with the same piece hashes. `retrieve` and `rebuild` catch that, because the archive's manifest gives the SHA-256 of one of them. Whoever builds the whole dataset can also make two versions of the manifest, and nothing catches that. Only the archive or a thief with its feed key can do so, and either could list a false file openly. NIST deprecates SHA-1 for uses other than signatures through 2030 and disallows it after that, so look at BitTorrent v2 before then |
 | SHA-1 in BEP 44 targets | Accepted | BEP 44 fixes it. A target is an address, and what is found there is checked by SHA-256 or a composite signature |
-| Ed25519 on BEP 44 items | Accepted | BEP 44 fixes it. See the table above |
+| Ed25519 on BEP 44 items | Accepted, although NIST's rule disallows it after 2027 | BEP 44 fixes it, and nothing relies on it. [What a forger can do](#if-ed25519-can-be-forged) |
 | SHA-256 | Covered: stays | Approved, with no end date |
 
 ### Worked example for composite signatures
@@ -3792,6 +3800,7 @@ When the tickets below are done, this section is worked into the ones it changes
 | [Private key files](#private-key-files) | Three seeds and a name |
 | [Entry encoding](#entry-encoding-one-signed-line-questions-1-2-and-11), [Segments](#segments-question-6), [The index torrent layout](#the-index-torrent-layout-question-7) | Runs, the run message and `keys/` |
 | [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/` and `adopted/tail` |
+| [Starting values](#starting-values) | The message limit; the index limit is no longer "above the measured 1M-entry index" for every feed |
 | [Layout](#layout-question-3) of the data directory | A cached key item beside `root-item`; items with their carriers |
 
 The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 makes them, except where another ticket is named.
