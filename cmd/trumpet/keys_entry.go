@@ -342,11 +342,12 @@ func showIndexEntry(entry index.Entry, stdout io.Writer) int {
 		case index.KindAdd, index.KindRetire, index.KindVoid:
 			valid = signers == 1
 		case index.KindDelete:
-			// A co-signed delete has the operator and at least 2 trustees, the
-			// majority of the smallest set. This file alone does not say how many there are.
-			valid = signers == 1 || signers >= 3
+			valid = signers == 1
 		}
 		switch {
+		case entry.Kind == index.KindDelete && signers > 1:
+			// This file does not say who the operator and trustees are.
+			fmt.Fprintf(stdout, "valid: co-signed by %d keys; it counts if they are the operator and a majority of the feed's trustees, which publish --append checks\n", signers)
 		case valid:
 			fmt.Fprintln(stdout, "valid: yes")
 		case signers == 0:

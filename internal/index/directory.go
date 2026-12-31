@@ -1704,6 +1704,9 @@ func writeDirectory(args ...any) (DirectoryVerification, error) {
 		return result, err
 	}
 	if firstVersion {
+		if len(req.adopted) > MaxAdoptedDepth {
+			return result, fmt.Errorf("%w: more than %d adopted folders inside each other", ErrAdoption, MaxAdoptedDepth)
+		}
 		fork := req.root
 		for _, feed := range req.adopted {
 			if err := checkAdoptedFeed(fork, feed); err != nil {

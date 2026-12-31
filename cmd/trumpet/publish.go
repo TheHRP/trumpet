@@ -454,6 +454,7 @@ func runPublishFork(flags *flag.FlagSet, options publish.ForkOptions, noSeed boo
 // fork's operator can sign the wanted ones again.
 func printForkLeftOut(stdout io.Writer, left []index.LogEntry, state index.LogState) {
 	fmt.Fprintf(stdout, "old entries after the cutoff, not adopted: %d\n", len(left))
+	names := datasetNames(state)
 	orders := 0
 	for _, entry := range left {
 		switch entry.Entry.Kind {
@@ -465,19 +466,27 @@ func printForkLeftOut(stdout io.Writer, left []index.LogEntry, state index.LogSt
 			fmt.Fprintln(stdout, "orders among them; sign the ones still wanted again with the fork's operator key:")
 		}
 		orders++
-		printLogEntry(stdout, entry, state)
+		printLogEntry(stdout, entry, names)
 	}
 	if orders == 0 {
 		fmt.Fprintln(stdout, "no retire, delete or void is among them")
 	}
 }
 
+func datasetNames(state index.LogState) map[string]string {
+	names := make(map[string]string, len(state.Datasets))
+	for _, dataset := range state.Datasets {
+		names[dataset.DatasetID] = dataset.Name
+	}
+	return names
+}
+
 // printLogEntry prints one entry of an old feed's log on one line: position,
 // hash, kind, what it names, who signed it, and whether it counted there.
-func printLogEntry(stdout io.Writer, entry index.LogEntry, state index.LogState) {
+func printLogEntry(stdout io.Writer, entry index.LogEntry, names map[string]string) {
 	target := headEntryFromIndexEntry(entry.Entry).Target
-	if dataset, ok := state.Dataset(entry.Entry.DatasetID); ok {
-		target += " (" + dataset.Name + ")"
+	if name, ok := names[entry.Entry.DatasetID]; ok {
+		target += " (" + name + ")"
 	}
 	var signers []string
 	for _, signer := range entry.Entry.Signers() {

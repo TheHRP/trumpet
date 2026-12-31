@@ -65,6 +65,8 @@ func TestForkCommands(t *testing.T) {
 		"--feed-key", strings.TrimSpace(ok("keys", "new", "--out", file("fork-feed.key"))),
 	}
 	refused("--cutoff is required", root...)
+	refused("--cutoff is required", "keys", "root", "--fork-of", oldIndex, "--class", "open")
+	refused("unexpected argument", "keys", "root", "--fork-of", oldIndex, "extra")
 	refused("a fork needs --trustee 3 to 9 times", append(root, "--cutoff", cutoff)...)
 	for number := range 3 {
 		root = append(root, "--trustee", toot39Key(t, byte(31+number)).PublicKeyText())

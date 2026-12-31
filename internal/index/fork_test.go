@@ -279,6 +279,19 @@ func TestForkOfAFork(t *testing.T) {
 			t.Fatalf("file order = %v, %v", order, err)
 		}
 	}
+	// Nine feeds inside each other are one too many, for the writer as well.
+	last, dir := first, first.dir
+	for depth := 2; depth <= MaxAdoptedDepth; depth++ {
+		last, _ = newFork(t, "deep fork "+strings.Repeat("x", depth), dir, entries[7].Hash())
+		dir = last.dir
+	}
+	last.verify(t)
+	if _, err := Adopt(dir, entries[7].Hash(), forkNow); !errors.Is(err, ErrAdoption) {
+		t.Fatalf("a ninth adopted feed: %v", err)
+	}
+	if err := WriteDirectory(t.TempDir(), last.root, last.statements, dir29ImplPolicy, make([]AdoptedFeed, MaxAdoptedDepth+1)); !errors.Is(err, ErrAdoption) {
+		t.Fatalf("writing nine adopted feeds: %v", err)
+	}
 	// Before it, the older feed is the one to fork.
 	if _, err := Adopt(first.dir, entries[4].Hash(), forkNow); !errors.Is(err, ErrAdoption) || !strings.Contains(err.Error(), old.root.StatementID()) {
 		t.Fatalf("cutoff before the first fork's own: %v", err)
@@ -310,6 +323,11 @@ func TestForkRefusesAnAlteredAdoptedPart(t *testing.T) {
 			extra, err = extra.AddSignatureChecked(old.operator)
 			forkCheck(t, err)
 			forkCheck(t, os.WriteFile(filepath.Join(dir, "adopted", KeyStatementPath(extra)), extra.Encode(), 0o644))
+		},
+		"statement signature removed": func(t *testing.T, dir string) {
+			name := filepath.Join(dir, "adopted", statement)
+			body, _, _ := strings.Cut(string(dir29ImplRead(t, name)), "signature ")
+			forkCheck(t, os.WriteFile(name, []byte(body), 0o644))
 		},
 		"adopted folder removed": func(t *testing.T, dir string) {
 			forkCheck(t, os.RemoveAll(filepath.Join(dir, "adopted")))

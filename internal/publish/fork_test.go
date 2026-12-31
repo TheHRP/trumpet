@@ -105,6 +105,18 @@ func TestForkStartsAWorkDirectoryThatPublishesLikeAnyOther(t *testing.T) {
 	}
 
 	// A later publish adds the fork's own entries after the adopted ones.
+	// The adopted collection needs its datasets' folders first.
+	oldSource := filepath.Join(base, "demo")
+	writeTestFile(t, filepath.Join(oldSource, "late.txt"), []byte("late\n"), 0o644)
+	if _, err := Run(context.Background(), id.options(oldSource, work)); err == nil || !strings.Contains(err.Error(), "put the dataset's folder there") {
+		t.Fatalf("publish into an adopted collection without its datasets: %v", err)
+	}
+	forkCheck(t, copyTree(filepath.Join(filepath.Dir(oldIndex), "datasets"), filepath.Join(work, "datasets")))
+	late, err := Run(context.Background(), id.options(oldSource, work))
+	forkCheck(t, err)
+	if len(late.Datasets) != 2 || late.Datasets[0].Size > 200 {
+		t.Fatalf("datasets = %+v, want one with only the new file, and its catalog", late.Datasets)
+	}
 	source := filepath.Join(base, "more")
 	writeTestFile(t, filepath.Join(source, "new.txt"), []byte("new\n"), 0o644)
 	options := id.options(source, work)
@@ -189,7 +201,12 @@ func TestForkRefusals(t *testing.T) {
 	if _, err := Run(context.Background(), id.options(source, filepath.Join(base, "plain"))); err == nil || !strings.Contains(err.Error(), "publish --fork") {
 		t.Errorf("a first publish with a fork's root: %v", err)
 	}
-	// Nothing above left a work directory that blocks the right command.
+	// Nothing above blocks the right command, and neither does what a crash
+	// during the first version leaves.
+	interrupted, err := OpenWorkDir(filepath.Join(base, "fork-work"), true)
+	forkCheck(t, err)
+	_, err = interrupted.ManagedTempDir()
+	forkCheck(t, err)
 	if err := fork(func(*ForkOptions) {}); err != nil {
 		t.Error(err)
 	}

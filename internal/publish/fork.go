@@ -90,12 +90,14 @@ func Fork(ctx context.Context, options ForkOptions) (ForkResult, error) {
 	if err != nil {
 		return result, err
 	}
-	if first {
+	// An interrupted first run leaves a managed temporary directory. Only
+	// loadIdentity, which holds the lock, can say whether an index is there.
+	if first || hasManagedTempDirs(options.WorkDir) {
 		if err := run.loadIdentity(); err != nil {
 			return result, err
 		}
 	}
-	if !first || !run.first {
+	if !run.first {
 		return result, fmt.Errorf("publish: work directory %s already holds a feed; --fork starts a new one", options.WorkDir)
 	}
 	if !run.root.IsFork() {

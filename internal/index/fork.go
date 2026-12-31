@@ -81,18 +81,19 @@ func Adopt(dir, cutoff string, now time.Time) (Adoption, error) {
 	if err != nil {
 		return Adoption{}, fmt.Errorf("index: the old feed's index does not verify: %w", err)
 	}
-	end := entryPosition(old.Log.Entries, cutoff)
+	positions := entryPositions(old.Log.Entries)
+	end := positions[cutoff]
 	if end == 0 {
 		return Adoption{}, fmt.Errorf("%w: %s", ErrCutoffNotInLog, cutoff)
 	}
 	base := 0
 	if old.Root.IsFork() {
-		base = entryPosition(old.Log.Entries, old.Root.Adoption.Cutoff)
+		base = positions[old.Root.Adoption.Cutoff]
 	}
 	if end < base {
 		return Adoption{}, fmt.Errorf("%w: entry %d is before entry %d, where the old feed is itself a fork of %s; fork that feed instead", ErrAdoption, end, base, old.Root.Adoption.Feed)
 	}
-	statements, err := adoptableStatements(old, end)
+	statements, err := adoptableStatements(old, positions, end)
 	if err != nil {
 		return Adoption{}, err
 	}
@@ -134,7 +135,7 @@ func Adopt(dir, cutoff string, now time.Time) (Adoption, error) {
 // signed the entries up to position end. A statement anchored after that is
 // left out. One this release cannot apply is refused, because the fork would
 // then read the old log differently from what the statement says.
-func adoptableStatements(old DirectoryVerification, end int) ([]keys.Statement, error) {
+func adoptableStatements(old DirectoryVerification, positions map[string]int, end int) ([]keys.Statement, error) {
 	refuse := func(statement keys.Statement, reason string) error {
 		return fmt.Errorf("%w: %s (%s): %s; if it is false, delete that file from a copy of the old index and fork the copy", ErrAdoptedStatement, KeyStatementPath(statement), statement.Kind, reason)
 	}
@@ -148,7 +149,7 @@ func adoptableStatements(old DirectoryVerification, end int) ([]keys.Statement, 
 					anchor = field.Value
 				}
 			}
-			if entryPosition(old.Log.Entries, anchor) > end {
+			if positions[anchor] > end {
 				left = true
 				continue
 			}
@@ -183,9 +184,13 @@ func adoptableStatements(old DirectoryVerification, end int) ([]keys.Statement, 
 	return adopted, nil
 }
 
-// entryPosition returns the 1-based position of the entry with hash, or 0.
-func entryPosition(entries []Entry, hash string) int {
-	return 1 + slices.IndexFunc(entries, func(entry Entry) bool { return entry.Hash() == hash })
+// entryPositions maps each entry hash to its 1-based position.
+func entryPositions(entries []Entry) map[string]int {
+	positions := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		positions[entry.Hash()] = i + 1
+	}
+	return positions
 }
 
 // logStart is the hash the first entry of a feed's log names as previous: the
@@ -331,6 +336,7 @@ func existingAdoptedFeeds(root *os.Root) ([]AdoptedFeed, error) {
 func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds []AdoptedFeed, now time.Time) error {
 	whole := *log
 	log.EntryInfo, log.Ignored = nil, nil
+	positions := entryPositions(whole.Entries)
 	base := 0
 	stretch := func(end int, set keys.KeySet) error {
 		part := Log{
@@ -366,7 +372,7 @@ func authorizeForkLog(log *Log, root keys.RootStatement, set keys.KeySet, feeds 
 		if i > 0 {
 			fork = feeds[i-1].Root
 		}
-		end := entryPosition(whole.Entries, fork.Adoption.Cutoff)
+		end := positions[fork.Adoption.Cutoff]
 		if end == 0 {
 			return fmt.Errorf("%w: %s", ErrCutoffNotInLog, fork.Adoption.Cutoff)
 		}
@@ -400,6 +406,11 @@ func resolveAdoptedKeys(feed AdoptedFeed, now time.Time) (keys.KeySet, error) {
 	}
 	if set.Forked {
 		return set, fmt.Errorf("%w: two valid statements have sequence %d", ErrAdoptedStatement, set.ForkSequence)
+	}
+	// The fork commits to Statement IDs, which do not cover signature lines. A
+	// statement that no longer counts has lost one, so the copy was altered.
+	if len(set.KeyHistoryStatements) != len(feed.Statements) {
+		return set, fmt.Errorf("%w: %d of the %d adopted statements count", ErrAdoptedStatement, len(set.KeyHistoryStatements), len(feed.Statements))
 	}
 	return set, nil
 }

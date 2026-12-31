@@ -696,6 +696,9 @@ func (r *publishRun) collectPublished() error {
 			return fmt.Errorf("publish: log lists invalid dataset ID %q: %w", row.DatasetID, err)
 		}
 		datasetDir := filepath.Join(r.work.DatasetsDir(), row.DatasetID)
+		if r.root.IsFork() && !fileExists(datasetDir) {
+			return fmt.Errorf("publish: collection %s has dataset %s, whose files are not in %s, so publish cannot tell which files are already published; put the dataset's folder there, or publish under another collection name", row.Collection, row.DatasetID, datasetDir)
+		}
 		if err := ensureRealDir(datasetDir, false); err != nil {
 			return fmt.Errorf("publish: dataset %s: %w", row.DatasetID, err)
 		}

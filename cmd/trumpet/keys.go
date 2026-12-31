@@ -150,8 +150,14 @@ func runKeysRoot(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *forkOf != "" && *cutoff == "" {
-		if *out != "" {
-			fmt.Fprintln(stderr, "trumpet keys root: --cutoff is required to make a fork's root statement; leave out --out to print the entries to choose from")
+		making := false
+		flags.Visit(func(f *flag.Flag) { making = making || f.Name != "fork-of" && f.Name != "last" })
+		if making {
+			fmt.Fprintln(stderr, "trumpet keys root: --cutoff is required to make a fork's root statement; give only --fork-of and --last to print the entries to choose from")
+			return 2
+		}
+		if flags.NArg() != 0 {
+			fmt.Fprintf(stderr, "trumpet keys root: unexpected argument %q\n", flags.Arg(0))
 			return 2
 		}
 		return printCutoffCandidates(*forkOf, *last, stdout, stderr)
@@ -266,9 +272,9 @@ func printCutoffCandidates(dir string, last int, stdout, stderr io.Writer) int {
 	entries := old.Log.EntryInfo
 	fmt.Fprintf(stdout, "old feed: %s\n", old.Root.StatementID())
 	fmt.Fprintf(stdout, "entries: %d\n", len(entries))
-	state := old.Log.State()
+	names := datasetNames(old.Log.State())
 	for _, entry := range entries[max(0, len(entries)-last):] {
-		printLogEntry(stdout, entry, state)
+		printLogEntry(stdout, entry, names)
 	}
 	return 0
 }
