@@ -632,6 +632,7 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 		existingNames[name] = true
 	}
 	r.statements = append([]keys.Statement(nil), existing...)
+	wasForked := r.resolveStatements().Forked
 	for _, statement := range r.suppliedStatements() {
 		name := index.KeyStatementFileName(statement.Sequence, statement.StatementID())
 		if existingNames[name] {
@@ -661,6 +662,9 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 	set := r.resolveStatements()
 	if set.Err != nil {
 		return fmt.Errorf("publish: resolve key history: %w", set.Err)
+	}
+	if set.Forked && !wasForked {
+		return fmt.Errorf("publish: two of the key statements have the same place in key history, sequence %d; new clients would stop there", set.ForkSequence)
 	}
 	if !set.HasFeedKey() {
 		return errors.New("publish: key statements do not name a current feed key")

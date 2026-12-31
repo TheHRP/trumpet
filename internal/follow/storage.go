@@ -578,6 +578,10 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 	if verification == nil {
 		return nil
 	}
+	if !f.haveRoot && keys.VerifyRootStatement(f.address, verification.Root.Bytes()) {
+		// A repair can come before any root is held.
+		f.root, f.haveRoot = verification.Root, true
+	}
 	if err := f.acceptStatements(nil, verification.KeyStatements, now, verification.KeySet); err != nil {
 		return err
 	}
@@ -866,8 +870,8 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 // holdStatementItem keeps the newest verified item of each target, in memory
 // and in a cache on disk. An equal sequence with another value is a conflict,
 // which arrival order must not settle. An item outside the key history never
-// takes the place of one inside it, which has to be re-put. The statements of
-// both are remembered before.
+// takes the place of one inside it, which has to be re-put, and always gives
+// way to it. The statements of both are remembered before.
 func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
 	key := statementItemKey(item.Item)
 	path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key)
@@ -876,10 +880,11 @@ func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
 	}
 	if held, ok := f.statementItems[key]; ok {
 		if sameItem(held.Item, item.Item) {
-			if _, err := os.Lstat(path); err == nil {
+			if saved, err := feed.LoadItem(path); err == nil && sameItem(saved, item.Item) {
 				return // else an earlier write failed
 			}
-		} else if held.Item.Sequence >= item.Item.Sequence || f.leavesHistory(held.Statement, item.Statement, now) {
+		} else if f.leavesHistory(held.Statement, item.Statement, now) ||
+			held.Item.Sequence >= item.Item.Sequence && !f.leavesHistory(item.Statement, held.Statement, now) {
 			return
 		}
 	}

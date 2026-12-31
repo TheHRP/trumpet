@@ -241,6 +241,10 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 			return err
 		}
 	}
+	stdout := options.Stdout
+	if stdout == nil {
+		stdout = io.Discard
+	}
 	client, closeClient, err := options.Open(ctx)
 	if err != nil {
 		return fmt.Errorf("publish: start DHT client: %w", err)
@@ -253,7 +257,7 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 	var errs []error
 	for i, item := range items {
 		if newest[string(item.Item.Key[:])+string(item.Item.Salt)].Sequence > item.Item.Sequence {
-			fmt.Fprintf(options.Stdout, "skipped %s: a newer item of this signer and kind is given too\n", options.Paths[i])
+			fmt.Fprintf(stdout, "skipped %s: a newer item of this signer and kind is given too\n", options.Paths[i])
 			continue
 		}
 		if err := feed.PutStatementItem(ctx, timedDHT{DHT: client, clock: clock}, item.Item); err != nil {
@@ -263,7 +267,7 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 			errs = append(errs, fmt.Errorf("publish: put %q: %w", options.Paths[i], err))
 			continue
 		}
-		fmt.Fprintf(options.Stdout, "put %s %s signed by %s\n", item.Kind.Name(), item.Statement.StatementID(), keys.EncodePublicKey(item.Signer))
+		fmt.Fprintf(stdout, "put %s %s signed by %s\n", item.Kind.Name(), item.Statement.StatementID(), keys.EncodePublicKey(item.Signer))
 	}
 	return errors.Join(errs...)
 }
@@ -303,7 +307,15 @@ func keepItems(path string, items []feed.StatementItem) error {
 	return errors.Join(syncDirectory(dir), syncDirectory(work.Root))
 }
 
+// keepItem never replaces another item: both have the same transport sequence,
+// so the DHT may already hold the first.
 func keepItem(dir, name string, item feed.Item) error {
+	if held, err := feed.LoadItem(filepath.Join(dir, name)); err == nil {
+		if !bytes.Equal(held.Value, item.Value) {
+			return fmt.Errorf("%s is already there with other signature lines and the same transport sequence", name)
+		}
+		return nil
+	}
 	temporary, err := os.CreateTemp(dir, ".item-*")
 	if err != nil {
 		return err

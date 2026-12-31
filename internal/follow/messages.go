@@ -91,11 +91,11 @@ type recordMessages struct {
 	items map[string]feed.StatementItem
 	// verified has the items from peers that Follower.Run has yet to store.
 	verified []peerStatement
-	// unapplied is set from when a statement is verified until the follower's
-	// next key set has it. early has the last records by another key that came
-	// meanwhile, because the statement can name that key.
-	unapplied bool
-	early     []receivedMessage
+	// keysMayChange is set from when a feed check starts or a statement is
+	// verified until update brings the resulting key set. early has the last
+	// records by an unknown key that came meanwhile, to be checked again then.
+	keysMayChange bool
+	early         []receivedMessage
 	// unknown has the last messages whose signer this client had not heard of.
 	// The statement that names the signer can come right behind.
 	unknown []receivedMessage
@@ -246,6 +246,7 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	for _, term := range set.FeedKeyHistory {
 		m.oldKeys = append(m.oldKeys, term.FeedKey)
 	}
+	m.keysMayChange = len(m.verified) > 0
 	m.held = held
 	m.payload = payload
 	for _, message := range m.early {
@@ -286,6 +287,13 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	signal(m.wake)
 }
 
+// expectKeys notes that a feed check, which can change the key set, starts.
+func (m *recordMessages) expectKeys() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keysMayChange = true
+}
+
 // updateStatements takes the items the follower holds and the keys that count
 // as signers, and has the messages by unknown signers checked again. Call it
 // before update.
@@ -293,7 +301,6 @@ func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.signers = signers
-	m.unapplied = len(m.verified) > 0
 	for _, item := range items {
 		m.holdItem(item)
 	}
@@ -563,7 +570,7 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 		peer.passed[item.Signature] = true
 	}
 	m.verified = append(m.verified, peerStatement{item: accepted, at: message.at})
-	m.unapplied = true
+	m.keysMayChange = true
 	signal(m.found)
 }
 
@@ -588,7 +595,7 @@ func (m *recordMessages) check(message receivedMessage) {
 		record, err = feed.AcceptRecord(item, m.root, m.feedKey, m.held)
 	}
 	if err != nil {
-		if m.unapplied && errors.Is(err, feed.ErrWrongKey) && !m.staleRecord(item, err) {
+		if m.keysMayChange && errors.Is(err, feed.ErrWrongKey) && !m.staleRecord(item, err) {
 			m.early = append(m.early, message)
 			m.early = m.early[max(0, len(m.early)-maxQueuedMessages):]
 			return
@@ -761,8 +768,12 @@ func (f *Follower) syncMessages() {
 func (f *Follower) storePeerStatements(messages *recordMessages) {
 	f.mu.Lock()
 	arrived := messages.takeStatements()
-	for _, received := range arrived {
-		f.emitUpkeep("record a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
+	// Twice, because the key history decides which item keeps its slot, and that
+	// takes all of them.
+	for range 2 {
+		for _, received := range arrived {
+			f.emitUpkeep("record a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
+		}
 	}
 	if len(arrived) > 0 && f.haveRoot {
 		if set := keys.ResolveKeySet(f.root, f.heldObserved(), f.now()); set.OK() {

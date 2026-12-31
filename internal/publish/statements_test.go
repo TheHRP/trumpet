@@ -254,6 +254,26 @@ func TestSuppliedCopiesAreMergedAndAGapIsFilled(t *testing.T) {
 	}
 }
 
+func TestPublishRefusesAForkOfItsOwn(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	rival, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		rival = rival.AddSignature(testKey(t, seed))
+	}
+	options := id.options(source, work)
+	for i, statement := range []keys.Statement{rival, testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]} {
+		path := filepath.Join(filepath.Dir(source), string(rune('a'+i)))
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	}
+	if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "same place in key history") {
+		t.Fatalf("Run = %v, want a refusal", err)
+	}
+}
+
 // An items folder that cannot be read is reported, and the items beside it
 // still go into the index.
 func TestUnreadableItemsFolderDoesNotStopPublish(t *testing.T) {
@@ -364,6 +384,10 @@ func TestPutItemsAndPutThemAgain(t *testing.T) {
 
 	if _, err := put(work, paths...); err != nil {
 		t.Fatal(err)
+	}
+	// Another item with the same name does not replace a kept one.
+	if _, err := put(work, saveTestItem(t, older, freeze, 1, 5, true)); err == nil || !strings.Contains(err.Error(), "already there") {
+		t.Fatalf("PutItems = %v, want a refusal", err)
 	}
 	fake := swarm.NewFakeSwarm()
 	client := fake.NewClient(swarm.FakeClientConfig{DataDir: work})

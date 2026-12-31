@@ -1372,7 +1372,7 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 	// the slot of one that can.
 	follows := make(map[string]uint64)
 	for _, statement := range o.authorizedStatements() {
-		if statement.Sequence == last {
+		if statement.Sequence == last && !o.verified.KeySet.Forked {
 			follows[statement.StatementID()] = last
 		}
 	}

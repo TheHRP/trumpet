@@ -304,11 +304,17 @@ func TestItemOutsideHistoryDoesNotTakeTheSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An item file whose write failed is written again.
-	if err := os.Remove(path); err != nil {
+	// The stray item is there first, and its file is in the slot's place.
+	right := f.follow.statementItems[target]
+	f.follow.statementItems[target] = feed.StatementItem{Item: item, Statement: stray, Signer: item.Key[:], Kind: stray.Kind}
+	f.follow.rememberStatement(stray)
+	if err := feed.SaveItem(path, item); err != nil {
 		t.Fatal(err)
 	}
 	mustCheck(t, f.follow)
+	if !sameItem(f.follow.statementItems[target].Item, right.Item) {
+		t.Fatal("the item of the key history did not take its slot back")
+	}
 	f.putStatement(t, item)
 	mustCheck(t, f.follow)
 	if _, held := f.follow.statements[stray.StatementID()]; !held {
@@ -377,6 +383,39 @@ func TestRecordByANewKeyFromAPeerWaitsForItsStatement(t *testing.T) {
 	m.deliver("p", encodeRecord(t, m.record(t, 3, 9, f.trustees[0])))
 	if m.invalidCount("p") != 1 {
 		t.Fatalf("%d strikes, want 1", m.invalidCount("p"))
+	}
+	// But not while a feed check can still find that key.
+	m.expectKeys()
+	f.clock.Advance(2 * RecordMessageInterval)
+	m.deliver("p", encodeRecord(t, m.record(t, 3, 9, f.trustees[0])))
+	if m.invalidCount("p") != 1 || len(m.early) != 1 {
+		t.Fatalf("%d strikes and %d records wait, want 1 and 1", m.invalidCount("p"), len(m.early))
+	}
+	f.follow.syncMessages()
+	if m.check(<-m.queue); m.invalidCount("p") != 2 {
+		t.Fatalf("%d strikes after the check, want 2", m.invalidCount("p"))
+	}
+}
+
+// Two linked statements in one slot arrive from a peer in the wrong order. The
+// item of the later one is kept.
+func TestLinkedStatementsFromAPeerInAnyOrder(t *testing.T) {
+	f := newFixture(t)
+	first, _, _ := f.adoptOne(t)
+	m := &messageFixture{f: f, recordMessages: newRecordMessages(f.client, f.clock, f.address.RootHash)}
+	f.follow.messages = m.recordMessages
+	f.follow.syncMessages()
+	_, second := f.putRotation(first.Hash())
+	third, err := keys.NewFeedKeyStatement(f.root.StatementID(), 3, second.StatementID(), f.trustees[0].PublicKey(), first.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := signedItem(t, third.AddSignature(f.operator), f.operator, 3)
+	m.deliverStatement("p", statementPayload(t, last))
+	m.deliverStatement("p", statementPayload(t, signedItem(t, second, f.operator, 2)))
+	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
+	if held := f.follow.statementItems[statementItemKey(last)]; !sameItem(held.Item, last) {
+		t.Fatalf("the slot has transport sequence %d, want 3", held.Item.Sequence)
 	}
 }
 
@@ -513,6 +552,10 @@ func TestOnlyVerifiedStatementsArePassedOn(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	newer := good.Clone()
+	newer.Value = feed.EncodeStatementValue(bytes.Replace(freeze.Encode(), []byte("trumpet-statement 1"), []byte("trumpet-statement 2"), 1))
+	copy(newer.Signature[:], f.trustees[0].Sign(swarm.SigningBytes(newer.Salt, newer.Sequence, newer.Value)))
+
 	for _, test := range []struct {
 		name    string
 		item    feed.Item
@@ -527,6 +570,7 @@ func TestOnlyVerifiedStatementsArePassedOn(t *testing.T) {
 		{"signer of the item did not sign the statement", f.rawItem(freeze, 4, f.trustees[4], 7), 1, false},
 		{"freeze by a key the feed does not name", signedItem(t, stranger, f.feedKey, 7), 0, false},
 		{"veto by a trustee", signedItem(t, veto.AddSignature(f.trustees[0]), f.trustees[0], 7), 0, false},
+		{"newer statement version", newer, 0, false},
 		{"freeze", good, 0, true},
 		{"veto", signedItem(t, veto.AddSignature(f.operator), f.operator, 7), 0, true},
 		{"unknown kind", f.rawItem(f.unknownKind(t, f.trustees[1]), 9, f.trustees[1], 7), 0, true},
