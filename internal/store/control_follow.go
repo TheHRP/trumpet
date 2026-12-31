@@ -79,7 +79,9 @@ func RequestFollow(path string, request FollowRequest) (*FollowHandoff, error) {
 	}
 	h := &FollowHandoff{handoff{store: s}}
 	s.mu.Lock()
-	err = h.writeLocked(lines)
+	if err = s.checkOpenLocked(); err == nil {
+		err = h.writeLocked(lines)
+	}
 	s.mu.Unlock()
 	if err != nil {
 		h.Close()
@@ -171,8 +173,11 @@ func (s *Store) AnswerFollow(token string, answer FollowAnswer) error {
 	}
 	if err == nil {
 		err = s.writeControlLocked(token+".ack", text)
-		if written, readErr := os.ReadFile(filepath.Join(s.root, "control", token+".ack")); readErr == nil && string(written) == text {
-			err = nil
+		if err != nil {
+			path, pathErr := s.confinedFile(filepath.Join("control", token+".ack"), true)
+			if written, readErr := os.ReadFile(path); pathErr == nil && readErr == nil && string(written) == text {
+				err = nil
+			}
 		}
 	}
 	s.mu.Unlock()

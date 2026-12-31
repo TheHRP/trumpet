@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TheHRP/trumpet/internal/holderestimate"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/place"
 	"github.com/TheHRP/trumpet/internal/store"
 )
 
@@ -158,6 +160,80 @@ func TestAnEraseWaitsForAFeedToComeBack(t *testing.T) {
 	}
 }
 
+// A dataset that no other feed's log knows is not erased while one of them is looked
+// up, or may have a newer index that lists it. Its seeding stops at once all the same.
+func TestAnEraseWaitsForWhatOtherFeedsMayList(t *testing.T) {
+	f := newHoldFixture(t, 2)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	deleted := withStatus(index.StatusDeleted, f.datasets[0])
+	check := func() { deleted.checked = f.clock.Now(); v.checkFeed(v.holder, deleted) }
+	other := v.second(roomForAll)
+	v.checkFeed(other, withStatus(index.StatusListed, f.datasets[1]))
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets[0]))
+	v.sees(deleted, id)
+	f.clock.Advance(40 * day)
+
+	v.holder.expected.Add(1)
+	check()
+	v.wantQuarantined(id)
+	v.holder.expected.Add(-1)
+	outdated := true
+	other.log.maybeOutdated = func() bool { return outdated }
+	check()
+	v.wantQuarantined(id)
+	outdated = false
+	check()
+	if v.onDisk(id) || !v.onDisk(f.datasets[1].DatasetID) {
+		t.Errorf("events: %+v", v.events)
+	}
+}
+
+// The minute's sampling belongs to no feed, but uses the client ID all the same.
+func TestSharedSamplingUsesTheClientID(t *testing.T) {
+	f := newHoldFixture(t, 40)
+	far := func(id place.ClientID, dataset index.Dataset) bool {
+		return place.U(id, datasetInfoHash(dataset.DatasetID)) > holderestimate.NearRamp
+	}
+	client := place.ClientID{1}
+	i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return far(place.ClientID{}, d) && !far(client, d) })
+	if i < 0 {
+		t.Fatal("no dataset is near this client only")
+	}
+	f.datasets = f.datasets[i : i+1]
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, holdSize) // too small to hold it
+	v.client.holders = map[string]int{id: 10}
+	v.follow(f.datasets)
+	base := NewDisk(DiskOptions{Client: v.client, Store: v.store, Clock: f.clock}).base
+	base.Disk = v.holder.Disk
+	for range 3 {
+		base.sampleHolders(t.Context())
+		v.settle()
+		f.clock.Advance(day)
+	}
+	if got := v.holder.state.HolderSamples(id).Counts; len(got) != 3 {
+		t.Errorf("counts = %v, want one a day", got)
+	}
+}
+
+// A feed that has left takes no part any more, and holds back no delete.
+func TestAFeedThatLeaves(t *testing.T) {
+	f := newHoldFixture(t, 1)
+	id := f.datasets[0].DatasetID
+	v := f.volunteer(1, roomForAll)
+	other := v.second(roomForAll)
+	v.checkFeed(v.holder, withStatus(index.StatusListed, f.datasets...))
+	other.check(context.Background(), withStatus(index.StatusListed, f.datasets...))
+	other.leave()
+	v.settle()
+	v.checkFeed(v.holder, withStatus(index.StatusDeleted, f.datasets...))
+	v.wantQuarantined(id)
+	if len(v.holder.feeds) != 1 {
+		t.Errorf("%d feeds", len(v.holder.feeds))
+	}
+}
+
 // Each feed fills its own budget. A shared dataset is stored once and counts in
 // both, and what only one feed lists counts in that feed alone.
 func TestEachFeedHasItsOwnBudget(t *testing.T) {
@@ -225,13 +301,20 @@ func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
 		name  string
 		known bool
 		wants bool
-		gone  bool
+		then  func(v *volunteer, other *holder)
 		evict bool
 	}{
-		{"not planned yet", false, false, false, false},
-		{"wanted", true, true, false, false},
-		{"not back after a start", true, false, true, false},
-		{"listed but not wanted", true, false, false, true},
+		{"not planned yet", false, false, nil, false},
+		{"wanted", true, true, nil, false},
+		{"not back after a start", true, false, func(v *volunteer, _ *holder) {
+			v.holder.began = v.f.clock.Now()
+			v.f.check(os.MkdirAll(filepath.Join(v.dir, "feeds", "third"), 0o700))
+		}, false},
+		{"being looked up", true, false, func(v *volunteer, _ *holder) { v.holder.expected.Add(1) }, false},
+		{"may have a newer index", true, false, func(_ *volunteer, other *holder) {
+			other.log.maybeOutdated = func() bool { return true }
+		}, false},
+		{"listed but not wanted", true, false, nil, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newHoldFixture(t, 14)
@@ -245,9 +328,8 @@ func TestEvictionSparesWhatAnotherFeedWants(t *testing.T) {
 			if test.known {
 				v.checkFeed(other, withStatus(index.StatusListed, dataset))
 			}
-			if test.gone {
-				v.holder.began = f.clock.Now()
-				f.check(os.MkdirAll(filepath.Join(v.dir, "feeds", "third"), 0o700))
+			if test.then != nil {
+				test.then(v, other)
 			}
 			f.better(holdSize)
 			v.follow(f.datasets)
@@ -286,13 +368,26 @@ func TestSetHoldChangesTheBudgetOfARunningFeed(t *testing.T) {
 	disk := NewDisk(DiskOptions{Client: f.client, Store: f.store, Clock: f.clock})
 	ctx, cancel := context.WithCancel(t.Context())
 	stop := disk.Start(ctx)
-	f.follow.opts.Disk = disk
-	f.follow.opts.Hold = &HoldOptions{Budget: 1_000_000}
-	f.follow.opts.OnEvent = func(event Event) {
+	f.opts.Disk = disk
+	f.opts.Hold = &HoldOptions{Budget: 1_000_000}
+	f.opts.OnEvent = func(event Event) {
 		if event.Kind == EventHoldSummary {
 			summaries <- event.Hold
 		}
 	}
+	var err error
+	f.follow, err = New(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disk.awaitsFeeds() {
+		t.Error("a feed that is looked up does not hold back an erase")
+	}
+	unused, err := New(f.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused.Leave()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -310,11 +405,15 @@ func TestSetHoldChangesTheBudgetOfARunningFeed(t *testing.T) {
 		}
 	}
 	want(1_000_000)
+	if disk.awaitsFeeds() {
+		t.Error("a feed that runs holds back every erase")
+	}
 	f.follow.SetHold(ctx, HoldOptions{Budget: 2_000_000})
 	f.clock.waitPending(t, DefaultCheckInterval)
 	f.clock.Advance(DefaultCheckInterval)
 	want(2_000_000)
 	cancel()
 	<-done
+	f.follow.Leave()
 	stop()
 }

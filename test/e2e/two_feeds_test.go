@@ -39,6 +39,12 @@ func TestTwoFeeds(t *testing.T) {
 
 	w.step("one client, then the second command")
 	f := w.follow(first, "client", "200G", place.ClientID(sha256.Sum256([]byte("TOOT-125"))))
+	w.wait("the client to follow the first feed", time.Minute, func() string {
+		if _, groups := f.find(`^following the feed`); groups == nil {
+			return "its report"
+		}
+		return ""
+	})
 	output := w.run("follow", second.address, "--space", "100G", "--data-dir", f.dir)
 	for _, want := range []string{"feed: " + second.address, "for second.", "the running client follows the feed with a budget of 100000000 bytes"} {
 		if !strings.Contains(output, want) {

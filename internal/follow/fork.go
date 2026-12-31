@@ -59,9 +59,10 @@ func (f *Follower) forkSince(statements []keys.Statement, records map[store.Firs
 	return since
 }
 
-// startFollowing records when a held fork's entries were first seen. A check
-// leaves that out, because its person may refuse the fork.
-func (f *Follower) startFollowing() error {
+// StartFollowing records when a held fork's entries were first seen. A check
+// leaves that out, because its person may refuse the fork. Run does it too; call it
+// first to learn of a failure before Run.
+func (f *Follower) StartFollowing() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.following = true

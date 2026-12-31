@@ -92,7 +92,9 @@ func (h *holder) sampleHolders(ctx context.Context) {
 		return
 	}
 	candidates := make(map[string]index.Dataset)
+	var clientID place.ClientID // the same for every feed; the base holder has none
 	for _, feed := range h.feeds {
+		clientID = feed.opts.ClientID
 		for id, dataset := range feed.candidates(drops) {
 			if _, exists := candidates[id]; !exists {
 				candidates[id] = dataset
@@ -112,7 +114,7 @@ func (h *holder) sampleHolders(ctx context.Context) {
 			continue // about to be seeded again; a count now would leave this client out
 		}
 		datasets = append(datasets, holderestimate.Dataset{
-			ID: id, U: place.U(h.opts.ClientID, datasetInfoHash(id)), Samples: h.state.HolderSamples(id),
+			ID: id, U: place.U(clientID, datasetInfoHash(id)), Samples: h.state.HolderSamples(id),
 		})
 	}
 	due := holderestimate.Plan(datasets, h.clock.Now())

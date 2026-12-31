@@ -203,6 +203,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		h.refusedEviction(replacement, worst, decision, note)
 		return fetch, false
 	}
+	if h.othersOutdated() {
+		return fetch, false // the victim is served again, and the next plan knows more
+	}
 	if h.commitEviction(worst, now) {
 		batch.evicted = append(batch.evicted, place.EvictionRecord{Time: now, Bytes: worst.Size})
 		h.batch = batch
@@ -359,6 +362,10 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		} else if fill.FreeNow+fill.Reserve >= 0 && !stalled {
 			return false
 		}
+	}
+	if h.othersOutdated() {
+		h.replacementWaits = since // another feed may list it by now
+		return false
 	}
 	_, own := h.active[id]
 	if cancel := h.jobs[id]; cancel != nil && (own || !h.listedElsewhere(id)) {

@@ -195,7 +195,14 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		}
 	})
 	f.holder = h
-	disk.do(ctx, func(context.Context) { disk.feeds = append(disk.feeds, h) })
+	expected := f.expected
+	f.expected = false
+	disk.do(ctx, func(context.Context) {
+		disk.feeds = append(disk.feeds, h)
+		if expected {
+			disk.expected.Add(-1)
+		}
+	})
 	return func(checked time.Time, check int64) {
 		held, ok := f.CurrentIndex()
 		if !ok {
@@ -222,7 +229,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 }
 
 // SetHold replaces the budget and the filters of the hold step. It works before
-// and during Run.
+// and during Run. OnEvent must not call it.
 func (f *Follower) SetHold(ctx context.Context, opts HoldOptions) {
 	f.holdMu.Lock()
 	f.opts.Hold = &opts

@@ -226,10 +226,10 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 	action, until := decideOrder(dataset.Status, true, seen, h.log.checked, h.clock.Now(), h.opts.Quarantine)
 	// The latest wait of all feeds that took it down counts, and each needs a
 	// completed check of its own.
+	if h.othersOutdated() {
+		action = waitToErase
+	}
 	for _, other := range h.others() {
-		if !other.ready {
-			return waitToErase, until, nil
-		}
 		theirs, exists := other.byID()[dataset.DatasetID]
 		if !exists {
 			continue
@@ -241,7 +241,7 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 		if end.After(until) {
 			until = end
 		}
-		if next != eraseNow || other.log.maybeOutdated == nil || other.log.maybeOutdated() {
+		if next != eraseNow {
 			action = waitToErase
 		}
 	}

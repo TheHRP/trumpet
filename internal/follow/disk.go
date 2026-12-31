@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/audit"
@@ -39,6 +40,8 @@ type Disk struct {
 	client swarm.FollowerClient
 	clock  Clock
 
+	// expected counts the feeds that are being looked up. They may list anything.
+	expected atomic.Int32
 	// feeds holds the followed feeds, and base does what belongs to none of them.
 	feeds []*holder
 	base  *holder
@@ -228,9 +231,12 @@ func (d *Disk) listed(id string) bool {
 	})
 }
 
-// awaitsFeeds reports whether a feed with a folder in feeds/ may still come back
-// after a start. See FeedReturnWait.
+// awaitsFeeds reports whether a feed is being looked up, or one with a folder in
+// feeds/ may still come back after a start. See FeedReturnWait.
 func (d *Disk) awaitsFeeds() bool {
+	if d.expected.Load() > 0 {
+		return true
+	}
 	if store.ElapsedSince(d.began, d.clock.Now()) >= FeedReturnWait {
 		return false
 	}
@@ -242,6 +248,17 @@ func (d *Disk) awaitsFeeds() bool {
 
 func (d *Disk) anyChecking() bool {
 	return slices.ContainsFunc(d.feeds, func(feed *holder) bool { return feed.checking })
+}
+
+// leave takes a feed out of the hold step. Its running jobs end, and what it held
+// stays on disk.
+func (h *holder) leave() {
+	h.feeds = h.others()
+	h.ready, h.log, h.queue = false, heldLog{}, nil
+	for id := range h.active {
+		h.takenDown[id] = true
+		h.jobs[id]()
+	}
 }
 
 // owner returns a feed that lists the dataset, and its entry there. With none it
@@ -274,6 +291,15 @@ func (h *holder) maybeListedElsewhere(id string) bool {
 	return slices.ContainsFunc(h.others(), func(other *holder) bool {
 		_, exists := other.byID()[id]
 		return !other.ready || exists
+	})
+}
+
+// othersOutdated reports whether another followed feed may have a newer index than
+// the one it last planned with. What it lists or wants is then not certain enough to
+// erase anything.
+func (h *holder) othersOutdated() bool {
+	return slices.ContainsFunc(h.others(), func(other *holder) bool {
+		return !other.ready || other.log.maybeOutdated == nil || other.log.maybeOutdated()
 	})
 }
 

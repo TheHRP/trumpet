@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -277,6 +280,31 @@ func TestFollowAnswerIsTriedAgain(t *testing.T) {
 	// The command has read it and gone.
 	handoff.Close()
 	if err := session.answer(t.Context(), requests[0].Token, store.FollowAnswer{State: store.FollowAccepted}); err != errCommandEnded {
+		t.Errorf("answer = %v, want %v", err, errCommandEnded)
+	}
+}
+
+// Without its data directory the client cannot answer anything, so the session ends
+// although a feed is still being looked up.
+func TestFollowSessionEndsWithoutItsDataDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not move a folder with open files")
+	}
+	dir := filepath.Join(t.TempDir(), "data")
+	client, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := os.Rename(dir, dir+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	session := &followSession{data: client, stderr: io.Discard, ended: make(chan error, 1)}
+	session.takeRequests(t.Context())
+	if err := <-session.ended; !errors.Is(err, store.ErrDirectoryGone) {
+		t.Errorf("the session ends with %v", err)
+	}
+	if err := session.answer(t.Context(), strings.Repeat("a", 32), store.FollowAnswer{State: store.FollowRefused}); err != errCommandEnded {
 		t.Errorf("answer = %v, want %v", err, errCommandEnded)
 	}
 }

@@ -98,6 +98,7 @@ func (s *followSession) add(cfg followConfig) (*followedFeed, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.feeds[f.follower.RootStatementID()] != nil {
+		f.follower.Leave()
 		return nil, errStartingFeed
 	}
 	s.feeds[f.follower.RootStatementID()] = f
@@ -187,6 +188,10 @@ func (s *followSession) takeRequests(ctx context.Context) {
 	problem := ""
 	for {
 		requests, err := s.data.FollowRequests()
+		if err != nil && s.data.CheckPresent() != nil {
+			s.end(err) // no request can be answered any more
+			return
+		}
 		if err != nil && ctx.Err() == nil && err.Error() != problem {
 			problem = err.Error()
 			fmt.Fprintf(s.stderr, "trumpet follow: warning: read the waiting requests: %s\n", printable(problem))
@@ -287,6 +292,9 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 		err = saveFollowChoices(s.data, cfg, s.stderr)
 	}
 	if err == nil {
+		err = f.follower.StartFollowing()
+	}
+	if err == nil {
 		// Before the first dataset is fetched, so that the command shows the policy
 		// first. A command that has gone has shown nothing, so nothing is followed.
 		err = s.answer(lookup, request.Token, f.answer(store.FollowAnswer{State: store.FollowAccepted}))
@@ -334,7 +342,7 @@ func (s *followSession) answer(ctx context.Context, token string, answer store.F
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || s.data.CheckPresent() != nil {
 			break
 		}
 		if !warned {
@@ -410,15 +418,15 @@ func handOffFollow(ctx context.Context, cfg followConfig, stdout, stderr io.Writ
 			waited = answer.Problem
 			fmt.Fprintf(stderr, "%s: the running client has not found the feed yet: %s; interrupt to give up\n", command, printable(waited))
 		}
-		if timedOut && !answered {
-			return fail(1, "the client running on this data directory did not answer in %s, so the feed is not followed; it may be an older version", followAnswerWait)
-		}
 		data, err := store.OpenExisting(cfg.dataDir)
 		if err == nil {
 			return data, 0
 		}
 		if !errors.Is(err, store.ErrAlreadyInUse) {
 			return fail(1, "%v", err)
+		}
+		if timedOut && !answered {
+			return fail(1, "the client running on this data directory did not answer in %s, so the feed is not followed; it may be an older version", followAnswerWait)
 		}
 		select {
 		case <-ctx.Done():
