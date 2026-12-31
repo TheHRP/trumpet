@@ -78,7 +78,7 @@ type HoldSummary struct {
 // One goroutine owns its fields. Downloads, piece checks and audits run in
 // goroutines of their own and report on results. It deletes files only for a
 // local drop, in erase at the end of a quarantine, in finishEvictions for an
-// eviction, and in releaseReplacement for a partial download.
+// eviction, and in releaseReplacement for a replacement it gives up.
 type holder struct {
 	// feed is the feed address, which names this feed's evictions.
 	feed   string
@@ -95,6 +95,9 @@ type holder struct {
 	// failed attempt, so one check tries a dataset once.
 	round int
 	tried map[string]int
+	// online is set when the last feed check completed. Only then does a failed
+	// try count against the replacement.
+	online bool
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
 	// space from the datasets after them.
@@ -198,9 +201,11 @@ type holdResult struct {
 	// damaged means the dataset folder failed a piece check.
 	damaged bool
 	seeding bool
-	audit   audit.Result
-	audits  []audit.Result
-	err     error
+	// verified is the most bytes in verified pieces that a download saw.
+	verified int64
+	audit    audit.Result
+	audits   []audit.Result
+	err      error
 	// at is when a sample's lookup started, and holders is its count.
 	at      time.Time
 	holders int
@@ -329,6 +334,7 @@ func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 // check runs the hold step for a verified log and reports the summary.
 func (h *holder) check(ctx context.Context, log heldLog) {
 	h.log = log
+	h.online = !log.checked.IsZero()
 	h.round++
 	if h.state == nil {
 		state, err := h.store.Rescan(h.clock.Now())
@@ -388,7 +394,8 @@ func (h *holder) plan(ctx context.Context) (HoldSummary, error) {
 	}
 	h.openHeld(ctx, usage)
 	result, waiting := h.fill(usage, drops)
-	if h.releaseReplacement(usage, result) {
+	// Without the drop list or the quarantine list, the plan may want too much.
+	if !dropStatus.Blocked && ordersErr == nil && h.releaseReplacement(usage, result) {
 		if usage, err = h.store.DiskUsage(); err != nil {
 			return HoldSummary{}, fmt.Errorf("measure disk use: %w", err)
 		}
@@ -652,7 +659,7 @@ func (h *holder) download(ctx context.Context, dataset index.Dataset) {
 	}
 	go func() {
 		result := holdResult{kind: downloaded, dataset: dataset}
-		if result.err = h.fetch(ctx, id, repair); result.err == nil {
+		if result.verified, result.err = h.fetch(ctx, id, repair); result.err == nil {
 			result.complete = true
 			result.err = h.seed(ctx, id, metadata, h.client.ResumeSeeding)
 			result.seeding = result.err == nil
@@ -685,50 +692,54 @@ func (h *holder) fetchMetadata(ctx context.Context, id string) ([]byte, error) {
 // fetch downloads a dataset into its partial folder, checks every piece and
 // moves it to its dataset folder. Pieces an earlier attempt left are reused. A
 // repair does the same in the dataset folder itself, so only bad pieces are
-// downloaded and nothing is moved.
-func (h *holder) fetch(ctx context.Context, id string, repair bool) error {
+// downloaded and nothing is moved. verified is the most bytes in verified pieces
+// that it saw.
+func (h *holder) fetch(ctx context.Context, id string, repair bool) (verified int64, err error) {
 	prepare := h.store.PreparePartial
 	if repair {
 		prepare = h.store.PlainDatasetDir
 	}
 	dir, err := prepare(id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	infoHash := datasetInfoHash(id)
-	err = h.fetchPieces(ctx, infoHash, dir)
+	verified, err = h.fetchPieces(ctx, infoHash, dir)
 	// The swarm client goes on downloading after a cancelled Fetch, so the
 	// torrent is always closed: an idle partial must not grow.
 	if closeErr := h.client.Release(infoHash, dir); !errors.Is(closeErr, swarm.ErrTorrentNotFound) {
 		err = errors.Join(err, closeErr)
 	}
 	if err != nil {
-		return err
+		return verified, err
 	}
 	if repair {
-		return h.store.SyncDataset(id)
+		return verified, h.store.SyncDataset(id)
 	}
-	return h.store.ActivatePartial(id)
+	return verified, h.store.ActivatePartial(id)
 }
 
 // fetchPieces downloads a dataset and checks every piece. A file an earlier
 // attempt finished is trusted by its name and size, so Fetch alone does not
 // prove it. The check marks bad pieces missing, and a second Fetch replaces
 // them.
-func (h *holder) fetchPieces(ctx context.Context, infoHash [20]byte, dir string) error {
+func (h *holder) fetchPieces(ctx context.Context, infoHash [20]byte, dir string) (verified int64, err error) {
 	var bad []int
 	for range 2 {
 		fetchCtx, progress, stop := h.stallGuard(ctx)
-		err := stallCause(fetchCtx, h.client.Fetch(fetchCtx, infoHash, dir, nil, progress))
+		err = stallCause(fetchCtx, h.client.Fetch(fetchCtx, infoHash, dir, nil, func(p swarm.FetchProgress) {
+			verified = max(verified, p.BytesCompleted)
+			progress(p)
+		}))
 		stop()
 		if err != nil {
-			return err
+			return verified, err
 		}
 		if bad, err = h.client.Verify(ctx, infoHash); err != nil || len(bad) == 0 {
-			return err
+			return verified, err
 		}
 	}
-	return fmt.Errorf("%d pieces failed their check", len(bad))
+	return verified, fmt.Errorf("%d pieces failed their check", len(bad))
 }
 
 // stallGuard returns a context that ends with ErrDatasetStalled when
@@ -1041,6 +1052,9 @@ func (h *holder) finish(ctx context.Context, result holdResult) {
 	}
 
 	delete(h.active, id)
+	if failed && !result.complete && id == h.state.Replacement(h.feed) {
+		h.countReplacementTry(result.verified)
+	}
 	repair := h.damaged[id]
 	switch {
 	case result.complete:
@@ -1091,7 +1105,8 @@ func (h *holder) forget(id string) bool {
 	audits := h.ledger.Forget(datasetInfoHash(id))
 	h.auditsForgotten = h.auditsForgotten || audits
 	retry := h.state.RemoveRecord("eviction-retry", id)
-	return h.state.RemoveRecord("dataset", id) || audits || retry
+	givenUp := h.state.RemoveRecord("eviction-given-up", id)
+	return h.state.RemoveRecord("dataset", id) || audits || retry || givenUp
 }
 
 // saveMetadata checks and saves the metadata a peer sent, so that the next plan

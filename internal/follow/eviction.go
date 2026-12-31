@@ -24,6 +24,11 @@ const (
 	maxEvictionRetry = 7 * 24 * time.Hour
 	// creditEpochBlock is how long a new eviction-credit epoch blocks eviction.
 	creditEpochBlock = 7 * 24 * time.Hour
+	// A replacement is given up after this many tries in a row with no new verified
+	// piece. Each completed feed check allows one try, so this is about a day.
+	replacementTries = int64(24 * time.Hour / DefaultCheckInterval)
+	// replacementPause is how long a replacement that was given up is passed over.
+	replacementPause = 7 * 24 * time.Hour
 )
 
 // stopCheck is the stop-and-check of one victim. It lives in memory only, so a
@@ -88,7 +93,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	unwanted := h.evictable(fill.HeldButNotWanted)
 	needed := -free
 	if !staged {
-		pair := place.PlanEviction(h.opts.ClientID, waiting, unwanted)
+		pair := h.planReplacement(waiting, unwanted, now)
 		if !pair.OK {
 			return fetch, false
 		}
@@ -314,21 +319,37 @@ func (h *holder) checkReplacementSize(replacement index.Dataset) error {
 	return nil
 }
 
-// releaseReplacement gives up a replacement that is not complete, when fill no
-// longer wants it or when it no longer fits the budget. It was never held, so its
-// partial files are discarded and no eviction rule applies. A complete one that is
-// no longer wanted is an ordinary held dataset instead: it stays, and leaves only
-// by an eviction. released asks for a new fill.
+// releaseReplacement gives up the staged replacement when fill no longer wants it,
+// when it no longer fits the budget, or when replacementTries tries in a row brought
+// nothing new. It is then erased at once, complete or not: the reserve is only a
+// place to stage. This is no eviction, so no eviction rule applies. A complete one
+// that no longer needs the reserve, or that has too few holders, is an ordinary held
+// dataset instead. released asks for a new fill.
 func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
 	id := h.state.Replacement(h.feed)
-	if _, here := usage.Datasets[id]; id == "" || here {
+	if id == "" {
 		return false
 	}
 	replacement, listed := h.byID()[id]
-	if listed && slices.Contains(fill.WantedIDs, id) {
+	wanted := listed && slices.Contains(fill.WantedIDs, id)
+	tries, _ := h.state.ReplacementTries(h.feed)
+	stalled := tries >= replacementTries
+	bytes, here := usage.Datasets[id]
+	_, dropped := h.drops[id]
+	switch {
+	case here && (h.refused[id] || dropped || takenDown(replacement.Status)):
+		return false // left alone, or applyDrops or applyOrders has it
+	case here && wanted && !(stalled && h.damaged[id]):
+		return false
+	case here && (!listed || fill.FreeNow >= 0 || !h.damaged[id] && h.holderEstimate(id).BelowFloor()):
+		// Another feed may list it, it has left the reserve, or a rescue would only
+		// fetch it again.
+		h.setReplacement("")
+		return false
+	case !here && wanted:
 		if err := h.checkReplacementSize(replacement); err != nil {
 			h.refuse(replacement, err)
-		} else if fill.FreeNow+fill.Reserve >= 0 {
+		} else if fill.FreeNow+fill.Reserve >= 0 && !stalled {
 			return false
 		}
 	}
@@ -337,16 +358,83 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		cancel()
 		return false
 	}
-	// The partial download of a deleted dataset follows the quarantine clock, and
-	// one that another feed lists is not this feed's to discard.
-	if listed && !takenDown(replacement.Status) {
+	switch {
+	case here:
+		err := h.stopSeeding(id)
+		if err == nil {
+			err = h.store.DeleteDataset(id)
+		}
+		if err != nil {
+			// Not served again. The next start tries again, unless another replacement
+			// has been staged by then.
+			h.withdraw(replacement, fmt.Errorf("erase the replacement that was given up: %w", err))
+			return true
+		}
+		h.forget(id)
+		event := datasetEvent(EventDatasetErased, replacement, nil)
+		event.Bytes, event.Reason = bytes, "it was staged in the reserve as a replacement, and is given up"
+		h.emit(event)
+	// The partial download of a deleted dataset follows the quarantine clock, one
+	// that another feed lists is not this feed's to discard, and a rescue goes on
+	// with its own.
+	case listed && !takenDown(replacement.Status) && h.state.Rescue(id).Joined != store.RescueJoining:
 		if err := h.store.DiscardPartial(id); err != nil {
 			// Not tried again before a restart, so it does not block the next one.
 			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
 		}
 	}
+	if listed {
+		if err := h.state.SetReplacementGivenUp(id, h.clock.Now()); err != nil {
+			h.problem(id, fmt.Errorf("record that it was given up: %w", err))
+		}
+	}
+	if wanted && stalled {
+		h.emit(Event{Kind: EventEvictionWaits, Reason: fmt.Sprintf(
+			"dataset %s is given up as a replacement, because no holder sent anything new at %d feed checks in a row; others go first for %d days",
+			id, tries, replacementPause/(24*time.Hour))})
+	}
 	h.setReplacement("")
 	return true
+}
+
+// countReplacementTry counts a failed try to download the replacement. One that
+// brought a new verified piece starts the count again, and one while the client is
+// offline says nothing about the holders.
+func (h *holder) countReplacementTry(verified int64) {
+	tries, most := h.state.ReplacementTries(h.feed)
+	switch {
+	case verified > most:
+		tries, most = 0, verified
+	case h.online:
+		tries++
+	default:
+		return
+	}
+	if err := h.state.SetReplacementTries(h.feed, tries, most); err != nil {
+		h.problem("", fmt.Errorf("record the tries of the replacement: %w", err))
+	}
+	h.saveState()
+}
+
+// planReplacement pairs the best waiting dataset with the worst victim. One that was
+// given up is passed over for replacementPause, and then comes after every dataset
+// that was never given up or was given up longer ago. So a feed full of datasets that
+// nobody serves delays the others, but cannot keep them out.
+func (h *holder) planReplacement(waiting, unwanted []index.Dataset, now time.Time) place.EvictionPair {
+	turns := make(map[int64][]index.Dataset)
+	for _, dataset := range waiting {
+		at := h.state.ReplacementGivenUp(dataset.DatasetID)
+		// A time in the future comes from a clock that was set back.
+		if since := now.Sub(at); since < 0 || since >= replacementPause {
+			turns[at.Unix()] = append(turns[at.Unix()], dataset)
+		}
+	}
+	for _, at := range slices.Sorted(maps.Keys(turns)) { // the zero time is the first
+		if pair := place.PlanEviction(h.opts.ClientID, turns[at], unwanted); pair.OK {
+			return pair
+		}
+	}
+	return place.EvictionPair{}
 }
 
 func (h *holder) setReplacement(id string) bool {

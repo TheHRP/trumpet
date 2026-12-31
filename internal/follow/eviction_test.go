@@ -567,27 +567,243 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 		}
 		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "discard the partial download")
 	})
-	// Held, so it stays under the ordinary rules, and nothing is evicted for it.
+	// Complete, but still in the reserve, so it is erased at once and the next
+	// replacement gets the space.
 	t.Run("complete", func(t *testing.T) {
-		f := newHoldFixture(t, 14)
-		peers := f.peers(6)
-		v, worst := f.full(evictionBudget)
-		for _, peer := range peers[4:] {
-			f.check(peer.StopSeeding(datasetInfoHash(worst)))
-		}
-		better := f.better(holdSize)
-		v.follow(f.datasets)
-		v.wantWaiting(worst, better.DatasetID)
+		f, v, worst, better := stagedReplacement(t)
 		retire(f, better.DatasetID)
-		for _, peer := range peers[4:] {
-			_, err := peer.Seed(context.Background(), filepath.Join(f.root, f.name(worst)), holdPiece)
-			f.check(err)
-		}
-		f.clock.Advance(maxEvictionRetry)
-		v.audit()
+		next := f.better(holdSize)
 		v.follow(f.datasets)
-		v.wantWaiting(worst, better.DatasetID)
+		v.wantWaiting(worst, next.DatasetID)
+		if slices.Contains(v.folders(), better.DatasetID) || v.holder.seeding[better.DatasetID] {
+			t.Error("the unwanted replacement is still held")
+		}
+		wantReason(t, v.reasons(EventDatasetErased), better.DatasetID, "it was staged in the reserve")
 	})
+	// Its folder cannot be erased, but it is not served and does not keep its place.
+	t.Run("complete, not removable", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		v.client.releaseErr = errors.New("still open")
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		record, _ := v.holder.state.Dataset(better.DatasetID)
+		if record.Complete || v.serves(better.DatasetID) {
+			t.Errorf("record = %+v, served %v", record, v.serves(better.DatasetID))
+		}
+		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "erase the replacement that was given up")
+		v.restart()
+		v.at("45.34.1.1")
+		v.follow(f.datasets)
+		if slices.Contains(v.folders(), better.DatasetID) {
+			t.Error("the next start did not erase it")
+		}
+	})
+	// A rescue would only fetch it again.
+	t.Run("complete, too few holders", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		f.check(v.holder.state.SetHolderSamples(store.HolderSamples{
+			DatasetID: better.DatasetID, Start: f.clock.Now().Add(-7 * day), Counts: make([]int, 7)}))
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		if got := v.holder.state.Replacement("feed"); got != "" || !v.serves(better.DatasetID) {
+			t.Errorf("staged replacement = %q, served %v; want an ordinary held dataset", got, v.serves(better.DatasetID))
+		}
+	})
+	// The reserve is free again, so it is an ordinary dataset before it is unwanted.
+	t.Run("complete, outside the reserve", func(t *testing.T) {
+		f, v, worst, better := stagedReplacement(t)
+		v.requestDrop(worst)
+		v.holder.applyDrops(context.Background())
+		retire(f, better.DatasetID)
+		v.follow(f.datasets)
+		if got := v.holder.state.Replacement("feed"); got != "" || !v.serves(better.DatasetID) {
+			t.Errorf("staged replacement = %q, served %v; want an ordinary held dataset", got, v.serves(better.DatasetID))
+		}
+	})
+	// A delete has its own clock.
+	t.Run("complete, deleted", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+		f.datasets[i].Status = index.StatusDeleted
+		orders := map[string]string{better.DatasetID: strings.Repeat("a", 64)}
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, orders: orders})
+		v.settle()
+		quarantined, err := v.store.QuarantinedDatasets()
+		if err != nil || !slices.Equal(quarantined, []string{better.DatasetID}) || v.holder.state.Replacement("feed") != "" {
+			t.Errorf("in quarantine: %v, %v; staged replacement = %q", quarantined, err, v.holder.state.Replacement("feed"))
+		}
+	})
+}
+
+// stagedReplacement returns a full volunteer whose replacement is complete in the
+// reserve, and whose worst dataset has too few other holders to go.
+func stagedReplacement(t *testing.T) (f *holdFixture, v *volunteer, worst string, better index.Dataset) {
+	t.Helper()
+	f = newHoldFixture(t, 14)
+	peers := f.peers(6)
+	v, worst = f.full(evictionBudget)
+	for _, peer := range peers[4:] {
+		f.check(peer.StopSeeding(datasetInfoHash(worst)))
+	}
+	better = f.better(holdSize)
+	v.follow(f.datasets)
+	v.wantWaiting(worst, better.DatasetID)
+	return f, v, worst, better
+}
+
+// feedCheck runs the hold step after a feed check that completed.
+func (v *volunteer) feedCheck() {
+	v.f.t.Helper()
+	v.holder.check(context.Background(), heldLog{
+		datasets: v.f.datasets, checked: v.f.clock.Now(), outdated: func() bool { return false },
+	})
+	v.settle()
+}
+
+// Nobody serves the best replacement, so after a day of tries the next one is
+// staged, and the first is not tried again before the others.
+func TestReplacementThatNobodyServesIsGivenUp(t *testing.T) {
+	t.Parallel()
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial files %v", partial), func(t *testing.T) {
+			f := newHoldFixture(t, 14)
+			f.peers(6)
+			v, worst := f.full(evictionBudget)
+			unserved := f.better(holdSize)
+			if partial {
+				v.client.cut = 3
+				v.feedCheck()
+				v.client.cut = 0
+			}
+			f.check(f.source.StopSeeding(datasetInfoHash(unserved.DatasetID)))
+			v.feedCheck()
+			next := f.better(holdSize)
+
+			// Offline tries do not count, and a restart does not forget the others.
+			for range 2 * replacementTries {
+				v.follow(f.datasets)
+			}
+			before, _ := v.holder.state.ReplacementTries("feed")
+			v.restart()
+			v.at("45.34.1.1")
+			for range replacementTries - before - 1 {
+				v.feedCheck()
+			}
+			if got := v.holder.state.Replacement("feed"); got != unserved.DatasetID || slices.Contains(v.client.fetched, next.DatasetID) {
+				t.Fatalf("staged replacement = %q before its last try, want %s", got, unserved.DatasetID)
+			}
+			v.feedCheck()
+			if !slices.Contains(v.folders(), next.DatasetID) {
+				t.Fatalf("the next replacement %s was not staged\nevents: %+v", next.DatasetID, v.events)
+			}
+			if partials, err := v.store.PartialDatasets(); err != nil || len(partials) != 0 {
+				t.Errorf("partial downloads = %v, %v", partials, err)
+			}
+			wantReason(t, v.reasons(EventEvictionWaits), "", "dataset "+unserved.DatasetID+" is given up")
+			v.audit() // the restart keeps the passes, but the pair may still wait for them
+			v.feedCheck()
+			if got := v.evictions(); !slices.Equal(got, []string{worst}) {
+				t.Errorf("evicted %v, want %s\nwaits: %q", got, worst, v.reasons(EventEvictionWaits))
+			}
+		})
+	}
+}
+
+// The replacement is complete, then damaged, and nobody serves the pieces it needs.
+func TestDamagedReplacementThatNobodyServesIsGivenUp(t *testing.T) {
+	t.Parallel()
+	f, v, worst, better := stagedReplacement(t)
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(os.WriteFile(filepath.Join(v.dir, better.DatasetID, "ab", "file"), make([]byte, holdSize-700), 0o600))
+	v.holder.damage(better)
+	v.feedCheck()
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries-1, holdSize))
+	next := f.better(holdSize)
+	v.feedCheck()
+	v.wantWaiting(worst, next.DatasetID)
+	if slices.Contains(v.folders(), better.DatasetID) {
+		t.Error("the damaged replacement is still on disk")
+	}
+}
+
+// A rescue has begun the same download, and goes on with its partial files.
+func TestGivenUpReplacementLeavesTheRescueItsFiles(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, _ := f.full(evictionBudget)
+	better := f.better(holdSize)
+	v.client.cut = 3
+	v.follow(f.datasets)
+	v.client.cut = 0
+	f.check(f.source.StopSeeding(datasetInfoHash(better.DatasetID)))
+	f.check(v.holder.state.SetRescue(store.Rescue{DatasetID: better.DatasetID, Joined: store.RescueJoining}))
+	f.check(v.holder.state.SetReplacementTries("feed", replacementTries, holdSize))
+	v.feedCheck()
+	partials, err := v.store.PartialDatasets()
+	if err != nil || !slices.Equal(partials, []string{better.DatasetID}) || v.holder.state.Replacement("feed") != "" {
+		t.Errorf("partial downloads = %v, %v; staged replacement = %q", partials, err, v.holder.state.Replacement("feed"))
+	}
+}
+
+// One new verified piece starts the count again.
+func TestNewPieceKeepsTheReplacement(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	h := v.holder
+	h.online = true
+	f.check(h.state.SetReplacement("feed", f.datasets[0].DatasetID))
+	for _, step := range []struct{ verified, tries, most int64 }{
+		{0, 1, 0}, {holdPiece, 0, holdPiece}, {holdPiece, 1, holdPiece}, {0, 2, holdPiece}, {2 * holdPiece, 0, 2 * holdPiece},
+	} {
+		h.countReplacementTry(step.verified)
+		if tries, most := h.state.ReplacementTries("feed"); tries != step.tries || most != step.most {
+			t.Errorf("after %d verified bytes: %d tries and %d bytes, want %d and %d", step.verified, tries, most, step.tries, step.most)
+		}
+	}
+}
+
+// Junk that was given up takes its next turn after everything else, whatever it
+// scores.
+func TestGivenUpReplacementsTakeTurns(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 1)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	h, now := v.holder, f.clock.Now()
+	var waiting []index.Dataset
+	for range 3 {
+		waiting = append(waiting, f.better(holdSize))
+	}
+	want := func(what, id string) {
+		t.Helper()
+		got := ""
+		if pair := h.planReplacement(waiting, f.datasets[:1], now); pair.OK {
+			got = infoHashText(pair.Replacement.ID)
+		}
+		if got != id {
+			t.Errorf("%s: replacement %q, want %q", what, got, id)
+		}
+	}
+	var order []string
+	for _, ago := range []time.Duration{9 * day, 8 * day, day} {
+		pair := h.planReplacement(waiting, f.datasets[:1], now)
+		id := infoHashText(pair.Replacement.ID)
+		if !pair.OK || slices.Contains(order, id) {
+			t.Fatalf("replacement %q after %v", id, order)
+		}
+		order = append(order, id)
+		f.check(h.state.SetReplacementGivenUp(id, now.Add(-ago)))
+	}
+	want("all given up", order[0])
+	f.check(h.state.SetReplacementGivenUp(order[0], now))
+	want("the first given up again", order[1])
+	f.check(h.state.SetReplacementGivenUp(order[1], now))
+	want("all given up in the last week", "")
+	f.check(h.state.SetReplacementGivenUp(order[2], now.Add(day)))
+	want("a clock that was set back", order[2])
 }
 
 // Two victims make room for one replacement: one batch, and one check each.
