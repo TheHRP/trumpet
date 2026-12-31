@@ -601,6 +601,7 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 	}
 
 	freezes := log.placeFreezes(set.Freezes)
+	cut := set.CutFeedKeys()
 	log.EntryInfo = make([]LogEntry, 0, len(log.Entries))
 	log.Ignored = nil
 	for i, entry := range log.Entries {
@@ -638,6 +639,10 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 		} else {
 			status.Ignored = true
 			status.Reason = reason
+			// A freeze of the operator key also takes back the feed keys it named later.
+			status.Frozen = entry.Kind == KindAdd && slices.ContainsFunc(cut, func(key ed25519.PublicKey) bool {
+				return slices.ContainsFunc(entry.Signers(), func(signer ed25519.PublicKey) bool { return publicKeyBytesEqual(signer, key) })
+			})
 		}
 		if status.Ignored {
 			log.Ignored = append(log.Ignored, status.ignoredEntry())

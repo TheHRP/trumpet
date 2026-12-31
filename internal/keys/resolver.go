@@ -170,6 +170,17 @@ func (k KeySet) Cuts(statement Statement) bool {
 	return cutBy(k.Freezes, statement) != ""
 }
 
+// CutFeedKeys returns the feed keys that the statements a freeze cut name.
+func (k KeySet) CutFeedKeys() []ed25519.PublicKey {
+	var cut []ed25519.PublicKey
+	for _, ignored := range k.Ignored {
+		if ignored.Authorized && k.Cuts(ignored.Statement) {
+			cut = append(cut, ignored.Statement.FeedKey)
+		}
+	}
+	return cut
+}
+
 // WithFreezes returns k with these freezes in force instead of its own. Feed-key
 // terms that they cut are gone, and a frozen feed key is not current.
 func (k KeySet) WithFreezes(freezes []KeyFreeze) KeySet {

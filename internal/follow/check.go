@@ -797,7 +797,15 @@ func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now tim
 	if repair {
 		// This is the version the pointer already names, so it becomes the
 		// held index just as an undamaged copy would when loaded: with the
-		// keys it carries. currentHeld applies the follower's own key set.
+		// keys it carries. currentHeld applies the follower's own key set. Only the
+		// freezes are in both by now, so the statuses must follow them here.
+		if len(verification.KeySet.Freezes) > 0 {
+			authorizeHeldLog(&verification.Log, verification.KeySet)
+			if verification.Log.Err != nil {
+				return index.DirectoryVerification{}, candidateVerificationError(verification.Log.Err)
+			}
+			adoptAuthorization(&verification, verification.KeySet)
+		}
 		return verification, nil
 	}
 	if err := f.reauthorizeVerification(&verification); err != nil {

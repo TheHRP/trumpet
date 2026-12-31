@@ -536,7 +536,7 @@ func (r *appendRun) stage() error {
 			return fmt.Errorf("publish: append entry %d would have no effect: %s", i+1, reason)
 		}
 	}
-	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)
+	r.seedStops, r.seedResumes = seedReconciliation(staged.Log, r.work)
 
 	// A side statement can arrive after one with a higher sequence, so the
 	// recorded order of the earlier versions goes before the implied one.
@@ -710,9 +710,10 @@ func (r *appendRun) commit() error {
 // for, not only the changes made by this batch. An offline append may have
 // left a takedown or restoration pending, so an online run reconciles the
 // whole state: every deleted or voided dataset is stopped, and every listed
-// or retired dataset the archive holds is seeded again.
-func seedReconciliation(state index.LogState, work *WorkDir) (stops, resumes []DeletedDataset) {
-	for _, dataset := range state.Datasets {
+// or retired dataset the archive holds is seeded again. One that only a frozen key
+// added is treated as clients treat it: retired, or taken down.
+func seedReconciliation(log index.Log, work *WorkDir) (stops, resumes []DeletedDataset) {
+	for _, dataset := range append(log.State().Datasets, index.FrozenDatasets(log)...) {
 		row := DeletedDataset{
 			DatasetID: dataset.DatasetID,
 			Name:      dataset.Name,

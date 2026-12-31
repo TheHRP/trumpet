@@ -671,7 +671,7 @@ func (o *Online) seedDatasets(ctx context.Context) (int, error) {
 	if o.seededIDs == nil {
 		o.seededIDs = make(map[string]bool)
 	}
-	stops, resumes := seedReconciliation(o.verified.Log.State(), o.work)
+	stops, resumes := seedReconciliation(o.verified.Log, o.work)
 	var firstErr error
 	remember := func(err error) {
 		if err != nil && firstErr == nil {
@@ -819,7 +819,7 @@ func cacheReplaceable(path string) bool {
 // the fingerprints it took before seeding them. A fingerprint taken here
 // would vouch for files nobody verified.
 func (o *Online) markSeededDatasets(seeded map[string]string) int {
-	_, resumes := seedReconciliation(o.verified.Log.State(), o.work)
+	_, resumes := seedReconciliation(o.verified.Log, o.work)
 	count := 0
 	for _, resume := range resumes {
 		if err := ensureRealDir(resume.Directory, false); err != nil {

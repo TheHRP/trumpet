@@ -60,7 +60,7 @@ func (f *Follower) reportFreezes(before *index.DirectoryVerification) {
 	was := make(map[string]index.DatasetStatus)
 	old, _ := newHeldLog(before.Log, time.Time{})
 	for _, dataset := range old.datasets {
-		if !old.frozen[dataset.DatasetID] {
+		if !old.frozen[dataset.DatasetID] || takenDown(dataset.Status) {
 			was[dataset.DatasetID] = dataset.Status
 		}
 	}

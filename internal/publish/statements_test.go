@@ -897,7 +897,15 @@ func TestAppendDeletesWhatAFrozenKeyAdded(t *testing.T) {
 	head = toot39ExportTestHead(t, work, filepath.Join(base, "head-2.txt")).Head
 	path := filepath.Join(base, "delete.entry")
 	toot39WriteEntryFile(t, path, toot39SignOperatorEntry(t, index.KindDelete, head, published.Datasets[0].ID, id.operator))
-	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{path}, NoSeed: true, Now: testNow, Stderr: &bytes.Buffer{}}); err != nil {
+	client := swarm.NewFakeSwarm().NewClient(swarm.FakeClientConfig{DataDir: work})
+	defer client.Close()
+	result, err := Append(context.Background(), AppendOptions{
+		WorkDir: work, EntryFiles: []string{path}, Client: client, SeedIndex: toot39SeedIndex(nil), FeedKeyPath: options.FeedKeyPath, Now: testNow, Stderr: &bytes.Buffer{},
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(result.SeedStops) != 1 || result.SeedStops[0].DatasetID != published.Datasets[0].ID {
+		t.Fatalf("the archive stops seeding %+v, want the deleted dataset", result.SeedStops)
 	}
 }

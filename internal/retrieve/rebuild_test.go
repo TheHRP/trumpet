@@ -310,17 +310,25 @@ func TestRebuildUnderAFrozenFeedKey(t *testing.T) {
 	verified, err := index.VerifyDirectory(f.address, indexDir, feedTestNow)
 	f.check(err)
 	f.publish("demo", map[string]string{"junk.txt": "junk"})
-	freeze, err := keys.NewFreezeStatement(verified.Root.StatementID(), 2, verified.KeyStatements[0].StatementID(), f.feedKey.PublicKey(), verified.Log.Head, nil, "")
-	f.check(err)
-	for fill := byte(1); fill <= 3; fill++ {
-		trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{fill}, 32))
+	freezeAfter := func(cutoff string) {
+		freeze, err := keys.NewFreezeStatement(verified.Root.StatementID(), 2, verified.KeyStatements[0].StatementID(), f.feedKey.PublicKey(), cutoff, nil, "")
 		f.check(err)
-		freeze = freeze.AddSignature(trustee)
+		for fill := byte(1); fill <= 3; fill++ {
+			trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{fill}, 32))
+			f.check(err)
+			freeze = freeze.AddSignature(trustee)
+		}
+		f.check(os.WriteFile(filepath.Join(indexDir, filepath.FromSlash(index.KeyStatementPath(freeze))), freeze.Encode(), 0o644))
 	}
-	f.check(os.WriteFile(filepath.Join(indexDir, filepath.FromSlash(index.KeyStatementPath(freeze))), freeze.Encode(), 0o644))
+	freezeAfter(verified.Log.Head)
 	dest := t.TempDir()
 	f.rebuild(dest, offlineFrom(f.volunteer())).want(t, 1, 0)
 	wantTree(t, tree(t, dest), map[string]string{".": "folder", "demo": "folder", "demo/a.txt": "file a"})
+
+	freezeAfter(strings.Repeat("a", 51) + "q")
+	if got := f.rebuild(t.TempDir(), offlineFrom(f.volunteer())); !errors.Is(got.err, ErrUnverifiedFeed) || !strings.Contains(got.err.Error(), "froze a feed key") {
+		t.Errorf("Rebuild with a cutoff that the index lacks = %v", got.err)
+	}
 }
 
 // A feed key holder can sign a dataset whose manifest points outside the

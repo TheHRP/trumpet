@@ -377,6 +377,53 @@ func TestAFreezeIsReportedOnce(t *testing.T) {
 	}
 }
 
+// The first freeze takes away the add of a dataset whose delete still counts, and the
+// second one that delete.
+func TestAFreezeThatUndoesADeleteOfJunkIsReported(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	junk := entries[1]
+	deleted, err := index.NewDelete(junk.Hash(), junk.DatasetID, f.operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed [][]StatusChange
+	f.follow.opts.OnEvent = func(event Event) {
+		if event.Kind == EventFreezeApplied {
+			changed = append(changed, event.Freeze.Changed)
+		}
+	}
+	f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	mustCheck(t, f.follow)
+	f.putFreeze(f.freezeAfter(entries[0].Hash(), "", 3))
+	mustCheck(t, f.follow)
+	second := f.freezeAfter("", junk.Hash(), 3)
+	for _, trustee := range f.trustees[:3] {
+		f.putStatement(t, signedItem(t, second, trustee, 9))
+	}
+	mustCheck(t, f.follow)
+	want := StatusChange{DatasetID: junk.DatasetID, Name: junk.Name, Before: index.StatusDeleted}
+	if len(changed) != 2 || len(changed[0]) != 0 || !slices.Equal(changed[1], []StatusChange{want}) {
+		t.Fatalf("changes = %+v", changed)
+	}
+}
+
+// The held index lacks the freeze. Fetched again after damage, it is still read with it.
+func TestARepairedIndexKeepsTheFreeze(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	mustCheck(t, f.follow)
+	f.putFreeze(f.freezeAfter("", entries[1].Hash(), 3))
+	mustCheck(t, f.follow)
+	damageFile(t, filepath.Join(f.currentDir(t), "segments", "000001"))
+	f.clock.Advance(SelfCheckCycle)
+	repaired := false
+	f.follow.opts.OnEvent = func(event Event) { repaired = repaired || event.Kind == EventIndexRepaired }
+	mustCheck(t, f.follow)
+	if got := statusOf(t, f.follow, entries[0].DatasetID); !repaired || got != index.StatusListed {
+		t.Fatalf("repaired = %v, and the dataset is %q", repaired, got)
+	}
+}
+
 // After a freeze of the feed key no record counts. The client keeps what it holds,
 // its checks still complete, and a new feed key ends the pause.
 func TestAFreezeOfTheFeedKeyEndsItsRecords(t *testing.T) {
@@ -461,6 +508,11 @@ func TestAFreezeTakesBackAStolenFeedKeyStatement(t *testing.T) {
 		}
 		if first, second := statusOf(t, follower, entries[0].DatasetID), statusOf(t, follower, junk.DatasetID); first != index.StatusListed || second != "" {
 			t.Fatalf("the datasets are %q and %q, want listed and not listed", first, second)
+		}
+		// A copy of the thief's dataset is still managed.
+		current, _ := follower.CurrentIndex()
+		if log, ok := newHeldLog(current.Log, time.Time{}); !ok || !log.frozen[junk.DatasetID] {
+			t.Fatal("the hold step does not know the thief's dataset")
 		}
 	}
 	check(f.follow)

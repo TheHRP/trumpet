@@ -149,9 +149,14 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 				continue
 			}
 		}
+		if old.KeySet.Cuts(statement) {
+			// It has no effect in the old feed, and the fork may leave the freeze out.
+			left = true
+			continue
+		}
 		switch {
 		case left:
-			return nil, refuse(statement, "it counts before the cutoff but is built on one that counts only after it")
+			return nil, refuse(statement, "it counts before the cutoff but is built on one that the fork leaves out")
 		case old.KeySet.Forked && statement.Sequence == old.KeySet.ForkSequence:
 			return nil, refuse(statement, "another valid statement has the same place in key history")
 		case statement.Kind != keys.KindNewFeedKey:
