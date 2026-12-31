@@ -1,5 +1,6 @@
 #!/bin/sh
 # The worked count of decision 0015 (TOOT-172). It needs only sh, sort and awk.
+# Numbers are compared as text, so it is exact for any length.
 # It starts after the signature check: statements.txt holds one checked body
 # line per statement, with the statement's kind in front.
 #
@@ -7,16 +8,21 @@
 set -eu
 LC_ALL=C
 export LC_ALL
-cd "$(dirname "$0")"
+case $0 in */*) cd "${0%/*}" ;; esac
 
 awk -v assembly=a1 -v vote=v1 -v topic=collections -v closes=1800000000 -v options="yes no" '
 function value(field) { sub(/^[a-z-]+=/, "", field); return field }
-# Is statement 1 later than statement 2? The greater sequence wins. Sequences
-# have no leading zero, so the longer one is greater. Equal sequences: the body
-# line that sorts last in byte order wins.
+function number(text) { return text ~ /^[1-9][0-9]*$/ }
+# Is number 1 greater than number 2? Neither has a leading zero, so the longer
+# one is greater, and equal lengths compare as text.
+function greater(n1, n2) {
+	if (length(n1) != length(n2)) return length(n1) > length(n2)
+	return (n1 "") > (n2 "")
+}
+# Is statement 1 later than statement 2? The greater sequence wins. Equal
+# sequences: the body line that sorts last in byte order wins.
 function later(seq1, line1, seq2, line2) {
-	if (length(seq1) != length(seq2)) return length(seq1) > length(seq2)
-	if (seq1 != seq2) return (seq1 "") > (seq2 "")
+	if (seq1 != seq2) return greater(seq1, seq2)
 	return (line1 "") > (line2 "")
 }
 BEGIN {
@@ -25,18 +31,18 @@ BEGIN {
 	allowed["abstain"] = 1
 	allowed["none"] = 1
 }
-FNR == NR { listed[$1] = 1; voter[++voters] = $1; next }
+FILENAME == ARGV[1] { if (!($1 in listed)) { listed[$1] = 1; voter[++voters] = $1 }; next }
 { who = value($3); seq = value($4) }
-!(who in listed) || seq !~ /^[1-9][0-9]*$/ { next }
+!(who in listed) || !number(seq) { next }
 $1 == "ballot" && value($2) == vote && (value($5) in allowed) {
 	if (!(who in ballot) || later(seq, $0, ballotseq[who], ballot[who])) {
 		ballot[who] = $0; ballotseq[who] = seq; choice[who] = value($5)
 	}
 }
-$1 == "delegation" && value($2) == assembly && value($5) == topic && value($6) != who {
+$1 == "delegation" && value($2) == assembly && value($5) == topic && value($6) != who && number(value($7)) {
 	if (!(who in delegation) || later(seq, $0, delegationseq[who], delegation[who])) {
 		delegation[who] = $0; delegationseq[who] = seq; delegate[who] = value($6)
-		expired[who] = value($7) + 0 <= closes + 0
+		expired[who] = !greater(value($7), closes)
 	}
 }
 END {
