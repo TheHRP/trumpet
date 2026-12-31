@@ -27,8 +27,8 @@ BEP 44 allows only Ed25519, and at most 1,000 bytes in a value. An ML-DSA signat
 
 ## Alternatives
 
-- **ML-DSA-44 or ML-DSA-87.** 44 saves one of six DHT items for a freeze and has less margin. 87 has no standard combination with Ed25519.
-- **SLH-DSA for the offline keys.** The most cautious algorithm. It is not in Go's standard library, and a freeze would need 14 or more DHT items for each trustee instead of six. It can be added later, one key at a time.
+- **ML-DSA-44 or ML-DSA-87.** 44 saves four of 17 DHT carriers for a freeze by three trustees and has less margin. 87 has no standard combination with Ed25519.
+- **SLH-DSA for the offline keys.** The most cautious algorithm. It is not in Go's standard library, and a freeze by three trustees would need 39 or more DHT carriers instead of 17. It can be added later, one key at a time.
 - **ML-DSA alone.** Saves 2% of each signature and leaves everything on one young algorithm.
 - **A signature on every entry.** 566 MB for 100,000 entries, above the 512 MiB limit.
 - **A signature on the head only.** An online key would then vouch for operator deletes, and freezes and co-signed deletes would lose their footing.

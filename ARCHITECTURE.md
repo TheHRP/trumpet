@@ -3369,7 +3369,7 @@ Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only
 | 1. Algorithm | ML-DSA-65 for all three roles | [Compared below](#which-algorithm) |
 | 2. Both signatures, or ML-DSA alone | Both must verify. A forger has to break both. Ed25519 adds 64 bytes to 3,309 | ML-DSA alone saves 2% and leaves everything on one young algorithm. Ed25519 alone is disallowed for new signatures after 2027 |
 | 3. What is signed in the log | One signature for each **run**: a row of entries in one segment by the same signers. One publish signs its adds once. An operator entry is a run of its own | Every entry: 566 MB at 100,000 entries, above the 512 MiB index limit. Only the head: [loses who signed what](#runs-one-signature-for-many-entries) |
-| 4. How statements travel | The DHT item lists up to 12 **carrier items**, which hold the file in pieces. The swarm message carries the whole file | A small torrent for each statement: it needs a seeder online, so a trustee could not hand a file to someone who puts it once |
+| 4. How statements travel | The DHT item lists up to 40 **carrier items**, which hold the file in pieces. All signers of a statement share them. The swarm message carries the whole file | A small torrent for each statement: it needs a seeder online, so a trustee could not hand a file to someone who puts it once |
 | 5. If Ed25519 can be forged | DHT items can be blocked. No entry, statement or index version can be forged. [Each effect](#if-ed25519-can-be-forged) | |
 | 6. Feed key hint | A **locator key** of its own, used only for BEP 44. The address stays 120 characters | Using the key's Ed25519 half: [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) section 9.3 forbids using a component key alone as well |
 | 7. Naming the algorithm | The version number of the signer's public key file. No field to negotiate. [The next change](#the-next-algorithm-change) needs no fork | A field in each signature line: a second place that could disagree with the key |
@@ -3382,19 +3382,19 @@ Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only
 
 ### Which algorithm
 
-A freeze is the case to look at: each trustee's signature must travel alone, through items of at most 1,000 bytes.
+A freeze is the case to look at: it needs three signatures for five trustees, and it must travel through items of at most 1,000 bytes.
 
-| | Public key | Signature | One signature line | Carrier items for a freeze of both keys | Index, 100,000 entries in runs of 100 |
+| | Public key | Signature | One signature line | Carrier items for a freeze by three trustees | Index, 100,000 entries in runs of 100 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Ed25519 today | 32 B | 64 B | 167 B | 0 | 36.7 MB (each entry signed) |
-| ML-DSA-44 and Ed25519 | 1,344 B | 2,484 B | 4,039 B | 5 | 24.0 MB |
-| **ML-DSA-65 and Ed25519** | **1,984 B** | **3,373 B** | **5,461 B** | **6** | **25.5 MB** |
-| ML-DSA-87 and Ed25519 | 2,624 B | 4,691 B | 7,570 B | 9 | 27.6 MB |
-| SLH-DSA-SHA2-128s and Ed25519 | 64 B | 7,920 B | 12,736 B | 14 | operator and trustee keys only |
-| SLH-DSA-SHA2-192s and Ed25519 | 80 B | 16,288 B | 26,125 B | 27 | operator and trustee keys only |
+| ML-DSA-44 and Ed25519 | 1,344 B | 2,484 B | 4,039 B | 13 | 24.0 MB |
+| **ML-DSA-65 and Ed25519** | **1,984 B** | **3,373 B** | **5,461 B** | **17** | **25.5 MB** |
+| ML-DSA-87 and Ed25519 | 2,624 B | 4,691 B | 7,570 B | 24 | 27.6 MB |
+| SLH-DSA-SHA2-128s and Ed25519 | 64 B | 7,920 B | 12,736 B | 39 | operator and trustee keys only |
+| SLH-DSA-SHA2-192s and Ed25519 | 80 B | 16,288 B | 26,125 B | 80, more than one item can list | operator and trustee keys only |
 
 - **ML-DSA-65** is what NIST recommends as the default. RFC 10073 defines it together with Ed25519, so Trumpet does not have to invent how the two are joined. The larger size costs little, because a run needs one signature.
-- **ML-DSA-44** is approved too and saves one carrier item. A feed's root keys are meant to last for decades, so the margin is worth more.
+- **ML-DSA-44** is approved too and saves four carrier items of 17. A feed's root keys are meant to last for decades, so the margin is worth more.
 - **ML-DSA-87** has no combination with Ed25519 in RFC 10073. The RFC joins it with P-384, among others, and P-384 is itself deprecated from 2029.
 - **SLH-DSA** rests only on hash functions, which makes it the most cautious choice for keys that sign rarely. Go's standard library does not have it, so it needs a new dependency. It would also give the client a second algorithm to check and make a freeze two to five times as large to send. A later release can still add it for one key at a time, as [the next algorithm change](#the-next-algorithm-change) explains.
 
@@ -3456,7 +3456,7 @@ key=<key name>
 
 The reader derives the public keys and rejects the file if the name does not match. The other rules in [Private key files](#private-key-files) stay: mode 0600, no passphrase, never overwritten.
 
-**Commands.** `keys new --out <private key file> --public <public key file>` writes both files, refuses if either exists, and prints the key name. Both flags are required, so the command writes only to files the user named. Where a command takes a public key today, it takes a public key file: `keys root --trustee`, `--operator` and `--feed-key`, and `--new` of `keys statement`. `keys show` prints the name of a key file. People compare names, 52 characters as before, and send the files.
+**Commands.** `keys new --out <private key file> --public <public key file>` writes both files, refuses if either exists, and prints the key name. Both flags are required, so the command writes only to files the user named. A flag that introduces a key takes a public key file: `--trustee`, `--operator` and `--feed-key` of `keys root`, and `--new` of `keys statement`. A flag that points at a key the feed already has takes the 52-character key name: `--replace` of `keys statement trustee`, `--feed-key` and `--operator` of `keys statement freeze`, and `--feed-key` of `keys show`. `keys show` prints the name of a key file. People compare names, 52 characters as before, and send the files.
 
 A signature line holds only its signer's name, so checking one offline needs that signer's key file. `keys show`, `keys sign` and `keys entry cosign` take `--keys <folder>`, a folder of public key files such as the `keys/` folder of an index. Files whose name does not match their content are refused. A signature whose key file is missing is shown as "not checked", never as valid, and does not count.
 
@@ -3536,24 +3536,28 @@ A publish makes at least two runs, one for its data and one for its catalogs, so
 
 A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. So an item that needs a signature becomes a pointer:
 
-- The **carried file** is a text file: one signer's copy of a key statement (the body, that signer's one signature line, and the key file of the key it names, if it names one), or the index-version statement below.
+- The **carried file** is a text file: a key statement with all its valid signature lines, followed by the key file of the key it names, if it names one; or the index-version statement below.
 - It is cut into pieces of 996 bytes; the last may be shorter. Each piece is a bencoded byte string, put as a BEP 44 **immutable** item: a **carrier item**. Its target is SHA-1 of that value.
 - The mutable item's `v` lists the targets in order: `d1:cl20:<target>20:<target>...ee`. A record also keeps its BEP 46 field: `d1:cl...e2:ih20:<info hash>e`. A generic BEP 46 tool still finds `ih`.
-- A file has at most 12 carriers, so at most 11,952 bytes. The largest one defined, a `new-trustee` with eight `includes`, has 9,625 bytes and 10 carriers.
+- A file has at most 40 carriers, so at most 39,840 bytes. That holds every statement with the signatures of a majority of up to nine trustees, and of four fifths of up to seven, `includes` counted.
 
 A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks, at every check, until it has them all. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing.
 
-For a wait, two failures differ. A carrier lookup that times out is "no answer", like any other lookup. When every carrier lookup has finished and the file still cannot be joined or does not verify, because a carrier was not found or the content is wrong, the item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later. Without that difference, one stolen trustee key could point at carriers that do not exist and stop every erasure. Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
+For a wait, two failures differ. A carrier lookup that times out is "no answer", like any other lookup. When every carrier lookup has finished and the file still cannot be joined or does not verify, because a carrier was not found or the content is wrong, the item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later. Without that difference, one stolen trustee key could point at carriers that do not exist and stop every erasure.
 
-Each signer's item holds that signer's line only. This replaces the packing rule under [How statements travel](#how-statements-travel); the client still joins the lines it finds under the different signers.
+Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
+
+**Every signer puts the whole statement.** `keys item` keeps the valid signature lines, sorts them by key name, and writes the same file for every signer. Equal pieces have equal targets, so the signers' items point at the same carriers, which are put once. This also means that a statement is not lost from the DHT when one of its signers signs a newer one of the same kind: the other signers' slots still hold all of it. An item made before all signatures were there works too. The client joins the lines it finds, and the signer makes a new item when the file is complete.
+
+Only an immediate replacement in a feed with eight or nine trustees does not fit: it needs seven or eight signatures. Its items carry as many lines as fit, the item's own signer first and then the others by key name, as [How statements travel](#how-statements-travel) says today for four or more.
 
 | Item | Slot | Carried file | Carriers | `v` | Swarm message |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Record | Feed key's locator; record salt | 5,618 B | 6 | 172 B | 5,998 B |
 | `new-feed-key` | Operator's locator; `0x01` | 9,111 B | 10 | 237 B | 9,560 B |
-| `new-trustee` | Each signer's locator; `0x02` | 9,192 B | 10 | 237 B | 9,641 B |
-| `new-operator-key` | Each signer's locator; `0x03` | 9,136 B | 10 | 237 B | 9,585 B |
-| `freeze`, both keys | Each signer's locator; `0x04` | 5,899 B | 6 | 145 B | 6,256 B |
+| `new-trustee`, 3 signatures; 4 | Each signer's locator; `0x02` | 20,114 B; 25,575 B | 21; 26 | 490 B; 605 B | 20,817 B; 26,393 B |
+| `new-operator-key`, 3 signatures; 4 | Each signer's locator; `0x03` | 20,058 B; 25,519 B | 21; 26 | 490 B; 605 B | 20,761 B; 26,337 B |
+| `freeze` of both keys, 3 signatures; 5 | Each signer's locator; `0x04` | 16,821 B; 27,743 B | 17; 28 | 398 B; 651 B | 17,432 B; 28,607 B |
 | `veto` | Operator's locator; `0x05` | 5,641 B | 6 | 145 B | 5,998 B |
 | Root item | Hint; root salt | none | 0 | 457 B, at most 1,000 B | not sent |
 | Key item | Hint; key salt | none | 0 | 388 B, 644 B for nine trustees | not sent |
@@ -3584,7 +3588,7 @@ carrier <base32>
 
 `keys item` writes it and signs with the locator key from the same private key file. A putter checks each carrier against its target in `value`. So the hand-over stays as it is: one file, and any machine can put it.
 
-**Swarm messages.** `tr_dht_record` and `tr_key_statement` keep their names and their rules. The payload is the signed item with one more key, `1:b`, that holds the carried file. The receiver cuts it, compares the targets with `v`, and then checks it like an item from the DHT. The limit rises from 1,280 to **12,800 bytes**: a file of 12 carriers makes a message of 12,448. One signer's statement still fits in one message.
+**Swarm messages.** `tr_dht_record` and `tr_key_statement` keep their names and their rules. The payload is the signed item with one more key, `1:b`, that holds the carried file. The receiver cuts it, compares the targets with `v`, and then checks it like an item from the DHT. The limit rises from 1,280 to **41,000 bytes**: a file of 40 carriers makes a message of at most 40,980. A whole statement still fits in one message.
 
 ### Bootstrap and feed checks
 
@@ -3600,15 +3604,16 @@ This is the rule **Finding the current feed key** already has: a locator carries
 
 **A follower** holds every key file, so it checks each composite signature before it does anything else.
 
-**A freeze is as fast as before.** A trustee's item is one mutable and six immutable items. A follower finds it at its next check and passes it to its peers at once, in one message. It needs no BitTorrent download.
+**A freeze is as fast as before.** A freeze by three trustees is three mutable items and 17 carriers that they share. A follower finds it at its next check and passes it to its peers at once, in one message. It needs no BitTorrent download.
 
 | For five trustees | Today | With carriers |
 | --- | ---: | ---: |
 | Lookups in a check that finds nothing new | 18 | 18 |
 | More when the record is new, and no peer sent it | 0 | 6 |
-| More for each new freeze signature | 0 | 6 |
+| More for a new freeze by three trustees | 0 | 17 |
 | Lookups for a first bootstrap, one feed key statement | 19 | 36 |
 | Puts in an hour with no freeze | 3 | 20 |
+| More puts in an hour for that freeze | 3 | 20 |
 
 Lookups for carriers can run at the same time.
 
@@ -3633,13 +3638,13 @@ If instead **ML-DSA-65 is broken** and Ed25519 is not, nothing can be forged and
 | Option | Effect |
 | --- | --- |
 | A. Keep the rule | No change. After an Ed25519 break, a hidden freeze can lead to an erasure and a hidden veto to a false succession |
-| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because a freeze is in the slot of each of its signers. Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too. B therefore also changes `keys item`: for a statement it already made an item for, it writes that item again instead of taking a new sequence. Junk only decides whether the slot has answered. A real statement found in it still counts, so an honest signer who lost the old item can delay a wait but loses no freeze or veto |
-| B2. B, and a composite signature over each item's sequence | Also closes the gap that B leaves, below. Each statement item carries a second signature: about 12 carriers for a freeze instead of 6, and more than 12 for a replacement, so the limits rise |
+| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because the slot of each of its signers holds all of it. (Signers who have since signed a newer freeze are the limit that [What can still be hidden](#how-statements-travel) already names.) Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too. B therefore also changes `keys item`: for a file it already made an item for, it writes that item again instead of taking a new sequence. Junk only decides whether the slot has answered. A real statement found in it still counts, so an honest signer who lost the old item can delay a wait but loses no freeze or veto |
+| B2. B, and a composite signature over each item's sequence | Also closes the gap that B leaves, below. Each item needs one more signature that its signer alone makes, so about six more carriers for each signer, which cannot be shared |
 | C. All junk is "no answer" | One stolen trustee key could stop every erasure for good, which is why the rule exists |
 
 B changes a rule about waits, which this ticket was told to leave alone, so it is not part of the design above. Until the maintainer answers, A stands, and after an Ed25519 break a client that no peer reaches can lose data to a hidden freeze.
 
-B leaves one gap: a client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority. B2 closes the gap at twice the traffic for every freeze.
+B leaves one gap: a client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority. B2 closes the gap, and a freeze by three trustees then takes 35 carriers instead of 17.
 
 ### Checking a signature with stock tools
 
@@ -3786,7 +3791,7 @@ signature qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a ...
 | Record, `record.dht-item` | `384e90358a3841f811a11160378ce3b4993062cc` | 2 | 6 | 172 B | 5,962 B |
 | Key item, `keys.dht-item` | `87033b58122142b0f3d457555b2face62090df3f` | 1 | 0 | 388 B | not sent |
 | Root item | `e06719c7dbcaba4d35db51471fc4884d440b29e8` | 1 | 0 | 457 B | not sent |
-| Freeze by trustee 1, `freeze/trustee-1.dht-item` | `730bb68545e3454bcecf17086bc5c250cee9c867` | 1798675200 | 6 | 145 B | 6,098 B |
+| Freeze by trustee 1, `freeze/trustee-1.dht-item` | `730bb68545e3454bcecf17086bc5c250cee9c867` | 1798675200 | 17 | 398 B | 17,274 B |
 
 The record's `v`, in hexadecimal:
 
@@ -3815,7 +3820,7 @@ When the tickets below are done, this section is worked into the ones it changes
 | [Common statement encoding](#common-statement-encoding), [Root statement](#root-statement), [Key statement kinds](#key-statement-kinds) | Key names for public keys; the signature line |
 | [Publishing statements in BEP 44](#publishing-statements-in-bep-44), [Item keys, salts and values](#item-keys-salts-and-values), [Offline ready-to-put items](#offline-ready-to-put-items) | Carriers, the key item, locator keys and all sizes |
 | [Bootstrap from a feed address](#bootstrap-from-a-feed-address), [Lookup order](#lookup-order) | The key item, and locating before verifying |
-| [What a client accepts](#what-a-client-accepts), [Index-swarm record message](#index-swarm-record-message) | `version` instead of the sequence; the key `b`; 12,800 bytes |
+| [What a client accepts](#what-a-client-accepts), [Index-swarm record message](#index-swarm-record-message) | `version` instead of the sequence; the key `b`; 41,000 bytes |
 | [Private key files](#private-key-files) | Three seeds and a name |
 | [Entry encoding](#entry-encoding-one-signed-line-questions-1-2-and-11), [Segments](#segments-question-6), [The index torrent layout](#the-index-torrent-layout-question-7) | Runs, the run message and `keys/` |
 | [Thresholds](#thresholds), [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/`, `adopted/tail` and the `tail` field of `trumpet-root 2` |
@@ -3826,7 +3831,7 @@ The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 mak
 
 | Ticket | Formats and limits | Fixtures and vectors |
 | --- | --- | --- |
-| TOOT-69, statements | Items become pointers with carriers; `--put-item` puts the carriers too; message limit 1,280 to 12,800 bytes; no more packing of several signature lines into one item; a stored statement can have a key file (TOOT-164) | The freeze and veto vectors, item and message tests, the size tests at 996 bytes |
+| TOOT-69, statements | Items become pointers with carriers; `--put-item` puts the carriers too; message limit 1,280 to 41,000 bytes; every signer's item carries the whole statement; a stored statement can have a key file (TOOT-164) | The freeze and veto vectors, item and message tests, the size tests at 996 bytes |
 | TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and a file that cannot be joined is junk | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
 | TOOT-71, succession | `waits` records a signer by key name, which has the same length; a new key needs its key file before its statement can take effect | The succession, veto and two-step vectors |
 | TOOT-73, emergency erase | `keys entry cosign` signs the run message; only a run of one can be an emergency erase; ten signature lines take 54,610 bytes | Entry 9 of the index vector; a co-signed run of two stays an ordinary delete |
