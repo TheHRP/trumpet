@@ -43,5 +43,5 @@ BEP 44 allows only Ed25519, and at most 1,000 bytes in a value. An ML-DSA signat
 - The BEP 44 envelope stays signed by Ed25519 alone. NIST's rule disallows that after 2027 and BEP 44 allows nothing else. Nothing that carries authority depends on it.
 - A feed without a freeze makes about 41 DHT puts an hour instead of 3. 22 of them give a new client the root's public keys, so it can check every signature from the start.
 - People exchange public key files of 3,341 bytes and compare names of 52 characters.
-- If Ed25519 falls, the DHT can be blocked but nothing can be forged. If ML-DSA-65 falls, nothing changes until Ed25519 falls too.
+- If Ed25519 falls, nothing can be forged, but the DHT can be blocked, and a new client can be shown an old real state of the feed. If ML-DSA-65 falls, nothing changes until Ed25519 falls too.
 - Checking a signature by hand needs OpenSSL 3.5 or later. Restoring the data still needs no signature check.

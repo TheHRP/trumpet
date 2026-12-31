@@ -14,6 +14,7 @@ want=$(sed -n '2s/.*mldsa65-ed25519-sha256=\([a-z2-7]*\)$/\1/p' "$key")
 [ "$(wc -c < "$w/pk")" -eq 1984 ] && [ "$($o dgst -sha256 -binary "$w/pk" | b32)" = "$want" ] || fail "public key does not match its hash"
 loc=$(sed -n '2s/^locator=\([a-z2-7]\{52\}\) .*/\1/p' "$key")
 [ "${#loc}" -eq 52 ] && [ "$(printf %s "$loc" | unb32 | b32)" = "$loc" ] || fail "malformed locator"
+[ "$loc" != "$(tail -c 32 "$w/pk" | b32)" ] || fail "the locator is the Ed25519 half of the key"
 # Write the file again from its values: any other byte in it is an error.
 printf 'trumpet-public-key 1\nlocator=%s mldsa65-ed25519-sha256=%s\npublic %s\n' "$loc" "$want" "$(b32 < "$w/pk")" | cmp -s - "$key" || fail "malformed public key file"
 { printf '\060\202\007\262\060\013\006\011\140\206\110\001\145\003\004\003\022\003\202\007\241\000'; head -c 1952 "$w/pk"; } > "$w/ml.der"
