@@ -172,6 +172,15 @@ func (m *recordMessages) run(ctx context.Context) {
 		case <-timer:
 		case <-m.wake:
 		case message := <-queue:
+			// A statement that came before the record can replace its key.
+			for waiting := true; waiting; {
+				select {
+				case statement := <-statementQueue:
+					m.checkStatement(statement)
+				default:
+					waiting = false
+				}
+			}
 			m.check(message)
 		case message := <-statementQueue:
 			m.checkStatement(message)
@@ -746,13 +755,16 @@ func (f *Follower) storePeerStatements(messages *recordMessages) {
 	f.flushEvents()
 }
 
-// checkPeerRecord adopts the index named by the newest record a peer sent. The
-// record passes the same acceptance check, and the index the same
-// verification, as in a feed check; only the DHT lookups are left out, so an
-// unreachable DHT does not matter. A failed download keeps the candidate for
-// the next check.
+// checkPeerRecord stores the statements that peers sent, and then adopts the
+// index named by the newest record a peer sent. The record passes the same
+// acceptance check, and the index the same verification, as in a feed check;
+// only the DHT lookups are left out, so an unreachable DHT does not matter. A
+// failed download keeps the candidate for the next check.
 func (f *Follower) checkPeerRecord(ctx context.Context, messages *recordMessages) {
+	// In this order, every statement that was checked before the record is
+	// applied before it.
 	record, sources := messages.newest()
+	f.storePeerStatements(messages)
 	if record == nil || ctx.Err() != nil {
 		return
 	}

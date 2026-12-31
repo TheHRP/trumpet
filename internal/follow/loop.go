@@ -31,7 +31,6 @@ func (f *Follower) Run(ctx context.Context) error {
 		if err := f.opts.Store.CheckPresent(); err != nil {
 			return err
 		}
-		f.storePeerStatements(messages)
 		// A record from a peer that this check could not settle, for example
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
@@ -47,7 +46,6 @@ func (f *Follower) Run(ctx context.Context) error {
 			case <-next:
 				waiting = false
 			case <-messages.found:
-				f.storePeerStatements(messages)
 				before := f.heldHash()
 				f.checkPeerRecord(ctx, messages)
 				if f.heldHash() != before {

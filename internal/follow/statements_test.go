@@ -296,6 +296,57 @@ func TestStatementByANewSignerIsCheckedAgain(t *testing.T) {
 	}
 }
 
+// deafClient has no answer for one key.
+type deafClient struct {
+	swarm.FollowerClient
+	key [32]byte
+}
+
+func (c deafClient) GetMutable(ctx context.Context, key [32]byte, salt []byte) ([]byte, int64, [64]byte, error) {
+	if key == c.key {
+		return nil, 0, [64]byte{}, errors.New("no answer")
+	}
+	return c.FollowerClient.GetMutable(ctx, key, salt)
+}
+
+// What a refresh found before a lookup failed is stored and applied.
+func TestStatementsBeforeAFailedLookupCount(t *testing.T) {
+	f := newFixture(t)
+	first, _, _ := f.adoptOne(t)
+	newKey, _ := f.putRotation(first.Hash())
+	freeze := f.freeze(t)
+	f.putStatement(t, signedItem(t, freeze, f.trustees[0], 1))
+	f.follow.opts.Client = deafClient{f.client, [32]byte(f.trustees[4].PublicKey())}
+	if _, err := f.follow.CheckOnce(context.Background()); !errors.Is(err, feed.ErrDHTUnavailable) {
+		t.Fatalf("CheckOnce = %v, want a failed lookup", err)
+	}
+	if !bytes.Equal(f.follow.keySet.FeedKey, newKey.PublicKey()) {
+		t.Fatalf("the feed key is %s, want the new one", f.follow.keySet.FeedKeyStatus())
+	}
+	if _, held := f.follow.statements[freeze.StatementID()]; !held || len(recordedTimes(t, f.follow, freeze.StatementID())) != 1 {
+		t.Fatal("the freeze is not stored")
+	}
+}
+
+// A stored item that peers would count as malformed is not used.
+func TestBadStoredItemIsNotPassedOn(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	bad := f.rawItem(f.freeze(t), 4, f.trustees[4], 7)
+	dir, err := f.store.KeyStatementItemsDir(f.follow.storeAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveItem(filepath.Join(dir, "bad.dht-item"), bad); err != nil {
+		t.Fatal(err)
+	}
+	follower, _ := f.restart(t)
+	mustCheck(t, follower)
+	if _, held := follower.statementItems[statementItemKey(bad)]; held || len(follower.statementItems) != 1 {
+		t.Fatalf("%d items are held, the bad one = %v", len(follower.statementItems), held)
+	}
+}
+
 func TestEachRefreshTakesTheNextTurn(t *testing.T) {
 	f := newFixture(t)
 	f.adoptOne(t)
@@ -306,8 +357,7 @@ func TestEachRefreshTakesTheNextTurn(t *testing.T) {
 	}
 }
 
-// After a peer sends a new feed key, a record by the old one is not adopted,
-// also when it arrived first.
+// After a peer sends a new feed key, a record by the old one is not adopted.
 func TestKeyStatementFromAPeerIsAppliedBeforeARecord(t *testing.T) {
 	f := newFixture(t)
 	first, held, _ := f.adoptOne(t)
@@ -320,17 +370,16 @@ func TestKeyStatementFromAPeerIsAppliedBeforeARecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.deliver("p", encodeRecord(t, record)) {
-		t.Fatal("the record was not checked")
-	}
-	if candidate, _ := m.newest(); candidate == nil {
-		t.Fatal("the record is not a candidate")
-	}
 	newKey, rotation := f.putRotation(first.Hash())
-	if !m.deliverStatement("p", statementPayload(t, signedItem(t, rotation, f.operator, 2))) {
-		t.Fatal("the statement was not checked")
-	}
-	f.follow.storePeerStatements(m.recordMessages)
+	// Both wait. The statement came first, so it is checked first.
+	m.receivedStatement("p", statementPayload(t, signedItem(t, rotation, f.operator, 2)))
+	m.received("p", encodeRecord(t, record))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.run(ctx) }()
+	eventually(t, "the record is a candidate", func() bool { candidate, _ := m.newest(); return candidate != nil })
+	cancel()
+	<-done
 	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
 	if !bytes.Equal(f.follow.keySet.FeedKey, newKey.PublicKey()) || !bytes.Equal(m.feedKey, newKey.PublicKey()) {
 		t.Fatalf("the feed key is %s, want the new one", f.follow.keySet.FeedKeyStatus())

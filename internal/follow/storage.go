@@ -3,6 +3,7 @@ package follow
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -735,15 +736,22 @@ func (f *Follower) loadStatementItems() {
 		if err != nil || !statement.BelongsToFeed(f.address) {
 			continue
 		}
+		f.rememberStatement(statement)
+		// Until loadStatementFiles finds its file.
+		f.unsavedStatements[statement.StatementID()] = true
+		// Peers count an item that fails these checks as malformed, so it is
+		// not passed on. Whether the feed names the signer was checked before
+		// the item was saved.
+		signer := []ed25519.PublicKey{item.Key[:]}
+		if _, err := feed.AcceptStatementItem(item, f.address.RootHash, feed.StatementSigners{Operators: signer, Trustees: signer}); err != nil {
+			continue
+		}
 		f.statementItems[statementItemKey(item)] = feed.StatementItem{
 			Item:      item,
 			Statement: statement,
 			Signer:    append([]byte(nil), item.Key[:]...),
 			Kind:      statement.Kind,
 		}
-		f.rememberStatement(statement)
-		// Until loadStatementFiles finds its file.
-		f.unsavedStatements[statement.StatementID()] = true
 	}
 }
 

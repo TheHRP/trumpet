@@ -168,6 +168,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			Open:    openDHT,
 			Stdout:  stdout,
 		}); err != nil {
+			if cleanStop(ctx, err) {
+				return 0
+			}
 			fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
 			return 1
 		}

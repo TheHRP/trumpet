@@ -361,15 +361,18 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 	f.keyTurns++
 	if err != nil && len(result.KeySet.OperatorKey) != keys.PublicKeySize {
 		// The DHT fetch can fail before the resolver runs. The statements
-		// already held are still authoritative for this client, so resolve
-		// them rather than falling back to an older key set. A resolver
-		// result that is already valid (for example a fork with no unique
-		// feed key) is kept as it is.
+		// already held, and those found before the failure, are still
+		// authoritative for this client, so resolve them rather than falling
+		// back to an older key set. A resolver result that is already valid
+		// (for example a fork with no unique feed key) is kept as it is.
 		root := f.root
 		if !f.haveRoot && len(result.Root.Bytes()) > 0 && keys.VerifyRootStatement(f.address, result.Root.Bytes()) {
 			root = result.Root
 		}
 		if len(root.Bytes()) > 0 {
+			for _, item := range result.StatementItems {
+				held = append(held, keys.ObservedStatement{Statement: item.Statement, FirstSeen: now})
+			}
 			fallback := keys.ResolveKeySet(root, held, now)
 			if fallback.OK() {
 				result.KeySet = fallback
