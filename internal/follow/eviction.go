@@ -274,22 +274,41 @@ func sumBytes(entries []place.EvictionRecord) (total int64) {
 }
 
 // replacementVerified reports whether every piece of the replacement has passed
-// its check, it has the size in its add entry, and it is served.
+// its check, it is known to have the size in its add entry, and it is served.
 func (h *holder) replacementVerified(replacement index.Dataset) bool {
 	id := replacement.DatasetID
 	record, _ := h.state.Dataset(id)
-	return record.Complete && h.seeding[id] && !h.damaged[id] && h.checkReplacementSize(replacement) == nil
+	if !record.Complete || !h.seeding[id] || h.damaged[id] {
+		return false
+	}
+	size, err := h.torrentSize(id)
+	return err == nil && size == replacement.Size
+}
+
+// torrentSize returns the total size of the files that a dataset's torrent names.
+// The file in torrents/ is a cache: when it is lost, the open torrent answers.
+func (h *holder) torrentSize(id string) (int64, error) {
+	if metadata, err := h.store.LoadDatasetTorrent(id); err == nil {
+		if size, err := store.CheckDatasetTorrent(id, metadata); err == nil {
+			return size, nil
+		}
+	}
+	torrent, found, err := h.client.Metadata(datasetInfoHash(id))
+	if err == nil && !found {
+		err = swarm.ErrTorrentNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	return store.CheckDatasetTorrent(id, torrent.Metadata)
 }
 
 // checkReplacementSize refuses a replacement that is smaller than its add entry
 // says: more would be evicted than it needs. A larger one is no dataset of the
-// feed at all. The error is nil also while its metadata is not here yet.
+// feed at all. The error is nil also while its metadata is not here yet, so nil
+// does not verify a replacement.
 func (h *holder) checkReplacementSize(replacement index.Dataset) error {
-	metadata, err := h.store.LoadDatasetTorrent(replacement.DatasetID)
-	if err != nil {
-		return nil
-	}
-	if size, err := store.CheckDatasetTorrent(replacement.DatasetID, metadata); err == nil && size != replacement.Size {
+	if size, err := h.torrentSize(replacement.DatasetID); err == nil && size != replacement.Size {
 		return fmt.Errorf("%w: it holds %d bytes, not the %d in its add entry, so nothing is evicted for it", errBadTorrent, size, replacement.Size)
 	}
 	return nil

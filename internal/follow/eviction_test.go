@@ -805,6 +805,56 @@ func smallReplacement(t *testing.T, cached bool) {
 	wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "nothing is evicted for it")
 }
 
+// The file in torrents/ is lost while a complete replacement waits. The open torrent
+// still tells its size, and without that nothing is evicted for it.
+func TestReplacementWhoseTorrentFileIsLost(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		tooSmall bool
+		openErr  error
+		evicts   bool
+	}{
+		{name: "right size", evicts: true},
+		{name: "smaller than its entry", tooSmall: true},
+		{name: "size unknown", openErr: errors.New("no metadata")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newHoldFixture(t, 14)
+			peers := f.peers(6)
+			v, worst := f.full(evictionBudget)
+			for _, peer := range peers[4:] {
+				f.check(peer.StopSeeding(datasetInfoHash(worst)))
+			}
+			better := f.better(holdSize - 100)
+			v.follow(f.datasets)
+			v.wantWaiting(worst, better.DatasetID)
+
+			for _, peer := range peers[4:] {
+				_, err := peer.Seed(context.Background(), filepath.Join(f.root, f.name(worst)), holdPiece)
+				f.check(err)
+			}
+			f.clock.Advance(maxEvictionRetry)
+			v.audit()
+			f.check(os.Remove(filepath.Join(v.dir, "torrents", better.DatasetID+".torrent")))
+			if test.tooSmall {
+				f.datasets[len(f.datasets)-1].Size = holdSize
+			}
+			v.client.metadataErr = test.openErr
+			v.follow(f.datasets)
+			if got := v.evictions(); slices.Equal(got, []string{worst}) != test.evicts || !test.evicts && len(got) != 0 {
+				t.Errorf("evicted %v, want an eviction of %s: %v\nwaits: %q", got, worst, test.evicts, v.reasons(EventEvictionWaits))
+			}
+			if !test.evicts && !v.serves(worst) {
+				t.Error("the victim is not served")
+			}
+			if test.openErr != nil {
+				wantReason(t, v.reasons(EventEvictionWaits), worst, "replacement not yet downloaded and verified")
+			}
+		})
+	}
+}
+
 // The volunteer's own drop ends the check. It is no problem, and no eviction.
 func TestDropEndsTheStopAndCheck(t *testing.T) {
 	t.Parallel()
