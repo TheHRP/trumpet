@@ -58,6 +58,8 @@ flowchart LR
 | **Box keeper**, three to start with | Runs one ballot box: takes statements from voters, answers each with a promise, and publishes them in a feed of their own | The feed's keys as today, and a box keeper key for promises |
 | **Anyone** | Follows the ballot boxes, checks them, counts | Nothing |
 
+A majority of keepers is more than half of them, which is 3 of 5. It has nothing to do with a feed's trustees.
+
 An **assembly** is the voters that one set of keepers keeps a list for. An unsigned assembly file names the keepers' keys and, for each ballot box, the feed and its box keeper's key. Its hash is the Assembly ID, as a root statement's hash is a feed's identity. Everything a count uses must verify back to that hash.
 
 ### The files
@@ -86,10 +88,10 @@ brass-delegation 1
 assembly=<Assembly ID> voter=<key name> sequence=<n> topic=<label> delegate=<key name or none> until=<Unix seconds>
 
 brass-promise 1
-file=<SHA-256 of the whole signed file> box=<the box's root Statement ID> head=<entry hash>
+file=<SHA-256 of the whole signed file> box=<the box's root Statement ID> head=<entry hash or none>
 
 brass-close 1
-vote=<Vote ID> cutoff=<the box's root Statement ID>,<entry hash> cutoff=... cutoff=...
+vote=<Vote ID> cutoff=<the box's root Statement ID>,<entry hash or none> cutoff=... cutoff=...
 ```
 
 | File | Signed by | Lives in | About |
@@ -205,8 +207,8 @@ There is no trusted clock, so **nothing can prove that a ballot was in time**. S
 - The vote statement carries `closes`, a time. It is an announcement, not something a program enforces alone.
 - After that time the keepers sign a **closing statement**. It names one **cutoff** in each ballot box: the last entry that counts, quoted by its hash, as a freeze does. A majority of keepers must sign the same statement.
 - **A keeper signs only what their own program saw.** Each keeper's program follows the boxes and records when it first held each entry, on its own clock. A keeper signs a proposed closing statement only if their program held every named cutoff before `closes`, and held nothing later in that box more than one hour before `closes`. One keeper drafts, the others check against their own records.
-- A box whose keeper vanished gets its last entry as the cutoff.
-- Two different closing statements for one vote, each with a majority, mean that at least one keeper signed both. The vote is then **disputed**: a count prints both results and names the keepers who signed twice.
+- A box whose keeper vanished gets its last entry as the cutoff. A box with no entry at all gets `none` in place of an entry hash and counts as empty, so a box keeper who publishes nothing cannot keep a vote open. A promise from such a box has `head=none`.
+- Two different closing statements for one vote, each with a majority, mean that at least one keeper signed both. The vote is then **disputed**. A count uses every closing statement it is given or finds in the boxes, prints a result for each, and names the keepers who signed more than one. A second closing statement that nobody has published yet cannot be counted. Once someone shows it, it is proof against those keepers, and every count made from then on says "disputed".
 - If the keepers never sign, the vote never closes. Anyone can still make a provisional count.
 
 **Who can cheat at the deadline.**
@@ -223,7 +225,9 @@ LiquidFeedback's authors name the same two problems for a decentralized version:
 
 ### 5. Counting
 
-A count takes the assembly file, one vote statement, the voter list it pins, one closing statement and each box's log up to its cutoff. It uses nothing else, and no clock.
+A count takes the assembly file, one vote statement, the voter list it pins, every closing statement for that vote and each box's log. It uses nothing else, and no clock. With one valid closing statement the steps below give the result. With none, they give a provisional count on the logs as they are. With two or more different ones, the vote is disputed, and the steps run once for each.
+
+A vote statement opens nothing if an option is named `none` or `abstain`, or if two options have the same label. Those two words always mean what the ballot sketch says.
 
 1. **Collect.** Take every ballot and delegation file in a dataset that a box added at or before that box's cutoff. The same bytes in several boxes are one file. A box's cutoff is the one that the closing statement gives for that box's root Statement ID; a closing statement that does not name every box of the assembly exactly once closes nothing.
 2. **Drop** a statement if any of these holds: it does not parse; its sequence is not a decimal number from 1 upward with no leading zero; its signature does not verify against the public key file of its `voter`; its voter is not on the pinned list; it is a ballot for another vote; its choice is not one of the vote's options, `abstain` or `none`; it is a delegation for another assembly or another topic; it delegates to its own voter.
@@ -235,6 +239,8 @@ A count takes the assembly file, one vote statement, the voter list it pins, one
    - Otherwise, if that delegation is expired, the vote is not cast.
    - Otherwise move to the delegate. If the delegate is not on the list, the vote is not cast. If the path has been at this delegate before, it is a loop and the vote is not cast.
 6. **Report** for each voter the path and where it ended; for each option, `abstain` and not cast, the number of voters; and for each ballot the number of votes it carries. The numbers add up to the size of the list.
+
+A program need not walk every path from its start. It can work out where each voter's vote ends once, reuse that for everyone who delegates to them, and print the next step and the end in place of the whole path. The result is the same. The worked example prints whole paths, which is fine for 13 voters and not for 100,000 in one chain.
 
 The rule names no winner. A vote on two options ends in two numbers, and a tie stays a tie. What majority is needed is for the question text to say and for people to read.
 
@@ -297,7 +303,7 @@ Ben's ballot carries three votes and dee's two.
 - With three boxes, a volunteer who follows all of them stores three times this. At 100,000 voters, that is 4.4 GB for the lists, one full vote and one delegation each, and 1.7 GB more for each further vote.
 - A dataset holds at most 10,000 files, so 100,000 ballots need at least ten datasets. The 10 GB size cap is far away.
 - Checking one composite signature took 0.14 ms in TOOT-159's measurement, so 100,000 ballots take about 14 seconds on that machine.
-- Each `publish` run with new files adds at least two entries to the index, one for the dataset and one for its catalog, and in the TOOT-159 design one signature for the run: about 6 kB. A box that publishes every hour for two weeks adds about 2 MB to its index.
+- Each `publish` run with new files adds at least two entries to the index, one for the dataset and one for its catalog, and in the TOOT-159 design one signature for the run: about 6 kB. Each index version is also padded to a whole 16 KiB piece, which costs 8 KiB on average. A box that publishes every hour for two weeks adds about 5 MB to its index.
 
 **What does not scale.** Every voter connects to each box keeper's program. A few hundred voters are no load. At 100,000, a rush in the last hour before the close would overwhelm one machine on a home line. Passing statements from peer to peer would spread that load. It is not designed here.
 

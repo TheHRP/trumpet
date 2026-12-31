@@ -186,23 +186,25 @@ Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ba
 | --- | --- |
 | **Assembly** | The voters that one set of keepers keeps a voter list for. The club or co-op behind it is a group in the everyday sense; the thing the files name is the assembly. |
 | **Assembly ID** | SHA-256 of the unsigned assembly file, which names the keepers' keys and each ballot box by its root Statement ID. Everything a count uses verifies back to it. |
-| **Keeper** | One of the parties, five to start with, who sign each voter list, open a vote and close it. Each act needs a majority. A keeper is not a trustee and uses no trustee key. |
+| **Keeper** | One of the parties, five to start with, who sign each voter list statement, open a vote and close it. Each act needs more than half of the keepers, which is 3 of 5. A keeper is not a trustee and uses no trustee key. |
 | **Voter** | A person whose voting key is on a vote's voter list. |
 | **Voting key** | The key a voter signs with, made for one assembly. It is never a family, module, feed, operator or trustee key. |
-| **Voter list** | The file that names every voting key that may vote, and the statement, signed by a majority of keepers, that pins one version of it. |
-| **Vote** | One question with fixed options and one topic, opened by a statement that a majority of keepers sign. It pins one version of the voter list. |
+| **Voter list** | The file that names every voting key that may vote, one key name on each line. |
+| **Voter list statement** | The statement, signed by more than half of the keepers, that pins one version of the voter list by its hash and names the version before it. |
+| **List ID** | The Statement ID of a voter list statement. A vote pins its voters by a List ID, never by the hash of the unsigned file. |
+| **Vote** | One question with fixed options and one topic, opened by a statement that more than half of the keepers sign. It pins one List ID. |
 | **Vote ID** | The Statement ID of the statement that opens a vote. |
 | **Topic** | A label that a vote carries and a delegation names. |
 | **Ballot** | A voter's signed choice in one vote: an option, `abstain`, or `none` to take an earlier ballot back. |
 | **Delegation** | A voter's signed statement that, on one topic and until a stated time, their vote follows another voter's. A later one that names `none` withdraws it. |
-| **Delegate** | The voter that a delegation names. |
+| **Delegate** | The key that a delegation names. If it is not on the vote's voter list, the delegation is a dead end. |
 | **Ballot box** | An ordinary open feed that an assembly names as a place where ballots and delegations count. |
 | **Box keeper** | The party that runs a ballot box: it takes statements from voters and publishes them in its feed. |
-| **Promise** | A box keeper's signed answer that it holds a signed statement file and that one of its next two index versions after a named entry will add it. It is proof against that box keeper only when the box's log has those two index versions without the file, or does not contain the named entry. It says nothing about a vote's cutoff. |
-| **Closing statement** | The statement, signed by a majority of keepers, that ends a vote. It names a cutoff in each ballot box. |
-| **Count** | The result of the counting rule for one vote: for each voter the path of their vote, and the totals. Anyone can make it again, and nothing signs it. |
+| **Promise** | A box keeper's signed answer that it holds a signed statement file and that one of its next two index versions after a named entry will add a dataset containing that file. It is proof against that box keeper only when the box's log has those two index versions and neither adds such a dataset, or when the log does not contain the named entry. It says nothing about a vote's cutoff. |
+| **Closing statement** | The statement, signed by more than half of the keepers, that ends a vote. For each ballot box it names the last entry that counts, by its hash, in the way a freeze names its cutoff. |
+| **Count** | The result of the counting rule for one vote: for each voter the path of their vote, the totals, and the votes each ballot carries. Anyone can make it again, and nothing signs it. |
 | **Provisional count** | A count made before a closing statement exists, on the ballot boxes as they are. |
-| **Not cast** | Said of a voter whose vote reaches no ballot: no ballot and no delegation, a withdrawn or expired delegation, a delegate who is not on the list, or a loop. It is not an abstention. |
+| **Not cast** | Said of a voter whose vote, followed along delegations, reaches no ballot: the path ends at someone with no ballot and no delegation in force, at a key that is not on the list, or in a loop. A withdrawn or expired delegation is not in force. It is not an abstention. |
 | **Votes carried** | The number of voters whose vote ends at one ballot, its own voter included. |
 
 ## Which word wins
