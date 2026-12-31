@@ -61,6 +61,10 @@ var (
 	followClock follow.Clock = follow.RealClock{}
 )
 
+// sizeDivisor makes the budget units, the smallest budget and the dataset size
+// cap smaller. Only the end-to-end test changes it, in its own build: see e2e.go.
+var sizeDivisor int64 = 1
+
 type followConfig struct {
 	address     string
 	budget      int64
@@ -250,6 +254,7 @@ func parseSpace(text string) (int64, error) {
 	case "T", "TB":
 		unit = 1_000_000_000_000
 	}
+	unit /= sizeDivisor
 	count, err := strconv.ParseUint(digits, 10, 63)
 	if err != nil || unit == 0 {
 		return 0, fmt.Errorf("--space %q is not a whole number with the unit G or T, such as 200G", text)
@@ -258,7 +263,7 @@ func parseSpace(text string) (int64, error) {
 		return 0, fmt.Errorf("--space %q is too large", text)
 	}
 	budget := int64(count) * unit
-	if budget < place.MinimumBudget {
+	if budget < place.MinimumBudget/sizeDivisor {
 		return 0, fmt.Errorf("--space %q is too small", text)
 	}
 	return budget, nil

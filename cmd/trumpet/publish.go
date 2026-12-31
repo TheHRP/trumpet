@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
+	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/publish"
 	"github.com/TheHRP/trumpet/internal/swarm"
@@ -57,6 +57,15 @@ var openDHT = func(ctx context.Context) (swarm.DHT, func(), error) {
 	}
 	return client, client.Close, nil
 }
+
+// openPublishClient and publishClock are replaceable by tests. A nil clock is the
+// system clock.
+var (
+	openPublishClient = func(dataDir string, port int) (swarm.Client, error) {
+		return swarm.NewClient(swarm.Config{DataDir: dataDir, Port: port})
+	}
+	publishClock publish.Clock
+)
 
 // publishSignalContext returns a context cancelled by the first interrupt
 // and restores the default signal action so a second interrupt terminates
@@ -219,7 +228,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		if *status {
-			if err := publish.PrintLeaveStatus(*workDir, time.Now, stdout, stderr); err != nil {
+			if err := publish.PrintLeaveStatus(*workDir, followClock.Now, stdout, stderr); err != nil {
 				fmt.Fprintf(stderr, "trumpet publish: %v\n", err)
 				return 1
 			}
@@ -282,12 +291,13 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			EntryPaths:  entryPaths,
 			NoSeed:      *noSeed,
 			FeedKeyPath: *feedKey,
+			Clock:       publishClock,
 			Stdout:      stdout,
 			Stderr:      stderr,
 		}
 		if !*noSeed {
 			options.ClientFactory = func() (swarm.Client, error) {
-				return swarm.NewClient(swarm.Config{DataDir: *workDir, Port: *port})
+				return openPublishClient(*workDir, *port)
 			}
 			options.SeedIndex = func(ctx context.Context, client swarm.Client, metadata []byte, infoHash [20]byte) error {
 				return publish.SeedIndex(ctx, client, *workDir, metadata, infoHash)
@@ -384,6 +394,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		KeyStatementPaths: append([]string(nil), keyStatements...),
 		Copy:              *copyMode,
 		NoSeed:            *noSeed,
+		SizeCap:           dataset.DefaultSizeCap / sizeDivisor,
 		Stdout:            stdout,
 		Stderr:            stderr,
 	})
@@ -437,6 +448,14 @@ func cleanStop(ctx context.Context, err error) bool {
 // serveOnline runs the online half. Only a cancelled context is a clean stop:
 // a real failure is returned even when an interrupt arrived meanwhile.
 func serveOnline(ctx context.Context, options publish.OnlineOptions) error {
+	if options.Clock == nil {
+		options.Clock = publishClock
+	}
+	if options.ClientFactory == nil {
+		options.ClientFactory = func() (swarm.Client, error) {
+			return openPublishClient(options.WorkDir, options.Port)
+		}
+	}
 	online, err := publish.OpenOnlineContext(ctx, options)
 	if cleanStop(ctx, err) {
 		return nil
