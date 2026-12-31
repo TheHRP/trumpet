@@ -40,6 +40,15 @@ func TestForkCommands(t *testing.T) {
 	ok("publish", "--export-head", file("head"), "--work-dir", file("old"))
 	ok("keys", "entry", "delete", "--dataset", dataset.DatasetID, "--head", file("head"), "--key", file("operator.key"), "--out", file("delete.entry"))
 	ok("publish", "--append", file("delete.entry"), "--work-dir", file("old"), "--no-seed")
+	// Three signatures alone do not say that a delete counts.
+	coSigned, err := index.NewDelete(cutoff, dataset.DatasetID, toot39Key(t, 1), toot39Key(t, 2), toot39Key(t, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toot39WriteFile(t, file("co-signed.entry"), coSigned.Encode(), 0o644)
+	if shown := ok("keys", "show", file("co-signed.entry")); !strings.Contains(shown, "valid: co-signed by 3 keys; it counts if") {
+		t.Errorf("keys show of a delete with three signatures:\n%s", shown)
+	}
 	for _, name := range []string{"operator.key", "feed.key"} {
 		if err := os.Remove(file(name)); err != nil {
 			t.Fatal(err)
