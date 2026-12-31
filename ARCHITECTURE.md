@@ -3440,6 +3440,8 @@ signature <52-character key name> <5397-character composite signature>
 
 All the rules for signature lines stay. A line whose key file the reader does not have cannot be checked, so it does not count.
 
+**From a name to a locator.** An item file and a swarm message hold the locator, and everything else holds the key name. A name cannot be turned into a locator, so code that asks whether an item belongs to a key looks it up in that key's public key file: `publish` through its feed key file, a follower through `keys/` in the index. `publish-state` keeps the key name, and beside it the locator, so that a saved record can still be matched when the cache or the DHT is gone.
+
 **The locator key** is a plain Ed25519 key that signs BEP 44 items and nothing else. Each composite key has one. Its signature shows which slot an item belongs to. It never authorizes anything. It is still a new signature by Ed25519 alone, and no exception we found in the NIST pages covers it after 2027. BEP 44 leaves no choice. So the honest claim is: everything that carries authority meets the rule, and the DHT envelope does not.
 
 **The private key file** holds three independent random seeds:
@@ -3470,7 +3472,7 @@ A signature line holds only its signer's name, so checking one offline needs tha
 | --- | ---: | --- |
 | `trumpet-root 1`, class `open` | 453 B | none: 453 B |
 | `trumpet-root 1`, 32-character class | 481 B | none: 481 B |
-| `trumpet-root 2`, fork, nine trustees, 32-character class | 909 B | none: 909 B |
+| `trumpet-root 2`, fork, nine trustees, 32-character class | 909 B, 967 B with `tail` | none: 909 B or 967 B |
 | `new-feed-key` | 309 B | 1: 5,770 B |
 | `freeze`, both keys | 438 B | 3: 16,821 B; 5: 27,743 B |
 | `veto` | 180 B | 1: 5,641 B |
@@ -3511,7 +3513,7 @@ after=<hash of the entry before the run> last=<hash of the run's last entry>
 **A cutoff or anchor inside a run.** Entries up to it count and later ones do not, as today. The signature can only be checked with the whole run, so the rest of the run has to stay available:
 
 - *After a freeze of the feed key*, the archive keeps the rest of that run in the log. Those entries are ignored, as they already are when only the operator key is frozen. It drops the runs after it and goes on from there. The new feed key's `after` still equals `feed-after`.
-- *In a fork*, the segment is cut at the cutoff and keeps the run's signature lines. The entries that were cut off go into `adopted/tail`, in the form of a segment without signature lines. The verifier uses them for one thing: to find the `last` hash of that run. They are not part of the fork's log. `publish --fork` writes the file whenever the run goes on after the cutoff. A tail that does not chain from the cutoff makes the index invalid. If a needed tail is missing, the signature of that run cannot verify and its entries do not count, which shows up when a follower [compares the fork with the log it holds](#fork-what-a-client-checks). In the version block the order is `adopted/root.txt`, `adopted/keys/`, `adopted/key-statements/`, `adopted/tail`, and then the same inwards for an older fork, which keeps its own tail.
+- *In a fork*, the segment is cut at the cutoff and keeps the run's signature lines. The entries that were cut off go into `adopted/tail`, in the form of a segment without signature lines. The verifier uses them for one thing: to find the `last` hash of that run. They are not part of the fork's log. The fork's root statement then has one more field after `cutoff`: `tail=<hash of the run's last entry>`. So the fork's address pins the tail, and every client reads the same log. With the field, `adopted/tail` must be there and must chain from the cutoff to that hash, or the index is invalid. Without the field, a tail file is not read. `keys root --fork-of` adds the field whenever the run goes on after the cutoff, and `publish --fork` refuses a root that lacks it then. In the version block the order is `adopted/root.txt`, `adopted/keys/`, `adopted/key-statements/`, `adopted/tail`, and then the same inwards for an older fork, which keeps its own tail.
 
 An honest publish and a thief's publish are never in the same run, because a run is one act of signing. So a cutoff inside a run is rare.
 
@@ -3631,7 +3633,7 @@ If instead **ML-DSA-65 is broken** and Ed25519 is not, nothing can be forged and
 | Option | Effect |
 | --- | --- |
 | A. Keep the rule | No change. After an Ed25519 break, a hidden freeze can lead to an erasure and a hidden veto to a false succession |
-| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because a freeze is in the slot of each of its signers. Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too, because `keys item` would reuse the existing item for an unchanged statement |
+| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because a freeze is in the slot of each of its signers. Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too. B therefore also changes `keys item`: for a statement it already made an item for, it writes that item again instead of taking a new sequence. Junk only decides whether the slot has answered. A real statement found in it still counts, so an honest signer who lost the old item can delay a wait but loses no freeze or veto |
 | B2. B, and a composite signature over each item's sequence | Also closes the gap that B leaves, below. Each statement item carries a second signature: about 12 carriers for a freeze instead of 6, and more than 12 for a replacement, so the limits rise |
 | C. All junk is "no answer" | One stolen trustee key could stop every erasure for good, which is why the rule exists |
 
@@ -3816,9 +3818,9 @@ When the tickets below are done, this section is worked into the ones it changes
 | [What a client accepts](#what-a-client-accepts), [Index-swarm record message](#index-swarm-record-message) | `version` instead of the sequence; the key `b`; 12,800 bytes |
 | [Private key files](#private-key-files) | Three seeds and a name |
 | [Entry encoding](#entry-encoding-one-signed-line-questions-1-2-and-11), [Segments](#segments-question-6), [The index torrent layout](#the-index-torrent-layout-question-7) | Runs, the run message and `keys/` |
-| [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/` and `adopted/tail` |
+| [Thresholds](#thresholds), [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/`, `adopted/tail` and the `tail` field of `trumpet-root 2` |
 | [Starting values](#starting-values) | The message limit; the index limit is no longer "above the measured 1M-entry index" for every feed |
-| [Layout](#layout-question-3) of the data directory, [the archive's working directory](#publish-inputs-and-the-archives-working-directory-question-10) | A cached key item beside `root-item`; `key.item` beside `root.item`; items with their carriers; `publish --keys` |
+| [Layout](#layout-question-3) of the data directory, [the archive's working directory](#publish-inputs-and-the-archives-working-directory-question-10) | A cached key item beside `root-item`; `key.item` beside `root.item`; items with their carriers; `publish --keys`; the locator in `publish-state` |
 
 The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 makes them, except where another ticket is named.
 
@@ -3828,7 +3830,7 @@ The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 mak
 | TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and a file that cannot be joined is junk | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
 | TOOT-71, succession | `waits` records a signer by key name, which has the same length; a new key needs its key file before its statement can take effect | The succession, veto and two-step vectors |
 | TOOT-73, emergency erase | `keys entry cosign` signs the run message; only a run of one can be an emergency erase; ten signature lines take 54,610 bytes | Entry 9 of the index vector; a co-signed run of two stays an ordinary delete |
-| TOOT-74, fork, archive side (merged) | `keys root` and `publish --fork` take public key files; the index gets `adopted/keys/`, and `adopted/tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
+| TOOT-74, fork, archive side (merged) | `keys root` and `publish --fork` take public key files; the index gets `adopted/keys/`, and `adopted/tail` with the root field `tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
 | TOOT-75, fork, volunteer side | Compares runs and their signature lines instead of single entries | Every fixture that holds a signed index |
 
 **Order of work.** Each ticket waits for the one before it, and TOOT-166 also waits for TOOT-73 and TOOT-75. The first release (TOOT-77) waits for all of TOOT-160 to TOOT-167. This design alone does not open the way to a release.
