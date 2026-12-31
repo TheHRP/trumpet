@@ -567,6 +567,10 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 			t.Errorf("staged replacement = %s", got)
 		}
 		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "discard the partial download")
+		// A restart tries a refused dataset again, with no pause.
+		if at := v.holder.state.ReplacementGivenUp(better.DatasetID); !at.IsZero() {
+			t.Errorf("given up at %v, want no pause", at)
+		}
 	})
 	// Complete, but still in the reserve, so it is erased at once and the next
 	// replacement gets the space.
@@ -580,6 +584,23 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 			t.Error("the unwanted replacement is still held")
 		}
 		wantReason(t, v.reasons(EventDatasetErased), better.DatasetID, "it was staged in the reserve")
+	})
+	// A newer index that is not here yet may want it again.
+	t.Run("complete, a newer index is known", func(t *testing.T) {
+		f, v, worst, better := stagedReplacement(t)
+		retire(f, better.DatasetID)
+		next := f.better(holdPiece) // it would fit in the reserve beside the first
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, outdated: func() bool { return true }})
+		v.settle()
+		v.wantWaiting(worst, better.DatasetID)
+		if slices.Contains(v.client.fetched, next.DatasetID) {
+			t.Error("another replacement was downloaded into the reserve")
+		}
+		v.follow(f.datasets)
+		v.wantWaiting(worst, next.DatasetID)
+		if slices.Contains(v.folders(), better.DatasetID) {
+			t.Error("the newest index does not want it, and it is still held")
+		}
 	})
 	// Its folder cannot be erased, but it is not served and does not keep its place.
 	t.Run("complete, not removable", func(t *testing.T) {

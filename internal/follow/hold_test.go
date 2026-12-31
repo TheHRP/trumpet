@@ -352,7 +352,7 @@ func (v *volunteer) checkBudget() {
 // further check with nothing to do reports.
 func (v *volunteer) follow(datasets []index.Dataset) {
 	v.f.t.Helper()
-	v.holder.check(context.Background(), heldLog{datasets: datasets})
+	v.holder.check(context.Background(), heldLog{datasets: datasets, outdated: func() bool { return false }})
 	v.settle()
 }
 

@@ -99,6 +99,9 @@ type holder struct {
 	// replacement that ends. Only a try that finds it set counts as failed. A hold step
 	// for a peer's newer index leaves it alone, so frequent publishing hides no try.
 	tryCounts bool
+	// replacementWaits is set while a complete replacement that this log does not want
+	// is kept, because a newer index may want it.
+	replacementWaits bool
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
 	// space from the datasets after them.

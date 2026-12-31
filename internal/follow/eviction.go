@@ -77,8 +77,8 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 
 	id := h.state.Replacement(h.feed)
 	replacement, staged := h.byID()[id]
-	if h.takenDown[id] {
-		return fetch, false // its download is ending, and then releaseReplacement gives it up
+	if h.takenDown[id] || h.replacementWaits {
+		return fetch, false // releaseReplacement gives it up when its download has ended, or the newer index is here
 	}
 	staged = staged && h.wanted[id] && !h.refused[id]
 	record, _ := h.state.Dataset(replacement.DatasetID)
@@ -309,8 +309,10 @@ func (h *holder) checkReplacementSize(replacement index.Dataset) error {
 // nothing new. It is then erased at once, complete or not: the reserve is only a
 // place to stage. This is no eviction, so no eviction rule applies. A complete one
 // that no longer needs the reserve, or that has too few holders, is an ordinary held
-// dataset instead. released asks for a new fill.
+// dataset instead, and one that a newer index may still want waits for that index.
+// released asks for a new fill.
 func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
+	h.replacementWaits = false
 	id := h.state.Replacement(h.feed)
 	if id == "" {
 		return false
@@ -334,6 +336,9 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		// Another feed may list it, it has left the reserve, or a rescue would only
 		// fetch it again.
 		h.setReplacement("")
+		return false
+	case here && complete && !wanted && h.log.outdated():
+		h.replacementWaits = true
 		return false
 	case !here && wanted:
 		if err := h.checkReplacementSize(replacement); err != nil {
@@ -374,7 +379,8 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
 		}
 	}
-	if listed && !dropped && !takenDown(replacement.Status) {
+	// One that is refused is not tried again before a restart, and then at once.
+	if listed && !dropped && !h.refused[id] && !takenDown(replacement.Status) {
 		if err := h.state.SetReplacementGivenUp(id, h.clock.Now()); err != nil {
 			h.problem(id, fmt.Errorf("record that it was given up: %w", err))
 		}
