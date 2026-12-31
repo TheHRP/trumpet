@@ -418,7 +418,7 @@ Both keep ballots secret, so neither is a base for this design. Both say things 
 
 | Who or what | What limits it | What remains |
 | --- | --- | --- |
-| **A dishonest box keeper** | It cannot forge or alter a statement. The other boxes take what it leaves out. A promise it breaks is proof against it | It can refuse, stop publishing or publish after the cutoff, all without leaving proof. It learns which address sent which voter's statement |
+| **A dishonest box keeper**, the ticket's "collector" | It cannot forge or alter a statement. The other boxes take what it leaves out. A promise it breaks is proof against it | It can refuse, stop publishing or publish after the cutoff, all without leaving proof. It learns which address sent which voter's statement |
 | **All box keepers together** | Nothing inside the design | They can leave any voter out. Those voters hold their signed statements and can show them, but not that they were in time |
 | **A dishonest list keeper**: a majority of keepers who sign a false list | Every version is public, and `diff` shows which keys changed, though not whose they are. A vote pins one version | They choose the voters, so they choose the result. Only a new assembly with other keepers helps |
 | **Fake voters**: one person, many keys | The keepers' vetting. Each voter can check the keys of the people they have met | Nothing technical. A key that a keeper was fooled into listing votes like any other, and the list alone does not show it |
