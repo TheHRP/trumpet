@@ -161,3 +161,34 @@ func (f *Follower) ignoreNewEntries(log *index.Log) {
 		return !held || known && at.After(since)
 	})
 }
+
+// forgetNeverCounted takes the mark of a freeze from the adds that this client first
+// saw no earlier than that freeze. They never counted here, so no copy on disk can
+// come from them, and the hold step must not act on them: another followed feed may
+// have deleted the dataset. held is a copy of the held index.
+func (f *Follower) forgetNeverCounted(held *index.DirectoryVerification) {
+	if !slices.ContainsFunc(held.Log.EntryInfo, func(entry index.LogEntry) bool { return entry.Frozen }) {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seen, _, err := f.opts.Store.LoadFirstSeenSnapshot(f.now())
+	if err != nil {
+		return // what cannot be told apart stays held
+	}
+	fork := f.forkSince(held.KeyStatements, seen)
+	held.Log.EntryInfo = slices.Clone(held.Log.EntryInfo)
+	for i := range held.Log.EntryInfo {
+		entry := &held.Log.EntryInfo[i]
+		at, known := seen[entryFirstSeenKey(entry.Hash)]
+		if entry.Frozen && slices.ContainsFunc(entry.FrozenBy, func(id string) bool {
+			since, ok := seen[statementFirstSeenKey(id)]
+			if !ok && held.Root.IsFork() {
+				since = fork // a freeze of the old feed that came with the fork
+			}
+			return !since.IsZero() && (!known || !at.Before(since))
+		}) {
+			entry.Frozen = false
+		}
+	}
+}

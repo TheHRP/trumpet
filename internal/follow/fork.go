@@ -181,6 +181,9 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	set := keys.ResolveKeySet(verification.Root, old.heldObserved(), now)
 	if set.OK() && !set.Forked && set.NamesFeedKey() && keySetContains(set, verification.KeySet) {
 		old.keySet, old.haveKeySet = set, true
+	} else if len(set.Freezes) > 0 {
+		// The index's own keys decide then, but a freeze counts all the same.
+		old.keySet, old.haveKeySet = verification.KeySet.WithFreezes(set.Freezes), true
 	}
 	held := old.currentHeld()
 	if !held.Log.OK() {

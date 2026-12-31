@@ -159,23 +159,32 @@ func (k KeySet) HasFeedKey() bool {
 	return len(k.FeedKey) == PublicKeySize
 }
 
-// NamesFeedKey reports whether key history names a feed key, frozen or not.
+// NamesFeedKey reports whether key history names a feed key, frozen or not. A
+// freeze can cut even the first statement that named one, so any freeze in force
+// counts too: a key set with a freeze never gives way to an older one without it.
 func (k KeySet) NamesFeedKey() bool {
-	return k.HasFeedKey() || len(k.FeedKeyHistory) > 0
+	return k.HasFeedKey() || len(k.FeedKeyHistory) > 0 || len(k.Freezes) > 0
 }
 
 // Cuts reports whether a freeze takes the effect from statement: a frozen
 // operator key signed it, for a place after the statement the freeze hangs from.
 func (k KeySet) Cuts(statement Statement) bool {
-	return cutBy(k.Freezes, statement) != ""
+	return len(cutBy(k.Freezes, statement)) > 0
+}
+
+// CutFeedKey is a feed key that a cut statement names.
+type CutFeedKey struct {
+	Key ed25519.PublicKey
+	// Freezes has the Statement IDs of the freezes that cut the statement.
+	Freezes []string
 }
 
 // CutFeedKeys returns the feed keys that the statements a freeze cut name.
-func (k KeySet) CutFeedKeys() []ed25519.PublicKey {
-	var cut []ed25519.PublicKey
+func (k KeySet) CutFeedKeys() []CutFeedKey {
+	var cut []CutFeedKey
 	for _, ignored := range k.Ignored {
-		if ignored.Authorized && k.Cuts(ignored.Statement) {
-			cut = append(cut, ignored.Statement.FeedKey)
+		if by := cutBy(k.Freezes, ignored.Statement); ignored.Authorized && len(by) > 0 {
+			cut = append(cut, CutFeedKey{Key: ignored.Statement.FeedKey, Freezes: by})
 		}
 	}
 	return cut
@@ -205,17 +214,17 @@ func (k KeySet) frozenFeedKey(public ed25519.PublicKey) bool {
 	return slices.ContainsFunc(k.Freezes, func(freeze KeyFreeze) bool { return !freeze.Operator && bytes.Equal(freeze.Key, public) })
 }
 
-// cutBy returns the Statement ID of a freeze that cuts statement, or "".
-func cutBy(freezes []KeyFreeze, statement Statement) string {
+// cutBy returns the Statement IDs of the freezes that cut statement.
+func cutBy(freezes []KeyFreeze, statement Statement) (ids []string) {
 	if statement.Kind != KindNewFeedKey {
-		return ""
+		return nil
 	}
 	for _, freeze := range freezes {
 		if freeze.Operator && statement.Sequence >= freeze.Statement.Sequence && statement.CheckSignatures().Contains(freeze.Key) {
-			return freeze.StatementID
+			ids = append(ids, freeze.StatementID)
 		}
 	}
-	return ""
+	return ids
 }
 
 // FeedKeyNamed is an alias for HasFeedKey.
@@ -415,7 +424,7 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			} else if candidate.statement.Previous != previousID {
 				continue
 			}
-			if cutBy(set.Freezes, candidate.statement) != "" && !builtOn[place{candidate.id, sequence}] {
+			if set.Cuts(candidate.statement) && !builtOn[place{candidate.id, sequence}] {
 				continue
 			}
 			links = append(links, candidate)
@@ -448,7 +457,7 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			// Recognised and reported as "not applied yet" by classify.
 			continue
 		}
-		if cutBy(set.Freezes, link.statement) != "" {
+		if set.Cuts(link.statement) {
 			continue
 		}
 
@@ -484,8 +493,8 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			reason := "new feed key: not part of the valid key history"
 			freeze := cutBy(set.Freezes, candidate.statement)
 			switch {
-			case freeze != "":
-				reason = fmt.Sprintf("new feed key: signed by an operator key that freeze %s froze before sequence %d", freeze, candidate.sequence)
+			case len(freeze) > 0:
+				reason = fmt.Sprintf("new feed key: signed by an operator key that freeze %s froze before sequence %d", freeze[0], candidate.sequence)
 			case forked[candidate]:
 				reason = fmt.Sprintf("new feed key: fork in key history at sequence %d", candidate.sequence)
 			case candidate.sequence == 1 && candidate.statement.Previous != rootID:

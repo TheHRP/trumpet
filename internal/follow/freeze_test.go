@@ -916,3 +916,183 @@ func TestOneShotUnderAFrozenFeedKey(t *testing.T) {
 		t.Fatalf("CheckOnce = %v, want ErrFeedKeyFrozen", err)
 	}
 }
+
+// freezeFromTheRoot freezes the operator key from the root statement on, so it also
+// cuts the statement that named the first feed key.
+func (f *fixture) freezeFromTheRoot(after string) keys.Statement {
+	f.t.Helper()
+	freeze, err := keys.NewFreezeStatement(f.root.StatementID(), 1, f.root.StatementID(), nil, "", f.operator.PublicKey(), after)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		freeze = freeze.AddSignature(trustee)
+	}
+	return freeze
+}
+
+// No feed key is left then. An index on disk, which lacks the freeze, must not bring
+// one back: not in a one-shot copy, not in a check, and not when a fork is compared.
+func TestAFreezeThatCutsTheFirstFeedKeyIsKept(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	infoHash := f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	mustCheck(t, f.follow)
+	f.putFreeze(f.freezeFromTheRoot(entries[1].Hash()))
+	nothingCounts := func(what string, log index.Log) {
+		t.Helper()
+		if len(log.EntryInfo) != 3 {
+			t.Fatalf("%s: %d entries, want 3", what, len(log.EntryInfo))
+		}
+		for _, entry := range log.EntryInfo {
+			if entry.OK() || !entry.Frozen {
+				t.Errorf("%s: entry %d counts = %v, frozen = %v", what, entry.Position, entry.OK(), entry.Frozen)
+			}
+		}
+	}
+	follower, _ := f.restart(t)
+	result, err := follower.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nothingCounts("one-shot copy", result.Log)
+
+	result = mustCheck(t, follower)
+	requireHeld(t, follower, infoHash)
+	if got := completedCheck(result, nil, infoHash); !got.Equal(result.Now) {
+		t.Errorf("the check completed at %v, want %v", got, result.Now)
+	}
+	held, _ := follower.CurrentIndex()
+	nothingCounts("held index", held.Log)
+
+	old, err := follower.readHeldFeed(f.address.String(), f.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nothingCounts("old feed of a fork", old.Log)
+
+	// Without the DHT the stored freeze is enough.
+	f.dht.SetFault(errors.New("the DHT is out of reach"))
+	follower, _ = f.restart(t)
+	if result, err = follower.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy")); err != nil {
+		t.Fatal(err)
+	}
+	nothingCounts("one-shot copy without the DHT", result.Log)
+}
+
+// A held feed whose key history forked is read with its freezes too.
+func TestAForkedOldFeedIsReadWithItsFreeze(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	mustCheck(t, f.follow)
+	_, second := f.rotation(entries[0].Hash())
+	rival, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.statement.StatementID(), f.trustees[0].PublicKey(), entries[1].Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeze, err := keys.NewFreezeStatement(f.root.StatementID(), 3, second.StatementID(), nil, "", f.operator.PublicKey(), entries[1].Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		freeze = freeze.AddSignature(trustee)
+	}
+	if err := f.follow.acceptStatements(nil, []keys.Statement{second, rival.AddSignature(f.operator), freeze}, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	old, err := f.follow.readHeldFeed(f.address.String(), f.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry := old.Log.EntryInfo[2]; entry.OK() || !entry.Frozen {
+		t.Fatalf("the frozen delete counts = %v, frozen = %v", entry.OK(), entry.Frozen)
+	}
+}
+
+// The client follows two feeds. Feed B deletes a dataset that feed A lists only with
+// an add by A's frozen feed key.
+func TestAFrozenAddAndTheDeleteOfAnotherFeed(t *testing.T) {
+	setup := func(t *testing.T) (f *orderFixture, v *volunteer, b *holder, junk index.Dataset, hold func(*Follower) heldLog) {
+		f = newOrderFixture(t, 2) // the second add is the thief's
+		v = f.volunteer(1, roomForAll)
+		b = v.second(roomForAll)
+		return f, v, b, f.datasets[1], func(follower *Follower) heldLog {
+			t.Helper()
+			held, ok := follower.CurrentIndex()
+			if !ok {
+				t.Fatal("no index is held")
+			}
+			follower.forgetNeverCounted(&held)
+			log, ok := newHeldLog(held.Log, f.clock.Now())
+			if !ok {
+				t.Fatal("the log is not authorized")
+			}
+			log.outdated = func() bool { return false }
+			log.maybeOutdated = log.outdated
+			return log
+		}
+	}
+	checked := func(f *orderFixture, status index.DatasetStatus, dataset index.Dataset) heldLog {
+		log := withStatus(status, dataset)
+		log.checked = f.clock.Now()
+		return log
+	}
+
+	t.Run("an add that never counted has no effect", func(t *testing.T) {
+		f, v, b, junk, hold := setup(t)
+		k := f.keys
+		cutoff := f.entries[0].Hash()
+		k.publish(k.versionDir(1), k.log(t, f.entries[:1]), 1)
+		mustCheck(t, k.follow)
+		k.clock.Advance(time.Hour)
+		k.putFreeze(k.freezeAfter(cutoff, "", 3))
+		mustCheck(t, k.follow)
+		// In the same second, as when a new client gets both at once, the archive goes on from its head
+		// with a new feed key, and the ignored add stays.
+		next, second := k.putRotation(f.entries[1].Hash())
+		copyTree(t, k.versionDir(1), k.versionDir(2))
+		k.publishIndex(k.versionDir(2), []keys.Statement{k.statement, second}, k.log(t, f.entries[:1], f.entries[1:]), 1, next)
+		mustCheck(t, k.follow)
+
+		v.checkFeed(v.holder, withStatus(index.StatusListed))
+		v.checkFeed(b, checked(f, index.StatusListed, junk))
+		v.wantHeld(junk.DatasetID)
+		deleted := checked(f, index.StatusDeleted, junk)
+		v.checkFeed(b, deleted)
+		v.wantQuarantined(junk.DatasetID)
+		held, _ := k.follow.CurrentIndex()
+		if entry := held.Log.EntryInfo[1]; !entry.Frozen {
+			t.Fatal("feed A's index does not have the frozen add")
+		}
+		v.checkFeed(v.holder, hold(k.follow))
+		if v.count(EventDatasetRestored) != 0 {
+			t.Error("the frozen add brought the dataset back")
+		}
+		f.clock.Advance(30 * day)
+		v.checkFeed(v.holder, hold(k.follow))
+		v.checkFeed(b, checked(f, index.StatusDeleted, junk))
+		if v.onDisk(junk.DatasetID) || v.count(EventDatasetRestored) != 0 {
+			t.Errorf("feed B's delete did not end; events: %+v", v.events)
+		}
+	})
+
+	t.Run("a copy from before the freeze stays", func(t *testing.T) {
+		f, v, b, junk, hold := setup(t)
+		k := f.keys
+		k.publish(k.versionDir(1), k.log(t, f.entries), 1)
+		mustCheck(t, k.follow)
+		v.checkFeed(b, withStatus(index.StatusListed))
+		v.checkFeed(v.holder, hold(k.follow))
+		v.wantHeld(f.datasets[0].DatasetID, junk.DatasetID)
+		deleted := checked(f, index.StatusDeleted, junk)
+		v.sees(deleted, junk.DatasetID)
+		v.checkFeed(b, deleted)
+		f.clock.Advance(40 * day) // B's wait is long over when the freeze arrives
+		k.clock.Advance(time.Hour)
+		k.putFreeze(k.freezeAfter(f.entries[0].Hash(), "", 3))
+		mustCheck(t, k.follow)
+		v.checkFeed(v.holder, hold(k.follow))
+		v.checkFeed(b, checked(f, index.StatusDeleted, junk))
+		v.wantHeld(f.datasets[0].DatasetID, junk.DatasetID)
+		v.wantNothingErased()
+	})
+}

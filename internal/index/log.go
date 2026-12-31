@@ -81,6 +81,9 @@ type LogEntry struct {
 	Reason          string
 	// Frozen is set on an ignored entry that would count without a freeze.
 	Frozen bool
+	// FrozenBy has the Statement IDs of the freezes that a frozen entry is ignored
+	// for, also of one whose cutoff is not in the log.
+	FrozenBy []string
 
 	// signer is the feed or operator key whose signature the entry rests on.
 	signer ed25519.PublicKey
@@ -632,20 +635,31 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 			if entry.Kind == KindAdd {
 				status.signer = feedKeyAtLogPosition(terms, position)
 			}
+			var by []keys.KeyFreeze
 			for _, freeze := range freezes {
 				if freeze.position < position && status.signedBy(freeze.KeyFreeze) {
-					status.freeze(fmt.Sprintf("%s: signed after the cutoff of a freeze of its key", entry.Kind))
-					break
+					by = append(by, freeze.KeyFreeze)
 				}
+			}
+			if len(by) > 0 {
+				for _, freeze := range log.UnplacedFreezes {
+					if status.signedBy(freeze) {
+						by = append(by, freeze)
+					}
+				}
+				status.freeze(fmt.Sprintf("%s: signed after the cutoff of a freeze of its key", entry.Kind), by)
 			}
 		} else {
 			status.Ignored = true
 			status.Reason = reason
 			// A freeze of the operator key also takes back the feed keys it named later.
-			signers := entry.Signers()
-			status.Frozen = entry.Kind == KindAdd && len(signers) == 1 && slices.ContainsFunc(cut, func(key ed25519.PublicKey) bool {
-				return publicKeyBytesEqual(signers[0], key)
-			})
+			if signers := entry.Signers(); entry.Kind == KindAdd && len(signers) == 1 {
+				for _, named := range cut {
+					if publicKeyBytesEqual(signers[0], named.Key) {
+						status.Frozen, status.FrozenBy = true, append(status.FrozenBy, named.Freezes...)
+					}
+				}
+			}
 		}
 		if status.Ignored {
 			log.Ignored = append(log.Ignored, status.ignoredEntry())
@@ -670,8 +684,12 @@ func (e LogEntry) ignoredEntry() IgnoredEntry {
 	}
 }
 
-func (e *LogEntry) freeze(reason string) {
+func (e *LogEntry) freeze(reason string, freezes []keys.KeyFreeze) {
 	e.Authorized, e.Ignored, e.Frozen, e.Reason = false, true, true, reason
+	e.FrozenBy = nil
+	for _, freeze := range freezes {
+		e.FrozenBy = append(e.FrozenBy, freeze.StatementID)
+	}
 }
 
 // signedBy reports whether the entry rests on the key that freeze names.
@@ -754,8 +772,9 @@ func (l *Log) IgnoreNew(isNew func(entryHash string, freeze keys.KeyFreeze) bool
 	l.Ignored = nil
 	for i := range l.EntryInfo {
 		status := &l.EntryInfo[i]
-		if slices.ContainsFunc(l.unplacedFreezes(i+1), func(freeze keys.KeyFreeze) bool { return isNew(status.Hash, freeze) }) {
-			status.freeze(fmt.Sprintf("%s: new since a freeze of its key whose cutoff is not in this log", status.Entry.Kind))
+		unplaced := l.unplacedFreezes(i + 1)
+		if slices.ContainsFunc(unplaced, func(freeze keys.KeyFreeze) bool { return isNew(status.Hash, freeze) }) {
+			status.freeze(fmt.Sprintf("%s: new since a freeze of its key whose cutoff is not in this log", status.Entry.Kind), unplaced)
 		}
 		if status.Ignored {
 			l.Ignored = append(l.Ignored, status.ignoredEntry())
