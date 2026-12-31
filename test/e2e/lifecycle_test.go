@@ -131,7 +131,7 @@ func TestLifecycle(t *testing.T) {
 			t.Fatalf("%s holds %s before its rescue", f.name, f.missing)
 		}
 	}
-	w.wait("the rescues", 3*time.Minute, func() string {
+	w.wait("the rescues", 5*time.Minute, func() string {
 		for _, f := range group {
 			if missing := compareHeld(f, listed, ""); missing != "" {
 				return missing

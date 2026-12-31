@@ -228,15 +228,16 @@ func (w *world) launch(name string, args ...string) *process {
 		if err != nil {
 			w.t.Fatal(err)
 		}
-		w.t.Cleanup(func() { log.Close() })
 		p.log = log
 	}
 	if err := p.command.Start(); err != nil {
+		p.log.Close()
 		w.t.Fatalf("start %s: %v", name, err)
 	}
 	w.processes = append(w.processes, p)
 	go func() {
 		_ = p.command.Wait()
+		p.log.Close() // a nil file only returns an error
 		close(p.done)
 	}()
 	return p
