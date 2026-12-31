@@ -9,7 +9,7 @@ The complete files of the worked example in [ARCHITECTURE.md](../../../ARCHITECT
 | `index/` | The payload of index version 2, without its two zero-filled `padding/` files |
 | `index-version-2.txt` | The index-version statement |
 | `feed-key-1.private.txt` | A private key file |
-| `record.dht-item`, `keys.dht-item` | Ready-to-put items: the record with its carriers, and the key item |
+| `root.dht-item`, `keys.dht-item`, `record.dht-item` | Ready-to-put items: the root item, and the key item and the record with their carriers |
 | `freeze/` | A freeze of feed key 1 after entry 1, and trustee 1's item for it |
 | `check-signature.sh` | Checks one signature of a statement with OpenSSL 3.5 or later |
 

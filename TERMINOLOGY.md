@@ -131,8 +131,8 @@ Defined in ARCHITECTURE.md under [Post-quantum signatures](ARCHITECTURE.md#post-
 | **Composite signature** | The signatures of both halves of a composite key over one message. It is valid only if both are. |
 | **Key name** | SHA-256 of the first two lines of a public key file, 52 characters in base32. Statements, entries and people use it to name a key. |
 | **Public key file** | The text file with a composite key's public keys and its locator. An index carries one for every key its root or key statements name. |
-| **Locator key** | An Ed25519 key that belongs to a composite key and signs only BEP 44 items. It shows where to look and authorizes nothing. The feed key hint in an address becomes a locator key. |
-| **Key item** | The DHT item beside the root item that gives a new client the locator keys of the operator and the trustees. |
+| **Locator key** | A third key, Ed25519, made at random beside a composite key and named in the same public key file. It is neither half of the composite key. It signs only BEP 44 items. It shows where to look and authorizes nothing. The feed key hint in an address becomes a locator key. |
+| **Key item** | The DHT item beside the root item that gives a new client the public key files of the operator and the trustees. |
 | **Run** | One or more entries in a row in one segment that share their signature lines. |
 | **Run message** | The short text that a run's signers sign: the hash of the entry before the run and of its last entry. No file holds it. |
 | **Carried file** | A statement file that is too large for a DHT item, cut into pieces for the DHT and joined again by the reader. |

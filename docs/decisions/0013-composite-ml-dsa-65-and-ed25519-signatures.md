@@ -41,7 +41,7 @@ BEP 44 allows only Ed25519, and at most 1,000 bytes in a value. An ML-DSA signat
 - Go 1.27 becomes the floor ([decision 0014](0014-go-1-27-for-crypto-mldsa.md)). No dependency is added.
 - An index with large publishes gets smaller and faster to check. One with many small publishes grows, and reaches the 512 MiB limit at about 720,000 entries in runs of 10.
 - The BEP 44 envelope stays signed by Ed25519 alone. NIST's rule disallows that after 2027 and BEP 44 allows nothing else. Nothing that carries authority depends on it.
-- A feed without a freeze makes about 20 DHT puts an hour instead of 3.
+- A feed without a freeze makes about 41 DHT puts an hour instead of 3. 22 of them give a new client the root's public keys, so it can check every signature from the start.
 - People exchange public key files of 3,341 bytes and compare names of 52 characters.
 - If Ed25519 falls, the DHT can be blocked but nothing can be forged. If ML-DSA-65 falls, nothing changes until Ed25519 falls too.
 - Checking a signature by hand needs OpenSSL 3.5 or later. Restoring the data still needs no signature check.
