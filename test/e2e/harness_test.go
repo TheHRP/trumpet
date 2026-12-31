@@ -32,6 +32,8 @@ const (
 	timeLimit = 10 * time.Minute
 	// day is how long one of the binary's days takes.
 	day = 4 * time.Second
+	// portBlock is how many ports one run may use.
+	portBlock = 50
 
 	isolatedEnv = "TRUMPET_E2E_ISOLATED"
 	binaryEnv   = "TRUMPET_E2E_BINARY"
@@ -100,8 +102,7 @@ func newWorld(t *testing.T) *world {
 		t.Fatalf("start the DHT bootstrap node: %v", err)
 	}
 	t.Cleanup(stop)
-	// Runs at the same time get ports of their own.
-	w := &world{t: t, base: base, start: time.Now(), ctx: ctx, epoch: time.Now(), nextPort: 20_000 + os.Getpid()*50%10_000}
+	w := &world{t: t, base: base, start: time.Now(), ctx: ctx, epoch: time.Now(), nextPort: reservePorts(t)}
 	if folder := os.Getenv(logsEnv); folder != "" {
 		if err := os.MkdirAll(folder, 0o755); err != nil {
 			t.Fatal(err)
@@ -127,10 +128,27 @@ func (w *world) realTime(shown time.Time) time.Time {
 	return w.epoch.Add(time.Duration(float64(shown.Sub(w.epoch)) * float64(day) / float64(24*time.Hour)))
 }
 
-// port returns a port that is free for TCP and UDP on 127.0.0.1. It is below the
-// ports that systems give to outgoing connections.
+// reservePorts returns the first of the ports for this run. Runs at the same time
+// must not share any: a process that is stopped and started again needs its port
+// back. Each run has portBlock ports, and holds the one before them until it ends.
+// They are below the ports that systems give to outgoing connections.
+func reservePorts(t *testing.T) int {
+	const blocks = 200
+	for i := range blocks {
+		first := 20_000 + (os.Getpid()+i)%blocks*portBlock
+		listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(first)))
+		if err == nil {
+			t.Cleanup(func() { listener.Close() })
+			return first + 1
+		}
+	}
+	t.Fatal("no free block of ports")
+	return 0
+}
+
+// port returns a port that is free for TCP and UDP on 127.0.0.1.
 func (w *world) port() string {
-	for ; w.nextPort < 32_000; w.nextPort++ {
+	for ; w.nextPort%portBlock != 0; w.nextPort++ {
 		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(w.nextPort))
 		listener, err := net.Listen("tcp4", address)
 		if err != nil {

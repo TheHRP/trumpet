@@ -603,6 +603,7 @@ func checkSurvey(w *world, a *archive, group []*follower, listed []index.Dataset
 // with no trumpet binary on the path.
 func recoverWithStockTools(t *testing.T, a *archive, from *follower, out string) {
 	t.Helper()
+	// The system's own folders. macOS has its sha256sum in /sbin.
 	const path = "/usr/bin:/bin:/usr/sbin:/sbin"
 	for _, folder := range filepath.SplitList(path) {
 		if exists(folder, "trumpet") {
