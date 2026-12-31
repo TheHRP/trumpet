@@ -31,6 +31,10 @@ var (
 	getBEP44     = getput.Get
 )
 
+// readOnlyLookupInterval is the time between two peer lookups of a read-only
+// client for one download.
+const readOnlyLookupInterval = 30 * time.Second
+
 // Config configures a Client. Port 0 uses DefaultPort.
 type Config struct {
 	// DataDir is the client's one data directory. It must exist. Every file
@@ -43,6 +47,10 @@ type Config struct {
 	// bootstrap, tracker, peer exchange, IPv6, uTP or router port mapping.
 	// Port 0 still selects DefaultPort; callers choose a free port.
 	Loopback bool
+	// ReadOnly makes a client for a survey: it announces nothing to the DHT,
+	// uploads nothing and asks the router for no port mapping. Port 0 selects
+	// any free port, so it runs beside another client on the same computer.
+	ReadOnly bool
 }
 
 // Real is a Client backed by anacrolix/dht and anacrolix/torrent.
@@ -58,6 +66,7 @@ type Real struct {
 	dirs           map[[20]byte]string
 	storages       map[[20]byte]storage.ClientImplCloser
 	messages       *extensionMessages
+	readOnly       bool
 	seedMu         sync.Mutex
 	closed         bool
 }
@@ -100,7 +109,7 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 		return nil, errors.New("swarm: data directory is empty")
 	}
 	port := cfg.Port
-	if port == 0 {
+	if port == 0 && !cfg.ReadOnly {
 		port = DefaultPort
 	}
 	if port < 0 || port > 65535 {
@@ -132,6 +141,12 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 	// torrents; Announce forces an immediate announce when the caller wants
 	// one.
 	torrentConfig.PeriodicallyAnnounceTorrentsToDht = true
+	if cfg.ReadOnly {
+		torrentConfig.PeriodicallyAnnounceTorrentsToDht = false
+		torrentConfig.Seed = false
+		torrentConfig.NoUpload = true
+		torrentConfig.NoDefaultPortForwarding = true
+	}
 	if cfg.Loopback {
 		torrentConfig.ListenHost = torrent.LoopbackListenHost
 		torrentConfig.NoDefaultPortForwarding = true
@@ -193,6 +208,7 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 		dirs:           make(map[[20]byte]string),
 		storages:       make(map[[20]byte]storage.ClientImplCloser),
 		messages:       messages,
+		readOnly:       cfg.ReadOnly,
 	}, nil
 }
 
@@ -854,12 +870,24 @@ func (r *Real) Verify(ctx context.Context, infoHash [20]byte) ([]int, error) {
 	return failed, nil
 }
 
+// addPeersFromDHT looks a torrent's peers up once. The library's announcer looks
+// again later. A read-only client has no announcer, so it repeats the lookup here
+// until ctx ends.
 func (r *Real) addPeersFromDHT(ctx context.Context, tr *torrent.Torrent, infoHash [20]byte) {
-	addresses, err := r.FindPeers(ctx, infoHash)
-	if err != nil {
-		return
+	for {
+		addresses, err := r.FindPeers(ctx, infoHash)
+		if err == nil {
+			addPeerAddresses(tr, addresses)
+		}
+		if !r.readOnly {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(readOnlyLookupInterval):
+		}
 	}
-	addPeerAddresses(tr, addresses)
 }
 
 func (r *Real) torrentFor(infoHash [20]byte) (*torrent.Torrent, error) {

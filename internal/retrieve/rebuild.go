@@ -278,7 +278,7 @@ func (r *rebuildRun) resolve(ctx context.Context, state index.LogState, rows []i
 		if err != nil {
 			return nil, err
 		}
-		covered := coveredDatasets(catalogs)
+		covered := catalog.Covered(catalogs)
 		for i := range catalogs {
 			catalogs[i].Datasets = slices.DeleteFunc(catalogs[i].Datasets, func(d catalog.Dataset) bool {
 				return !unread[d.DatasetID] || !covered[d.DatasetID]

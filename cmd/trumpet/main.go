@@ -36,9 +36,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runRebuild(args[1:], stdout, stderr)
 	case "retrieve":
 		return runRetrieve(args[1:], stdout, stderr)
+	case "survey":
+		return runSurvey(args[1:], stdout, stderr)
 	default:
 		fmt.Fprint(stderr, usage)
-		fmt.Fprintf(stderr, "\ntrumpet: %q is not implemented yet\n", args[0])
+		fmt.Fprintf(stderr, "\ntrumpet: unknown command %q\n", args[0])
 		return 2
 	}
 }

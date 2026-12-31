@@ -63,14 +63,7 @@ func (r *Real) RequestBlock(ctx context.Context, infoHash [20]byte, peer string,
 	}
 	defer exchange.close()
 	conn, decoder := exchange.conn, exchange.decoder
-
-	if err := conn.SetDeadline(stageDeadline(ctx, blockUnchokeTimeout)); err != nil {
-		return nil, err
-	}
-	if err := writePeerMessage(conn, pp.Message{Type: pp.Interested}); err != nil {
-		return nil, fmt.Errorf("%w: interested to %s: %v", ErrNoBlockAnswer, peer, err)
-	}
-	if err := waitForUnchoke(conn, decoder, peer); err != nil {
+	if err := exchange.unchoke(ctx, peer); err != nil {
 		return nil, err
 	}
 
@@ -91,14 +84,11 @@ func (r *Real) RequestBlock(ctx context.Context, infoHash [20]byte, peer string,
 // ClaimsAll opens a dedicated connection to peer, as an audit does, and reads
 // its piece set. It asks for no block.
 func (r *Real) ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, pieces int) (bool, error) {
-	r.mu.Lock()
-	client := r.torrent
-	closed := r.closed
-	r.mu.Unlock()
-	if closed || client == nil {
-		return false, errors.New("swarm: client is not running")
+	own, err := r.peerID()
+	if err != nil {
+		return false, err
 	}
-	exchange, err := openPeer(ctx, client.PeerID(), infoHash, peer, pieces)
+	exchange, err := openPeer(ctx, own, infoHash, peer, pieces)
 	if errors.Is(err, ErrOwnAddress) {
 		return false, nil
 	}
@@ -109,17 +99,48 @@ func (r *Real) ClaimsAll(ctx context.Context, infoHash [20]byte, peer string, pi
 	return true, nil
 }
 
-// peerExchange is a dedicated connection to a peer that claimed every piece.
+// peerExchange is a dedicated connection to one peer.
 type peerExchange struct {
 	conn    net.Conn
 	decoder *pp.Decoder
 	close   func()
+	// handshakeDeadline bounds the handshake and the piece set together.
+	handshakeDeadline time.Time
 }
 
-// openPeer connects to one peer, shakes hands for infoHash and reads its piece
-// set. A peer whose set stays incomplete is an error, and so is one that answers
-// with own, this client's peer ID.
-func openPeer(ctx context.Context, own, infoHash [20]byte, peer string, pieces int) (_ *peerExchange, err error) {
+// unchoke says that this client wants data and waits until the peer allows it.
+func (e *peerExchange) unchoke(ctx context.Context, peer string) error {
+	if err := e.conn.SetDeadline(stageDeadline(ctx, blockUnchokeTimeout)); err != nil {
+		return err
+	}
+	if err := writePeerMessage(e.conn, pp.Message{Type: pp.Interested}); err != nil {
+		return fmt.Errorf("%w: interested to %s: %v", ErrNoBlockAnswer, peer, err)
+	}
+	return waitForUnchoke(e.conn, e.decoder, peer)
+}
+
+// openPeer is dialPeer for a peer that claims every piece: it reads the peer's
+// piece set too. A set that stays incomplete is an error.
+func openPeer(ctx context.Context, own, infoHash [20]byte, peer string, pieces int) (*peerExchange, error) {
+	exchange, err := dialPeer(ctx, own, infoHash, peer)
+	if err != nil {
+		return nil, err
+	}
+	full, err := readPieceSet(exchange.conn, exchange.decoder, pieces, exchange.handshakeDeadline)
+	if err != nil {
+		exchange.close()
+		return nil, fmt.Errorf("%w: piece set from %s: %v", ErrNoBlockAnswer, peer, err)
+	}
+	if !full {
+		exchange.close()
+		return nil, fmt.Errorf("%w: %s claims an incomplete piece set", ErrPeerLacksPiece, peer)
+	}
+	return exchange, nil
+}
+
+// dialPeer connects to one peer and shakes hands for infoHash. A peer that
+// answers with own, this client's peer ID, is an error.
+func dialPeer(ctx context.Context, own, infoHash [20]byte, peer string) (_ *peerExchange, err error) {
 	dialer := net.Dialer{Timeout: blockDialTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", peer)
 	if err != nil {
@@ -147,7 +168,7 @@ func openPeer(ctx context.Context, own, infoHash [20]byte, peer string, pieces i
 		return nil, err
 	}
 	handshakeCtx, cancelHandshake := context.WithDeadline(ctx, handshakeDeadline)
-	handshake, err := pp.Handshake(handshakeCtx, conn, &hash, newBlockPeerID(), pp.NewPeerExtensionBytes(pp.ExtensionBitFast))
+	handshake, err := pp.Handshake(handshakeCtx, conn, &hash, newBlockPeerID(), pp.NewPeerExtensionBytes(pp.ExtensionBitFast, pp.ExtensionBitLtep))
 	cancelHandshake()
 	if err != nil {
 		return nil, fmt.Errorf("%w: handshake with %s: %v", ErrNoBlockAnswer, peer, err)
@@ -160,14 +181,7 @@ func openPeer(ctx context.Context, own, infoHash [20]byte, peer string, pieces i
 	}
 
 	decoder := &pp.Decoder{R: bufio.NewReader(conn), MaxLength: maxPeerMessageLength}
-	full, err := readPieceSet(conn, decoder, pieces, handshakeDeadline)
-	if err != nil {
-		return nil, fmt.Errorf("%w: piece set from %s: %v", ErrNoBlockAnswer, peer, err)
-	}
-	if !full {
-		return nil, fmt.Errorf("%w: %s claims an incomplete piece set", ErrPeerLacksPiece, peer)
-	}
-	return &peerExchange{conn: conn, decoder: decoder, close: closeConn}, nil
+	return &peerExchange{conn: conn, decoder: decoder, close: closeConn, handshakeDeadline: handshakeDeadline}, nil
 }
 
 func newBlockPeerID() [20]byte {
