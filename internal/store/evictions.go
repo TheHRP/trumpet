@@ -64,12 +64,16 @@ type Eviction struct {
 	Erased bool
 }
 
-// EvictionStatus reports the durable ledger's usability and any
-// automatic-eviction block written after a loss.
+// EvictionStatus reports the durable ledger's usability and its
+// automatic-eviction blocks.
 type EvictionStatus struct {
-	Valid        bool
-	Lost         bool
+	Valid bool
+	Lost  bool
+	// BlockedUntil ends the block written after a loss. It holds for every feed.
 	BlockedUntil time.Time
+	// FeedBlockedUntil ends the blocks that BlockEvictions wrote, by feed address.
+	// It is never nil when LoadEvictions gives no error.
+	FeedBlockedUntil map[string]time.Time
 }
 
 // LoadEvictions reads the durable eviction ledger, applying the seven-day
@@ -132,6 +136,7 @@ func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, 
 	status.Valid = false
 	status.Lost = true
 	status.BlockedUntil = blockedUntil
+	status.FeedBlockedUntil = make(map[string]time.Time)
 	if writeErr := s.writeFileDirectLocked("evictions", []byte(evictionsHeader+"\nblocked-until="+fmt.Sprintf("%d", blockedUntilSeconds)+"\n"), false); writeErr != nil {
 		return nil, status, errors.Join(err, writeErr)
 	}
@@ -194,9 +199,7 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 	}
 
 	var entries []Eviction
-	status := EvictionStatus{Valid: true}
-	var blockedUntilSeconds int64
-	hasBlockedUntil := false
+	status := EvictionStatus{Valid: true, FeedBlockedUntil: make(map[string]time.Time)}
 	for _, line := range lines[1 : len(lines)-1] {
 		if line == "" {
 			return nil, EvictionStatus{Lost: true}, nil
@@ -213,10 +216,15 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 			if err != nil || !validUnixSeconds(seconds) {
 				return nil, EvictionStatus{Lost: true}, nil
 			}
-			if !hasBlockedUntil || seconds > blockedUntilSeconds {
-				blockedUntilSeconds = seconds
-				hasBlockedUntil = true
-				status.BlockedUntil = time.Unix(seconds, 0)
+			until := time.Unix(seconds, 0)
+			feed, one := fieldValue(fields, "feed")
+			switch {
+			case one && !validPathComponent(feed):
+				return nil, EvictionStatus{Lost: true}, nil
+			case one && until.After(status.FeedBlockedUntil[feed]):
+				status.FeedBlockedUntil[feed] = until
+			case !one && until.After(status.BlockedUntil):
+				status.BlockedUntil = until
 			}
 			continue
 		}
@@ -289,9 +297,13 @@ func (s *Store) UnfinishedEvictions(now time.Time) ([]Eviction, error) {
 	return unfinished, nil
 }
 
-// BlockEvictions disables automatic eviction until at least the given time. An
-// earlier block that lasts longer stays in force.
-func (s *Store) BlockEvictions(until, now time.Time) error {
+// BlockEvictions disables automatic eviction for one feed until at least the given
+// time. An earlier block that lasts longer stays in force. The line names the feed,
+// so that it is not taken for a block after a loss, which ends every feed's credit.
+func (s *Store) BlockEvictions(feed string, until, now time.Time) error {
+	if !validPathComponent(feed) {
+		return fmt.Errorf("%w: invalid feed address", ErrInvalidPath)
+	}
 	seconds, ok := unixSeconds(until)
 	if !ok {
 		return errors.New("store: eviction block is outside the supported Unix-second range")
@@ -307,7 +319,7 @@ func (s *Store) BlockEvictions(until, now time.Time) error {
 	if _, _, err := s.loadEvictionsLocked(now); err != nil {
 		return err
 	}
-	return s.appendLineLocked("evictions", fmt.Sprintf("blocked-until=%d", seconds))
+	return s.appendLineLocked("evictions", fmt.Sprintf("blocked-until=%d\tfeed=%s", seconds, feed))
 }
 
 func (s *Store) appendEviction(feed, datasetID string, bytes int64, now time.Time, extra string) error {
@@ -415,7 +427,8 @@ func (s *Store) EvictedBytes(feed string, now time.Time) (int64, error) {
 	return s.EvictedBytesLast7Days(feed, now)
 }
 
-// EvictionBlocked reports the ledger's durable automatic-eviction block.
+// EvictionBlocked reports the ledger's durable automatic-eviction block after a
+// loss. The blocks of single feeds are in EvictionStatus.
 // At the exact blocked-until instant the block has expired.
 func (s *Store) EvictionBlocked(now time.Time) (bool, time.Time, error) {
 	s.mu.Lock()

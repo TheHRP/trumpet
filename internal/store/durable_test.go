@@ -511,11 +511,36 @@ func TestBlockEvictionsKeepsALongerBlock(t *testing.T) {
 	}
 	long := now.Add(48 * time.Hour)
 	for _, until := range []time.Time{long, now.Add(time.Hour)} {
-		if err := s.BlockEvictions(until, now); err != nil {
+		if err := s.BlockEvictions("feed", until, now); err != nil {
 			t.Fatal(err)
 		}
-		if blocked, got, err := s.EvictionBlocked(now); err != nil || !blocked || !got.Equal(long) {
-			t.Errorf("blocked = %v until %v, %v, want until %v", blocked, got, err, long)
+		_, status, err := s.LoadEvictions(now)
+		if err != nil || !status.Valid || !status.FeedBlockedUntil["feed"].Equal(long) {
+			t.Errorf("status = %+v, %v, want blocked until %v", status, err, long)
 		}
+		// Not for every feed, and not after a loss.
+		if _, other := status.FeedBlockedUntil["other"]; other || !status.BlockedUntil.IsZero() {
+			t.Errorf("status = %+v, want no block for other feeds", status)
+		}
+	}
+	if err := s.BlockEvictions("../feed", long, now); err == nil {
+		t.Error("accepted a path as the feed")
+	}
+
+	// A damaged ledger is lost for every feed, and keeps the longest block.
+	path, _ := s.EvictionsPath()
+	week := now.Add(30 * 24 * time.Hour)
+	if err := s.BlockEvictions("feed", week, now); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(contents, "torn"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := s.LoadEvictions(now); err != nil || !status.Lost || !status.BlockedUntil.Equal(week) {
+		t.Errorf("after damage: %+v, %v, want blocked until %v", status, err, week)
 	}
 }

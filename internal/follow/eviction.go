@@ -376,7 +376,7 @@ func (h *holder) stopAndCheck(ctx context.Context, victim index.Dataset, now tim
 // finishStopCheck takes the results of the audits after the stop, and plans with
 // them. The plan evicts the victim or leaves it, and then it is served again.
 func (h *holder) finishStopCheck(ctx context.Context, result holdResult) {
-	id := result.dataset.DatasetID
+	id, check := result.dataset.DatasetID, h.stopped
 	h.endJob(id)
 	stopped := h.takenDown[id]
 	delete(h.takenDown, id)
@@ -411,10 +411,12 @@ func (h *holder) finishStopCheck(ctx context.Context, result holdResult) {
 	}
 	h.applyDrops(ctx)
 	h.replan(ctx)
-	if h.stopped != nil {
-		h.resume(ctx)
-	} else {
+	switch h.stopped {
+	case nil:
 		h.replan(ctx) // the disk has changed, and the batch may go on
+	case check:
+		h.resume(ctx)
+	default: // this victim is damaged, and the plan has just stopped another
 	}
 }
 
@@ -520,17 +522,20 @@ func (h *holder) evictionLimits(now time.Time) (limits evictionLimits, err error
 	}
 	epoch, known := h.state.EvictionCredit(h.feed)
 	known = known && epoch.Budget == h.opts.Budget && epoch.Entries <= len(limits.entries)
+	start := status.BlockedUntil.Add(-creditEpochBlock) // when the ledger was last lost
 	if !known {
 		until := now.Add(creditEpochBlock)
-		if err := h.store.BlockEvictions(until, now); err != nil {
+		if err := h.store.BlockEvictions(h.feed, until, now); err != nil {
 			return limits, err
 		}
 		if status.BlockedUntil.Before(until) {
-			status.BlockedUntil = time.Unix(until.Unix(), 0)
+			start = time.Unix(now.Unix(), 0)
+		}
+		if status.FeedBlockedUntil[h.feed].Before(until) {
+			status.FeedBlockedUntil[h.feed] = time.Unix(until.Unix(), 0)
 		}
 	}
-	// A block that began after the epoch means that the ledger was lost since.
-	if start := status.BlockedUntil.Add(-creditEpochBlock); !known || epoch.Start.Before(start) {
+	if !known || epoch.Start.Before(start) {
 		epoch = store.EvictionCredit{Start: start, Budget: h.opts.Budget, Entries: len(limits.entries)}
 		if err := h.state.SetEvictionCredit(h.feed, epoch); err != nil {
 			return limits, err
@@ -539,8 +544,10 @@ func (h *holder) evictionLimits(now time.Time) (limits evictionLimits, err error
 	}
 	limits.credit, limits.hasCredit = place.EvictionCreditFrom(limits.entries, epoch.Entries, epoch.Start, h.opts.Budget, now, place.EvictionParams{})
 	limits.blockedUntil = status.BlockedUntil
-	if until := client.EvictionBlockedUntil(); until.After(limits.blockedUntil) {
-		limits.blockedUntil = until
+	for _, until := range []time.Time{status.FeedBlockedUntil[h.feed], client.EvictionBlockedUntil()} {
+		if until.After(limits.blockedUntil) {
+			limits.blockedUntil = until
+		}
 	}
 	return limits, nil
 }

@@ -652,6 +652,12 @@ func TestNewCreditEpochBlocksEviction(t *testing.T) {
 	v.follow(f.datasets)
 	want("after a restart", earned, false)
 
+	// Another feed in the same folder starts its own epoch, and only that one.
+	v.holder.feed = "other"
+	want("a second feed", 0, true)
+	v.holder.feed = "feed"
+	want("beside a second feed", earned, false)
+
 	v.holder.opts.Budget *= 2
 	want("after another budget", 0, true)
 	f.clock.Advance(7 * day)
@@ -801,5 +807,34 @@ func TestRefusedReplacementLeavesTheReserve(t *testing.T) {
 	}
 	if !slices.Equal(v.evictions(), []string{worst}) || !slices.Contains(v.folders(), ranked[1]) || slices.Contains(v.client.fetched, ranked[0]) {
 		t.Errorf("evicted %v, held %v, fetched %v, problems %q", v.evictions(), v.folders(), v.client.fetched, v.reasons(EventHoldProblem))
+	}
+}
+
+// The client's own copy of the worst dataset turns out to be damaged. The next
+// victim gets its check, and that one is not cut short.
+func TestDamagedVictimLeavesTheNextCheckAlone(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	ranked := f.ranked(v.opts.ClientID)
+	next := ranked[slices.Index(ranked, worst)-1]
+	f.better(holdSize)
+	f.better(holdSize)
+	gate := make(chan struct{})
+	v.untilStopped(gate)
+	close(gate)
+	result := <-v.holder.results
+	if result.dataset.DatasetID != worst {
+		t.Fatalf("checked %s first, want %s", result.dataset.DatasetID, worst)
+	}
+	result.err = swarm.ErrPieceMismatch
+	v.holder.finish(context.Background(), result)
+	if v.holder.stopped == nil || v.holder.stopped.dataset.DatasetID != next || v.holder.seeding[next] {
+		t.Fatalf("the check of %s is not running: %+v", next, v.holder.stopped)
+	}
+	v.settle()
+	if got := v.evictions(); !slices.Equal(got, []string{next}) {
+		t.Errorf("evicted %v, want %s", got, next)
 	}
 }
