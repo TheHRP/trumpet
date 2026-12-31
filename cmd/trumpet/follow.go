@@ -25,7 +25,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-const followUsage = `usage: trumpet follow <feed address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]
+const followUsage = `usage: trumpet follow <feed address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--accept-fork-history] [--data-dir <path>] [--port <port>]
 
 Follow a feed: verify it, show its class and content policy, then keep its
 index current and store and seed a share of its datasets until interrupted.
@@ -47,9 +47,15 @@ such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
 --skip declines the named collection; it may be repeated, and it wins over --only.
 --accept-class accepts a feed class other than open, by its exact name. It does
 not get past a class this release does not support.
+--accept-fork-history follows a fork although its history differs from what this
+client saw of the old feed, or cannot be compared with it. Give it at each start.
 --data-dir is the data directory; the default is trumpet-data in your home folder.
 --port chooses the BitTorrent and DHT port; the default is 42069. A client that
 already runs keeps its port.
+
+To move from a feed to its fork, stop follow and start it with the fork's address
+and the same data directory. Datasets on disk that the fork lists are kept, checked
+and seeded, and not downloaded again. The others stay on disk, unseeded.
 `
 
 // followFirstRetry is the first wait when the feed is not found in the DHT. It
@@ -78,8 +84,10 @@ type followConfig struct {
 	only        []string
 	skip        []string
 	acceptClass string
-	dataDir     string
-	port        int
+	// acceptForkHistory follows a fork whose check refuses it.
+	acceptForkHistory bool
+	dataDir           string
+	port              int
 }
 
 func runFollow(args []string, stdout, stderr io.Writer) int {
@@ -187,6 +195,7 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 	flags.Var(&only, "only", "collection to follow; may be repeated")
 	flags.Var(&skip, "skip", "collection to decline; may be repeated")
 	acceptClass := flags.String("accept-class", "", "feed class to accept besides open")
+	acceptForkHistory := flags.Bool("accept-fork-history", false, "follow a fork whose history differs from the held log")
 	dataDir := flags.String("data-dir", defaultDataDir(), "data directory")
 	port := flags.Int("port", swarm.DefaultPort, "BitTorrent and DHT port")
 	positional, code, ok := parseKeysFlags(flags, args, stderr)
@@ -219,13 +228,14 @@ func parseFollowArgs(command string, args []string, stderr io.Writer) (followCon
 		return refuse("--port %d is not between 1 and 65535", *port)
 	}
 	return followConfig{
-		address:     address.String(),
-		budget:      budget,
-		only:        only,
-		skip:        skip,
-		acceptClass: *acceptClass,
-		dataDir:     *dataDir,
-		port:        *port,
+		address:           address.String(),
+		budget:            budget,
+		only:              only,
+		skip:              skip,
+		acceptClass:       *acceptClass,
+		acceptForkHistory: *acceptForkHistory,
+		dataDir:           *dataDir,
+		port:              *port,
 	}, 0, true
 }
 

@@ -80,7 +80,7 @@ internal/holderestimate/  holder samples, the seven-day estimate and the samplin
 internal/audit/     one block audit against one holder; the verified-holder ledger, its count and the audit schedule, as plain data and pure functions
 internal/auditround/  runs one audit round over the swarm, for follow and publish: peer lookup, block choice and the check against the local copy
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
-internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads, seeds and announces datasets, samples their holders, joins rescues, audits other holders, evicts, and applies local drops, retire, delete and void
+internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, the check of a fork against the held log, repair, re-puts and record messages between peers; the hold step that downloads, seeds and announces datasets, samples their holders, joins rescues, audits other holders, evicts, and applies local drops, retire, delete and void
 docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
 docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only

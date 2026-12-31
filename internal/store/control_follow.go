@@ -19,6 +19,8 @@ type FollowRequest struct {
 	// Only and Skip are collection names, which hold no space.
 	Only, Skip  []string
 	AcceptClass string
+	// AcceptForkHistory follows a fork that its check refuses.
+	AcceptForkHistory bool
 }
 
 // FollowState says how far the running client is with a FollowRequest.
@@ -42,6 +44,8 @@ type FollowAnswer struct {
 	// policy, for the command to show. Class is empty when the feed did not verify.
 	Class  string
 	Policy []byte
+	// Report and Warnings are the lines of the fork check, for the command to show.
+	Report, Warnings []byte
 }
 
 // FollowHandoff is a feed that waits for the client running on the same data
@@ -64,6 +68,9 @@ func RequestFollow(path string, request FollowRequest) (*FollowHandoff, error) {
 		if field.value != "" {
 			lines += field.name + "=" + field.value + "\n"
 		}
+	}
+	if request.AcceptForkHistory {
+		lines += "accept-fork-history=yes\n"
 	}
 	s, err := open(path, false, false)
 	if err != nil {
@@ -99,8 +106,10 @@ func (h *FollowHandoff) Answer() (answer FollowAnswer, ok bool, err error) {
 	}
 	if err == nil {
 		answer = FollowAnswer{State: FollowState(fields["state"]), Problem: fields["problem"], Class: fields["class"]}
-		if answer.Policy, err = base64.StdEncoding.DecodeString(fields["policy"]); err != nil {
-			return answer, false, fmt.Errorf("the running client's answer is damaged: %w", err)
+		for name, value := range map[string]*[]byte{"policy": &answer.Policy, "report": &answer.Report, "warnings": &answer.Warnings} {
+			if *value, err = base64.StdEncoding.DecodeString(fields[name]); err != nil {
+				return answer, false, fmt.Errorf("the running client's answer is damaged: %s: %w", name, err)
+			}
 		}
 		if answer.State != FollowWaiting {
 			return answer, true, nil
@@ -127,6 +136,7 @@ func (s *Store) FollowRequests() ([]FollowRequest, error) {
 		requests = append(requests, FollowRequest{
 			Token: token, Address: fields["follow"], Budget: budget,
 			Only: strings.Fields(fields["only"]), Skip: strings.Fields(fields["skip"]), AcceptClass: fields["accept-class"],
+			AcceptForkHistory: fields["accept-fork-history"] == "yes",
 		})
 	})
 	return requests, err
@@ -144,7 +154,13 @@ func (s *Store) AnswerFollow(token string, answer FollowAnswer) error {
 		text += "problem=" + strings.Join(strings.Fields(answer.Problem), " ") + "\n"
 	}
 	if answer.Class != "" {
-		text += "class=" + answer.Class + "\npolicy=" + base64.StdEncoding.EncodeToString(answer.Policy) + "\n"
+		text += "class=" + answer.Class + "\n"
+		for _, field := range []struct {
+			name  string
+			value []byte
+		}{{"policy", answer.Policy}, {"report", answer.Report}, {"warnings", answer.Warnings}} {
+			text += field.name + "=" + base64.StdEncoding.EncodeToString(field.value) + "\n"
+		}
 	}
 	s.mu.Lock()
 	err := s.checkOpenLocked()

@@ -38,6 +38,15 @@ type followHarness struct {
 	putRoot, putStatement, putRecord func()
 
 	recordSalt []byte
+	source     *swarm.FakeClient
+	// What fork needs to make a fork of this feed.
+	root      keys.RootStatement
+	statement keys.Statement
+	feedKey   keys.Key
+	indexDir  string
+
+	// now is the volunteer's clock.
+	now time.Time
 
 	mu      sync.Mutex
 	opened  int
@@ -167,16 +176,16 @@ func newFeedOn(t *testing.T, network *swarm.FakeSwarm, port int, class, policy s
 	must(err)
 	statement = statement.AddSignature(operator)
 
+	sourceDir := t.TempDir()
 	h := &followHarness{
 		t:       t,
 		swarm:   network,
 		address: address.String(),
 		dataDir: filepath.Join(t.TempDir(), "data"),
+		now:     time.Unix(1_800_000_000, 0),
 
-		recordSalt: feed.RecordSalt(address.RootHash),
+		source: network.NewClient(swarm.FakeClientConfig{DataDir: sourceDir, Port: port, IP: "10.0.0.1"}),
 	}
-	sourceDir := t.TempDir()
-	source := h.swarm.NewClient(swarm.FakeClientConfig{DataDir: sourceDir, Port: port, IP: "10.0.0.1"})
 
 	entry, err := index.NewAdd(root.StatementID(), strings.Repeat("ab", 20), "data-000001", 1000, "data", 1, feedKey)
 	must(err)
@@ -199,10 +208,25 @@ func newFeedOn(t *testing.T, network *swarm.FakeSwarm, port int, class, policy s
 		written.Files = append(written.Files, "envelopes/000001.age")
 	}
 
+	h.serve(root, address, statement, operator, feedKey, indexDir, written.Files)
+	return h
+}
+
+// serve seeds a feed's index and puts its DHT items.
+func (h *followHarness) serve(root keys.RootStatement, address keys.FeedAddress, statement keys.Statement, operator, feedKey keys.Key, indexDir string, files []string) {
+	h.t.Helper()
+	must := func(err error) {
+		h.t.Helper()
+		if err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	h.root, h.statement, h.feedKey, h.indexDir = root, statement, feedKey, indexDir
+	h.recordSalt = feed.RecordSalt(address.RootHash)
 	ctx := context.Background()
-	built, err := swarm.BuildOrderedTorrent(ctx, indexDir, "trumpet-index-"+root.StatementID(), index.IndexPieceSize, written.Files)
+	built, err := swarm.BuildOrderedTorrent(ctx, indexDir, "trumpet-index-"+root.StatementID(), index.IndexPieceSize, files)
 	must(err)
-	torrent, err := source.SeedTorrent(ctx, built.Metadata, indexDir)
+	torrent, err := h.source.SeedTorrent(ctx, built.Metadata, indexDir)
 	must(err)
 	h.index = torrent.InfoHash
 
@@ -231,7 +255,6 @@ func newFeedOn(t *testing.T, network *swarm.FakeSwarm, port int, class, policy s
 		h.putRecord()
 	}
 	h.publish()
-	return h
 }
 
 // run runs `trumpet follow` until it stops by itself or reaches the feed
@@ -255,7 +278,7 @@ func (h *followHarness) run(args ...string) (int, string, string) {
 		return &followTestClient{FakeClient: fake, harness: h, interrupt: cancel}, nil
 	}
 	followClock = follow.ClockFunc{
-		NowFunc: func() time.Time { return time.Unix(1_800_000_000, 0) },
+		NowFunc: func() time.Time { return h.now },
 		AfterFunc: func(d time.Duration) <-chan time.Time {
 			h.mu.Lock()
 			defer h.mu.Unlock()

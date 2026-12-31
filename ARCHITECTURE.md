@@ -62,7 +62,7 @@ wget <release URL>/trumpet && chmod +x trumpet
 
 | Command | Who runs it | What it does |
 | --- | --- | --- |
-| `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. Stops seeding a dataset that the operator deletes, and erases it after a 30-day quarantine. When the budget is full, it takes a better-scoring new dataset by evicting as many of its worst-scoring unwanted ones as that needs, under the [eviction rules](#evictions) |
+| `trumpet follow <address> --space <size> [--only <collection>]... [--skip <collection>]... [--accept-class <class>] [--accept-fork-history] [--data-dir <path>] [--port <port>]` | Volunteer | Stores and seeds a share of the feed. For a [fork](#fork-what-a-client-checks), first compares it with the old feed as this client saw it. Stops seeding a dataset that the operator deletes, and erases it after a 30-day quarantine. When the budget is full, it takes a better-scoring new dataset by evicting as many of its worst-scoring unwanted ones as that needs, under the [eviction rules](#evictions) |
 | `trumpet drop <dataset ID> [--data-dir <path>]` | Volunteer | Erases one dataset at once and never fetches it again. Works with or without a running `follow` on the same data directory, and needs no network |
 | `trumpet publish <dir> [--collection <name>] [--weight <n>] [--work-dir <path>] --feed-key <file> [--policy <file>] [--root <file>] [--key-statement <file>]... [--copy] [--no-seed] [--port <n>]` | Archive | Packs new files, appends signed add entries and writes the new index version. `--no-seed` stops before seeding or the DHT. Without it, seeds the exact index, puts the root item, ready-made key-statement items and the DHT record, then seeds every listed dataset and keeps seeding and re-putting the items until stopped |
 | `trumpet publish --seed-only --feed-key <file> [--work-dir <path>] [--port <n>]` | Archive | Skips packing. Seeds the existing index and datasets and re-puts the root item, ready-made key-statement items and the current DHT record, then keeps running. It audits other holders and prints the seed-and-leave report, as [Lifecycle](#lifecycle) step 2 says. This is the restart form after a reboot. If the root item is missing and the current key is not the address hint, seeding still starts and reports that the item must be repaired |
@@ -309,8 +309,8 @@ Both control files are text: a header line, then `name=value` lines in which the
 | --- | --- | --- |
 | `<token>.request` of a drop | `trumpet-control-request 1` | `dataset=<dataset ID>`; `offset=<n>`, the size of `drops` in bytes once it holds the drop |
 | `<token>.ack` of a drop | `trumpet-control-ack 1` | `offset=<n>`, copied from the request; `found=yes` or `no`, whether any file of the dataset was on disk; `freed=<bytes>`; and `problem=<text>` only when the erase failed |
-| `<token>.request` of a follow | `trumpet-control-request 1` | `follow=<feed address>`; `space=<bytes>`; and, only when given, `only=` and `skip=` with collection names separated by spaces, which no name can hold, and `accept-class=<class>` |
-| `<token>.ack` of a follow | `trumpet-control-ack 1` | `state=waiting`, `following` or `refused`; `problem=<text>`, the reason of a wait or a refusal; and `class=<class>` with `policy=<base64>`, the exact bytes of the content policy, once the feed has verified |
+| `<token>.request` of a follow | `trumpet-control-request 1` | `follow=<feed address>`; `space=<bytes>`; and, only when given, `only=` and `skip=` with collection names separated by spaces, which no name can hold, `accept-class=<class>` and `accept-fork-history=yes` |
+| `<token>.ack` of a follow | `trumpet-control-ack 1` | `state=waiting`, `following` or `refused`; `problem=<text>`, the reason of a wait or a refusal; and `class=<class>` with `policy=<base64>`, the exact bytes of the content policy, and `report=<base64>` and `warnings=<base64>`, the lines of the [fork check](#fork-what-a-client-checks) for standard output and standard error, once the feed has verified |
 
 A request with a `dataset` is a drop, and one with `follow` is a feed. A client that does not know `follow` skips it. A drop request is not an instruction by itself: the client erases only what `drops` names. The client removes the request it has answered, and the command removes the answer it has read. A command that crashed can leave a file behind, so the client removes files in `control/` that are older than an hour when it starts.
 
@@ -322,13 +322,13 @@ A second `follow <address> --space <budget>` while one is running uses the same 
 
 The details, fixed by TOOT-125:
 
-- **Who does what.** The running client has the swarm client, so it looks the feed up, verifies it and applies the class gate, with the `--accept-class` of the request. The command has the volunteer's terminal, so it shows the class, the whole content policy and the notes of step 6. The policy travels in the answer. The client checks every value of the request again.
+- **Who does what.** The running client has the swarm client, so it looks the feed up, verifies it and applies the class gate and the fork check, with the `--accept-class` and `--accept-fork-history` of the request. The command has the volunteer's terminal, so it shows the class, the whole content policy, the result of the fork check and the notes of step 6. All of these but the notes travel in the answer. The client checks every value of the request again.
 - **Order.** The client writes `following` before it fetches the first dataset. If that answer cannot be written, or the command has taken its request back, the feed is not followed. As with the first feed, the command asks no question.
 - **Time.** The client looks for requests every second, also while it still waits for its first feed. It answers `waiting` at once, and again with each new reason, until the feed is found. The command gives up when there is no answer at all within 30 seconds, for example from an older version. After a first answer it waits until the feed is found or it is interrupted. Either end takes the request back, and the client then drops the lookup.
 - **A client that stops.** While it waits, the command also tries the lock. If the client has stopped, the command follows the feed itself, as a first `follow` does. A request that a starting client removed as old is written again.
 - **A feed that is followed already.** The request replaces its budget and its `--only` and `--skip` lists. Two addresses with the same root statement and another feed key hint name the same feed. A changed budget starts a new eviction-credit epoch, as after a restart. While another command still looks the same feed up, the request waits for that.
 - **What it cannot do.** `--port` has no effect on the running client. No command removes a feed: restart without it.
-- **A feed that fails.** A feed that does not verify, or does not pass the class gate, ends only its own command. The client goes on while it has another feed.
+- **A feed that fails.** A feed that does not verify, or does not pass the class gate or the fork check, ends only its own command. The client goes on while it has another feed.
 
 While more than one feed is followed, each reported line begins with the first 8 characters after `trumpet1-` of the feed address, in brackets.
 
@@ -2933,7 +2933,7 @@ A stolen operator key can interrupt seeding but cannot destroy the archive: dele
 1. **Deletes quarantine first.** When a signed delete first counts, a client stops seeding the dataset immediately, and erases it at the first completed feed check at least 30 days later. The only faster paths are the emergency erase and the local drop described below. A fork or a later entry that lists the dataset again restores it from disk.
 2. **Freeze.** More than half of the trustees sign a notice that a key was compromised after entry N. Clients ignore everything that key signed after entry N. A freeze destroys nothing, so it takes effect at once and cannot be vetoed.
 3. **Replace.** At least four fifths of the trustees can name a new operator key with no delay and no veto. With more than half, the 30-day succession applies, and a thief holding the old key can veto it, even when that key is frozen.
-4. **Fork.** Anyone can publish a new feed with its own keys that adopts the old log up to entry N by quoting its hash. `trumpet keys root --fork-of` prints the last entries to choose N from and then makes the fork's root statement, and `trumpet publish --fork` starts the feed; [Fork: what the archive publishes](#fork-what-the-archive-publishes) gives the steps. Volunteers re-run `follow` with the new address. (TOOT-75 builds that side. Until then `follow`, `retrieve` and `survey` refuse to fetch a fork's index.)
+4. **Fork.** Anyone can publish a new feed with its own keys that adopts the old log up to entry N by quoting its hash. `trumpet keys root --fork-of` prints the last entries to choose N from and then makes the fork's root statement, and `trumpet publish --fork` starts the feed; [Fork: what the archive publishes](#fork-what-the-archive-publishes) gives the steps. Volunteers stop `follow` and run it again with the new address and the same data directory; [Fork: what a client checks](#fork-what-a-client-checks) says what it then compares and prints.
 
 A fork costs volunteers nothing:
 
@@ -2946,7 +2946,7 @@ A new client has no history to check, so it judges a fork by where the address c
 
 The rule behind all of this: **destructive actions are slow and can be vetoed; protective actions are immediate.**
 
-The rest of this section is the TOOT-72 design. The maintainer accepted every recommended option on 2026-12-22, and it is settled once the pull request is merged. No code implements it yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
+The rest of this section is the TOOT-72 design. The maintainer accepted every recommended option on 2026-12-22, and it is settled once the pull request is merged. Forks work: TOOT-74 built the archive side and TOOT-75 the volunteer side. No code implements the rest yet: TOOT-69 carries the statements, TOOT-70 applies freezes, TOOT-71 applies replacements and vetoes, and TOOT-73 applies emergency erases.
 
 ### Decisions and answers
 
@@ -3173,7 +3173,7 @@ A fork needs no permission and no signature from the old feed. Its root is unsig
 
 ### Fork: what a client checks
 
-An entry hash pins every entry body before it. So if the cutoff is an entry this client already holds, or one in its `first-seen` log, every entry the fork adopts is one this client saw at the time. The hash does not cover signature lines or key statements, so the client also compares what those entries do: it reads the held log up to the cutoff once with the statements it holds and once with the fork's, both without timers. The first reading leaves out vetoes that came too late here; the second uses every statement the fork commits to. It compares the whole effect: whether an entry counts, and whether a delete is ordinary or an emergency erase. `follow` prints the old feed's ID, the cutoff's number and the result:
+An entry hash pins every entry body before it. So if the cutoff is an entry this client already holds, or one in its `first-seen` log, every entry the fork adopts is one this client saw at the time. The hash does not cover signature lines or key statements, so the client also compares what those entries do: it reads the held log up to the cutoff once with the statements it holds and once with the fork's, both without timers. The first reading leaves out vetoes that came too late here; the second uses every statement the fork commits to. It compares the whole effect: whether an entry counts, and whether a delete is ordinary or an emergency erase. `follow` prints the old feed's ID, the cutoff's number and hash, and the result:
 
 | Result | Action |
 | --- | --- |
@@ -3183,11 +3183,27 @@ An entry hash pins every entry body before it. So if the cutoff is an entry this
 | The cutoff is not held, the held log is the beginning of the adopted one, and no effect differs in the shared part | Continue with a warning: this client was behind, and this many entries, with this many deletes, are new to it. Their 30 days start now |
 | The adopted log and the held log differ at or before the cutoff | Refuse. Print the last common entry and the first difference. `--accept-fork-history` continues |
 | This client has never followed the old feed | Continue, and say that nothing here could be checked and that the address is the only evidence |
+| The old feed's index is here but cannot be read, and the cutoff is not in `first-seen` | Refuse, and give the reason. `--accept-fork-history` continues |
 | The fork's index does not match its own root | Refuse. No flag overrides it |
 
 A refusal can be wrong in two honest cases: this client followed a thief's version from before the cutoff, or the fork leaves out a false statement. That is why there is a flag. None of these results erases anything.
 
+**When and how `follow` checks.** The check runs at every start, after the class gate and before any dataset is opened or fetched. Only the fork's index, its key statements and their first-seen times are stored by then. `--accept-fork-history` is not remembered, like `--accept-class`: a volunteer who needs it gives it at each start. The check reads the old feed's folder and never changes it. A retrieve, rebuild or survey of a fork makes no such check, because it follows nothing.
+
+- **Only this client's evidence counts.** The entries of a fork get first-seen times when the client starts to follow it, after the check. So a refused fork leaves no times that could vouch for the next one. Following a fork records times for the adopted entries too. The client therefore ignores an entry's time unless it is earlier than the first time it saw any of the fork's own key statements, which are always recorded before that. A clock that was set back does not change this: the entries never get an earlier time than those key statements. Without this rule, the second start of a new volunteer would report a history that came from the fork itself.
+- **What it prints about entries.** Each entry has its position, hash, kind, what it names, its signers and when this client first saw it. The counts are complete, and at most 20 entries of each kind are named. The entries that the fork leaves out are printed whenever the two logs were compared, also with a refusal. When the logs differ, they are all held entries from the first difference on.
+- **A fork of a fork** adopts several feeds, one inside another. The client checks each of them, and a refusal for one refuses the fork. With no refusal, it prints the result for the newest feed that it has a copy of or whose cutoff it saw. Otherwise a thief could hide a rewritten log behind a feed in between: one that nobody followed, one whose copy is damaged, or a fork that this client refused.
+- **A copy that is damaged** counts as one that cannot be read. The client first checks the copy's files, all of them and no others, against the info hash that the copy's pointer names. A copy without its torrent metadata cannot be checked, so it counts as one that cannot be read too.
+- **Two copies of one feed** can exist, for addresses with different feed key hints. A copy that another one contains is left out. If two are left, the fork is compared with both, and a refusal for one refuses it. A copy that cannot be read refuses the fork even beside a readable one, unless the cutoff is in `first-seen`.
+- **Which statements it uses for the held log:** those in the held index and those that reached this client before an index carried them. Today both readings apply only `new-feed-key`, which has no timer. Until TOOT-73 every co-signed delete is treated as an ordinary one, whatever the flag says. The check compares the two kinds all the same, because a fork accepted now stays in place when a release starts to carry out emergency erases.
+- **The index itself.** Whole old segments up to the cutoff are copied from the old feed's folder and not downloaded again. Every piece is still checked.
+
 **Both feeds in one data directory** follow [More than one feed](#more-than-one-feed-question-6): each has its own budget, a shared dataset is stored once and counts in full against both, and a delete in one feed does not quarantine what the other still lists. A volunteer who wants only the fork restarts with only the fork's address. The datasets it lists are then charged to it and nothing is downloaded again.
+
+That restart is how a volunteer moves to a fork and stops following the old feed. To follow both at once, the volunteer gives the fork's `follow` command while the old feed's client runs, as [A second `follow`](#a-second-follow) says. The check reads the old feed's folder then too. If the old feed adopts a new index at that moment, the folder can look unreadable and the fork is refused; the same command given again checks it again. Until the old feed is dropped by a restart, [More than one feed](#more-than-one-feed-question-6) decides about the datasets of both. After the restart only the fork's log decides:
+
+- A dataset in quarantine that the fork lists is moved back, checked and seeded, and is not erased while the fork lists it. The old feed's delete has no more effect.
+- A dataset that only the old feed listed stays where it is, unseeded, in its folder or in quarantine. It counts against the fork's budget. The client never erases it by itself; `trumpet drop` removes it.
 
 ### Commands
 
@@ -3210,7 +3226,7 @@ A refusal can be wrong in two honest cases: this client followed a thief's versi
 | `publish --put-item <item file>` | Puts an item in the DHT with no private key |
 | `publish --append <entry file>…` | Joins the signature lines of files that have the same entry hash, keeps one of each identical line, checks the ten-line limit, then appends |
 | `publish --fork <old index directory> --root <file> ...` | Starts the fork's work directory from the old index up to the cutoff, and lists the old retire, delete and void entries after it |
-| `follow <address> --accept-fork-history` | Follows a fork whose history differs from the held log |
+| `follow <address> --accept-fork-history` | Follows a fork whose history differs from the held log, or cannot be compared with it. Needed at each start |
 
 ### Worked test vector for key compromise
 

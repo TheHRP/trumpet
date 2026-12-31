@@ -609,7 +609,19 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 	if verification == nil {
 		return nil
 	}
-	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(verification.Log.Entries))
+	entries := verification.Log.Entries
+	if verification.Root.IsFork() {
+		if !f.following {
+			// Its person may still refuse this fork. Times recorded now would then
+			// vouch for the next fork with the same log. See startFollowing.
+			entries = nil
+		}
+		// A clock that was set back must not date these entries before the fork.
+		if since := f.forkSince(verification.KeyStatements, f.firstSeen); since.After(now) {
+			now = since
+		}
+	}
+	keys := make([]store.FirstSeenKey, 0, len(verification.KeyStatements)+len(entries))
 	seen := make(map[store.FirstSeenKey]bool)
 	for _, statement := range verification.KeyStatements {
 		if !statement.BelongsToFeed(f.address) {
@@ -626,7 +638,7 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		seen[key] = true
 		keys = append(keys, key)
 	}
-	for i, entry := range verification.Log.Entries {
+	for i, entry := range entries {
 		hash := entry.Hash()
 		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
 			hash = verification.Log.EntryInfo[i].Hash
@@ -979,6 +991,11 @@ func (f *Follower) release(infoHash [20]byte, dir string) error {
 // valid candidate with different segment boundaries or key statements is not
 // rejected for borrowing an unrelated old file.
 func copyMatchingIndexFiles(from, to string, metadata []byte) error {
+	return copyIndexFiles(from, to, metadata, func(string) bool { return true })
+}
+
+// copyIndexFiles is copyMatchingIndexFiles for the names that wanted accepts.
+func copyIndexFiles(from, to string, metadata []byte, wanted func(name string) bool) error {
 	info, err := swarm.ReadMetadata(metadata)
 	if err != nil {
 		return err
@@ -995,6 +1012,9 @@ func copyMatchingIndexFiles(from, to string, metadata []byte) error {
 	for i, name := range info.Files {
 		if name == "" || strings.Contains(name, "\\") || path.IsAbs(name) || path.Clean(name) != name || name == ".." || len(name) >= 3 && name[:3] == "../" {
 			return fmt.Errorf("%w: unsafe path %q", errUnsafeIndexMetadata, name)
+		}
+		if !wanted(name) {
+			continue
 		}
 		source := filepath.Join(from, filepath.FromSlash(name))
 		fileInfo, err := os.Lstat(source)

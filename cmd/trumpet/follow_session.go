@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,6 +61,9 @@ type followedFeed struct {
 	// class and policy are set by begin. The address fixes both.
 	class  string
 	policy []byte
+	// report and warnings hold what the fork check of a handed feed printed. The
+	// command shows them.
+	report, warnings bytes.Buffer
 	// looping is set once the feed has passed the class gate.
 	looping        atomic.Bool
 	stdout, stderr io.Writer
@@ -106,8 +110,8 @@ func (s *followSession) holdOptions(cfg followConfig) *follow.HoldOptions {
 	return &follow.HoldOptions{ClientID: s.clientID, Budget: cfg.budget, Only: cfg.only, Skip: cfg.skip}
 }
 
-// begin finds and verifies the feed and applies the class gate. For a feed of this
-// command (onWait is nil) it also shows the class and the policy.
+// begin finds and verifies the feed and applies the class gate and the fork check.
+// For a feed of this command (onWait is nil) it also shows what they found.
 func (s *followSession) begin(ctx context.Context, f *followedFeed, onWait func(error)) error {
 	// Peers met in the first check must be able to pass records later.
 	f.follower.PassRecords()
@@ -116,10 +120,15 @@ func (s *followSession) begin(ctx context.Context, f *followedFeed, onWait func(
 		return err
 	}
 	f.class, f.policy = held.Class, held.Policy
+	var report, warnings io.Writer = &f.report, &f.warnings
 	if onWait == nil {
+		report, warnings = s.stdout, s.stderr
 		printFeed(s.stdout, f.cfg.address, f.class, f.policy)
 	}
 	if err := checkClass(f.class, f.cfg.acceptClass); err != nil {
+		return err
+	}
+	if err := checkFork(f.follower, f.cfg.acceptForkHistory, report, warnings); err != nil {
 		return err
 	}
 	if onWait == nil {
@@ -128,14 +137,19 @@ func (s *followSession) begin(ctx context.Context, f *followedFeed, onWait func(
 	return nil
 }
 
-// run starts the feed loop. Only a data directory that has gone ends it early, and
-// that ends the session.
+// run starts the feed loop. A data directory that has gone ends it early, and that
+// ends the session. Any other failure ends only this feed.
 func (s *followSession) run(ctx context.Context, f *followedFeed) {
 	f.looping.Store(true)
 	s.followed.Store(true)
 	s.running.Go(func() {
-		if err := f.follower.Run(ctx); ctx.Err() == nil {
+		err := f.follower.Run(ctx)
+		switch {
+		case ctx.Err() != nil:
+		case s.data.CheckPresent() != nil:
 			s.end(err)
+		case s.remove(f, err):
+			fmt.Fprintf(s.stderr, "trumpet follow: the feed %s is no longer followed: %s\n", f.cfg.address, printable(err.Error()))
 		}
 	})
 }
@@ -152,6 +166,13 @@ func (s *followSession) remove(f *followedFeed, err error) (others bool) {
 		s.end(err)
 	}
 	return others
+}
+
+// answer adds what the command has to show.
+func (f *followedFeed) answer(answer store.FollowAnswer) store.FollowAnswer {
+	answer.Class, answer.Policy = f.class, f.policy
+	answer.Report, answer.Warnings = f.report.Bytes(), f.warnings.Bytes()
+	return answer
 }
 
 func (s *followSession) end(err error) {
@@ -205,7 +226,7 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 	refuse := func(f *followedFeed, err error) {
 		answer := store.FollowAnswer{State: store.FollowRefused, Problem: err.Error()}
 		if f != nil {
-			answer.Class, answer.Policy = f.class, f.policy
+			answer = f.answer(answer)
 		}
 		_ = s.answer(lookup, request.Token, answer)
 	}
@@ -221,7 +242,8 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 		return
 	}
 	cfg := followConfig{
-		address: address.String(), budget: request.Budget, only: request.Only, skip: request.Skip, acceptClass: request.AcceptClass,
+		address: address.String(), budget: request.Budget, only: request.Only, skip: request.Skip,
+		acceptClass: request.AcceptClass, acceptForkHistory: request.AcceptForkHistory,
 	}
 
 	waited := ""
@@ -269,7 +291,7 @@ func (s *followSession) takeRequest(ctx, lookup context.Context, request store.F
 	if err == nil {
 		// Before the first dataset is fetched, so that the command shows the policy
 		// first. A command that has gone has shown nothing, so nothing is followed.
-		err = s.answer(lookup, request.Token, store.FollowAnswer{State: store.FollowAccepted, Class: f.class, Policy: f.policy})
+		err = s.answer(lookup, request.Token, f.answer(store.FollowAnswer{State: store.FollowAccepted}))
 	} else if lookup.Err() == nil {
 		refuse(f, err)
 	}
@@ -295,7 +317,7 @@ func (s *followSession) update(ctx, lookup context.Context, f *followedFeed, cfg
 		refuse(f, err)
 		return
 	}
-	if err := s.answer(lookup, token, store.FollowAnswer{State: store.FollowAccepted, Class: f.class, Policy: f.policy}); err != nil {
+	if err := s.answer(lookup, token, f.answer(store.FollowAnswer{State: store.FollowAccepted})); err != nil {
 		return
 	}
 	f.follower.SetHold(ctx, *s.holdOptions(cfg))
@@ -359,7 +381,8 @@ func handOffFollow(ctx context.Context, cfg followConfig, stdout, stderr io.Writ
 		return nil, keysOneLineError(stderr, command, code, "%s", printable(fmt.Sprintf(format, args...)))
 	}
 	handoff, err := store.RequestFollow(cfg.dataDir, store.FollowRequest{
-		Address: cfg.address, Budget: cfg.budget, Only: cfg.only, Skip: cfg.skip, AcceptClass: cfg.acceptClass,
+		Address: cfg.address, Budget: cfg.budget, Only: cfg.only, Skip: cfg.skip,
+		AcceptClass: cfg.acceptClass, AcceptForkHistory: cfg.acceptForkHistory,
 	})
 	if err != nil {
 		return fail(1, "ask the client running on this data directory: %v", err)
@@ -405,6 +428,9 @@ func showFollowAnswer(cfg followConfig, answer store.FollowAnswer, stdout, stder
 	if answer.Class != "" {
 		printFeed(stdout, cfg.address, answer.Class, answer.Policy)
 	}
+	// checkFork has escaped both.
+	_, _ = stdout.Write(answer.Report)
+	_, _ = stderr.Write(answer.Warnings)
 	if answer.State != store.FollowAccepted {
 		return keysOneLineError(stderr, "trumpet follow", 1, "%s", printable(answer.Problem))
 	}

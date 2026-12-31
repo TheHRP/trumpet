@@ -145,6 +145,9 @@ type Log struct {
 	// startsAtEntry means StartingHash is an entry of an older stretch of the
 	// same log, as after a fork's cutoff, and not a root Statement ID.
 	startsAtEntry bool
+	// adopted is how many of a fork's entries are the old feed's. VerifyDirectory
+	// sets it with their statuses, which the fork's own keys never change.
+	adopted int
 }
 
 // VerifiedLog is an alias for Log.
@@ -314,7 +317,8 @@ func VerifyLogWithRoot(dir string, root any, set keys.KeySet) (Log, error) {
 }
 
 // VerifyAuthorization applies set to an already chained log. It does not
-// re-read the directory or change which entries are in the chain.
+// re-read the directory or change which entries are in the chain. In a fork's
+// log, set decides only the entries after the cutoff.
 func VerifyAuthorization(log *Log, set keys.KeySet) error {
 	if log == nil {
 		return fmt.Errorf("index: nil log")
@@ -322,11 +326,16 @@ func VerifyAuthorization(log *Log, set keys.KeySet) error {
 	if log.Err != nil {
 		return log.Err
 	}
-	if err := authorizeLogEntries(log, set); err != nil {
+	authorize := authorizeLogEntries
+	if log.adopted > 0 {
+		authorize = (*Log).authorizeAfterCutoff
+	}
+	if err := authorize(log, set); err != nil {
 		log.Valid = false
 		log.Err = err
 		return err
 	}
+	log.Valid = true
 	return nil
 }
 

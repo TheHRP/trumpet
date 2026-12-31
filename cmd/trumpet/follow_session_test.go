@@ -84,6 +84,37 @@ func TestFollowHandsItsFeedToTheRunningClient(t *testing.T) {
 	}
 }
 
+// The fork check runs in the client, and the command shows its result.
+func TestFollowHandsAForkToTheClientOfTheOldFeed(t *testing.T) {
+	old := newFollowHarness(t, "open", testPolicy, false)
+	fork, rewritten := old.fork(false), old.fork(true)
+	forkOf := "fork of " + old.root.StatementID() + " at entry 1 ("
+	old.during = func() {
+		code, stdout, stderr := runFollowTest(fork.address, "--space", "10G", "--data-dir", old.dataDir)
+		if code != 0 {
+			t.Errorf("exit code = %d; stderr:\n%s", code, stderr)
+		}
+		wantText(t, "stdout", stdout, "end of content policy\n"+forkOf, "the fork agrees with the old feed's log on this computer", "the running client follows the feed")
+
+		code, stdout, stderr = runFollowTest(rewritten.address, "--space", "10G", "--data-dir", old.dataDir)
+		if code != 1 || strings.Contains(stdout, "the running client follows") {
+			t.Errorf("a rewritten fork: exit code = %d; stdout:\n%s", code, stdout)
+		}
+		wantText(t, "stdout", stdout, forkOf, "no entry is the same\n")
+		wantText(t, "stderr", stderr, "the fork's history differs from the old feed's log on this computer", "add --accept-fork-history")
+
+		code, stdout, stderr = runFollowTest(rewritten.address, "--space", "10G", "--accept-fork-history", "--data-dir", old.dataDir)
+		if code != 0 {
+			t.Errorf("an accepted fork: exit code = %d; stderr:\n%s", code, stderr)
+		}
+		wantText(t, "stdout", stdout, "no entry is the same\n", "the running client follows the feed")
+		wantText(t, "stderr", stderr, "following the fork because of --accept-fork-history")
+	}
+	if code, _, stderr := old.run("--space", "200G"); code != 0 {
+		t.Fatalf("exit code = %d; stderr:\n%s", code, stderr)
+	}
+}
+
 // The command says why it waits, and goes on when the feed appears.
 func TestFollowHandoffWaitsForItsFeed(t *testing.T) {
 	h := newFollowHarness(t, "open", testPolicy, false)

@@ -19,9 +19,14 @@ import (
 // applies the operator's retire, delete and void entries to them, from the
 // index already held at the start and again after each check. Only a data
 // directory that has disappeared ends the loop: Run then returns
-// store.ErrDirectoryGone, and the caller must stop the client. With Options.Disk the
-// feed stays part of that hold step after Run has returned.
+// store.ErrDirectoryGone, and the caller must stop the client.
+// It also returns at once when it holds a fork's index and cannot record when its entries
+// were first seen.
+// With Options.Disk the feed stays part of that hold step after Run has returned.
 func (f *Follower) Run(ctx context.Context) error {
+	if err := f.startFollowing(); err != nil {
+		return err
+	}
 	messages, stop := f.startMessages(ctx)
 	defer stop()
 	hold, stopHold := f.startHold(ctx, messages)
