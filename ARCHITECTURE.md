@@ -3461,6 +3461,7 @@ A signature line holds only its signer's name, so checking one offline needs tha
 ### Key statements and public keys in the index
 
 - **Key files.** The index torrent gets a folder `keys/` with one file `keys/<key name>.txt` for each key that the root or a key statement names. In a version block the new key files come after `root.txt` and `policy.txt` and before the new key statements, sorted by name.
+- **Where `publish` gets them.** `publish --keys <folder>` names a folder of public key files. The first publish and `publish --fork` need the files of the operator and every trustee there, and refuse to start without them, because neither the root nor sequence 1 carries them. The feed key's file comes with sequence 1. Later keys come with the statements that name them. `publish` makes the key item from the same files.
 - **Verifying.** An index that lacks the file of a key named by its root or by a key statement is invalid, and so is one whose key file does not hash to its name. A key file that nothing names is reported and ignored.
 - **A statement file outside the index** may end with one public key file, straight after its signature lines. A statement that names a new key always carries that key's file, so one file is enough to pass around, sign and put in the DHT. `publish` splits it: the statement goes to `key-statements/`, the key to `keys/`. The Statement ID and the signatures do not cover the key file. They cover its name, which pins it.
 - **A statement whose signer's key file is unknown** cannot be checked. A client treats it as an item that did not verify and asks again at the next check.
@@ -3510,7 +3511,7 @@ after=<hash of the entry before the run> last=<hash of the run's last entry>
 **A cutoff or anchor inside a run.** Entries up to it count and later ones do not, as today. The signature can only be checked with the whole run, so the rest of the run has to stay available:
 
 - *After a freeze of the feed key*, the archive keeps the rest of that run in the log. Those entries are ignored, as they already are when only the operator key is frozen. It drops the runs after it and goes on from there. The new feed key's `after` still equals `feed-after`.
-- *In a fork*, the segment is cut at the cutoff and keeps the run's signature lines. The entries that were cut off go into `adopted/tail`, in the form of a segment without signature lines. The verifier uses them for one thing: to find the `last` hash of that run. They are not part of the fork's log. An older fork inside the new one keeps its own tail.
+- *In a fork*, the segment is cut at the cutoff and keeps the run's signature lines. The entries that were cut off go into `adopted/tail`, in the form of a segment without signature lines. The verifier uses them for one thing: to find the `last` hash of that run. They are not part of the fork's log. `publish --fork` writes the file whenever the run goes on after the cutoff. A tail that does not chain from the cutoff makes the index invalid. If a needed tail is missing, the signature of that run cannot verify and its entries do not count, which shows up when a follower [compares the fork with the log it holds](#fork-what-a-client-checks). In the version block the order is `adopted/root.txt`, `adopted/keys/`, `adopted/key-statements/`, `adopted/tail`, and then the same inwards for an older fork, which keeps its own tail.
 
 An honest publish and a thief's publish are never in the same run, because a run is one act of signing. So a cutoff inside a run is rare.
 
@@ -3538,7 +3539,9 @@ A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. 
 - The mutable item's `v` lists the targets in order: `d1:cl20:<target>20:<target>...ee`. A record also keeps its BEP 46 field: `d1:cl...e2:ih20:<info hash>e`. A generic BEP 46 tool still finds `ih`.
 - A file has at most 12 carriers, so at most 11,952 bytes. The largest one defined, a `new-trustee` with eight `includes`, has 9,625 bytes and 10 carriers.
 
-A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks, at every check, until it has them all. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing. A slot whose carriers have not all arrived has given no answer, so it ends no wait. Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
+A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks, at every check, until it has them all. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing.
+
+For a wait, two failures differ. A carrier lookup that times out is "no answer", like any other lookup. When every carrier lookup has finished and the file still cannot be joined or does not verify, because a carrier was not found or the content is wrong, the item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later. Without that difference, one stolen trustee key could point at carriers that do not exist and stop every erasure. Whoever puts the item puts its carriers too, on the same hourly schedule and under the same load rule. Neither needs a private key. An immutable item needs no signature because its target is its hash.
 
 Each signer's item holds that signer's line only. This replaces the packing rule under [How statements travel](#how-statements-travel); the client still joins the lines it finds under the different signers.
 
@@ -3567,7 +3570,7 @@ signature <feed key name> <signature>
 - A follower downloads an index only after this statement verifies under the current feed key. It orders records by `version`. The BEP 44 sequence is never used for that, so a forged one cannot make a follower ignore later records.
 - The rules in [What a client accepts](#what-a-client-accepts) for lower, equal and higher sequences now apply to `version`.
 
-**The key item.** The root names keys by hash, and a new client needs their locators to find key statements. The key item is a second item beside the root item: under the hint, salt `"trumpet-keys-v1\x00" || root` (48 bytes), transport sequence 1. Its `v` is one byte string with 64 bytes for each key, the operator first and then the trustees in root order: the raw locator, then the raw SHA-256 of the composite public key. The client rebuilds the first two lines of each key file from them, and each must hash to the name in the root. The archive and followers put it again with the root item.
+**The key item.** The root names keys by hash, and a new client needs their locators to find key statements. The key item is a second item beside the root item: under the hint, salt `"trumpet-keys-v1\x00" || root` (48 bytes), transport sequence 1. Its `v` is one byte string with 64 bytes for each key, the operator first and then the trustees in root order: the raw locator, then the raw SHA-256 of the composite public key. The client rebuilds the first two lines of each key file from them, and each must hash to the name in the root. The archive and followers put it again with the root item. The archive keeps it as `key.item` beside `root.item` in its work directory, and `publish --repair-root-item` restores both with the old hint key. The [known limit](#bootstrap-from-a-feed-address) of a stale hint applies to both: an old address works while both items remain in the DHT.
 
 **The ready-to-put item file** gets one line for each carrier after its two lines, in list order. `key` is the locator public key, and `carrier` holds the bencoded value in base32:
 
@@ -3815,17 +3818,17 @@ When the tickets below are done, this section is worked into the ones it changes
 | [Entry encoding](#entry-encoding-one-signed-line-questions-1-2-and-11), [Segments](#segments-question-6), [The index torrent layout](#the-index-torrent-layout-question-7) | Runs, the run message and `keys/` |
 | [Freeze](#freeze), [Fork: what the archive publishes](#fork-what-the-archive-publishes) | A cutoff inside a run; `adopted/keys/` and `adopted/tail` |
 | [Starting values](#starting-values) | The message limit; the index limit is no longer "above the measured 1M-entry index" for every feed |
-| [Layout](#layout-question-3) of the data directory | A cached key item beside `root-item`; items with their carriers |
+| [Layout](#layout-question-3) of the data directory, [the archive's working directory](#publish-inputs-and-the-archives-working-directory-question-10) | A cached key item beside `root-item`; `key.item` beside `root.item`; items with their carriers; `publish --keys` |
 
 The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 makes them, except where another ticket is named.
 
 | Ticket | Formats and limits | Fixtures and vectors |
 | --- | --- | --- |
 | TOOT-69, statements | Items become pointers with carriers; `--put-item` puts the carriers too; message limit 1,280 to 12,800 bytes; no more packing of several signature lines into one item; a stored statement can have a key file (TOOT-164) | The freeze and veto vectors, item and message tests, the size tests at 996 bytes |
-| TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has answered only when its carriers have arrived too | The freeze vector; new cases for a cutoff inside a run and for a missing carrier |
+| TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and a file that cannot be joined is junk | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
 | TOOT-71, succession | `waits` records a signer by key name, which has the same length; a new key needs its key file before its statement can take effect | The succession, veto and two-step vectors |
 | TOOT-73, emergency erase | `keys entry cosign` signs the run message; only a run of one can be an emergency erase; ten signature lines take 54,610 bytes | Entry 9 of the index vector; a co-signed run of two stays an ordinary delete |
-| TOOT-74, fork, archive side | `keys root` takes public key files; the index gets `adopted/keys/`, and `adopted/tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
+| TOOT-74, fork, archive side (merged) | `keys root` and `publish --fork` take public key files; the index gets `adopted/keys/`, and `adopted/tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
 | TOOT-75, fork, volunteer side | Compares runs and their signature lines instead of single entries | Every fixture that holds a signed index |
 
 **Order of work.** Each ticket waits for the one before it, and TOOT-166 also waits for TOOT-73 and TOOT-75. The first release (TOOT-77) waits for all of TOOT-160 to TOOT-167. This design alone does not open the way to a release.

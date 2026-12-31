@@ -22,7 +22,7 @@ BEP 44 allows only Ed25519, and at most 1,000 bytes in a value. An ML-DSA signat
 3. Index entries are signed in runs: one signature for a row of entries by the same signers. Each operator entry is a run of its own.
 4. BEP 44 items are signed by a separate Ed25519 locator key, which authorizes nothing. Signatures that do not fit an item travel in immutable items.
 5. The feed key signs an index-version statement, so a follower downloads nothing on the word of an Ed25519 signature.
-6. The algorithm belongs to the version of a key's public key file. A feed can later move to a new one key by key, without a fork.
+6. The algorithm belongs to the version of a key's public key file. A feed can later replace the keys it uses one by one, without a fork. The keys in the root statement stay what they are: a new client trusts them for the start of the history, so if their algorithm is broken, only a fork helps new clients.
 7. Version 1 of the formats changes in place, for the last time.
 
 ## Alternatives

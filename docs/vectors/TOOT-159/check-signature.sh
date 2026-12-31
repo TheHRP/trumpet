@@ -11,7 +11,10 @@ name=$(head -n 2 "$key" | $o dgst -sha256 -binary | b32)
 echo "key name: $name"
 sed -n 's/^public //p' "$key" | unb32 > "$w/pk"
 want=$(sed -n '2s/.*mldsa65-ed25519-sha256=\([a-z2-7]*\)$/\1/p' "$key")
-[ "$($o dgst -sha256 -binary "$w/pk" | b32)" = "$want" ] || fail "public key does not match its hash"
+[ "$(wc -c < "$w/pk")" -eq 1984 ] && [ "$($o dgst -sha256 -binary "$w/pk" | b32)" = "$want" ] || fail "public key does not match its hash"
+loc=$(sed -n '2s/^locator=\([a-z2-7]\{52\}\) .*/\1/p' "$key")
+# Write the file again from its values: any other byte in it is an error.
+printf 'trumpet-public-key 1\nlocator=%s mldsa65-ed25519-sha256=%s\npublic %s\n' "$loc" "$want" "$(b32 < "$w/pk")" | cmp -s - "$key" || fail "malformed public key file"
 line=$(sed -n "s/^signature $name //p" "$file" | head -n 1)
 [ -n "$line" ] || fail "no signature line by this key"
 printf %s "$line" | unb32 > "$w/sig"
