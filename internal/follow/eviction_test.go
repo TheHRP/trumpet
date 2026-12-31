@@ -686,6 +686,12 @@ func TestClockBehindDoesNotEndTheBlock(t *testing.T) {
 			_, err := v.store.LoadDurable(v.f.clock.Now())
 			v.f.check(err)
 		},
+		"damaged ledger": func(v *volunteer) {
+			path := filepath.Join(v.dir, "evictions")
+			contents, err := os.ReadFile(path)
+			v.f.check(err)
+			v.f.check(os.WriteFile(path, append(contents, "torn"...), 0o600))
+		},
 	} {
 		for _, behind := range []time.Duration{9 * day, 39 * day, 50 * day} {
 			for _, seen := range []bool{true, false} {

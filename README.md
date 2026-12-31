@@ -10,7 +10,7 @@ Trumpet is one program that lets volunteers store an archive's data with no serv
 
 - An archive can create its keys, publish a directory as a signed feed, and seed it.
 - Anyone can fetch files from a feed, or from one dataset, with `trumpet retrieve`, and restore a whole feed with `trumpet rebuild`.
-- A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine, audits other holders, checks every stored piece about every 30 days and repairs damage. It joins rescues of datasets with too few holders while it has space. When it is full, it takes a better-scoring new dataset by evicting its worst one, after a final check that five others hold that.
+- A volunteer can store and seed a share of a feed with `trumpet follow`. It obeys signed deletes, with a 30-day quarantine, audits other holders, checks every stored piece about every 30 days and repairs damage. It joins rescues of datasets with too few holders while it has space. When it is full, it takes a better-scoring new dataset by evicting as many of its worst-scoring unwanted ones as that needs, each after a final check that five others hold it.
 - A volunteer can erase any dataset from their own disk with `trumpet drop`.
 - Anyone can estimate how available each dataset of a feed is with `trumpet survey`. It is a snapshot of what peers claim, not a count of copies.
 

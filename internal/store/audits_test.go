@@ -154,7 +154,7 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"audit-clock\ttime=1",
 		"leave-retry\ttime=1",
 		"eviction-retry " + id + "\ttime=1",
-		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tclock=1\tbehind=no",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=no",
 		"eviction-replacement feed\tdataset=" + id,
 	}
 	if _, err := parseState([]byte(stateHeader + "\n" + strings.Join(good, "\n") + "\n")); err != nil {
@@ -181,11 +181,14 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"leave-retry\ttime=-1",
 		"eviction-retry x\ttime=1",
 		"eviction-retry " + id,
-		"eviction-credit feed\tstart=1\tbudget=1\tclock=1",
-		"eviction-credit feed\tstart=1\tbudget=1\tentries=0",
-		"eviction-credit feed\tstart=1\tbudget=-1\tentries=0\tclock=1",
-		"eviction-credit feed\tbudget=1\tentries=0\tclock=1",
-		"eviction-credit feed\tstart=0\tbudget=1\tentries=0\tclock=1",
+		"eviction-credit feed\tstart=1\tbudget=1\tloss=0\tclock=1\tbehind=no",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tclock=1\tbehind=no",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tloss=0\tbehind=no",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tloss=0\tclock=1",
+		"eviction-credit feed\tstart=1\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=maybe",
+		"eviction-credit feed\tstart=1\tbudget=-1\tentries=0\tloss=0\tclock=1\tbehind=no",
+		"eviction-credit feed\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=no",
+		"eviction-credit feed\tstart=0\tbudget=1\tentries=0\tloss=0\tclock=1\tbehind=no",
 		"eviction-replacement feed",
 		"eviction-replacement feed\tdataset=x",
 	} {

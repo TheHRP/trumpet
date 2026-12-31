@@ -402,6 +402,9 @@ type EvictionCredit struct {
 	Start   time.Time
 	Budget  int64
 	Entries int
+	// Loss is the end of the ledger's block after a loss when the epoch started, or
+	// the zero time. Another one now says that the ledger was lost since.
+	Loss time.Time
 	// Clock is the latest clock reading, at most an hour old. Behind says that the
 	// epoch started while the clock was behind that reading.
 	Clock  time.Time
@@ -418,6 +421,7 @@ func (s *State) SetEvictionCredit(feed string, credit EvictionCredit) error {
 		{Name: "start", Value: formatUnix(credit.Start)},
 		{Name: "budget", Value: strconv.FormatInt(credit.Budget, 10)},
 		{Name: "entries", Value: strconv.Itoa(credit.Entries)},
+		{Name: "loss", Value: formatUnix(credit.Loss)},
 		{Name: "clock", Value: formatUnix(credit.Clock)},
 		{Name: "behind", Value: behind},
 	})
@@ -437,10 +441,16 @@ func parseEvictionCredit(record StateRecord) (credit EvictionCredit, err error) 
 	if credit.Start, err = auditTime(record, "start"); err != nil {
 		return EvictionCredit{}, err
 	}
+	if credit.Loss, err = auditTime(record, "loss"); err != nil {
+		return EvictionCredit{}, err
+	}
 	if credit.Clock, err = auditTime(record, "clock"); err != nil {
 		return EvictionCredit{}, err
 	}
 	behind, _ := fieldValue(record.Fields, "behind")
+	if behind != "yes" && behind != "no" {
+		return EvictionCredit{}, fmt.Errorf("invalid eviction credit: behind %q", behind)
+	}
 	credit.Behind = behind == "yes"
 	budget, _ := fieldValue(record.Fields, "budget")
 	entries, _ := fieldValue(record.Fields, "entries")
