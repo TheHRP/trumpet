@@ -617,6 +617,20 @@ func (f *Follower) reauthorizeVerification(verification *index.DirectoryVerifica
 	return nil
 }
 
+// reauthorizeHeldCopy is reauthorizeVerification for a copy of an index this
+// client already holds. It follows the held-log rule of authorizeHeldLog, so
+// the copy has the statuses currentHeld reports. Never use it on a new
+// candidate: a missing feed-key anchor makes a candidate invalid.
+func (f *Follower) reauthorizeHeldCopy(verification *index.DirectoryVerification) error {
+	merged := f.mergedKeySetFor(verification.KeySet)
+	authorizeHeldLog(&verification.Log, merged)
+	if verification.Log.Err != nil {
+		return verification.Log.Err
+	}
+	adoptAuthorization(verification, merged)
+	return nil
+}
+
 // adoptAuthorization copies the statuses in verification.Log to the fields
 // that repeat them, and records set as the key set in force.
 func adoptAuthorization(verification *index.DirectoryVerification, set keys.KeySet) {
@@ -723,6 +737,12 @@ func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now tim
 	}
 	if err := f.checkCandidateKeysMode(&verification, repair); err != nil {
 		return index.DirectoryVerification{}, candidateVerificationError(err)
+	}
+	if repair {
+		// This is the version the pointer already names, so it becomes the
+		// held index just as an undamaged copy would when loaded: with the
+		// keys it carries. currentHeld applies the follower's own key set.
+		return verification, nil
 	}
 	if err := f.reauthorizeVerification(&verification); err != nil {
 		return index.DirectoryVerification{}, candidateVerificationError(err)
@@ -1492,7 +1512,7 @@ func (f *Follower) copyVerifiedOneShot(ctx context.Context, dir string, destinat
 		err = verifyIndexFileSet(dir, metadata)
 	}
 	if err == nil {
-		err = f.reauthorizeVerification(&destinationVerification)
+		err = f.reauthorizeHeldCopy(&destinationVerification)
 	}
 	if err != nil {
 		cleanupCreated(created, destinationExisted)
@@ -1569,7 +1589,7 @@ func (f *Follower) copyHeldRecordOneShot(ctx context.Context, dir string, destin
 		err = verifyIndexFileSet(dir, metadata)
 	}
 	if err == nil {
-		err = f.reauthorizeVerification(&destinationVerification)
+		err = f.reauthorizeHeldCopy(&destinationVerification)
 	}
 	if err != nil {
 		cleanupCreated(created, destinationExisted)
