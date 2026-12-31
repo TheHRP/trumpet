@@ -615,9 +615,12 @@ func printThreshold(w io.Writer, statement keys.Statement, root keys.RootStateme
 	case keys.KindFreeze:
 		detail = fmt.Sprintf("%d trustee signatures, need %d", authorization.TrusteeSignatures, authorization.RequiredTrustees)
 	case keys.KindNewTrustee:
-		detail = fmt.Sprintf("%d trustee signatures, need 3", authorization.TrusteeSignatures)
+		detail = fmt.Sprintf("%d trustee signatures, need %d", authorization.TrusteeSignatures, authorization.RequiredTrustees)
 	case keys.KindNewOperatorKey:
 		detail = authorization.Threshold
+		if len(keySet.trustees) != keys.RootTrusteeCount {
+			detail = fmt.Sprintf("%d trustee signatures, need %d", authorization.TrusteeSignatures, authorization.RequiredTrustees)
+		}
 	}
 	if detail == "" {
 		fmt.Fprintln(w, "threshold: met")
@@ -643,6 +646,9 @@ func printRootStatement(w io.Writer, root keys.RootStatement, address string) {
 	fmt.Fprintf(w, "operator key: %s\n", keys.EncodePublicKey(root.OperatorKey))
 	fmt.Fprintf(w, "class: %s\n", root.Class)
 	fmt.Fprintf(w, "content policy: %s\n", root.PolicyHashText())
+	if root.IsFork() {
+		fmt.Fprintf(w, "fork of %s at entry %s\n", root.Adoption.Feed, root.Adoption.Cutoff)
+	}
 	fmt.Fprintln(w, "signatures: none (a root statement is unsigned)")
 }
 

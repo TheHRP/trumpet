@@ -297,7 +297,7 @@ func NewRetireEntry(previous, datasetID string, signWith ...keys.Key) (Entry, er
 }
 
 // NewDelete builds an unsigned delete entry. Co-sign it with the operator and
-// three trustees to make an emergency erase.
+// a majority of the trustees to make an emergency erase.
 func NewDelete(previous, datasetID string, signWith ...keys.Key) (Entry, error) {
 	entry := Entry{Version: EntryVersion, Kind: KindDelete, Previous: previous, DatasetID: datasetID}
 	if err := entry.validate(false); err != nil {

@@ -71,7 +71,7 @@ type Dataset struct {
 	Status DatasetStatus
 
 	// DeletePosition is set only when Status is deleted. CoSigned reports
-	// that this delete carries the operator and three trustee signatures.
+	// that this delete carries the operator and a majority of the trustees.
 	DeletePosition      int
 	DeleteEntryPosition int
 	CoSigned            bool
@@ -715,11 +715,12 @@ func resolveLogStateNode(node *logStateNode, voidPosition int) *logStateNode {
 	}
 }
 
-// DeleteCoSigned reports whether entry carries four distinct valid
-// signatures, the authorized emergency-erase shape (operator and three
-// trustees). It does not decide authorization; that belongs to TOOT-27.
+// DeleteCoSigned reports whether entry is a delete with more than one distinct
+// valid signature. An authorised delete has either the operator's signature
+// alone or the emergency-erase shape, the operator and a majority of the
+// trustees. It does not decide authorization; that belongs to TOOT-27.
 func DeleteCoSigned(entry Entry) bool {
-	return entry.Kind == KindDelete && len(entry.Signers()) == 4
+	return entry.Kind == KindDelete && len(entry.Signers()) > 1
 }
 
 // IsCoSignedDelete is an alias for DeleteCoSigned.

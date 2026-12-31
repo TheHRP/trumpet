@@ -452,7 +452,7 @@ func verifyAppendedEntry(entry index.Entry, position int, operator ed25519.Publi
 	}
 	if !authorized {
 		if entry.Kind == index.KindDelete {
-			return result, fmt.Errorf("publish: append entry %d is not signed by the current operator key %s or by that operator and three trustees", position, keys.EncodePublicKey(operator))
+			return result, fmt.Errorf("publish: append entry %d is not signed by the current operator key %s or by that operator and at least %d trustees", position, keys.EncodePublicKey(operator), len(trustees)/2+1)
 		}
 		return result, fmt.Errorf("publish: append entry %d is not signed by the current operator key %s", position, keys.EncodePublicKey(operator))
 	}

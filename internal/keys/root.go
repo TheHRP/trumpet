@@ -2,30 +2,43 @@ package keys
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 const (
-	// RootStatementVersion is the only root-statement format version defined.
+	// RootStatementVersion is the root-statement format for five trustees and
+	// no fork.
 	RootStatementVersion = 1
-	// RootTrusteeCount is the exact number of trustee keys in a root statement.
+	// RootStatementVersion2 is the format for a fork, and for another number
+	// of trustees.
+	RootStatementVersion2 = 2
+	// RootTrusteeCount is the exact number of trustee keys in a version-1 root
+	// statement.
 	RootTrusteeCount = 5
+	// MinRootTrustees and MaxRootTrustees bound the trustee keys in a
+	// version-2 root statement.
+	MinRootTrustees = 3
+	MaxRootTrustees = 9
 	// PolicyHashSize is the size of the SHA-256 hash of a content policy.
 	PolicyHashSize = sha256.Size
 
-	rootStatementMagic       = "trumpet-root"
-	rootStatementVersionLine = "trumpet-root 1"
-	maxClassLength           = 32
+	rootStatementMagic = "trumpet-root"
+	maxClassLength     = 32
 )
 
 var (
 	// ErrRootTrusteeCount means a root statement does not name exactly five
-	// trustee keys.
-	ErrRootTrusteeCount = errors.New("keys: root statement must name exactly five trustee keys")
+	// trustee keys, or 3 to 9 in version 2.
+	ErrRootTrusteeCount = errors.New("keys: root statement must name exactly five trustee keys, or 3 to 9 in version 2")
+	// ErrRootAdoption means the fields that name what a fork adopts are
+	// incomplete, malformed or in a version-1 root statement.
+	ErrRootAdoption = errors.New("keys: a fork's root statement must name the old feed, the adopted key statements and the cutoff")
 	// ErrRootTrusteeKey means one trustee key is not a 32-byte public key.
 	ErrRootTrusteeKey = errors.New("keys: invalid trustee key in root statement")
 	// ErrRootOperatorKey means the operator key is not a 32-byte public key.
@@ -69,8 +82,27 @@ type RootStatement struct {
 	OperatorKey ed25519.PublicKey
 	Class       string
 	PolicyHash  []byte
+	// Adoption is what a fork adopts. It is the zero value for a feed that is
+	// not a fork.
+	Adoption Adoption
 
 	raw []byte
+}
+
+// Adoption names the part of an old feed that a fork adopts. Every field is
+// a hash in the common base32 text.
+type Adoption struct {
+	// Feed is the old feed's root Statement ID.
+	Feed string
+	// Statements is StatementSetHash of the adopted key statements.
+	Statements string
+	// Cutoff is the entry hash of the last adopted entry.
+	Cutoff string
+}
+
+// IsFork reports whether the feed adopts another feed's log.
+func (r RootStatement) IsFork() bool {
+	return r.Adoption != Adoption{}
 }
 
 type rootField struct {
@@ -81,21 +113,27 @@ type rootField struct {
 // NewRootStatement builds and validates a version-1 root statement. The
 // policy hash is the raw SHA-256 of the content policy's exact bytes.
 func NewRootStatement(trusteeKeys []ed25519.PublicKey, operatorKey ed25519.PublicKey, class string, policyHash []byte) (RootStatement, error) {
-	if err := validateRootParts(trusteeKeys, operatorKey, class, policyHash); err != nil {
-		return RootStatement{}, err
-	}
+	return newRootStatement(RootStatementVersion, trusteeKeys, operatorKey, class, policyHash, Adoption{})
+}
 
+// NewForkRootStatement builds and validates a fork's root statement, which is
+// always version 2 and names 3 to 9 trustee keys.
+func NewForkRootStatement(trusteeKeys []ed25519.PublicKey, operatorKey ed25519.PublicKey, class string, policyHash []byte, adoption Adoption) (RootStatement, error) {
+	if adoption == (Adoption{}) {
+		return RootStatement{}, ErrRootAdoption
+	}
+	return newRootStatement(RootStatementVersion2, trusteeKeys, operatorKey, class, policyHash, adoption)
+}
+
+func newRootStatement(version int, trusteeKeys []ed25519.PublicKey, operatorKey ed25519.PublicKey, class string, policyHash []byte, adoption Adoption) (RootStatement, error) {
 	root := RootStatement{
-		Version:     RootStatementVersion,
-		TrusteeKeys: make([]ed25519.PublicKey, RootTrusteeCount),
+		Version:     version,
+		TrusteeKeys: clonePublicKeys(trusteeKeys),
 		OperatorKey: clonePublicKey(operatorKey),
 		Class:       class,
 		PolicyHash:  append([]byte(nil), policyHash...),
+		Adoption:    adoption,
 	}
-	for i := 0; i < RootTrusteeCount; i++ {
-		root.TrusteeKeys[i] = clonePublicKey(trusteeKeys[i])
-	}
-
 	encoded, err := root.encodeFields()
 	if err != nil {
 		return RootStatement{}, err
@@ -108,16 +146,47 @@ func NewRootStatement(trusteeKeys []ed25519.PublicKey, operatorKey ed25519.Publi
 // whether its preserved original bytes, if any, still correspond to those
 // fields.
 func ValidateRootStatement(root RootStatement) error {
-	if root.Version != RootStatementVersion {
-		return fmt.Errorf("%w: version %d", ErrRootVersion, root.Version)
+	if err := validateTrusteeCount(root.Version, len(root.TrusteeKeys)); err != nil {
+		return err
 	}
-	return validateRootParts(root.TrusteeKeys, root.OperatorKey, root.Class, root.PolicyHash)
+	if err := validateRootParts(root.TrusteeKeys, root.OperatorKey, root.Class, root.PolicyHash); err != nil {
+		return err
+	}
+	if !root.IsFork() {
+		return nil
+	}
+	if root.Version != RootStatementVersion2 {
+		return fmt.Errorf("%w: version %d cannot name a fork", ErrRootAdoption, root.Version)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"adopts", root.Adoption.Feed},
+		{"statements", root.Adoption.Statements},
+		{"cutoff", root.Adoption.Cutoff},
+	} {
+		if _, err := decodeBase32(field.value, sha256.Size); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrRootAdoption, field.name, err)
+		}
+	}
+	return nil
+}
+
+func validateTrusteeCount(version, count int) error {
+	switch version {
+	case RootStatementVersion:
+		if count == RootTrusteeCount {
+			return nil
+		}
+	case RootStatementVersion2:
+		if count >= MinRootTrustees && count <= MaxRootTrustees {
+			return nil
+		}
+	default:
+		return fmt.Errorf("%w: version %d", ErrRootVersion, version)
+	}
+	return fmt.Errorf("%w: got %d", ErrRootTrusteeCount, count)
 }
 
 func validateRootParts(trusteeKeys []ed25519.PublicKey, operatorKey ed25519.PublicKey, class string, policyHash []byte) error {
-	if len(trusteeKeys) != RootTrusteeCount {
-		return fmt.Errorf("%w: got %d", ErrRootTrusteeCount, len(trusteeKeys))
-	}
 	for i, trustee := range trusteeKeys {
 		if len(trustee) != PublicKeySize {
 			return fmt.Errorf("%w: trustee %d is %d bytes, want %d", ErrRootTrusteeKey, i+1, len(trustee), PublicKeySize)
@@ -126,8 +195,8 @@ func validateRootParts(trusteeKeys []ed25519.PublicKey, operatorKey ed25519.Publ
 	if len(operatorKey) != PublicKeySize {
 		return fmt.Errorf("%w: got %d bytes, want %d", ErrRootOperatorKey, len(operatorKey), PublicKeySize)
 	}
-	for i := 0; i < RootTrusteeCount; i++ {
-		for j := i + 1; j < RootTrusteeCount; j++ {
+	for i := range trusteeKeys {
+		for j := i + 1; j < len(trusteeKeys); j++ {
 			if bytes.Equal(trusteeKeys[i], trusteeKeys[j]) {
 				return fmt.Errorf("%w: trustee %d and trustee %d", ErrRootDuplicateTrustee, i+1, j+1)
 			}
@@ -225,6 +294,9 @@ func (r RootStatement) encodeFields() ([]byte, error) {
 	text.WriteString(r.Class)
 	text.WriteString(" policy=")
 	text.WriteString(encodeBase32(r.PolicyHash))
+	if r.IsFork() {
+		fmt.Fprintf(&text, " adopts=%s statements=%s cutoff=%s", r.Adoption.Feed, r.Adoption.Statements, r.Adoption.Cutoff)
+	}
 	text.WriteByte('\n')
 	return []byte(text.String()), nil
 }
@@ -251,7 +323,13 @@ func ParseRootStatement(data []byte) (RootStatement, error) {
 	if len(lines) != 3 || lines[2] != "" {
 		return RootStatement{}, fmt.Errorf("%w: a root statement has exactly two LF-terminated lines", ErrRootFormat)
 	}
-	if lines[0] != rootStatementVersionLine {
+	version := 0
+	switch lines[0] {
+	case rootStatementMagic + " 1":
+		version = RootStatementVersion
+	case rootStatementMagic + " 2":
+		version = RootStatementVersion2
+	default:
 		if strings.HasPrefix(lines[0], rootStatementMagic+" ") {
 			return RootStatement{}, fmt.Errorf("%w: %q", ErrRootVersion, lines[0])
 		}
@@ -272,14 +350,12 @@ func ParseRootStatement(data []byte) (RootStatement, error) {
 			trusteeFields++
 		}
 	}
-	if trusteeFields != RootTrusteeCount {
-		return RootStatement{}, fmt.Errorf("%w: got %d", ErrRootTrusteeCount, trusteeFields)
+	if err := validateTrusteeCount(version, trusteeFields); err != nil {
+		return RootStatement{}, err
 	}
 
-	knownOrder := [...]string{
-		"trustee", "trustee", "trustee", "trustee", "trustee",
-		"operator", "class", "policy",
-	}
+	knownOrder := slices.Repeat([]string{"trustee"}, trusteeFields)
+	knownOrder = append(knownOrder, "operator", "class", "policy")
 	if len(fields) < len(knownOrder) {
 		return RootStatement{}, fmt.Errorf("%w: got %d fields, need at least %d", ErrRootFieldOrder, len(fields), len(knownOrder))
 	}
@@ -290,19 +366,19 @@ func ParseRootStatement(data []byte) (RootStatement, error) {
 	}
 
 	root := RootStatement{
-		Version:     RootStatementVersion,
-		TrusteeKeys: make([]ed25519.PublicKey, RootTrusteeCount),
-		Class:       fields[6].value,
+		Version:     version,
+		TrusteeKeys: make([]ed25519.PublicKey, trusteeFields),
+		Class:       fields[trusteeFields+1].value,
 		raw:         append([]byte(nil), data...),
 	}
-	for i := 0; i < RootTrusteeCount; i++ {
+	for i := range trusteeFields {
 		trustee, err := ParsePublicKey(fields[i].value)
 		if err != nil {
 			return RootStatement{}, fmt.Errorf("%w: trustee %d: %v", ErrRootTrusteeKey, i+1, err)
 		}
 		root.TrusteeKeys[i] = trustee
 	}
-	operator, err := ParsePublicKey(fields[5].value)
+	operator, err := ParsePublicKey(fields[trusteeFields].value)
 	if err != nil {
 		return RootStatement{}, fmt.Errorf("%w: %v", ErrRootOperatorKey, err)
 	}
@@ -311,17 +387,34 @@ func ParseRootStatement(data []byte) (RootStatement, error) {
 	if err := validateClass(root.Class); err != nil {
 		return RootStatement{}, err
 	}
-	if len(fields[7].value) != encodedBase32Length(PolicyHashSize) {
-		return RootStatement{}, fmt.Errorf("%w: text is %d characters, want %d", ErrRootPolicyHashLength, len(fields[7].value), encodedBase32Length(PolicyHashSize))
+	policyText := fields[trusteeFields+2].value
+	if len(policyText) != encodedBase32Length(PolicyHashSize) {
+		return RootStatement{}, fmt.Errorf("%w: text is %d characters, want %d", ErrRootPolicyHashLength, len(policyText), encodedBase32Length(PolicyHashSize))
 	}
-	policyHash, err := decodeBase32(fields[7].value, PolicyHashSize)
+	policyHash, err := decodeBase32(policyText, PolicyHashSize)
 	if err != nil {
 		return RootStatement{}, fmt.Errorf("%w: %v", ErrRootPolicyHashEncoding, err)
 	}
 	root.PolicyHash = append([]byte(nil), policyHash...)
 
-	seen := make(map[string]bool, len(fields)-len(knownOrder))
-	for _, field := range fields[len(knownOrder):] {
+	// The three fields of a fork come together, right after policy. In
+	// version 1 the same names are unknown fields and have no meaning.
+	extra := fields[len(knownOrder):]
+	if version == RootStatementVersion2 {
+		if len(extra) >= 3 && extra[0].name == "adopts" && extra[1].name == "statements" && extra[2].name == "cutoff" {
+			root.Adoption = Adoption{Feed: extra[0].value, Statements: extra[1].value, Cutoff: extra[2].value}
+			extra = extra[3:]
+		}
+		for _, field := range extra {
+			switch field.name {
+			case "adopts", "statements", "cutoff":
+				return RootStatement{}, fmt.Errorf("%w: field %q is out of place", ErrRootAdoption, field.name)
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(extra))
+	for _, field := range extra {
 		switch field.name {
 		case "trustee", "operator", "class", "policy":
 			return RootStatement{}, fmt.Errorf("%w: %q", ErrRootDuplicateField, field.name)
@@ -334,7 +427,7 @@ func ParseRootStatement(data []byte) (RootStatement, error) {
 
 	// The known fields have been checked individually. Running the common
 	// validation as well keeps construction and parsing on one rule set.
-	if err := validateRootParts(root.TrusteeKeys, root.OperatorKey, root.Class, root.PolicyHash); err != nil {
+	if err := ValidateRootStatement(root); err != nil {
 		return RootStatement{}, err
 	}
 	return root, nil
@@ -419,4 +512,25 @@ func (r RootStatement) PolicyHashText() string {
 // String returns the root statement file text.
 func (r RootStatement) String() string {
 	return string(r.Bytes())
+}
+
+// StatementSetHash is the hash by which a fork's root statement commits to the
+// adopted key statements: SHA-256 over their Statement IDs, each followed by
+// LF, in order of sequence and then of the ID's text.
+func StatementSetHash(statements []Statement) string {
+	sorted := slices.Clone(statements)
+	SortStatements(sorted)
+	hash := sha256.New()
+	for _, statement := range sorted {
+		fmt.Fprintf(hash, "%s\n", statement.StatementID())
+	}
+	return encodeBase32(hash.Sum(nil))
+}
+
+// SortStatements puts key statements in order of sequence and then of
+// Statement ID.
+func SortStatements(statements []Statement) {
+	slices.SortFunc(statements, func(a, b Statement) int {
+		return cmp.Or(cmp.Compare(a.Sequence, b.Sequence), strings.Compare(a.StatementID(), b.StatementID()))
+	})
 }

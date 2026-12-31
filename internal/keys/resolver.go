@@ -37,7 +37,8 @@ type TimedStatement = ObservedStatement
 // The key may sign index entries strictly after Anchor, up to and including
 // the next term's Anchor. The last term signs every entry after Anchor.
 // Sequence 1 is anchored at the root Statement ID, as TOOT-19 and TOOT-25
-// specify; later terms use the statement's after field.
+// specify, or at the cutoff in a fork; later terms use the statement's after
+// field.
 type FeedKeyTerm struct {
 	FeedKey     ed25519.PublicKey
 	Statement   Statement
@@ -353,6 +354,9 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 		anchor := link.statement.After
 		if sequence == 1 {
 			anchor = rootID
+			if root.IsFork() {
+				anchor = root.Adoption.Cutoff
+			}
 		}
 		set.FeedKeyHistory = append(set.FeedKeyHistory, FeedKeyTerm{
 			FeedKey:     clonePublicKey(link.statement.FeedKey),
