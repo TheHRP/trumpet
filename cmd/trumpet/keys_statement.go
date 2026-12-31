@@ -27,7 +27,7 @@ const keysStatementOperatorUsage = `usage: trumpet keys statement operator --roo
   create an unsigned new-operator-key statement (activation defaults to delayed)
 `
 
-const keysStatementFreezeUsage = `usage: trumpet keys statement freeze --root <root file> --out <file> [--feed-key <public key> --feed-after <entry hash>] [--operator <public key> --operator-after <entry hash>] [--sequence <n>] [--previous <Statement ID>]
+const keysStatementFreezeUsage = `usage: trumpet keys statement freeze --root <root file> --out <file> [--feed-key <public key> --feed-after <entry hash>] [--operator <public key> --operator-after <entry hash>] --previous <Statement ID> [--sequence <n>]
   create an unsigned freeze of the feed key, the operator key or both
   each -after is the last good entry by that key (its Entry hash), or the root Statement ID for none
   --previous is the last good statement in key history, and --sequence is one more than its sequence
@@ -217,7 +217,7 @@ func runKeysStatementFreeze(args []string, stdout, stderr io.Writer) int {
 	operatorAfter := flags.String("operator-after", "", "last entry of the operator key that still counts")
 	out := flags.String("out", "", "statement file to create")
 	sequence := flags.Uint64("sequence", 1, "one more than the sequence of the last good statement")
-	previousText := flags.String("previous", "", "last good statement's ID (defaults to the root Statement ID at sequence 1)")
+	previousText := flags.String("previous", "", "last good statement's ID (required)")
 
 	positional, code, ok := parseKeysFlags(flags, args, stderr)
 	if !ok {
@@ -238,6 +238,11 @@ func runKeysStatementFreeze(args []string, stdout, stderr io.Writer) int {
 	if empty != "" {
 		// An unset variable in a script must not leave a key out of the freeze.
 		return keysOneLineError(stderr, command, 2, "--%s is empty", empty)
+	}
+	if *previousText == "" {
+		// A freeze cuts what comes after previous, so nothing may choose it but
+		// the trustee.
+		return keysOneLineError(stderr, command, 2, "--previous is required: name the last good statement in key history")
 	}
 	if *feedKeyText == "" && *operatorText == "" {
 		return keysOneLineError(stderr, command, 2, "--feed-key, --operator or both are required")
@@ -264,6 +269,9 @@ func runKeysStatementFreeze(args []string, stdout, stderr io.Writer) int {
 	previous, code, ok := statementPrevious(root, *sequence, *previousText, stderr, command)
 	if !ok {
 		return code
+	}
+	if feedKey != nil && previous == root.StatementID() {
+		return keysOneLineError(stderr, command, 2, "the root statement names no feed key, so --previous must name the new-feed-key statement of the frozen key or a later one")
 	}
 	statement, err := keys.NewFreezeStatement(root.StatementID(), *sequence, previous, feedKey, *feedAfter, operator, *operatorAfter)
 	if err != nil {

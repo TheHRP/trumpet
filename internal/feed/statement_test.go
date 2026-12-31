@@ -354,3 +354,52 @@ func TestBootstrapAsksTheKeysItFinds(t *testing.T) {
 		t.Fatalf("%d lookups, want 23", counting.getMutable)
 	}
 }
+
+// After a fork the resolver stops before the statement that names a trustee.
+// The follower still knows the key, so its freeze is found.
+func TestRefreshAsksTheKeysFromBeforeAFork(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
+	trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{0x73}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := func(sequence uint64, previous string, public, replaces ed25519.PublicKey) keys.Statement {
+		statement, err := keys.NewTrusteeStatement(root.StatementID(), sequence, previous, public, replaces)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, signer := range trustees[:3] {
+			statement = statement.AddSignature(signer)
+		}
+		return statement
+	}
+	first := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	second := replacement(2, first.StatementID(), testKey(t, testFeedKey1Seed).PublicKey(), trustees[4].PublicKey())
+	third := replacement(3, second.StatementID(), trustee.PublicKey(), trustees[3].PublicKey())
+	rival := replacement(2, first.StatementID(), operator.PublicKey(), trustees[4].PublicKey())
+	var held []keys.ObservedStatement
+	for _, statement := range []keys.Statement{first, second, third} {
+		held = append(held, keys.ObservedStatement{Statement: statement, FirstSeen: testBootstrapTime})
+	}
+	before := keys.ResolveKeySet(root, held, testBootstrapTime)
+	held = append(held, keys.ObservedStatement{Statement: rival, FirstSeen: testBootstrapTime})
+	if set := keys.ResolveKeySet(root, held, testBootstrapTime); !set.Forked || len(before.KeyHistoryStatements) != 3 {
+		t.Fatalf("forked = %v after %d statements", set.Forked, len(before.KeyHistoryStatements))
+	}
+	freeze, err := keys.NewFreezeStatement(root.StatementID(), 2, first.StatementID(), feedKey.PublicKey(), root.StatementID(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := swarm.NewFake()
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustee, keys.KindFreeze, 1, freeze.AddSignature(trustee))
+	found := 0
+	for turn := range int64(2) {
+		result, _ := RefreshKeySet(ctx, address, root, fake, held, newFakeFirstSeen(), testBootstrapTime, turn, before)
+		found += len(result.StatementItems)
+	}
+	if found == 0 {
+		t.Fatal("the freeze under the trustee's key was not found")
+	}
+}

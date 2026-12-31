@@ -137,6 +137,11 @@ func TestVetoStatement(t *testing.T) {
 		t.Fatalf("transport sequence = %d, want 101", got)
 	}
 
+	// The root names the operator key, so a freeze of it can follow the root.
+	if code, _, stderr := toot23Run(t, "keys", "statement", "freeze", "--root", f.rootPath, "--previous", other,
+		"--operator", f.operator.public, "--operator-after", other, "--out", f.out("root-freeze")); code != 0 {
+		t.Fatal(stderr)
+	}
 	immediate := filepath.Join(f.dir, "immediate")
 	if code, _, stderr := toot23Run(t, "keys", "statement", "operator", "--root", f.rootPath, "--sequence", "2", "--previous", previous,
 		"--new", f.trustees[0].public, "--activation", "immediate", "--out", immediate); code != 0 {
@@ -146,10 +151,12 @@ func TestVetoStatement(t *testing.T) {
 		{"veto", "--statement", immediate, "--out", filepath.Join(f.dir, "x")},
 		{"veto", "--statement", f.statement, "--out", filepath.Join(f.dir, "x")},
 		{"veto", "--out", filepath.Join(f.dir, "x")},
-		{"freeze", "--root", f.rootPath, "--out", filepath.Join(f.dir, "x")},
-		{"freeze", "--root", f.rootPath, "--feed-key", "", "--feed-after", "", "--operator", f.operator.public, "--operator-after", other, "--out", filepath.Join(f.dir, "x")},
-		{"freeze", "--root", f.rootPath, "--feed-key", f.feedKey.public, "--out", filepath.Join(f.dir, "x")},
-		{"freeze", "--root", f.rootPath, "--feed-key", f.feedKey.public, "--feed-after", "x", "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--previous", previous, "--sequence", "2", "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--operator", f.operator.public, "--operator-after", other, "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--previous", other, "--feed-key", f.feedKey.public, "--feed-after", other, "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--previous", other, "--feed-key", "", "--feed-after", "", "--operator", f.operator.public, "--operator-after", other, "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--previous", previous, "--sequence", "2", "--feed-key", f.feedKey.public, "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--previous", previous, "--sequence", "2", "--feed-key", f.feedKey.public, "--feed-after", "x", "--out", filepath.Join(f.dir, "x")},
 	} {
 		if code, _, stderr := toot23Run(t, append([]string{"keys", "statement"}, args...)...); code != 2 || strings.Count(stderr, "\n") != 1 {
 			t.Fatalf("%v = %d, %q; want 2 and one line", args, code, stderr)

@@ -1380,22 +1380,19 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		return cmp.Compare(a.Statement.Sequence, b.Statement.Sequence)
 	})
 	// Of two rivals for one place neither is put ahead of the index, as neither
-	// goes into it.
-	first := make(map[place]string)
-	rivals := make(map[place]bool)
+	// goes into it. One that would put another feed key in force is not either:
+	// this archive still signs its record with the key in force now.
+	enough := rivals(joinStatements(held), o.verified.KeySet)
 	for _, item := range held {
-		if item.Kind.Known() && !item.Kind.Side() {
-			at, id := place{item.Statement.Previous, item.Statement.Sequence}, item.Statement.StatementID()
-			if first[at] == "" {
-				first[at] = id
-			}
-			rivals[at] = rivals[at] || first[at] != id
+		id, at := item.Statement.StatementID(), place{item.Statement.Previous, item.Statement.Sequence}
+		parent, ok := follows[at.previous]
+		if !ok || !item.Kind.Known() || item.Kind.Side() || at.sequence != parent+1 {
+			continue
 		}
-	}
-	for _, item := range held {
-		if parent, ok := follows[item.Statement.Previous]; ok && item.Kind.Known() && !item.Kind.Side() && item.Statement.Sequence == parent+1 && !rivals[place{item.Statement.Previous, item.Statement.Sequence}] {
-			follows[item.Statement.StatementID()] = item.Statement.Sequence
+		if ids := enough[at]; len(ids) > 1 || len(ids) == 1 && ids[0] != id || o.leadsToFeedKey(id) {
+			continue
 		}
+		follows[id] = at.sequence
 	}
 	selected := make(map[string]feed.Item)
 	for _, item := range held {
@@ -1424,6 +1421,24 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 		return bytes.Compare(items[i].Salt, items[j].Salt) < 0
 	})
 	return items, heldErr
+}
+
+// leadsToFeedKey reports whether the index already carries a new-feed-key that
+// waits, itself or through other statements, only for the one with this ID.
+func (o *Online) leadsToFeedKey(id string) bool {
+	carried := slices.Clone(o.verified.KeyStatements)
+	keys.SortStatements(carried)
+	reached := map[string]bool{id: true}
+	for _, statement := range carried {
+		if !statement.Kind.Known() || statement.Kind.Side() || !reached[statement.Previous] {
+			continue
+		}
+		if statement.Kind == keys.KindNewFeedKey {
+			return true
+		}
+		reached[statement.StatementID()] = true
+	}
+	return false
 }
 
 // authorizedStatements returns the statements the key resolver accepted:

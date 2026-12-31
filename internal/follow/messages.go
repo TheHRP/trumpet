@@ -87,10 +87,13 @@ type recordMessages struct {
 
 	statementQueue chan receivedMessage
 	signers        feed.StatementSigners
-	// items has the newest verified key-statement item of each target.
+	// items has the key-statement item of each target to pass on: the
+	// follower's own choice, and until it has one, the first that came.
 	items map[string]feed.StatementItem
-	// verified has the items from peers that Follower.Run has yet to store.
-	verified []peerStatement
+	// verified has the items from peers that Follower.Run has yet to store, and
+	// taken the batch it took last. They are passed on too, whichever the
+	// follower then chooses for their target.
+	verified, taken []peerStatement
 	// keysMayChange is set from when a feed check starts or a statement is
 	// verified until update brings the resulting key set. early has the last
 	// records by an unknown key that came meanwhile, to be checked again then.
@@ -306,9 +309,7 @@ func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.signers = signers
-	for _, item := range items {
-		m.holdItem(item)
-	}
+	maps.Copy(m.items, items)
 	for _, peer := range m.peers {
 		for _, message := range peer.unknown {
 			select {
@@ -325,14 +326,6 @@ func sameItem(a, b feed.Item) bool {
 		bytes.Equal(a.Salt, b.Salt) && bytes.Equal(a.Value, b.Value)
 }
 
-// holdItem keeps item if it is the newest for its target.
-func (m *recordMessages) holdItem(item feed.StatementItem) {
-	target := statementItemKey(item.Item)
-	if held, ok := m.items[target]; !ok || item.Item.Sequence > held.Item.Sequence {
-		m.items[target] = item
-	}
-}
-
 // takesStatements notes that a peer of an adopted index takes key-statement
 // messages. A new connection is sent everything again, because nothing says
 // that the client there still has it.
@@ -340,7 +333,12 @@ func (m *recordMessages) takesStatements(infoHash [20]byte, address string, conn
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.swarms[infoHash] {
-		// update looks for the connected peers once the index is adopted.
+		// update looks for the connected peers once the index is adopted. What
+		// the address was sent before can have gone to a client that restarted.
+		if peer := m.peers[address]; connected && peer != nil && peer.passed != nil {
+			peer.passed = make(map[[64]byte]bool)
+			signal(m.wake)
+		}
 		return
 	}
 	peer := m.peer(address, m.clock.Now())
@@ -364,7 +362,11 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	const window = StatementWindow + time.Second
 	m.mu.Lock()
 	now := m.clock.Now()
-	items := slices.SortedFunc(maps.Values(m.items), func(a, b feed.StatementItem) int {
+	items := slices.Collect(maps.Values(m.items))
+	for _, received := range slices.Concat(m.verified, m.taken) {
+		items = append(items, received.item)
+	}
+	slices.SortFunc(items, func(a, b feed.StatementItem) int {
 		if a.Kind.Side() != b.Kind.Side() {
 			if a.Kind.Side() {
 				return -1
@@ -376,6 +378,13 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	for address, peer := range m.peers {
 		if peer.passed == nil {
 			continue
+		}
+		for i, at := range peer.statementsOut {
+			if at.After(now) {
+				// The clock was set back. The receiver's was not, so these still
+				// count.
+				peer.statementsOut[i] = now
+			}
 		}
 		recent(&peer.statementsOut, now, window)
 		for _, item := range items {
@@ -535,8 +544,8 @@ func (m *recordMessages) receivedStatement(address string, payload []byte) {
 }
 
 // checkStatement decodes one key-statement message and runs the acceptance
-// check of an item from the DHT on it. An accepted one is passed on, if it is
-// the newest for its target, and left for Follower.Run to store.
+// check of an item from the DHT on it. An accepted one is passed on, and left
+// for Follower.Run to store.
 func (m *recordMessages) checkStatement(message receivedMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -572,7 +581,9 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 		// on either, so a peer never gets one this client has not kept.
 		return
 	}
-	m.holdItem(accepted)
+	if target := statementItemKey(accepted.Item); m.items[target].Item.Value == nil {
+		m.items[target] = accepted
+	}
 	if peer.passed != nil {
 		peer.passed[item.Signature] = true
 	}
@@ -585,9 +596,11 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 func (m *recordMessages) takeStatements() []peerStatement {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	verified := m.verified
-	m.verified = nil
-	return verified
+	if len(m.verified) == 0 {
+		return nil
+	}
+	m.taken, m.verified = m.verified, nil
+	return m.taken
 }
 
 // check decodes one message and runs the acceptance check of a record from

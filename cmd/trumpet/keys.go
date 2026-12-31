@@ -31,7 +31,7 @@ commands:
       create an unsigned new-trustee statement
   statement operator --root <root file> --new <pub> --out <file> [--activation delayed|immediate] [--sequence <n>] [--previous <Statement ID>]
       create an unsigned new-operator-key statement
-  statement freeze --root <root file> --out <file> [--feed-key <pub> --feed-after <entry hash>] [--operator <pub> --operator-after <entry hash>] [--sequence <n>] [--previous <Statement ID>]
+  statement freeze --root <root file> --out <file> [--feed-key <pub> --feed-after <entry hash>] [--operator <pub> --operator-after <entry hash>] --previous <Statement ID> [--sequence <n>]
       create an unsigned freeze of the feed key, the operator key or both
   statement veto --statement <statement file> --out <file>
       create an unsigned veto of a waiting operator or trustee replacement

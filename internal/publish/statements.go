@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -87,6 +88,38 @@ func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet,
 	return items, pathsErr
 }
 
+// joinStatements puts the signature lines of each statement's items together, by
+// Statement ID.
+func joinStatements(items []feed.StatementItem) map[string]keys.Statement {
+	joined := make(map[string]keys.Statement)
+	for _, item := range items {
+		id := item.Statement.StatementID()
+		statement, ok := joined[id]
+		if !ok {
+			statement = item.Statement
+			statement.Signatures = nil
+		}
+		statement.Signatures = append(statement.Signatures, item.Statement.Signatures...)
+		joined[id] = statement
+	}
+	return joined
+}
+
+// rivals has the IDs of the statements that have enough signatures for each
+// place in key history. Two at one place are a fork. One that lacks signatures
+// is no rival, or a single trustee could hold back a statement of the majority.
+func rivals(statements map[string]keys.Statement, set keys.KeySet) map[place][]string {
+	at := make(map[place][]string)
+	for id, statement := range statements {
+		reason := statementWaits(statement, set.OperatorKey, set.TrusteeKeys)
+		if statement.Kind.Known() && !statement.Kind.Side() && (reason == "" || reason == waitsForFlag) {
+			key := place{statement.Previous, statement.Sequence}
+			at[key] = append(at[key], id)
+		}
+	}
+	return at
+}
+
 // place is what two rival statements of the key history share.
 type place struct {
 	previous string
@@ -114,20 +147,9 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 		fmt.Fprintf(stderr, "trumpet publish: warning: read key-statement items: %v\n", err)
 	}
 
-	held := make(map[string]keys.Statement)
-	for _, item := range items {
-		id := item.Statement.StatementID()
-		if done[id] {
-			continue
-		}
-		statement, ok := held[id]
-		if !ok {
-			statement = item.Statement
-			statement.Signatures = nil
-		}
-		statement.Signatures = append(statement.Signatures, item.Statement.Signatures...)
-		held[id] = statement
-	}
+	held := joinStatements(items)
+	maps.DeleteFunc(held, func(id string, _ keys.Statement) bool { return done[id] })
+	enough := rivals(held, set)
 	waiting := make([]keys.Statement, 0, len(held))
 	for _, statement := range held {
 		// The items passed this check, so their lines put together do too.
@@ -143,15 +165,11 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	})
 
 	var added []keys.Statement
-	rivals := make(map[place]int)
 	ready := waiting[:0]
 	for _, statement := range waiting {
 		if reason := statementWaits(statement, set.OperatorKey, set.TrusteeKeys); reason != "" {
 			fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: %s\n", statement.Kind.Name(), statement.StatementID(), reason)
 			continue
-		}
-		if statement.Kind.Known() && !statement.Kind.Side() {
-			rivals[place{statement.Previous, statement.Sequence}]++
 		}
 		ready = append(ready, statement)
 	}
@@ -162,7 +180,7 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 			inHistory := slices.ContainsFunc(next.KeyHistoryStatements, func(link keys.Statement) bool {
 				return link.StatementID() == statement.StatementID()
 			})
-			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || !inHistory || !bytes.Equal(next.FeedKey, set.FeedKey) {
+			if len(enough[place{statement.Previous, statement.Sequence}]) > 1 || next.Forked || !inHistory || !bytes.Equal(next.FeedKey, set.FeedKey) {
 				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history, or it would change the feed key\n", statement.Kind.Name(), statement.StatementID())
 				continue
 			}
@@ -172,6 +190,9 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	}
 	return added
 }
+
+// waitsForFlag is why a new-feed-key with a good signature waits.
+const waitsForFlag = "give it with --key-statement"
 
 // statementWaits says why statement cannot go into an index yet, or "". Nothing
 // says how many signatures an unknown kind needs, so one never waits.
@@ -184,7 +205,7 @@ func statementWaits(statement keys.Statement, operator ed25519.PublicKey, truste
 	case err != nil:
 		return authorization.Reason
 	case statement.Kind == keys.KindNewFeedKey:
-		return "give it with --key-statement"
+		return waitsForFlag
 	case statement.Activation == keys.ActivationImmediate && authorization.Threshold != keys.TrusteeThresholdImmediate:
 		return fmt.Sprintf("%d trustee signatures, need 4 for activation %s", authorization.TrusteeSignatures, statement.Activation)
 	}
@@ -231,11 +252,23 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 		}
 		items = append(items, accepted)
 		slot := string(item.Key[:]) + string(item.Salt)
-		held, ok := newest[slot]
-		if ok && held.Sequence == item.Sequence && !bytes.Equal(held.Value, item.Value) {
-			return fmt.Errorf("publish: item %q: another item of this signer and kind has the same transport sequence %d", path, item.Sequence)
+		for i, other := range items[:len(items)-1] {
+			if other.Item.Key != item.Key || !bytes.Equal(other.Item.Salt, item.Salt) {
+				continue
+			}
+			if other.Item.Sequence == item.Sequence && !bytes.Equal(other.Item.Value, item.Value) {
+				return fmt.Errorf("publish: item %q: %q is of the same signer and kind and has the same transport sequence %d", path, options.Paths[i], item.Sequence)
+			}
+			// As in keys item: only a freeze can go over a later statement.
+			older, newer := other, accepted
+			if older.Item.Sequence > newer.Item.Sequence {
+				older, newer = newer, older
+			}
+			if accepted.Kind.Known() && accepted.Kind != keys.KindFreeze && older.Statement.Sequence > newer.Statement.Sequence {
+				return fmt.Errorf("publish: items %q and %q: the one with the later statement has the lower transport sequence, so the earlier statement would hide it; make its item again with a higher one", options.Paths[i], path)
+			}
 		}
-		if !ok || item.Sequence > held.Sequence {
+		if held, ok := newest[slot]; !ok || item.Sequence > held.Sequence {
 			newest[slot] = item
 		}
 	}
@@ -313,12 +346,7 @@ func keepItems(path string, items []feed.StatementItem) error {
 // keepItem never replaces another item: both have the same transport sequence,
 // so the DHT may already hold the first.
 func keepItem(dir, name string, item feed.Item) error {
-	if held, err := feed.LoadItem(filepath.Join(dir, name)); err == nil {
-		if !bytes.Equal(held.Value, item.Value) {
-			return fmt.Errorf("%s is already there with other signature lines and the same transport sequence", name)
-		}
-		return nil
-	}
+	path := filepath.Join(dir, name)
 	temporary, err := os.CreateTemp(dir, ".item-*")
 	if err != nil {
 		return err
@@ -330,5 +358,22 @@ func keepItem(dir, name string, item feed.Item) error {
 	if err := feed.SaveItem(temporary.Name(), item); err != nil {
 		return err
 	}
-	return os.Rename(temporary.Name(), filepath.Join(dir, name))
+	// A link never replaces a file, unlike a rename.
+	err = os.Link(temporary.Name(), path)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		// ponytail: a file system without hard links. Two runs at one moment
+		// could still replace each other's file; a lock would close that.
+		return os.Rename(temporary.Name(), path)
+	}
+	held, err := feed.LoadItem(path)
+	if err != nil {
+		return fmt.Errorf("%s is already there and cannot be read: %w", name, err)
+	}
+	if !bytes.Equal(held.Value, item.Value) {
+		return fmt.Errorf("%s is already there with other signature lines and the same transport sequence", name)
+	}
+	return nil
 }

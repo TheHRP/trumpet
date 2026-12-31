@@ -188,8 +188,10 @@ func Bootstrap(ctx context.Context, addressText string, dht swarm.DHT, held []ke
 // already holds the verified root statement, so this skips the root-item
 // lookup and performs only the key-statement lookups. It uses the same merge
 // and resolver rules: a missing item never erases a held statement. turn counts
-// the refreshes, so that keys which are not in force take turns.
-func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64) (BootstrapResult, error) {
+// the refreshes, so that keys which are not in force take turns. known are key
+// sets whose keys are asked too: after a fork, the resolver no longer names the
+// keys of the branch that the follower keeps.
+func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.RootStatement, dht swarm.DHT, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64, known ...keys.KeySet) (BootstrapResult, error) {
 	if !keys.VerifyRootStatement(address, root.Bytes()) {
 		return BootstrapResult{}, ErrRootMismatch
 	}
@@ -206,7 +208,7 @@ func RefreshKeySet(ctx context.Context, address keys.FeedAddress, root keys.Root
 		Class:      parsed.Class,
 		PolicyHash: append([]byte(nil), parsed.PolicyHash...),
 	}
-	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now, turn)
+	return bootstrapFromRoot(ctx, dht, result, held, firstSeen, now, turn, known...)
 }
 
 // Refresh is an alias for RefreshKeySet.
@@ -214,13 +216,16 @@ func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatem
 	return RefreshKeySet(ctx, address, root, dht, held, firstSeen, now, turn)
 }
 
-func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64) (BootstrapResult, error) {
+func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64, known ...keys.KeySet) (BootstrapResult, error) {
 	root := result.Root
 
 	// The keys that the found statements name are asked too, inside what the
 	// turn left of maxOtherSlots.
 	_, order := mergeBootstrapStatements(held, nil)
-	signers := SignersOf(root, resolveObserved(root, order, now))
+	signersNow := func() StatementSigners {
+		return SignersOf(root, append([]keys.KeySet{resolveObserved(root, order, now)}, known...)...)
+	}
+	signers := signersNow()
 	slots := signers.slots(turn)
 	spare := maxOtherSlots - (len(slots) - len(signers.inForce))
 	var observed []bootstrapObserved
@@ -236,7 +241,7 @@ func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResul
 		if spare == 0 {
 			break
 		}
-		next := SignersOf(root, resolveObserved(root, order, now))
+		next := signersNow()
 		slots = next.newlyNamed(signers)
 		slots = slots[:min(spare, len(slots))]
 		spare -= len(slots)

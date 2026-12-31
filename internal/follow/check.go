@@ -357,7 +357,7 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		err    error
 	)
 	if f.haveRoot {
-		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.keyTurns)
+		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.keyTurns, f.keySet)
 	} else {
 		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}

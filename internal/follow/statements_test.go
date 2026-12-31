@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -427,6 +428,41 @@ func TestLinkedStatementsFromAPeerInAnyOrder(t *testing.T) {
 	}
 }
 
+// An item outside the key history, with a later transport sequence, is passed on
+// but does not stop the valid one of its slot from being passed on too.
+func TestStrayItemFromAPeerDoesNotHideTheValidOne(t *testing.T) {
+	f := newFixture(t)
+	_, infoHash, _ := f.adoptOne(t)
+	m := &messageFixture{f: f, recordMessages: newRecordMessages(f.client, f.clock, f.address.RootHash)}
+	f.follow.messages = m.recordMessages
+	f.follow.syncMessages()
+	m.client = connectedClient{m.client}
+	m.swarms[infoHash] = true
+	stray, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.root.StatementID(), f.trustees[0].PublicKey(), f.root.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := signedItem(t, stray.AddSignature(f.operator), f.operator, 50)
+	target := statementItemKey(item)
+	valid := f.follow.statementItems[target].Item
+	for _, stored := range []bool{false, true} {
+		if stored {
+			f.follow.checkPeerRecord(context.Background(), m.recordMessages)
+		} else {
+			m.deliverStatement("p", statementPayload(t, item))
+		}
+		name := fmt.Sprint("new peer, stored = ", stored)
+		m.takesStatements(infoHash, name, true)
+		m.sendStatements()
+		if passed := m.peers[name].passed; !passed[valid.Signature] || !passed[item.Signature] {
+			t.Fatalf("%s: got the valid item = %v, the stray = %v; want both", name, passed[valid.Signature], passed[item.Signature])
+		}
+		if !sameItem(m.items[target].Item, valid) {
+			t.Fatalf("%s: the stray item took the slot", name)
+		}
+	}
+}
+
 // deafClient has no answer for one key.
 type deafClient struct {
 	swarm.FollowerClient
@@ -669,8 +705,27 @@ func TestStatementMessagesAreLimited(t *testing.T) {
 	if !waiting || wait != StatementWindow+time.Second || len(peer.passed) != StatementMessages || !peer.passed[side] {
 		t.Fatalf("sent %d, freeze first = %v, wait %v %v", len(peer.passed), peer.passed[side], wait, waiting)
 	}
+	// Setting the clock back does not make room for more.
+	sender.f.clock.Advance(-StatementWindow / 2)
+	if wait, waiting := sender.sendStatements(); !waiting || wait != StatementWindow+time.Second || len(peer.passed) != StatementMessages {
+		t.Fatalf("sent %d after the clock was set back, wait %v %v", len(peer.passed), wait, waiting)
+	}
 	sender.f.clock.Advance(wait)
 	if _, waiting := sender.sendStatements(); waiting || len(peer.passed) != StatementMessages+1 {
 		t.Fatalf("sent %d after the window, want all", len(peer.passed))
+	}
+
+	// The peer restarts and connects on an index that is adopted only later. It
+	// is sent everything again.
+	sender.f.clock.Advance(wait)
+	later := [20]byte{8}
+	sender.takesStatements(later, "p", true)
+	sender.swarms = map[[20]byte]bool{later: true}
+	sender.takesStatements(later, "p", false)
+	if len(peer.passed) != 0 {
+		t.Fatalf("%d items still count as sent to the restarted client", len(peer.passed))
+	}
+	if sender.sendStatements(); len(peer.passed) != StatementMessages {
+		t.Fatalf("sent %d to the restarted client, want %d", len(peer.passed), StatementMessages)
 	}
 }

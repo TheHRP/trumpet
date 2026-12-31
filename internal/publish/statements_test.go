@@ -281,6 +281,43 @@ func TestHeldStatementDoesNotChangeTheFeedKey(t *testing.T) {
 	if slices.Contains(indexStatementIDs(t, work, id), gap.StatementID()) {
 		t.Fatal("the statement went into the index")
 	}
+	// Followers would take the new key from the DHT item, so it is not put
+	// either. The operator's item is, as before.
+	online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verifyWorkIndex(t, work, idAddress(t, id))}
+	if items, err := online.statementItems(); err != nil || len(items) != 0 {
+		t.Fatalf("statementItems = %d items, %v; want none", len(items), err)
+	}
+}
+
+// A new-feed-key that waits for --key-statement is a rival all the same.
+func TestWaitingFeedKeyIsARival(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	rotation, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 60).PublicKey(), id.root.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := feed.SignStatementItem(rotation.AddSignature(id.operator), id.operator, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.SaveItem(filepath.Join(work, "rotation"+statementItemSuffix), item); err != nil {
+		t.Fatal(err)
+	}
+	replacement := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	saveTestItem(t, work, replacement, 1, 5, false)
+	var stderr bytes.Buffer
+	options := id.options(source, work)
+	options.Stderr = &stderr
+	if result, err := Run(context.Background(), options); err != nil || !result.NothingNew {
+		t.Fatalf("Run = %+v, %v; want neither rival in the index\n%s", result, err, stderr.String())
+	}
+	// Without it, the replacement goes in.
+	if err := os.Remove(filepath.Join(work, "rotation"+statementItemSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Run(context.Background(), id.options(source, work)); err != nil || result.NewStatements != 1 {
+		t.Fatalf("Run = %+v, %v; want the replacement in the index", result, err)
+	}
 }
 
 func TestPublishRefusesAForkOfItsOwn(t *testing.T) {
@@ -394,6 +431,20 @@ func TestPutItemsAndPutThemAgain(t *testing.T) {
 		t.Fatalf("PutItems = %v\n%s", err, stdout)
 	}
 
+	// An earlier statement with a later transport sequence would hide the later
+	// one, and two items with one sequence cannot both be put.
+	chain := testTrusteeStatementChain(t, id, 2, 3, id.statement)
+	laterPath := saveTestItem(t, older, chain[1], 1, 5, false)
+	dht = swarm.NewFake()
+	for sequence, want := range map[int64]string{6: "would hide it", 5: "same transport sequence"} {
+		earlierPath := saveTestItem(t, older, chain[0], 1, sequence, false)
+		for _, order := range [][]string{{laterPath, earlierPath}, {earlierPath, laterPath}} {
+			if stdout, err := put("", order...); err == nil || !strings.Contains(err.Error(), want) || stdout != "" {
+				t.Fatalf("PutItems = %v, want %q\n%s", err, want, stdout)
+			}
+		}
+	}
+
 	// One bad file stops everything, and so does another feed's work directory.
 	dht = swarm.NewFake()
 	root := filepath.Join(base, "root"+statementItemSuffix)
@@ -417,6 +468,16 @@ func TestPutItemsAndPutThemAgain(t *testing.T) {
 	// Another item with the same name does not replace a kept one.
 	if _, err := put(work, saveTestItem(t, older, freeze, 1, 5, true)); err == nil || !strings.Contains(err.Error(), "already there") {
 		t.Fatalf("PutItems = %v, want a refusal", err)
+	}
+	// Nor does an item replace a file there that cannot be read.
+	third := saveTestItem(t, older, freeze, 1, 7, false)
+	damaged := filepath.Join(work, statementItemsDir, freeze.StatementID()+"-"+testKey(t, 1).PublicKeyText()+"-7"+statementItemSuffix)
+	writeTestFile(t, damaged, []byte("damaged"), 0o600)
+	if _, err := put(work, third); err == nil || !strings.Contains(err.Error(), "cannot be read") || string(readTestPath(t, damaged)) != "damaged" {
+		t.Fatalf("PutItems = %v, want a refusal that keeps the file", err)
+	}
+	if err := os.Remove(damaged); err != nil {
+		t.Fatal(err)
 	}
 	fake := swarm.NewFakeSwarm()
 	client := fake.NewClient(swarm.FakeClientConfig{DataDir: work})
@@ -456,13 +517,32 @@ func TestStatementAheadOfTheIndexIsPut(t *testing.T) {
 		t.Fatalf("statementItems = %d items, %v; want the one ahead of the index", len(items), err)
 	}
 
-	// With a rival for its place, neither is put.
+	// A rival that lacks signatures too does not stop it, one with enough goes
+	// first, and of two with enough neither is put.
 	rival, err := keys.NewTrusteeStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 61).PublicKey(), testKey(t, 4).PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveTestItem(t, work, rival.AddSignature(testKey(t, 2)), 2, 5, false)
-	if items, err := online.statementItems(); err != nil || len(items) != 0 {
-		t.Fatalf("statementItems = %d items, %v; want none of two rivals", len(items), err)
+	put := func(want ...keys.Statement) {
+		t.Helper()
+		items, err := online.statementItems()
+		if err != nil || len(items) != len(want) {
+			t.Fatalf("statementItems = %d items, %v; want %d", len(items), err, len(want))
+		}
+		for _, statement := range want {
+			if !slices.ContainsFunc(items, func(item feed.Item) bool {
+				return bytes.Contains(item.Value, statement.SignedBytes())
+			}) {
+				t.Fatalf("%s is not put", statement.StatementID())
+			}
+		}
 	}
+	rival = rival.AddSignature(testKey(t, 2))
+	saveTestItem(t, work, rival, 2, 5, false)
+	put(ahead, rival)
+	rival = rival.AddSignature(testKey(t, 3)).AddSignature(testKey(t, 4))
+	saveTestItem(t, work, rival, 2, 5, false)
+	put(rival)
+	saveTestItem(t, work, testTrusteeStatementChain(t, id, 2, 2, id.statement)[0], 1, 5, false)
+	put()
 }
