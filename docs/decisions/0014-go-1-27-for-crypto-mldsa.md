@@ -1,13 +1,13 @@
 ---
 title: "Go 1.27 for crypto/mldsa"
-status: proposed
+status: accepted
 date: 2026-12-31
 areas: ["language","framework","stack"]
 ---
 
 # Go 1.27 for crypto/mldsa
 
-This note is part of TOOT-159 and is **proposed** with [decision 0013](0013-composite-ml-dsa-65-and-ed25519-signatures.md). It replaces the version in [decision 0001](0001-go-1-26-pure-go-one-static-binary.md) and nothing else there.
+This note is part of TOOT-159 and was accepted on 2026-12-31 with [decision 0013](0013-composite-ml-dsa-65-and-ed25519-signatures.md). It replaces the version in [decision 0001](0001-go-1-26-pure-go-one-static-binary.md) and nothing else there.
 
 ## Context
 

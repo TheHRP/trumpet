@@ -25,4 +25,4 @@ A change that needs cgo is rejected. Raising the Go floor is a one-line change w
 
 [Decision 0008](0008-brass-family-one-repository-several-static-binaries.md) lets this repository build more than one program. This note then applies to each of them: every program is one static binary. Its "no helper process" has one exception there, for the Trombone worker.
 
-[Decision 0014](0014-go-1-27-for-crypto-mldsa.md) proposes Go 1.27 as the floor. Everything else in this note stays.
+[Decision 0014](0014-go-1-27-for-crypto-mldsa.md) raises the floor to Go 1.27. TOOT-160 makes the change. Everything else in this note stays.

@@ -1,13 +1,13 @@
 ---
 title: "Composite ML-DSA-65 and Ed25519 signatures"
-status: proposed
+status: accepted
 date: 2026-12-31
 areas: ["signatures","keys","statements","index","DHT","BEP 44","feed address"]
 ---
 
 # Composite ML-DSA-65 and Ed25519 signatures
 
-This is the TOOT-159 decision. It is **proposed**: the maintainer's written approval is needed before it is merged. [ARCHITECTURE.md](../../ARCHITECTURE.md#post-quantum-signatures-not-built) has the exact formats. This note records the choice.
+This is the TOOT-159 decision. The maintainer accepted it on 2026-12-31. [ARCHITECTURE.md](../../ARCHITECTURE.md#post-quantum-signatures-not-built) has the exact formats. This note records the choice.
 
 ## Context
 
@@ -24,6 +24,7 @@ BEP 44 allows only Ed25519, and at most 1,000 bytes in a value. An ML-DSA signat
 5. The feed key signs an index-version statement, so a follower downloads nothing on the word of an Ed25519 signature.
 6. The algorithm belongs to the version of a key's public key file. A feed can later replace the keys it uses one by one, without a fork. The keys in the root statement stay what they are: a new client trusts them for the start of the history, so if their algorithm is broken, only a fork helps new clients.
 7. Version 1 of the formats changes in place, for the last time.
+8. A wait does not end while enough DHT slots are unusable to hide a veto or a freeze (option B). Until now such slots counted as empty.
 
 ## Alternatives
 

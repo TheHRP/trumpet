@@ -3027,7 +3027,7 @@ The operator key in force is the one named by the last statement in the chain th
 
 **Statements seen late.** A client may see a statement only after one of its signers was replaced, and would then reject what others accepted. So a statement whose signers would have been enough by the keys named for their roles earlier in the chain also becomes authorised when an authorised statement is built on it: a trustee-signed one needs a trustee-signed successor, a `new-feed-key` any successor. The later signers vouch for it through the `previous` hashes. A delayed statement authorised this way still runs its full wait. A retired key gains nothing alone, because nobody in force builds on what it signs.
 
-**When a wait ends.** A computer may sleep through the 30 days and miss a veto. So a wait ends at the first feed check completed at or after the 30-day mark, and a veto found in that check still counts. A check is complete for a given wait when the lookups that could stop it each gave an item that verifies or "not found", and the index the current record names is held, or was fetched and refused. For a succession or trustee replacement those are the `veto` slots of the operator keys that could veto it. For an erasure at the end of a quarantine they are the `freeze` slots of every trustee who is or was in force, because replaced trustees can still sign a valid freeze. Replaced ones take turns, so this can need several checks; each must have been asked at or after the 30-day mark. An item whose BEP 44 signature is good but whose content is not a valid statement counts as "not found": that signer has nothing there. Otherwise one stolen trustee key, even a retired one, could stop every erasure with junk. A genuine freeze is also in the slots of its other signers. An item with a bad BEP 44 signature, a timeout or an index that cannot be fetched is retried at the next check, and the wait goes on. It is not treated as "not found", because blocking a lookup would then be a way to hide a veto. A client whose DHT access is blocked for good therefore keeps the old key and its quarantined data, and says so; a four-fifths statement still reaches it through the index swarm and needs no wait. If someone uses a stolen feed key to keep it that way, a freeze of that key ends the obstruction: with no current feed key there is no record to follow. The client then appends `ended=<unix seconds>` and `statement=<Statement ID>` to `waits`, and later vetoes have no effect. If that file is lost, the loss rule under [Data directory](#the-state-file-is-a-cache-beside-durable-facts-the-contradiction) applies: the wait runs again, and meanwhile neither key can take anything away. The erasure at the end of a quarantine waits for a completed check in the same way, so a freeze or a void is never missed by minutes.
+**When a wait ends.** A computer may sleep through the 30 days and miss a veto. So a wait ends at the first feed check completed at or after the 30-day mark, and a veto found in that check still counts. A check is complete for a given wait when the lookups that could stop it each gave an item that verifies or "not found", and the index the current record names is held, or was fetched and refused. For a succession or trustee replacement those are the `veto` slots of the operator keys that could veto it. For an erasure at the end of a quarantine they are the `freeze` slots of every trustee who is or was in force, because replaced trustees can still sign a valid freeze. Replaced ones take turns, so this can need several checks; each must have been asked at or after the 30-day mark. An item whose BEP 44 signature is good but whose content is not a valid statement counts as "not found": that signer has nothing there. Otherwise one stolen trustee key, even a retired one, could stop every erasure with junk. (TOOT-159 changes this before the first release: junk that is enough to hide a veto or a freeze is no answer. See [the rule](#if-ed25519-can-be-forged).) A genuine freeze is also in the slots of its other signers. An item with a bad BEP 44 signature, a timeout or an index that cannot be fetched is retried at the next check, and the wait goes on. It is not treated as "not found", because blocking a lookup would then be a way to hide a veto. A client whose DHT access is blocked for good therefore keeps the old key and its quarantined data, and says so; a four-fifths statement still reaches it through the index swarm and needs no wait. If someone uses a stolen feed key to keep it that way, a freeze of that key ends the obstruction: with no current feed key there is no record to follow. The client then appends `ended=<unix seconds>` and `statement=<Statement ID>` to `waits`, and later vetoes have no effect. If that file is lost, the loss rule under [Data directory](#the-state-file-is-a-cache-beside-durable-facts-the-contradiction) applies: the wait runs again, and meanwhile neither key can take anything away. The erasure at the end of a quarantine waits for a completed check in the same way, so a freeze or a void is never missed by minutes.
 
 **Two statements in one place.** When several authorised chain statements name the same `previous`:
 
@@ -3368,17 +3368,17 @@ None of them changes when a deleted dataset is erased. A shunned address does no
 
 ## Post-quantum signatures (not built)
 
-This section is the TOOT-159 design. It becomes settled when the maintainer approves the pull request in writing and it is merged. No code implements it yet: the code and the sections above still use Ed25519 alone. The first release waits for it.
+This section is the TOOT-159 design. The maintainer approved it on 2026-12-31, with option B for [junk in a DHT slot](#if-ed25519-can-be-forged). It is settled once the pull request is merged. No code implements it yet: the code and the sections above still use Ed25519 alone. The first release waits for it.
 
 On 2026-12-30 NIST [deprecated Ed25519](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition). Signing with it is disallowed after 2027-12-31, except as [one component of a dual signature](https://csrc.nist.gov/projects/crypto-transitions/timelines) with at least one other component that is approved. Both pages were read on 2026-12-31. NIST says it will update the schedule.
 
 **In short.** Every feed, operator and trustee key becomes a **composite key**: one ML-DSA-65 key and one Ed25519 key. A signature counts only when both halves verify. The formats name a key by a hash that is as long as today's public key, so the root statement, the feed address and every threshold stay as they are. The large parts, public keys and signatures, travel in the index, in the index-swarm messages and in extra DHT items. Ed25519 alone is left in one place, the BEP 44 envelope, where it only finds things. NIST's exception does not cover that use, and BEP 44 allows nothing else.
 
-Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only what a key and a signature are.
+Nothing about thresholds, waits, vetoes, freezes, forks or erasing changes. Only what a key and a signature are, with one exception that the maintainer decided: which DHT slots count as answered when a wait ends.
 
 ### Post-quantum: the eleven answers
 
-| Question | Recommended | Not chosen, and why |
+| Question | Decided | Not chosen, and why |
 | --- | --- | --- |
 | 1. Algorithm | ML-DSA-65 for all three roles | [Compared below](#which-algorithm) |
 | 2. Both signatures, or ML-DSA alone | Both must verify. A forger has to break both. Ed25519 adds 64 bytes to 3,309 | ML-DSA alone saves 2% and leaves everything on one young algorithm. Ed25519 alone is disallowed for new signatures after 2027 |
@@ -3412,7 +3412,7 @@ A freeze is the case to look at: it needs three signatures for five trustees, an
 - **ML-DSA-87** has no combination with Ed25519 in RFC 10073. The RFC joins it with P-384, among others, and P-384 is itself deprecated from 2029.
 - **SLH-DSA** rests only on hash functions, which makes it the most cautious choice for keys that sign rarely. Go's standard library does not have it, so it needs a new dependency. It would also give the client a second algorithm to check and make a freeze two to five times as large to send. A later release can add the 128s variant one key at a time, as [the next algorithm change](#the-next-algorithm-change) explains, if its statements still fit the limits below. The 192s variant does not fit them.
 
-**Go.** `crypto/mldsa` is in the standard library from Go 1.27. [Decision 0014](docs/decisions/0014-go-1-27-for-crypto-mldsa.md) proposes that floor. A small program that uses the package was built with cgo off for all eight targets.
+**Go.** `crypto/mldsa` is in the standard library from Go 1.27. [Decision 0014](docs/decisions/0014-go-1-27-for-crypto-mldsa.md) sets that floor. A small program that uses the package was built with cgo off for all eight targets.
 
 **Speed.** Go 1.27.0 on an Apple M3 Pro, one short run: checking takes 0.042 ms for Ed25519 and 0.099 ms for ML-DSA-65, so 0.14 ms for a composite signature. An index of 100,000 entries in runs of 100 needs 1,000 checks instead of 100,000. ARMv7 was not measured.
 
@@ -3559,10 +3559,7 @@ A DHT item holds at most 1,000 bytes, and a composite signature alone is 3,373. 
 
 A client skips the carriers only when it already holds the complete, checked file for exactly that list. Otherwise it fetches the ones it lacks. It joins them, checks the result as text, and then checks the composite signature. Until that succeeds the item means nothing.
 
-For a wait, the reason for a failure matters. A carrier lookup that times out is "no answer", like any other lookup. The other failures have an answer:
-
-- **A carrier was not found.** The signers of a freeze share its carriers, so one carrier that lapsed can hide a real freeze in all their slots at once. A slot in this state is "no answer" if it is a `veto` slot that could stop this wait, or if a majority of one trustee set has `freeze` slots in this state. Otherwise it counts as "not found". So a lapsed carrier does not end a wait while a majority of slots point at it, and one stolen trustee key that points at carriers which do not exist cannot stop every erasure.
-- **All carriers arrived and the file does not verify.** The item is junk. Junk counts as "not found" under today's rule, and as the [open question](#if-ed25519-can-be-forged) decides later.
+For a wait, the reason for a failure matters. A carrier lookup that times out is "no answer", like any other lookup. A slot is **unusable** when its item has a good BEP 44 signature and every lookup has finished, but no valid statement comes out: a carrier was not found, or the file does not verify. [Unusable slots](#if-ed25519-can-be-forged) has the rule for them. It matters without any attack, too: the signers of a freeze share its carriers, so one carrier that lapsed makes all their slots unusable at once.
 
 A list with a missing carrier is tried again at the next check, then after 2, 4 and more checks, up to once a day. Between two tries the slot keeps the state it had, so a wait that it holds up goes on; a carrier that comes back can end that up to a day late. The pause belongs to the slot, not to the list: a new list is fetched at once only if the slot's last one was complete. So a slot with carriers that do not exist soon costs a follower at most 40 lookups a day, however often its signer changes the list. The price is that a real statement in such a slot can be up to a day late there. The other signers' slots and the swarm are not affected.
 
@@ -3656,18 +3653,22 @@ Suppose someone can sign for any Ed25519 key, but not for ML-DSA-65. The left co
 
 If instead **ML-DSA-65 is broken** and Ed25519 is not, nothing can be forged and the DHT works normally. If both are broken, a feed's only protection is the history its followers already hold.
 
-**Open question for the maintainer: junk in a DHT slot.** [When a wait ends](#how-the-key-set-is-worked-out), an item with a good BEP 44 signature but no valid content counts as "not found". The reason is good: one stolen trustee key must not stop every erasure. But someone who can forge Ed25519 could fill the slots with junk and so hide a freeze or a veto from a client that hears nothing from peers. The wait would end as if nobody had objected.
+**Unusable slots.** Today, an item with a good BEP 44 signature but no valid content counts as "not found" [when a wait ends](#how-the-key-set-is-worked-out), so that one stolen trustee key cannot stop every erasure. But someone who can forge Ed25519 could fill the slots with junk and hide a freeze or a veto from a client that hears nothing from peers. The maintainer chose option B on 2026-12-31. The rule for a wait is now:
 
-| Option | Effect |
+- **`veto` slots.** An unusable `veto` slot that could stop this wait is "no answer", so the wait goes on.
+- **`freeze` slots.** They are "no answer" when a majority of one trustee set has unusable ones, whatever makes each of them unusable. Fewer than that count as "not found". They cannot hide a freeze, because the slot of each of its signers holds all of it. (Signers who have since signed a newer freeze are the limit that [What can still be hidden](#how-statements-travel) already names.)
+- **An older statement that comes back.** A real statement at a higher sequence than this client saw it at makes the slot unusable for a wait. So `keys item` changes: for a file it already made an item for, it writes that item again instead of taking a new sequence.
+- **What a slot shows still counts.** The rule decides only whether the slot has answered. A real statement found in it is used as always, so an honest signer who lost the old item can delay a wait but loses no freeze or veto.
+
+Nobody gains power by this. A thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. All it can do is keep a wait open, which erases nothing.
+
+| Not chosen | Why |
 | --- | --- |
-| A. Keep the rule | No change. After an Ed25519 break, a hidden freeze can lead to an erasure and a hidden veto to a false succession |
-| **B. Count the junk (recommended)** | Junk in a `veto` slot that could stop this wait is "no answer", so the wait goes on. Junk in `freeze` slots is "no answer" only when a majority of one trustee set has it. Fewer than that cannot hide a freeze, because the slot of each of its signers holds all of it. (Signers who have since signed a newer freeze are the limit that [What can still be hidden](#how-statements-travel) already names.) Nobody gains power: a thief who holds an operator key that can veto could sign a veto, and a majority of trustees could sign a freeze. An older real statement that comes back at a higher sequence than this client saw it at counts as junk too. B therefore also changes `keys item`: for a file it already made an item for, it writes that item again instead of taking a new sequence. Junk only decides whether the slot has answered. A real statement found in it still counts, so an honest signer who lost the old item can delay a wait but loses no freeze or veto |
-| B2. B, and a composite signature over each item's sequence and Statement ID | Also closes the gap that B leaves, below. The signature names both, so neither can be moved to another item. Each item needs one more signature that its signer alone makes, so about six more carriers for each signer, which cannot be shared |
-| C. All junk is "no answer" | One stolen trustee key could stop every erasure for good, which is why the rule exists |
+| A. Keep today's rule | After an Ed25519 break, a hidden freeze could lead to an erasure and a hidden veto to a false succession |
+| B2. B, and a composite signature over each item's sequence and Statement ID | Closes the gap below, but adds about six carriers for each signer that cannot be shared: 35 instead of 17 for a freeze by three trustees |
+| C. Every unusable slot is "no answer" | One stolen trustee key could stop every erasure for good |
 
-B changes a rule about waits, which this ticket was told to leave alone, so it is not part of the design above. Until the maintainer answers, A stands, and after an Ed25519 break a client that no peer reaches can lose data to a hidden freeze.
-
-B leaves one gap: a client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority. B2 closes the gap, and a freeze by three trustees then takes 35 carriers instead of 17.
+**One gap stays.** A client that never saw the slot before cannot tell that an older real statement was put over a newer one. That takes a broken Ed25519, a signer with an earlier statement of the same kind, and a client that no peer reaches. For a freeze it takes this in the slots of a majority.
 
 ### Checking a signature with stock tools
 
@@ -3855,7 +3856,7 @@ The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 mak
 | Ticket | Formats and limits | Fixtures and vectors |
 | --- | --- | --- |
 | TOOT-69, statements | Items become pointers with carriers; `--put-item` puts the carriers too; message limit 1,280 to 41,000 bytes; every signer's item carries the whole statement; a stored statement can have a key file (TOOT-164) | The freeze and veto vectors, item and message tests, the size tests at 996 bytes |
-| TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and a file that cannot be joined is junk | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
+| TOOT-70, freeze | Frozen keys are key names; a cutoff inside a run; a freeze slot has no answer while a carrier lookup has none, and slots with a file that cannot be used follow the rule for [unusable slots](#if-ed25519-can-be-forged) | The freeze vector; new cases for a cutoff inside a run, a carrier that times out and a carrier that does not exist |
 | TOOT-71, succession | `waits` records a signer by key name, which has the same length; a new key needs its key file before its statement can take effect | The succession, veto and two-step vectors |
 | TOOT-73, emergency erase | `keys entry cosign` signs the run message; only a run of one can be an emergency erase; ten signature lines take 54,610 bytes | Entry 9 of the index vector; a co-signed run of two stays an ordinary delete |
 | TOOT-74, fork, archive side (merged) | `keys root` and `publish --fork` take public key files; the index gets `adopted/keys/`, and `adopted/tail` with the root field `tail` when the cutoff is inside a run | The `trumpet-root 2` vector and its address; a fork cut inside a run |
@@ -3870,7 +3871,7 @@ The tickets that go ahead on Ed25519 need these changes afterwards. TOOT-166 mak
 | 3 | TOOT-162: key statements with composite signatures, and `keys/` in the index | Yes |
 | 4 | TOOT-163: runs | Yes |
 | 5 | TOOT-164: carriers, the key item, the index-version statement and the messages | Yes |
-| 6 | TOOT-165: bootstrap and feed checks | Yes |
+| 6 | TOOT-165: bootstrap, feed checks and the rule for unusable slots | Yes |
 | 7 | TOOT-166: freeze, succession, emergency erase and fork | Yes |
 | 8 | TOOT-167: recovery guide, all documents, and one end-to-end run on the final formats | Documents and tests |
 | | TOOT-168: family, module and confirmation keys. It does not block the release | Nothing in it is released |
@@ -4014,7 +4015,7 @@ These are decided in principle but have no exact format. Do not invent one silen
 ## Open questions
 
 - TOOT-72: freeze, succession, veto, trustee replacement, fork and emergency erase are specified under [Compromise and fork](#compromise-and-fork). The maintainer accepted points A to J in [Decisions and answers](#decisions-and-answers) on 2026-12-22. The section is settled once the pull request is merged.
-- TOOT-159: [Post-quantum signatures](#post-quantum-signatures-not-built) needs the maintainer's written approval on the pull request. One question is open there: whether [junk in a DHT slot](#if-ed25519-can-be-forged) may still count as "not found" when a wait ends.
+- TOOT-159: [Post-quantum signatures](#post-quantum-signatures-not-built) was approved by the maintainer on 2026-12-31, with option B for [unusable DHT slots](#if-ed25519-can-be-forged). It is settled once the pull request is merged.
 - TOOT-102: the wording for deletes, erase confirmations, reverse audits and shunning are proposed in [decision 0012](docs/decisions/0012-deletion-honesty-erase-confirmations-and-local-shunning.md). Its six questions need the maintainer's written answer on the pull request before merge.
 - TOOT-25: index entries, the hash chain, segments, the index torrent layout, and the effects of retire and void are proposed above. Questions 3, 4, 9 and 10 change behaviour and need the maintainer's explicit written answer on this pull request; questions 1, 2, 5, 6, 7, 8 and 11 are in the same review. The section becomes settled only when it is approved and merged.
 - TOOT-35: the DHT record, keys and salts, ready-to-put item file, lookup order, republishing rules and index-swarm record message are proposed above. The maintainer must approve them in writing on the pull request before they are settled. The reserved stats payload remains with TOOT-68.
