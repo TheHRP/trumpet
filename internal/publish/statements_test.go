@@ -129,9 +129,19 @@ func TestNextIndexVersionCarriesHeldStatements(t *testing.T) {
 	for _, seed := range []byte{1, 2, 3} {
 		rival, immediate = rival.AddSignature(testKey(t, seed)), immediate.AddSignature(testKey(t, seed))
 	}
+	// This one names the same parent, but its sequence does not follow it, so
+	// it is no rival.
+	misplaced, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 4, id.statement.StatementID(), testKey(t, 62).PublicKey(), keys.ActivationDelayed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		misplaced = misplaced.AddSignature(testKey(t, seed))
+	}
+	saveTestItem(t, items, misplaced, 2, 6, false)
 	saveTestItem(t, items, replacement, 1, 6, false)
 	path := saveTestItem(t, items, rival, 1, 6, false)
-	if result, stderr := publish(); !result.NothingNew || strings.Count(stderr, "not the one statement") != 2 {
+	if result, stderr := publish(); !result.NothingNew || strings.Count(stderr, "not the one statement") != 3 {
 		t.Fatalf("two rivals: nothing new = %v\n%s", result.NothingNew, stderr)
 	}
 	writeTestFile(t, path, readTestPath(t, saveTestItem(t, items, immediate, 1, 7, false)), 0o600)
@@ -182,14 +192,36 @@ func TestAppendCarriesHeldStatements(t *testing.T) {
 	}
 }
 
-func TestSuppliedFreezeNeedsItsSignatures(t *testing.T) {
+func TestSuppliedStatementNeedsItsSignatures(t *testing.T) {
 	id, source, work, _ := publishForOnlineTest(t)
-	path := filepath.Join(filepath.Dir(source), "freeze.txt")
-	writeTestFile(t, path, testFreeze(t, id, 2, id.statement.StatementID(), 1, 2).Encode(), 0o644)
+	replacement := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	replacement.Signatures = replacement.Signatures[:2]
+	for _, statement := range []keys.Statement{testFreeze(t, id, 2, id.statement.StatementID(), 1, 2), replacement} {
+		path := filepath.Join(filepath.Dir(source), "statement.txt")
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		options := id.options(source, work)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+		if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "2 trustee signatures, need 3") {
+			t.Fatalf("%s: Run = %v, want a refusal", statement.Kind, err)
+		}
+	}
+}
+
+// An items folder that cannot be read is reported, and the items beside it
+// still go into the index.
+func TestUnreadableItemsFolderDoesNotStopPublish(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	writeTestFile(t, filepath.Join(work, statementItemsDir), nil, 0o600)
+	freeze := testFreeze(t, id, 2, id.statement.StatementID(), 1, 2, 3)
+	saveTestItem(t, work, freeze, 1, 5, false)
+	var stderr bytes.Buffer
 	options := id.options(source, work)
-	options.KeyStatementPaths = append(options.KeyStatementPaths, path)
-	if _, err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "2 trustee signatures, need 3") {
-		t.Fatalf("Run = %v, want a refusal", err)
+	options.Stderr = &stderr
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), "warning: read key-statement items") || !slices.Contains(indexStatementIDs(t, work, id), freeze.StatementID()) {
+		t.Fatalf("the freeze is not in the index, or nothing was reported:\n%s", stderr.String())
 	}
 }
 

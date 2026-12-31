@@ -308,6 +308,17 @@ func lastFeedKeySequence(set keys.KeySet) uint64 {
 	return set.FeedKeyHistory[len(set.FeedKeyHistory)-1].Sequence
 }
 
+// applyKeySet makes a resolved key set the current one. A fork does not take
+// away the feed key that is already known.
+func (f *Follower) applyKeySet(set keys.KeySet) {
+	if set.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
+		set = mergeForkedKeySet(f.keySet, set)
+	}
+	f.keySet = set
+	f.haveKeySet = true
+	f.noteKeyHistory()
+}
+
 // mergeForkedKeySet combines a verified pre-fork key set with the resolver's
 // fork result. The newer feed key wins; the old key is preserved only when
 // the resolver stopped before it or has no unique key. Key history and fork
@@ -343,10 +354,11 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		err    error
 	)
 	if f.haveRoot {
-		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.checks)
+		result, err = feed.RefreshKeySet(ctx, f.address, f.root, f.dht(), held, staged, now, f.keyTurns)
 	} else {
 		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}
+	f.keyTurns++
 	if err != nil && len(result.KeySet.OperatorKey) != keys.PublicKeySize {
 		// The DHT fetch can fail before the resolver runs. The statements
 		// already held are still authoritative for this client, so resolve
@@ -378,16 +390,10 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		}
 	}
 	if result.KeySet.OK() && len(result.KeySet.OperatorKey) == keys.PublicKeySize {
-		if result.KeySet.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
-			f.keySet = mergeForkedKeySet(f.keySet, result.KeySet)
-			if errors.Is(err, feed.ErrNoFeedKeyNamed) {
-				err = nil
-			}
-		} else {
-			f.keySet = result.KeySet
+		f.applyKeySet(result.KeySet)
+		if f.keySet.HasFeedKey() && errors.Is(err, feed.ErrNoFeedKeyNamed) {
+			err = nil // a fork keeps the feed key from before it
 		}
-		f.haveKeySet = true
-		f.noteKeyHistory()
 	}
 	if acceptErr := f.acceptStatements(result.StatementItems, nil, now); acceptErr != nil {
 		err = errors.Join(err, acceptErr)

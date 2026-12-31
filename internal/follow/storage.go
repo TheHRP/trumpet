@@ -742,6 +742,8 @@ func (f *Follower) loadStatementItems() {
 			Kind:      statement.Kind,
 		}
 		f.rememberStatement(statement)
+		// Until loadStatementFiles finds its file.
+		f.unsavedStatements[statement.StatementID()] = true
 	}
 }
 
@@ -785,7 +787,10 @@ func (f *Follower) loadStatementFiles() {
 		if err != nil || !statement.BelongsToFeed(f.address) {
 			continue
 		}
-		f.rememberStatement(statement)
+		merged := f.rememberStatement(statement)
+		if statement.StatementID() == entry.Name() && len(merged.Signatures) == len(statement.Signatures) {
+			delete(f.unsavedStatements, entry.Name())
+		}
 	}
 }
 
@@ -796,8 +801,10 @@ func (f *Follower) loadStatementFiles() {
 // index. sets are key sets besides the follower's own whose keys count as
 // signers, such as a candidate index's.
 //
-// What fails a check is left out silently. The error is a failed write; the
-// statement is then still used, and written at the next call.
+// What fails a check is left out silently. A statement whose file cannot be
+// written is reported, used all the same, and written at the next call, so it
+// does not hold up an index. The error is a first-seen time that could not be
+// recorded.
 func (f *Follower) acceptStatements(items []feed.StatementItem, statements []keys.Statement, now time.Time, sets ...keys.KeySet) error {
 	if !f.haveRoot {
 		return nil
@@ -826,10 +833,9 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 			f.unsavedStatements[id] = true
 		}
 	}
-	var failed error
 	for id := range f.unsavedStatements {
 		if err := f.opts.Store.SaveKeyStatement(f.storeAddress, id, f.statements[id].Encode()); err != nil {
-			failed = errors.Join(failed, err)
+			f.emitUpkeep("store a key statement", err)
 			continue
 		}
 		delete(f.unsavedStatements, id)
@@ -842,7 +848,7 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 			unseen[key] = now
 		}
 	}
-	return errors.Join(failed, f.recordFirstSeenKeys(sortedFirstSeenKeys(unseen), now))
+	return f.recordFirstSeenKeys(sortedFirstSeenKeys(unseen), now)
 }
 
 // holdStatementItem keeps the newest verified item of each target, in memory

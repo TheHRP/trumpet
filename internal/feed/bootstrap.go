@@ -152,7 +152,8 @@ type BootstrapResult struct {
 //  2. fetch the root item under the address's feed key hint and root salt,
 //     and accept it only if its exact bytes hash to the address;
 //  3. fetch the key-statement items under the operator key and the trustee
-//     keys, then merge the statements passed in from disk;
+//     keys, then under keys that those statements name, and merge the
+//     statements passed in from disk;
 //  4. run the key-set resolver with the injected clock and the first-seen
 //     times from the store.
 //
@@ -216,29 +217,35 @@ func Refresh(ctx context.Context, address keys.FeedAddress, root keys.RootStatem
 func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResult, held []keys.ObservedStatement, firstSeen FirstSeenRecorder, now time.Time, turn int64) (BootstrapResult, error) {
 	root := result.Root
 
-	signers := SignersOf(root, keys.ResolveKeySet(root, held, now))
-	observed, malformed, items, err := fetchBootstrapStatements(ctx, dht, result.Address, signers, turn)
-	result.StatementItems = items
-	if err != nil {
-		return result, err
+	// The keys that the found statements name are asked too, inside what the
+	// turn left of maxOtherSlots.
+	_, order := mergeBootstrapStatements(held, nil)
+	signers := SignersOf(root, resolveObserved(root, order, now))
+	slots := signers.slots(turn)
+	spare := maxOtherSlots - (len(slots) - len(signers.inForce))
+	var observed []bootstrapObserved
+	for len(slots) > 0 {
+		found, malformed, items, err := fetchBootstrapStatements(ctx, dht, result.Address, signers, slots)
+		result.StatementItems = append(result.StatementItems, items...)
+		if err != nil {
+			return result, err
+		}
+		result.Ignored = append(result.Ignored, malformed...)
+		observed = append(observed, found...)
+		_, order = mergeBootstrapStatements(held, observed)
+		next := SignersOf(root, resolveObserved(root, order, now))
+		slots = next.newlyNamed(signers)
+		slots = slots[:min(spare, len(slots))]
+		spare -= len(slots)
+		signers = next
 	}
-	result.Ignored = append(result.Ignored, malformed...)
-
-	_, order := mergeBootstrapStatements(held, observed)
 	statements, err := recordBootstrapFirstSeen(order, firstSeen, now)
 	if err != nil {
 		return result, err
 	}
 	result.Statements = statements
 
-	observedForResolver := make([]keys.ObservedStatement, 0, len(order))
-	for _, aggregate := range order {
-		observedForResolver = append(observedForResolver, keys.ObservedStatement{
-			Statement: aggregate.statement,
-			FirstSeen: aggregate.firstSeen,
-		})
-	}
-	set := keys.ResolveKeySet(root, observedForResolver, now)
+	set := resolveObserved(root, order, now)
 	result.KeySet = set
 	if !set.OK() {
 		return result, set.Err
@@ -249,6 +256,20 @@ func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResul
 		return result, ErrNoFeedKeyNamed
 	}
 	return result, nil
+}
+
+// resolveObserved resolves the statements of order. One that has no first-seen
+// time yet counts as seen now.
+func resolveObserved(root keys.RootStatement, order []*bootstrapAggregate, now time.Time) keys.KeySet {
+	observed := make([]keys.ObservedStatement, 0, len(order))
+	for _, aggregate := range order {
+		seen := aggregate.firstSeen
+		if seen.IsZero() {
+			seen = now
+		}
+		observed = append(observed, keys.ObservedStatement{Statement: aggregate.statement, FirstSeen: seen})
+	}
+	return keys.ResolveKeySet(root, observed, now)
 }
 
 // BootstrapFromAddress is an alias for Bootstrap.
@@ -289,13 +310,13 @@ type bootstrapAggregate struct {
 	sources   []StatementSource
 }
 
-// fetchBootstrapStatements asks for the item in each slot the lookup order
-// names. After a failed lookup it still returns what it found before it.
-func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, signers StatementSigners, turn int64) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
+// fetchBootstrapStatements asks for the item in each of slots. After a
+// failed lookup it still returns what it found before it.
+func fetchBootstrapStatements(ctx context.Context, dht swarm.DHT, address keys.FeedAddress, signers StatementSigners, slots []statementSlot) ([]bootstrapObserved, []IgnoredStatement, []StatementItem, error) {
 	var observed []bootstrapObserved
 	var ignored []IgnoredStatement
 	var items []StatementItem
-	for _, query := range signers.slots(turn) {
+	for _, query := range slots {
 		source := StatementSource{
 			Origin: StatementFromDHT,
 			Signer: append(ed25519.PublicKey(nil), query.signer...),

@@ -623,7 +623,7 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 		existingNames[name] = true
 		r.statements = append(r.statements, statement)
 		r.newStmts = append(r.newStmts, statement)
-		if statement.Kind.Side() {
+		if statement.Kind != keys.KindNewFeedKey {
 			// Its bytes cannot change once an index carries it, so signatures
 			// that come later would never reach that index.
 			if reason := statementWaits(statement, r.root.OperatorKey, r.root.TrusteeKeys); reason != "" {
@@ -631,10 +631,7 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 			}
 		}
 	}
-	held, err := heldStatements(r.work, r.root, r.statements, r.now, r.stderr)
-	if err != nil {
-		return err
-	}
+	held := heldStatements(r.work, r.root, r.statements, r.now, r.stderr)
 	r.statements = append(r.statements, held...)
 	r.newStmts = append(r.newStmts, held...)
 

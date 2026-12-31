@@ -86,8 +86,9 @@ func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet,
 // signature lines of one statement's items are put together. The bytes of a
 // statement in an index never change, so a statement waits, with a note, until
 // it has enough signatures; and one that takes a place in key history waits
-// until it is the only one that extends that history.
-func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.Statement, now time.Time, stderr io.Writer) ([]keys.Statement, error) {
+// until it is the only one that extends that history. Files that cannot be read
+// are reported and hold up nothing else, such as a takedown.
+func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.Statement, now time.Time, stderr io.Writer) []keys.Statement {
 	observed := make([]keys.ObservedStatement, 0, len(carried))
 	done := make(map[string]bool, len(carried))
 	for _, statement := range carried {
@@ -97,7 +98,7 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	set := keys.ResolveKeySet(root, observed, now)
 	items, err := workStatementItems(work, root, set, stderr)
 	if err != nil {
-		return nil, fmt.Errorf("publish: read key-statement items: %w", err)
+		fmt.Fprintf(stderr, "trumpet publish: warning: read key-statement items: %v\n", err)
 	}
 
 	held := make(map[string]keys.Statement)
@@ -116,11 +117,10 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	}
 	waiting := make([]keys.Statement, 0, len(held))
 	for _, statement := range held {
-		statement, err := feed.CheckStatement(statement, root.RootHash(), feed.SignersOf(root, set))
-		if err != nil {
-			return nil, err
+		// The items passed this check, so their lines put together do too.
+		if statement, err := feed.CheckStatement(statement, root.RootHash(), feed.SignersOf(root, set)); err == nil {
+			waiting = append(waiting, statement)
 		}
-		waiting = append(waiting, statement)
 	}
 	sort.Slice(waiting, func(i, j int) bool {
 		if waiting[i].Sequence != waiting[j].Sequence {
@@ -130,7 +130,11 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	})
 
 	var added []keys.Statement
-	rivals := make(map[string]int)
+	type place struct {
+		previous string
+		sequence uint64
+	}
+	rivals := make(map[place]int)
 	ready := waiting[:0]
 	for _, statement := range waiting {
 		if reason := statementWaits(statement, set.OperatorKey, set.TrusteeKeys); reason != "" {
@@ -138,7 +142,7 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 			continue
 		}
 		if statement.Kind.Known() && !statement.Kind.Side() {
-			rivals[statement.Previous]++
+			rivals[place{statement.Previous, statement.Sequence}]++
 		}
 		ready = append(ready, statement)
 	}
@@ -147,7 +151,7 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 			trial := append(observed[:len(observed):len(observed)], keys.ObservedStatement{Statement: statement, FirstSeen: now})
 			next := keys.ResolveKeySet(root, trial, now)
 			last := len(next.KeyHistoryStatements) - 1
-			if rivals[statement.Previous] > 1 || next.Forked || last < 0 || next.KeyHistoryStatements[last].StatementID() != statement.StatementID() {
+			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || last < 0 || next.KeyHistoryStatements[last].StatementID() != statement.StatementID() {
 				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history\n", statement.Kind.Name(), statement.StatementID())
 				continue
 			}
@@ -155,7 +159,7 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 		}
 		added = append(added, statement)
 	}
-	return added, nil
+	return added
 }
 
 // statementWaits says why statement cannot go into an index yet, or "". Nothing

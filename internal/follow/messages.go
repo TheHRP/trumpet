@@ -300,8 +300,9 @@ func (m *recordMessages) takesStatements(infoHash [20]byte, address string, conn
 // until the next is allowed.
 func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	type outgoing struct {
-		address string
-		payload []byte
+		address   string
+		signature [64]byte
+		payload   []byte
 	}
 	var allowed []outgoing
 	// As in sendDue, a second more than the receiver's window for jitter.
@@ -335,14 +336,26 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 			peer.passed[item.Item.Signature] = true
 			if payload, err := feed.EncodeRecordMessage(item.Item); err == nil {
 				peer.statementsOut = append(peer.statementsOut, now)
-				allowed = append(allowed, outgoing{address, payload})
+				allowed = append(allowed, outgoing{address, item.Item.Signature, payload})
 			}
 		}
 	}
 	adopted := m.adopted()
 	m.mu.Unlock()
 	for _, message := range allowed {
-		m.send(adopted, feed.StatementMessageName, message.address, message.payload)
+		if m.send(adopted, feed.StatementMessageName, message.address, message.payload) {
+			continue
+		}
+		// Not sent, so it is due again. A new connection or the next update
+		// wakes run.
+		m.mu.Lock()
+		if peer := m.peers[message.address]; peer != nil {
+			delete(peer.passed, message.signature)
+			if n := len(peer.statementsOut); n > 0 {
+				peer.statementsOut = peer.statementsOut[:n-1]
+			}
+		}
+		m.mu.Unlock()
 	}
 	return wait, waiting
 }
@@ -361,13 +374,14 @@ func (m *recordMessages) adopted() [][20]byte {
 
 // send sends one message to a peer. One peer can be in the old and the new
 // index swarm, and one message is enough. A peer in neither has gone, and gets
-// one if it comes back.
-func (m *recordMessages) send(adopted [][20]byte, name, address string, payload []byte) {
+// one if it comes back. It reports whether the message was queued.
+func (m *recordMessages) send(adopted [][20]byte, name, address string, payload []byte) bool {
 	for _, infoHash := range adopted {
 		if m.client.SendMessage(infoHash, name, address, payload) == nil {
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // connected makes the current record due to a peer of an adopted index.
@@ -691,12 +705,20 @@ func (f *Follower) syncMessages() {
 }
 
 // storePeerStatements stores the verified statements that peers sent, each with
-// the time it arrived. A running check can hold it up; the statements were
-// already passed on by then.
+// the time it arrived, and resolves the key set again, so that a record signed by
+// a key they replace is refused. A running check can hold it up; the statements
+// were already passed on by then.
 func (f *Follower) storePeerStatements(messages *recordMessages) {
 	f.mu.Lock()
-	for _, received := range messages.takeStatements() {
-		f.emitUpkeep("store a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
+	arrived := messages.takeStatements()
+	for _, received := range arrived {
+		f.emitUpkeep("record a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
+	}
+	if len(arrived) > 0 && f.haveRoot {
+		if set := keys.ResolveKeySet(f.root, f.heldObserved(), f.now()); set.OK() {
+			f.applyKeySet(set)
+			f.syncMessages()
+		}
 	}
 	f.mu.Unlock()
 	f.flushEvents()

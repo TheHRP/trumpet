@@ -265,21 +265,34 @@ func TestFreezeItemMatchesTheDocumentedExample(t *testing.T) {
 	}
 }
 
-// A check looks up every slot of the keys in force and at most eight others,
-// and a few checks reach all of them.
+// The keys that are not in force take turns, the last named first whatever its
+// role.
 func TestSlotsTakeTurns(t *testing.T) {
 	keyOf := func(n byte) ed25519.PublicKey { return bytes.Repeat([]byte{n}, keys.PublicKeySize) }
-	signers := StatementSigners{Operators: []ed25519.PublicKey{keyOf(1), keyOf(2)}, seats: 5}
-	for i := range byte(9) {
-		signers.Trustees = append(signers.Trustees, keyOf(10+i))
+	root := keys.RootStatement{OperatorKey: keyOf(1)}
+	for i := range byte(5) {
+		root.TrusteeKeys = append(root.TrusteeKeys, keyOf(10+i))
 	}
-	// Four replaced trustees with three kinds, and one operator key with two.
 	const inForce, others = 17, 14
+	if slots := SignersOf(root).slots(7); len(slots) != inForce {
+		t.Fatalf("%d slots with no replaced key, want %d", len(slots), inForce)
+	}
+	// Four pending trustees with three kinds, and one operator key with two.
+	signers := SignersOf(root, keys.KeySet{OperatorKey: root.OperatorKey, TrusteeKeys: root.TrusteeKeys, KeyHistoryStatements: []keys.Statement{
+		{Kind: keys.KindNewTrustee, Trustee: keyOf(20)},
+		{Kind: keys.KindNewTrustee, Trustee: keyOf(21)},
+		{Kind: keys.KindNewTrustee, Trustee: keyOf(22)},
+		{Kind: keys.KindNewOperatorKey, Operator: keyOf(2)},
+		{Kind: keys.KindNewTrustee, Trustee: keyOf(23)},
+	}})
 	seen := make(map[string]bool)
 	for turn := range int64(2) {
 		slots := signers.slots(turn)
 		if len(slots) != inForce+maxOtherSlots {
 			t.Fatalf("check %d looks up %d slots, want %d", turn, len(slots), inForce+maxOtherSlots)
+		}
+		if turn == 0 && (slots[inForce].signer[0] != 23 || slots[inForce+3].signer[0] != 2 || slots[inForce+5].signer[0] != 22) {
+			t.Fatalf("the last named keys are not first: %v", slots[inForce:])
 		}
 		for _, slot := range slots {
 			seen[string(slot.signer)+string(slot.kind)] = true
@@ -288,8 +301,56 @@ func TestSlotsTakeTurns(t *testing.T) {
 	if len(seen) != inForce+others {
 		t.Fatalf("two checks looked up %d slots, want all %d", len(seen), inForce+others)
 	}
-	signers.Operators, signers.Trustees = signers.Operators[:1], signers.Trustees[:5]
-	if slots := signers.slots(7); len(slots) != inForce {
-		t.Fatalf("%d slots with no replaced key, want %d", len(slots), inForce)
+}
+
+// A bootstrap asks the keys it finds along the way: the item of a new trustee
+// names a new operator key, whose own item is found too.
+func TestBootstrapAsksTheKeysItFinds(t *testing.T) {
+	ctx := context.Background()
+	feedKey := testKey(t, testFeedKey1Seed)
+	root, address, operator, trustees := bootstrapMaterial(t, feedKey)
+	fake := swarm.NewFake()
+	putBootstrapRoot(t, ctx, fake, address, root, feedKey)
+	newKey := func(seed byte) keys.Key {
+		key, err := keys.NewFromSeed(bytes.Repeat([]byte{seed}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	must := func(statement keys.Statement, err error) keys.Statement {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return statement
+	}
+	sign := func(statement keys.Statement, signers ...keys.Key) keys.Statement {
+		for _, signer := range signers {
+			statement = statement.AddSignature(signer)
+		}
+		return statement
+	}
+	trustee, nextOperator := newKey(0x71), newKey(0x72)
+	first := bootstrapFeedKeyStatement(t, root, 1, root.StatementID(), feedKey, operator)
+	second := sign(must(keys.NewTrusteeStatement(root.StatementID(), 2, first.StatementID(), trustee.PublicKey(), trustees[4].PublicKey())), trustees[:3]...)
+	third := sign(must(keys.NewOperatorKeyStatement(root.StatementID(), 3, second.StatementID(), nextOperator.PublicKey(), keys.ActivationDelayed)), append(trustees[:3:3], trustee)...)
+	veto := sign(must(keys.NewVetoStatement(third)), nextOperator)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, operator, keys.KindNewFeedKey, 1, first)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustees[0], keys.KindNewTrustee, 1, second)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, trustee, keys.KindNewOperatorKey, 1, third)
+	putBootstrapStatement(t, ctx, fake, address.RootHash, nextOperator, keys.KindVeto, 1, veto)
+
+	counting := &countingDHT{inner: fake}
+	result, err := Bootstrap(ctx, address.String(), counting, nil, newFakeFirstSeen(), testBootstrapTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.StatementItems) != 4 || result.StatementItems[3].Statement.StatementID() != veto.StatementID() {
+		t.Fatalf("found %d items, want the four with the veto last", len(result.StatementItems))
+	}
+	// The root item, 17 slots in force and five of the two new keys.
+	if counting.getMutable != 23 {
+		t.Fatalf("%d lookups, want 23", counting.getMutable)
 	}
 }

@@ -505,12 +505,7 @@ func (r *appendRun) stage() error {
 		return fmt.Errorf("publish: stage existing index: %w", err)
 	}
 	statements := append([]keys.Statement(nil), r.verified.KeyStatements...)
-	held, err := heldStatements(r.work, r.verified.Root, statements, r.now, r.stderr)
-	if err != nil {
-		// An unreadable item must not hold up a takedown.
-		fmt.Fprintf(r.stderr, "trumpet publish: warning: %v; this index version adds no key statement\n", err)
-	}
-	statements = append(statements, held...)
+	statements = append(statements, heldStatements(r.work, r.verified.Root, statements, r.now, r.stderr)...)
 	allSegments := make([][]index.Entry, 0, len(r.oldSegments)+len(r.newSegs))
 	allSegments = append(allSegments, r.oldSegments...)
 	allSegments = append(allSegments, r.newSegs...)

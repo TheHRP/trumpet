@@ -309,6 +309,9 @@ type Follower struct {
 	mu     sync.Mutex
 	loaded bool
 	checks int64 // the number of feed checks started
+	// keyTurns counts the key refreshes, so that no turn of the keys that are
+	// not in force is left out.
+	keyTurns int64
 
 	eventMu sync.Mutex
 	events  []Event

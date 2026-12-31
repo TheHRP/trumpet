@@ -1,6 +1,7 @@
 package follow
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -232,7 +233,7 @@ func TestStatementsInTheIndexAreStored(t *testing.T) {
 // with one first-seen time.
 func TestFailedStatementWriteIsRetried(t *testing.T) {
 	f := newFixture(t)
-	f.adoptOne(t)
+	first, _, _ := f.adoptOne(t)
 	freeze := f.freeze(t)
 	path := filepath.Join(f.store.Root(), "feeds", f.follow.storeAddress, "key-statements", freeze.StatementID())
 	// A folder in the file's place makes the write fail, whoever runs the test.
@@ -240,7 +241,10 @@ func TestFailedStatementWriteIsRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.putStatement(t, signedItem(t, freeze, f.trustees[0], 1))
-	_, _ = f.follow.CheckOnce(context.Background())
+	// The index is adopted all the same.
+	infoHash := f.publishTwo(t, first)
+	mustCheck(t, f.follow)
+	requireHeld(t, f.follow, infoHash)
 	seen := f.clock.Now()
 	if !f.follow.unsavedStatements[freeze.StatementID()] {
 		t.Fatal("the failed write is not remembered")
@@ -251,6 +255,56 @@ func TestFailedStatementWriteIsRetried(t *testing.T) {
 	f.clock.Advance(DefaultCheckInterval)
 	mustCheck(t, f.follow)
 	f.requireStored(t, f.follow, freeze, seen)
+
+	// A file that is missing at a start is written again, from the item.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	follower, _ := f.restart(t)
+	mustCheck(t, follower)
+	f.requireStored(t, follower, freeze, seen)
+}
+
+func TestEachRefreshTakesTheNextTurn(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	mustCheck(t, f.follow)
+	// The first check was a bootstrap, which is turn 0.
+	if f.follow.keyTurns != 2 {
+		t.Fatalf("the next turn is %d, want 2", f.follow.keyTurns)
+	}
+}
+
+// After a peer sends a new feed key, a record by the old one is not adopted,
+// also when it arrived first.
+func TestKeyStatementFromAPeerIsAppliedBeforeARecord(t *testing.T) {
+	f := newFixture(t)
+	first, held, _ := f.adoptOne(t)
+	m := &messageFixture{f: f, recordMessages: newRecordMessages(f.client, f.clock, f.address.RootHash)}
+	f.follow.messages = m.recordMessages
+	f.follow.syncMessages()
+
+	second := f.publishTwo(t, first)
+	record, err := feed.SignRecord(f.address.RootHash, second, 2, f.feedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.deliver("p", encodeRecord(t, record)) {
+		t.Fatal("the record was not checked")
+	}
+	if candidate, _ := m.newest(); candidate == nil {
+		t.Fatal("the record is not a candidate")
+	}
+	newKey, rotation := f.putRotation(first.Hash())
+	if !m.deliverStatement("p", statementPayload(t, signedItem(t, rotation, f.operator, 2))) {
+		t.Fatal("the statement was not checked")
+	}
+	f.follow.storePeerStatements(m.recordMessages)
+	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
+	if !bytes.Equal(f.follow.keySet.FeedKey, newKey.PublicKey()) || !bytes.Equal(m.feedKey, newKey.PublicKey()) {
+		t.Fatalf("the feed key is %s, want the new one", f.follow.keySet.FeedKeyStatus())
+	}
+	requireHeld(t, f.follow, held)
 }
 
 // deliverStatement passes one payload through the limits and, if it was queued,
@@ -337,6 +391,11 @@ func TestOnlyVerifiedStatementsArePassedOn(t *testing.T) {
 	}
 }
 
+// connectedClient takes a message for any peer.
+type connectedClient struct{ swarm.FollowerClient }
+
+func (connectedClient) SendMessage([20]byte, string, string, []byte) error { return nil }
+
 func TestStatementMessagesAreLimited(t *testing.T) {
 	m := newStatementFixture(t)
 	f := m.f
@@ -384,8 +443,13 @@ func TestStatementMessagesAreLimited(t *testing.T) {
 	}
 	sender.swarms[infoHash] = true
 	sender.takesStatements(infoHash, "p", true)
-	wait, waiting := sender.sendStatements()
 	peer := sender.peers["p"]
+	// What could not be sent stays due and does not count.
+	if _, waiting := sender.sendStatements(); !waiting || len(peer.passed) != 0 || len(peer.statementsOut) != 0 {
+		t.Fatalf("%d unsent items are marked as sent, %d count", len(peer.passed), len(peer.statementsOut))
+	}
+	sender.client = connectedClient{sender.client}
+	wait, waiting := sender.sendStatements()
 	if !waiting || wait != StatementWindow+time.Second || len(peer.passed) != StatementMessages || !peer.passed[side] {
 		t.Fatalf("sent %d, freeze first = %v, wait %v %v", len(peer.passed), peer.passed[side], wait, waiting)
 	}

@@ -110,46 +110,61 @@ func SignStatementItem(statement keys.Statement, key keys.Key, sequence int64) (
 }
 
 // StatementSigners are the keys that count as signers of a feed's key
-// statements: the operator and trustee keys in force, then every other one the
-// root or key history names, the last named first. A key that was replaced can
-// still sign a valid freeze or veto.
+// statements: the operator and trustee keys in force, and every other one the
+// root or key history names. A key that was replaced can still sign a valid
+// freeze or veto.
 type StatementSigners struct {
 	Operators []ed25519.PublicKey
 	Trustees  []ed25519.PublicKey
 
-	seats int // how many of Trustees are in force
+	inForce []statementSlot
+	others  []statementSlot // of the other keys, the last named first
 }
 
 // SignersOf returns the statement signers of the feed with this root. The keys
 // in force are those of the first set, or the root's when there is none.
 func SignersOf(root keys.RootStatement, sets ...keys.KeySet) StatementSigners {
 	var signers StatementSigners
-	add := func(to *[]ed25519.PublicKey, public ed25519.PublicKey) {
-		if len(public) == keys.PublicKeySize && !hasKey(*to, public) {
-			*to = append(*to, public)
+	slots := &signers.inForce
+	add := func(to *[]ed25519.PublicKey, public ed25519.PublicKey, kinds ...keys.StatementKind) {
+		if len(public) != keys.PublicKeySize || hasKey(*to, public) {
+			return
+		}
+		*to = append(*to, public)
+		for _, kind := range kinds {
+			*slots = append(*slots, statementSlot{public, kind})
 		}
 	}
-	for _, set := range sets {
-		add(&signers.Operators, set.OperatorKey)
-		for _, trustee := range set.TrusteeKeys {
-			add(&signers.Trustees, trustee)
+	operator := func(public ed25519.PublicKey) {
+		add(&signers.Operators, public, keys.KindNewFeedKey, keys.KindVeto)
+	}
+	trustee := func(public ed25519.PublicKey) {
+		add(&signers.Trustees, public, keys.KindNewTrustee, keys.KindNewOperatorKey, keys.KindFreeze)
+	}
+	named := append(slices.Clone(sets), keys.KeySet{OperatorKey: root.OperatorKey, TrusteeKeys: root.TrusteeKeys})
+	addSet := func(set keys.KeySet) {
+		operator(set.OperatorKey)
+		for _, public := range set.TrusteeKeys {
+			trustee(public)
 		}
+	}
+	addSet(named[0])
+	if len(signers.Operators) > 0 {
+		slots = &signers.others
 	}
 	for _, set := range sets {
 		for _, statement := range slices.Backward(set.KeyHistoryStatements) {
 			switch statement.Kind {
 			case keys.KindNewOperatorKey:
-				add(&signers.Operators, statement.Operator)
+				operator(statement.Operator)
 			case keys.KindNewTrustee:
-				add(&signers.Trustees, statement.Trustee)
+				trustee(statement.Trustee)
 			}
 		}
 	}
-	add(&signers.Operators, root.OperatorKey)
-	for _, trustee := range root.TrusteeKeys {
-		add(&signers.Trustees, trustee)
+	for _, set := range named[1:] {
+		addSet(set)
 	}
-	signers.seats = len(root.TrusteeKeys)
 	return signers
 }
 
@@ -177,25 +192,21 @@ type statementSlot struct {
 // slots returns the targets one feed check looks up: every slot of the keys in
 // force, and up to maxOtherSlots of the other keys, which take turns.
 func (s StatementSigners) slots(turn int64) []statementSlot {
-	var current, others []statementSlot
-	add := func(publicKeys []ed25519.PublicKey, inForce int, kinds ...keys.StatementKind) {
-		for i, public := range publicKeys {
-			for _, kind := range kinds {
-				if i < inForce {
-					current = append(current, statementSlot{public, kind})
-				} else {
-					others = append(others, statementSlot{public, kind})
-				}
-			}
-		}
+	slots := slices.Clone(s.inForce)
+	for i := range min(maxOtherSlots, len(s.others)) {
+		next := (turn%int64(len(s.others))*maxOtherSlots + int64(i)) % int64(len(s.others))
+		slots = append(slots, s.others[next])
 	}
-	add(s.Operators, 1, keys.KindNewFeedKey, keys.KindVeto)
-	add(s.Trustees, s.seats, keys.KindNewTrustee, keys.KindNewOperatorKey, keys.KindFreeze)
-	for i := range min(maxOtherSlots, len(others)) {
-		next := (turn%int64(len(others))*maxOtherSlots + int64(i)) % int64(len(others))
-		current = append(current, others[next])
-	}
-	return current
+	return slots
+}
+
+// newlyNamed returns the slots of the keys that s names and before does not.
+func (s StatementSigners) newlyNamed(before StatementSigners) []statementSlot {
+	return slices.DeleteFunc(slices.Concat(s.inForce, s.others), func(slot statementSlot) bool {
+		return slices.ContainsFunc(slices.Concat(before.inForce, before.others), func(old statementSlot) bool {
+			return old.kind == slot.kind && bytes.Equal(old.signer, slot.signer)
+		})
+	})
 }
 
 // CheckStatement is the test every key statement passes before a client stores
