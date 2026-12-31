@@ -69,13 +69,20 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	}
 	h.victims = nil
 
-	replacement, staged := h.byID()[h.state.Replacement(h.feed)]
-	staged = staged && h.wanted[replacement.DatasetID]
+	id := h.state.Replacement(h.feed)
+	replacement, staged := h.byID()[id]
+	if h.takenDown[id] {
+		return fetch, false // its download is ending, and then releaseReplacement gives it up
+	}
+	staged = staged && h.wanted[id] && !h.refused[id]
 	record, _ := h.state.Dataset(replacement.DatasetID)
 	if staged && record.Complete && free >= 0 {
 		// The reserve is free again, so the replacement is an ordinary dataset.
 		h.setReplacement("")
 		staged = false
+	}
+	if h.checking && (!staged || record.Complete) {
+		return fetch, false // the worst may be among those still to be served after a start
 	}
 	unwanted := h.evictable(fill.HeldButNotWanted)
 	needed := -free
@@ -205,8 +212,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 }
 
 // evictable returns the datasets that an eviction may take, from those fill does
-// not want, worst score first. One that is damaged, dropped or refused is not a copy this client
-// holds, and one in quarantine is not in a dataset folder.
+// not want, worst score first. One that is damaged, dropped or refused is not a
+// copy this client holds, one in quarantine is not in a dataset folder, and one that
+// is not served cannot be stopped for its check.
 func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
 	byID := make(map[string]index.Dataset)
 	for _, dataset := range unwanted {
@@ -216,7 +224,8 @@ func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
 	for _, held := range slices.SortedFunc(slices.Values(h.held()), audit.WorstFirst) {
 		id := infoHashText(held.DatasetID)
 		_, dropped := h.drops[id]
-		if dataset, ok := byID[id]; ok && !dropped && !h.refused[id] && !h.damaged[id] {
+		served := h.seeding[id] || h.stopped != nil && h.stopped.dataset.DatasetID == id
+		if dataset, ok := byID[id]; ok && served && !dropped && !h.refused[id] && !h.damaged[id] {
 			result = append(result, dataset)
 		}
 	}
@@ -459,6 +468,7 @@ func (h *holder) finishEvictions() bool {
 	for _, eviction := range unfinished {
 		id := eviction.DatasetID
 		h.evicting[id] = true
+		delete(h.seeding, id) // also when stopSeeding fails
 		err := h.stopSeeding(id)
 		if err == nil {
 			err = h.store.DeleteDataset(id)
@@ -554,7 +564,7 @@ func (h *holder) downloading(usage store.DiskUsage, listed map[string]index.Data
 	sizes := maps.Clone(h.active)
 	id := h.state.Replacement(h.feed)
 	_, here := usage.Datasets[id]
-	if dataset, ok := listed[id]; ok && !here && sizes[id] == 0 && !takenDown(dataset.Status) {
+	if dataset, ok := listed[id]; ok && !here && sizes[id] == 0 && !h.refused[id] && !takenDown(dataset.Status) {
 		sizes[id] = dataset.Size
 	}
 	return sizes

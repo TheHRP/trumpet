@@ -126,8 +126,14 @@ func (l *Ledger) StopCheckRound(datasetID [20]byte, now time.Time) (Round, bool)
 	round, due := NextRound([]Held{{DatasetID: datasetID}}, l.Fresh(), now)
 	known := slices.DeleteFunc(l.Passes(), func(pass PassRecord) bool { return pass.DatasetID != datasetID })
 	slices.SortStableFunc(known, func(a, b PassRecord) int { return b.Time.Compare(a.Time) })
-	for _, pass := range known[:min(len(known), round.need)] {
+	all := round // as if every one passes
+	all.unknown = maps.Clone(round.unknown)
+	for _, pass := range known {
+		if all.need <= 0 {
+			break
+		}
 		round.Refresh = append(round.Refresh, pass.Peer)
+		all.passed(pass.Peer)
 	}
 	return round, due
 }

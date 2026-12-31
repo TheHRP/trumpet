@@ -686,3 +686,45 @@ func TestDropEndsTheStopAndCheck(t *testing.T) {
 		t.Errorf("problems = %q", got)
 	}
 }
+
+func TestOnlyAServedDatasetIsAVictim(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 2)
+	v := f.volunteer(1, evictionBudget)
+	v.follow(f.datasets)
+	ranked := f.ranked(v.opts.ClientID)
+	want := func(ids ...string) {
+		t.Helper()
+		if got := idsOf(v.holder.evictable(f.datasets)); !slices.Equal(got, ids) {
+			t.Errorf("victims = %v, want %v", got, ids)
+		}
+	}
+	want(ranked[1], ranked[0])
+	delete(v.holder.seeding, ranked[1])
+	want(ranked[0])
+	v.holder.stopped = &stopCheck{dataset: index.Dataset{DatasetID: ranked[1]}}
+	want(ranked[1], ranked[0])
+}
+
+// Its partial folder is a link, which is never followed or removed, so the next
+// replacement takes its turn.
+func TestRefusedReplacementLeavesTheReserve(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	f.peers(6)
+	v, worst := f.full(evictionBudget)
+	f.better(holdSize)
+	f.better(holdSize)
+	ranked := f.ranked(v.opts.ClientID)
+	newest := idsOf(f.datasets[len(f.datasets)-2:])
+	ranked = slices.DeleteFunc(ranked, func(id string) bool { return !slices.Contains(newest, id) })
+	if err := os.Symlink(t.TempDir(), filepath.Join(v.dir, "partial", ranked[0])); err != nil {
+		t.Skip("cannot make a symbolic link here")
+	}
+	for range 3 {
+		v.follow(f.datasets)
+	}
+	if !slices.Equal(v.evictions(), []string{worst}) || !slices.Contains(v.folders(), ranked[1]) || slices.Contains(v.client.fetched, ranked[0]) {
+		t.Errorf("evicted %v, held %v, fetched %v, problems %q", v.evictions(), v.folders(), v.client.fetched, v.reasons(EventHoldProblem))
+	}
+}

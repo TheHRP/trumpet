@@ -450,3 +450,27 @@ func TestStopCheckLeavesPlacesForNewPeers(t *testing.T) {
 		t.Error("the round asks no peer from the DHT")
 	}
 }
+
+// The first pass of each address family may be the client's own network, so more
+// known holders are asked than the target.
+func TestStopCheckAsksMoreWhileTheOwnGroupIsUnknown(t *testing.T) {
+	now := ledgerStart.Add(day)
+	ledger := NewLedger(nil, nil)
+	for n := range 5 {
+		for _, peer := range []string{fmt.Sprintf("45.33.%d.1:6881", n), fmt.Sprintf("[2600:%x::1]:6881", 0x1f00+n)} {
+			ledger.Record(Result{Outcome: Pass, Peer: peer, DatasetID: modelID(0), Time: now.Add(-time.Hour)})
+		}
+	}
+	round, due := ledger.StopCheckRound(modelID(0), now)
+	if !due || len(round.Refresh) <= PriorityTarget || len(round.Refresh) >= PriorityPeers {
+		t.Fatalf("%d known peers, due %v", len(round.Refresh), due)
+	}
+	fresh := ledger.Fresh()
+	for _, peer := range round.Refresh {
+		round.Took(peer, Pass)
+		fresh.Record(Result{Outcome: Pass, Peer: peer.String(), DatasetID: modelID(0), Time: now})
+	}
+	if count, _ := fresh.VerifiedHolders(modelID(0), now); count.Int() < PriorityTarget || !round.Done() {
+		t.Errorf("%d verified holders after %d passes, done %v", count.Int(), len(round.Refresh), round.Done())
+	}
+}
