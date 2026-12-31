@@ -316,6 +316,11 @@ func (h *holder) checkReplacementSize(replacement index.Dataset) error {
 // dataset instead, and one that a newer index may still want waits for that index, up to
 // replacementWait. released asks for a new fill.
 func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
+	if h.log.rekeyed != nil && h.log.rekeyed() {
+		// A freeze may have undone what gives it up. The log as the new keys read it
+		// is on its way.
+		return false
+	}
 	now, since := h.clock.Now(), h.replacementWaits
 	h.replacementWaits = time.Time{}
 	if since.IsZero() {

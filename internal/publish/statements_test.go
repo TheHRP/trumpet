@@ -783,3 +783,121 @@ func TestPublishRefusesAFrozenKey(t *testing.T) {
 		t.Fatalf("freezes = %d, feed key %s, ignored %v", len(verified.KeySet.Freezes), verified.KeySet.FeedKeyStatus(), verified.IgnoredEntries)
 	}
 }
+
+// Append reads its entries, and names the feed key, as the version it writes does.
+func TestAppendWithAFreezeOfAnEarlierKey(t *testing.T) {
+	id, source, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(source)
+	rotated := toot39ExportTestHead(t, work, filepath.Join(base, "head-1.txt")).Head
+	next := testKey(t, 71)
+	second, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), next.PublicKey(), rotated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := id.options(source, work)
+	options.FeedKeyPath = filepath.Join(base, "next-feed-key")
+	if err := next.Save(options.FeedKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	options.KeyStatementPaths = []string{filepath.Join(base, "second.txt")}
+	writeTestFile(t, options.KeyStatementPaths[0], second.AddSignature(id.operator).Encode(), 0o600)
+	writeTestFile(t, filepath.Join(source, "later.txt"), []byte("later"), 0o600)
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head-2.txt")).Head
+	log := verifyWorkIndex(t, work, idAddress(t, id)).Log
+	old := published.Datasets[0].ID
+	appendWith := func(freeze keys.Statement, err error, entry index.Entry) error {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, seed := range []byte{1, 2, 3} {
+			freeze = freeze.AddSignature(testKey(t, seed))
+		}
+		item := saveTestItem(t, work, freeze, 1, 5, false)
+		defer os.Remove(item)
+		path := filepath.Join(base, "operator.entry")
+		toot39WriteEntryFile(t, path, entry)
+		_, err = Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{path}, NoSeed: true, Now: testNow, Stderr: &bytes.Buffer{}})
+		return err
+	}
+	freezeFirst := func() (keys.Statement, error) {
+		return keys.NewFreezeStatement(id.root.StatementID(), 3, second.StatementID(), id.feed.PublicKey(), id.root.StatementID(), nil, "")
+	}
+	freezeOperator := func(after string) (keys.Statement, error) {
+		return keys.NewFreezeStatement(id.root.StatementID(), 2, id.statement.StatementID(), nil, "", id.operator.PublicKey(), after)
+	}
+	retire := toot39SignOperatorEntry(t, index.KindRetire, head, old, id.operator)
+	refused := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "append entry 1 would have no effect") {
+			t.Errorf("Append of %s: %v", what, err)
+		}
+	}
+	freeze, err := freezeFirst()
+	refused("a retire of a dataset that a frozen key added", appendWith(freeze, err, retire))
+	refused("a void of an add by a frozen key", appendWith(freeze, err, toot39SignOperatorEntry(t, index.KindVoid, head, log.Entries[0].Hash(), id.operator)))
+	missing, err := freezeOperator(strings.Repeat("a", 51) + "q")
+	refused("an entry with a freeze whose cutoff is missing", appendWith(missing, err, retire))
+
+	// The freeze cuts the statement that named the second feed key. The entry is the
+	// cutoff, so it counts.
+	cut, err := freezeOperator(retire.Hash())
+	if err := appendWith(cut, err, retire); err != nil {
+		t.Fatal(err)
+	}
+	if set := verifyWorkIndex(t, work, idAddress(t, id)).KeySet; !bytes.Equal(set.FeedKey, id.feed.PublicKey()) {
+		t.Fatalf("the feed key is %s, want the first one", set.FeedKeyStatus())
+	}
+	if state := string(readTestPath(t, filepath.Join(work, PublishStateFile))); !strings.Contains(state, id.feed.PublicKeyText()) || strings.Contains(state, next.PublicKeyText()) {
+		t.Errorf("publish state names the wrong feed key:\n%s", state)
+	}
+	// A trustee-signed statement takes the place of the cut one.
+	options = id.options(source, work)
+	options.KeyStatementPaths = []string{filepath.Join(base, "replacement.txt")}
+	writeTestFile(t, options.KeyStatementPaths[0], testTrusteeStatementChain(t, id, 2, 2, id.statement)[0].Encode(), 0o600)
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Errorf("Run with a statement in the place of a cut one: %v", err)
+	}
+}
+
+// A volunteer can still hold what a frozen key added, so a delete of it counts.
+func TestAppendDeletesWhatAFrozenKeyAdded(t *testing.T) {
+	id, source, work, published := publishForOnlineTest(t)
+	base := filepath.Dir(source)
+	next := testKey(t, 71)
+	head := toot39ExportTestHead(t, work, filepath.Join(base, "head-1.txt")).Head
+	second, err := keys.NewFeedKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), next.PublicKey(), head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeze, err := keys.NewFreezeStatement(id.root.StatementID(), 2, id.statement.StatementID(), id.feed.PublicKey(), id.root.StatementID(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []byte{1, 2, 3} {
+		freeze = freeze.AddSignature(testKey(t, seed))
+	}
+	options := id.options(source, work)
+	options.FeedKeyPath = filepath.Join(base, "next-feed-key")
+	if err := next.Save(options.FeedKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	for name, statement := range map[string]keys.Statement{"second.txt": second.AddSignature(id.operator), "freeze.txt": freeze} {
+		path := filepath.Join(base, name)
+		writeTestFile(t, path, statement.Encode(), 0o600)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	}
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	head = toot39ExportTestHead(t, work, filepath.Join(base, "head-2.txt")).Head
+	path := filepath.Join(base, "delete.entry")
+	toot39WriteEntryFile(t, path, toot39SignOperatorEntry(t, index.KindDelete, head, published.Datasets[0].ID, id.operator))
+	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{path}, NoSeed: true, Now: testNow, Stderr: &bytes.Buffer{}}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -180,6 +180,7 @@ func TestFrozenDatasets(t *testing.T) {
 	add(NewDelete(head(), junk[1].DatasetID, operator))
 	add(NewVoid(head(), junk[2].Hash(), operator))
 	add(NewRetire(head(), junk[3].DatasetID, operator))
+	add(NewAdd(head(), junk[1].DatasetID, junk[1].Name, junk[1].Size, junk[1].Collection, junk[1].Weight, feedKey)) // undoes no delete
 	set := resolveWith(t, old.root, append(slices.Clone(old.statements), freezeOf(t, old.root, old.statements, start[5].Hash(), noCutoff))...)
 	log, err := VerifyEntries(entries, old.root, set)
 	forkCheck(t, err)
@@ -221,6 +222,20 @@ func TestAForkAdoptsAFreeze(t *testing.T) {
 	// At entry 8 the freeze has changed nothing yet, so it is left out.
 	if adopted := wantIgnored(8).verify(t).Adopted[0].Statements; len(adopted) != 2 {
 		t.Fatalf("%d statements are adopted, want 2", len(adopted))
+	}
+
+	// Nor can the fork's own freeze, whose cutoff it lacks, reach the adopted part.
+	own, _ := newFork(t, "own", old.dir, entries[9].Hash())
+	log := own.verify(t).Log
+	log.UnplacedFreezes = []keys.KeyFreeze{{Key: old.operator.PublicKey(), Operator: true, After: missingCutoff}}
+	log.IgnoreNew(func(string, keys.KeyFreeze) bool { return true })
+	for position := 1; position <= 10; position++ {
+		if log.RestsOnUnplacedFreeze(position) || log.HeldBack(position) {
+			t.Errorf("adopted entry %d rests on a freeze of the fork", position)
+		}
+	}
+	if got := ignoredPositions(log); !slices.Equal(got, []int{10}) {
+		t.Errorf("ignored = %v, want only what the old feed's freeze ignores", got)
 	}
 
 	for name, cutoffs := range map[string][2]string{

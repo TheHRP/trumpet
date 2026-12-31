@@ -35,7 +35,7 @@ func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 	}
 	result, err := f.checkOnceLocked(ctx)
 	result.check = check
-	result.freezesAsked = f.freezesAsked()
+	result.freezesAsked = f.freezesAsked(result.Now)
 	if ctx.Err() == nil {
 		// A rejected candidate has already been reported as one.
 		if err != nil && !errors.Is(err, ErrCandidateRejected) {
@@ -1118,6 +1118,9 @@ func (f *Follower) checkCandidateKeysMode(verification *index.DirectoryVerificat
 		}
 		candidateAuthorized := authorizedStatementIDs(candidate)
 		for _, statement := range f.keySet.KeyHistoryStatements {
+			if f.keySet.Cuts(statement) {
+				continue
+			}
 			if statement.Sequence <= f.keySet.ForkSequence {
 				if !hasStatementID(candidate.KeyHistoryStatements, statement.StatementID()) {
 					return errors.New("candidate key history diverges at the fork")
@@ -1597,7 +1600,7 @@ func (f *Follower) copyHeldRecordOneShot(ctx context.Context, dir string, destin
 	if f.keySet.Forked {
 		heldAuthorized := authorizedStatementIDs(f.held.KeySet)
 		for _, statement := range f.keySet.KeyHistoryStatements {
-			if !heldAuthorized[statement.StatementID()] {
+			if !heldAuthorized[statement.StatementID()] && !f.keySet.Cuts(statement) {
 				return result, errors.New("follow: held index does not carry the known key-history fork")
 			}
 		}
@@ -1678,7 +1681,7 @@ func (f *Follower) copyBaselineOneShot(ctx context.Context, dir string, destinat
 	if f.keySet.Forked {
 		baselineAuthorized := authorizedStatementIDs(f.oneShotBaseline.KeySet)
 		for _, statement := range f.keySet.KeyHistoryStatements {
-			if !baselineAuthorized[statement.StatementID()] {
+			if !baselineAuthorized[statement.StatementID()] && !f.keySet.Cuts(statement) {
 				return result, errors.New("follow: baseline does not carry the known key-history fork")
 			}
 		}

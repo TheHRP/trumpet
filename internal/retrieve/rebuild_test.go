@@ -16,6 +16,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/catalog"
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/publish"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -298,6 +299,28 @@ func TestRebuildDatasetStatus(t *testing.T) {
 	}
 	f.operate(index.NewDelete, first[0].ID)
 	f.rebuild(t.TempDir()).want(t, 0, 0)
+}
+
+// A frozen feed key does not stop an offline rebuild. What it signed after the
+// cutoff does not count.
+func TestRebuildUnderAFrozenFeedKey(t *testing.T) {
+	f := newFeedFixture(t, "open")
+	f.publish("demo", map[string]string{"a.txt": "a"})
+	indexDir := filepath.Join(f.work, publish.IndexDirectory)
+	verified, err := index.VerifyDirectory(f.address, indexDir, feedTestNow)
+	f.check(err)
+	f.publish("demo", map[string]string{"junk.txt": "junk"})
+	freeze, err := keys.NewFreezeStatement(verified.Root.StatementID(), 2, verified.KeyStatements[0].StatementID(), f.feedKey.PublicKey(), verified.Log.Head, nil, "")
+	f.check(err)
+	for fill := byte(1); fill <= 3; fill++ {
+		trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{fill}, 32))
+		f.check(err)
+		freeze = freeze.AddSignature(trustee)
+	}
+	f.check(os.WriteFile(filepath.Join(indexDir, filepath.FromSlash(index.KeyStatementPath(freeze))), freeze.Encode(), 0o644))
+	dest := t.TempDir()
+	f.rebuild(dest, offlineFrom(f.volunteer())).want(t, 1, 0)
+	wantTree(t, tree(t, dest), map[string]string{".": "folder", "demo": "folder", "demo/a.txt": "file a"})
 }
 
 // A feed key holder can sign a dataset whose manifest points outside the

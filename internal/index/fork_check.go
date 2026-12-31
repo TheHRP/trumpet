@@ -182,7 +182,10 @@ func (check *ForkCheck) compare(fork Log, adopted AdoptedFeed, held *DirectoryVe
 		}
 		findEntries(held.Log, later)
 		early := slices.DeleteFunc(statements, func(statement keys.Statement) bool {
-			return later[statementAnchor(statement)] > check.Cutoff.Position
+			// A later freeze of the operator key can still cut a statement that the
+			// fork adopted.
+			cuts := statement.Kind == keys.KindFreeze && statement.Operator != nil && slices.ContainsFunc(adopted.Statements, held.KeySet.Cuts)
+			return later[statementAnchor(statement)] > check.Cutoff.Position && !cuts
 		})
 		check.HeldStatements = statementsMissingFrom(early, adopted.Statements)
 		check.ForkStatements = statementsMissingFrom(adopted.Statements, early)

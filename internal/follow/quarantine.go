@@ -34,6 +34,9 @@ type heldLog struct {
 	// outdated reports whether a newer index has arrived since. The hold step
 	// runs beside the feed loop, so that can happen in the middle of it.
 	outdated func() bool
+	// rekeyed reports whether the keys that decide what counts have changed since,
+	// for example by a freeze. The log as they read it then follows at once.
+	rekeyed func() bool
 }
 
 // newHeldLog reports false for a log whose entries the current keys could not

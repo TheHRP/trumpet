@@ -281,6 +281,10 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 			return
 		}
 		log.outdated = func() bool { return f.outdated(held, check, messages) }
+		log.rekeyed = func() bool {
+			current, ok := f.CurrentIndex()
+			return !ok || authorizationVersion(current.KeySet) != authorizationVersion(held.KeySet)
+		}
 		select {
 		case logs <- log:
 		case <-ctx.Done():

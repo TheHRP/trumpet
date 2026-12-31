@@ -72,7 +72,7 @@ func TestFreezeIsPutByAMachineWithNoKey(t *testing.T) {
 	}
 	shown := run("keys", "show", path, "--root", f.rootPath, "--statement", f.statement)
 	for _, want := range []string{"kind: freeze (freeze)", "feed after: ", "operator after: ", "threshold: met (3 trustee signatures, need 3)",
-		"ignores all entries that the named key signed after", "refuse every new index under this feed key", "deletes that this operator key signed after that entry are undone"} {
+		"ignores at once all entries that the named key signed after", "refuse every new index under this feed key", "deletes that this operator key signed after that entry are undone"} {
 		if !strings.Contains(shown, want) {
 			t.Fatalf("keys show lacks %q:\n%s", want, shown)
 		}

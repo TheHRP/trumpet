@@ -156,6 +156,10 @@ func TestAFreezeOfTheOperatorKeyCutsItsLaterStatements(t *testing.T) {
 	if got := toot70Resolve(root, first, stolen, rival, freeze); got.Forked || len(got.KeyHistoryStatements) != 2 || got.KeyHistoryStatements[1].StatementID() != rival.StatementID() {
 		t.Fatalf("forked = %v, history has %d statements", got.Forked, len(got.KeyHistoryStatements))
 	}
+	// One that names it at another sequence is not built on it.
+	if got := toot70Resolve(root, first, stolen, rival, successor(stolen.StatementID(), 4), freeze); got.Forked {
+		t.Fatal("a statement with a wrong sequence keeps a cut one in key history")
+	}
 	built := successor(stolen.StatementID(), 3)
 	if got := toot70Resolve(root, first, stolen, built, freeze); got.Forked || len(got.KeyHistoryStatements) != 3 || !bytes.Equal(got.FeedKey, want.FeedKey) || len(got.FeedKeyHistory) != 1 {
 		t.Fatalf("forked = %v, history has %d statements, feed key %s", got.Forked, len(got.KeyHistoryStatements), got.FeedKeyStatus())

@@ -454,14 +454,16 @@ func applyIgnoredMarks(statuses []LogEntry, extra any) {
 // void of it that counts still gives its status.
 func FrozenDatasets(log Log) []Dataset {
 	statuses := logStatusesForFold(log)
-	frozen := false
+	frozen := make(map[string]bool)
 	for i := range statuses {
-		if statuses[i].Frozen && statuses[i].Entry.Kind == KindAdd {
+		// The first add is enough to know the dataset. A later one must not undo a
+		// delete between them.
+		if id := statuses[i].Entry.DatasetID; statuses[i].Frozen && statuses[i].Entry.Kind == KindAdd && !frozen[id] {
 			statuses[i].Ignored = false
-			frozen = true
+			frozen[id] = true
 		}
 	}
-	if !frozen {
+	if len(frozen) == 0 {
 		return nil
 	}
 	listed := make(map[string]bool)

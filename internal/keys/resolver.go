@@ -346,10 +346,14 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 	set.Freezes = resolveFreezes(root, resolved)
 	// A cut statement gives way, unless trustees have built on it: it then keeps
 	// its place, without effect.
-	builtOn := make(map[string]bool)
+	type place struct {
+		id       string
+		sequence uint64
+	}
+	builtOn := make(map[place]bool)
 	for _, candidate := range resolved {
 		if candidate.authorized && !candidate.kind.Side() && !candidate.kind.SignedByOperator() {
-			builtOn[candidate.statement.Previous] = true
+			builtOn[place{candidate.statement.Previous, candidate.sequence - 1}] = true
 		}
 	}
 
@@ -400,7 +404,7 @@ func ResolveKeySet(root RootStatement, statements []ObservedStatement, now time.
 			} else if candidate.statement.Previous != previousID {
 				continue
 			}
-			if cutBy(set.Freezes, candidate.statement) != "" && !builtOn[candidate.id] {
+			if cutBy(set.Freezes, candidate.statement) != "" && !builtOn[place{candidate.id, sequence}] {
 				continue
 			}
 			links = append(links, candidate)

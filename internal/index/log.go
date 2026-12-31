@@ -706,10 +706,11 @@ func (l *Log) placeFreezes(freezes []keys.KeyFreeze) []placedFreeze {
 }
 
 // unplacedFreezes returns the freezes without a place that name the key the entry
-// at a 1-based position rests on.
+// at a 1-based position rests on. A fork's own freezes do not reach the part of the
+// log that it adopted.
 func (l Log) unplacedFreezes(position int) []keys.KeyFreeze {
 	status, ok := l.StatusAt(position)
-	if !ok || !status.OK() {
+	if !ok || !status.OK() || position <= l.adopted {
 		return nil
 	}
 	var found []keys.KeyFreeze
@@ -731,7 +732,7 @@ func (l Log) RestsOnUnplacedFreeze(position int) bool {
 // ignored. It can still count, once the log has the cutoff.
 func (l Log) HeldBack(position int) bool {
 	status, ok := l.StatusAt(position)
-	return ok && status.Frozen && slices.ContainsFunc(l.UnplacedFreezes, status.signedBy)
+	return ok && status.Frozen && position > l.adopted && slices.ContainsFunc(l.UnplacedFreezes, status.signedBy)
 }
 
 // IgnoreNew ignores the entries by a key with an unplaced freeze that isNew

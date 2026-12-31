@@ -78,13 +78,19 @@ func (f *Follower) reportFreezes(before *index.DirectoryVerification) {
 }
 
 // freezesAsked returns the time since which every trustee that is or was in force
-// has answered for its freeze slot, or zero when one has not. This version replaces
-// no trustee, so those are the root's and the current ones.
-func (f *Follower) freezesAsked() time.Time {
-	oldest := f.now()
-	for _, trustee := range slices.Concat(f.root.TrusteeKeys, f.keySet.TrusteeKeys) {
+// has answered for its freeze slot, or zero when one has not. One in force must have
+// answered in the check that started at checked; replaced ones take turns. This
+// version replaces no trustee, so those are the root's and the current ones.
+func (f *Follower) freezesAsked(checked time.Time) time.Time {
+	oldest := checked
+	for _, trustee := range f.keySet.TrusteeKeys {
+		if at, answered := f.freezeAnswers[string(trustee)]; !answered || !at.Equal(checked) {
+			return time.Time{}
+		}
+	}
+	for _, trustee := range f.root.TrusteeKeys {
 		at, answered := f.freezeAnswers[string(trustee)]
-		if !answered || at.After(f.now()) { // later than now: the clock was set back
+		if !answered || at.After(checked) { // later than now: the clock was set back
 			return time.Time{}
 		}
 		if at.Before(oldest) {

@@ -109,11 +109,15 @@ func joinStatements(items []feed.StatementItem) map[string]keys.Statement {
 // place in key history. Two at one place are a fork. One that lacks signatures
 // is no rival, or a single trustee could hold back a statement of the majority.
 // It counts them as the key resolver of every client does, which is less strict
-// than statementWaits.
+// than statementWaits. One that a freeze cut has given way, unless trustees built
+// on it.
 func rivals(statements map[string]keys.Statement, set keys.KeySet) map[place][]string {
 	at := make(map[place][]string)
 	for id, statement := range statements {
 		if !statement.Kind.Known() || statement.Kind.Side() {
+			continue
+		}
+		if set.Cuts(statement) && !slices.ContainsFunc(set.KeyHistoryStatements, func(link keys.Statement) bool { return link.StatementID() == id }) {
 			continue
 		}
 		if _, err := statement.Authorize(set.OperatorKey, set.TrusteeKeys); err == nil {

@@ -245,6 +245,18 @@ func TestAFreezeKeepsAStagedReplacement(t *testing.T) {
 		}
 		v.wantNothingErased()
 	})
+	// The keys changed while the hold step worked on a log in which it is retired.
+	t.Run("new keys", func(t *testing.T) {
+		f, v, _, better := stagedReplacement(t)
+		f.datasets[slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })].Status = index.StatusRetired
+		no := func() bool { return false }
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, checked: f.clock.Now(), outdated: no, rekeyed: func() bool { return true }})
+		v.settle()
+		if !slices.Contains(v.folders(), better.DatasetID) || v.holder.state.Replacement("feed") != better.DatasetID {
+			t.Errorf("on disk %v, staged %q", v.folders(), v.holder.state.Replacement("feed"))
+		}
+		v.wantNothingErased()
+	})
 }
 
 func TestAMissingCutoffPausesTheQuarantine(t *testing.T) {
@@ -594,16 +606,14 @@ func TestEveryFreezeSlotMustAnswer(t *testing.T) {
 		return completedCheck(result, err, infoHash), result.Now
 	}
 	good := f.follow.opts.Client
-	before, now := completed(good)
-	if !before.Equal(now) {
-		t.Fatalf("an ordinary check completed at %v, want %v", before, now)
+	if got, now := completed(good); !got.Equal(now) {
+		t.Fatalf("an ordinary check completed at %v, want %v", got, now)
 	}
 	if got, _ := completed(deafClient{f.client, last}); !got.IsZero() {
 		t.Errorf("a check without an answer completed at %v", got)
 	}
-	// The last answer of that slot is two checks old, and no more recent time counts.
-	if got, _ := completed(forgingClient{f.client, last, string(salt)}); !got.Equal(before) {
-		t.Errorf("a check with a forged answer counts from %v, want %v", got, before)
+	if got, _ := completed(forgingClient{f.client, last, string(salt)}); !got.IsZero() {
+		t.Errorf("a check with a forged answer completed at %v", got)
 	}
 	// Junk that the trustee signed is an answer: that trustee has no freeze there.
 	junk := feed.Item{Salt: salt, Sequence: 9, Value: []byte("1:x")}
@@ -615,9 +625,22 @@ func TestEveryFreezeSlotMustAnswer(t *testing.T) {
 	if got, now := completed(good); !got.Equal(now) {
 		t.Errorf("a check with signed junk completed at %v, want %v", got, now)
 	}
+	// The slot of a replaced trustee takes turns, so its answer can be older.
+	_, now := completed(good)
+	current, replaced := f.follow.keySet.TrusteeKeys, string(last[:])
+	f.follow.keySet.TrusteeKeys = current[:4]
+	f.follow.freezeAnswers[replaced] = now.Add(-time.Hour)
+	if got := f.follow.freezesAsked(now); !got.Equal(now.Add(-time.Hour)) {
+		t.Errorf("with an older answer of a replaced trustee the slots were asked since %v", got)
+	}
+	delete(f.follow.freezeAnswers, replaced)
+	if got := f.follow.freezesAsked(now); !got.IsZero() {
+		t.Errorf("without an answer of a replaced trustee the slots were asked since %v", got)
+	}
+	f.follow.keySet.TrusteeKeys = current
 	// After a restart nothing has been asked yet.
 	follower, _ := f.restart(t)
-	if _, ok := follower.LoadHeld(context.Background()); !ok || !follower.freezesAsked().IsZero() {
+	if _, ok := follower.LoadHeld(context.Background()); !ok || !follower.freezesAsked(now).IsZero() {
 		t.Error("a client that has asked no slot says that all of them answered")
 	}
 }
