@@ -48,6 +48,7 @@ These are not part of `make check`:
 ```
 make review BASE=origin/main  # local advisory review; needs Node and Bedrock access
 make network-test             # tests that use the public DHT or a stock BitTorrent client
+make e2e                      # the real binary through a feed's whole life, on loopback only
 make bench                    # index scale benchmarks
 ```
 
@@ -55,6 +56,7 @@ The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before cal
 
 - Placement, scoring, eviction and timer logic are pure functions of their inputs. Test them with fixed client IDs and dataset IDs.
 - Inject the clock. Thirty-day timers must be testable in milliseconds.
+- `make e2e` builds `cmd/trumpet` with the `e2e` build tag, which adds the faster clock, the smaller sizes and the private DHT that the test needs. Never put such a setting in a build without the tag: it would be a faster way to erase data. CI runs it for every pull request.
 - Unit tests touch no network. Tests that use the public DHT or real swarms sit behind a build tag and run only when asked.
 
 ## Layout
@@ -84,6 +86,7 @@ docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only
 .github/workflows/  CI and advisory Ergo/Ponytail review
 .github/advisory-reviewer/  review workflow scripts, vendored prompts, pins and offline tests
+test/e2e/           the end-to-end test on a loopback swarm, behind the e2e build tag
 test/advisory-review/  model-backed review fixtures (run only on request)
 Makefile            the build, test and lint commands
 ```

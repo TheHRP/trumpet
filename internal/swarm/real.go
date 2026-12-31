@@ -175,6 +175,8 @@ func newRealClient(cfg Config, tune func(*torrent.ClientConfig)) (*Real, error) 
 		if serverConfig.PeerStore == nil {
 			serverConfig.PeerStore = &peer_store.InMemory{}
 		}
+		// Left at zero, every stored BEP 44 item would expire at once.
+		serverConfig.Exp = 2 * time.Hour
 	}
 
 	client, err := torrent.NewClient(torrentConfig)
@@ -763,7 +765,8 @@ func (r *Real) Peers(infoHash [20]byte) ([]Peer, error) {
 	claims := make(map[string]bool)
 	for _, peerConn := range tr.PeerConns() {
 		pieces := peerConn.PeerPieces()
-		all := pieces != nil && pieces.GetCardinality() == uint64(tr.NumPieces())
+		// Without the metadata, the number of pieces is unknown, and asking for it panics.
+		all := tr.Info() != nil && pieces != nil && pieces.GetCardinality() == uint64(tr.NumPieces())
 		address := peerConn.RemoteAddr.String()
 		claims[address] = claims[address] || all
 	}

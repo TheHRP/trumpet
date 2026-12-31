@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2956,6 +2957,109 @@ func TestRotationAnchorAheadOfHeldLogKeepsHeldEntries(t *testing.T) {
 	if !bytes.Equal(result.KeySet.FeedKey, keyK2.PublicKey()) {
 		t.Fatalf("feed key = %s, want K2", result.KeySet.FeedKeyStatus())
 	}
+}
+
+// heldBehindRotation returns a follower that holds an index with e1 only and
+// knows a rotation to K2 anchored at e2, which that index does not have. A
+// record signed by K2 names the held index.
+func heldBehindRotation(t *testing.T) (f *fixture, e1, e2 index.Entry, keyK2 keys.Key, statementK2 keys.Statement) {
+	t.Helper()
+	f = newFixture(t)
+	e1 = f.entry(f.root.StatementID(), 1)
+	e2 = f.entry(e1.Hash(), 2)
+	infoHash := f.publish(t.TempDir(), f.log(t, []index.Entry{e1}), 1)
+	mustCheck(t, f.follow)
+	keyK2, statementK2 = f.putRotation(e2.Hash())
+	record, err := feed.SignRecord(f.address.RootHash, infoHash, 2, keyK2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := feed.PutRecord(context.Background(), f.dht, record.Item); err != nil {
+		t.Fatal(err)
+	}
+	mustCheck(t, f.follow)
+	return f, e1, e2, keyK2, statementK2
+}
+
+// checkSameAsCurrent requires log and verification to authorize exactly the
+// entries CurrentIndex does, which must be e1 alone, under K2's key set.
+func checkSameAsCurrent(t *testing.T, follower *Follower, log index.Log, verification *index.DirectoryVerification, e1 index.Entry, keyK2 keys.Key) {
+	t.Helper()
+	current, ok := follower.CurrentIndex()
+	if !ok {
+		t.Fatal("held index was dropped")
+	}
+	for name, got := range map[string]index.Log{"CurrentIndex": current.Log, "log": log, "verification": verification.VerifiedLog} {
+		entries := got.AuthorizedEntries()
+		if !got.OK() || len(entries) != 1 || entries[0].Hash() != e1.Hash() {
+			t.Fatalf("%s: ok=%v err=%v with %d authorized entries, want e1 alone", name, got.OK(), got.Err, len(entries))
+		}
+	}
+	if !bytes.Equal(verification.KeySet.FeedKey, keyK2.PublicKey()) {
+		t.Fatalf("feed key = %s, want K2", verification.KeySet.FeedKeyStatus())
+	}
+}
+
+func TestOneShotCopiesHeldIndexBehindRotationAnchor(t *testing.T) {
+	f, e1, _, keyK2, _ := heldBehindRotation(t)
+	copied, err := f.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSameAsCurrent(t, f.follow, copied.Log, copied.Verification, e1, keyK2)
+
+	// The baseline copy follows the same rule.
+	ctx := context.Background()
+	metadata, err := f.follow.metadataForInfoHash(ctx, f.follow.heldInfoHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err = f.follow.copyVerifiedOneShot(ctx, filepath.Join(t.TempDir(), "baseline"), false, f.clock.Now(), Result{}, f.follow.heldDir, f.follow.heldInfoHash, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSameAsCurrent(t, f.follow, copied.Log, copied.Verification, e1, keyK2)
+}
+
+func TestRepairOfHeldIndexBehindRotationAnchor(t *testing.T) {
+	f, e1, _, keyK2, _ := heldBehindRotation(t)
+	damageFile(t, filepath.Join(f.currentDir(t), "segments", "000001"))
+	f.clock.Advance(SelfCheckCycle)
+	var kinds []EventKind
+	f.follow.opts.OnEvent = func(event Event) { kinds = append(kinds, event.Kind) }
+	result := mustCheck(t, f.follow)
+	if !slices.Contains(kinds, EventIndexRepaired) {
+		t.Fatalf("events = %v, want a repair", kinds)
+	}
+	checkSameAsCurrent(t, f.follow, result.Log, result.Verification, e1, keyK2)
+	// The repaired version keeps the keys it carries, as a loaded one does.
+	if len(f.follow.held.KeySet.FeedKeyHistory) != 1 {
+		t.Fatal("the repaired index claims a key statement it does not carry")
+	}
+	copied, err := f.follow.OneShot(context.Background(), filepath.Join(t.TempDir(), "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSameAsCurrent(t, f.follow, copied.Log, copied.Verification, e1, keyK2)
+}
+
+func TestCandidateWithoutRotationAnchorIsStillRefused(t *testing.T) {
+	ctx := context.Background()
+	f, e1, _, keyK2, statementK2 := heldBehindRotation(t)
+	other := f.entry(e1.Hash(), 3)
+	f.publishIndex(t.TempDir(), []keys.Statement{f.statement, statementK2}, f.log(t, []index.Entry{e1}, []index.Entry{other}), 3, keyK2)
+	destination := filepath.Join(t.TempDir(), "copy")
+	if _, err := f.follow.OneShot(ctx, destination); !errors.Is(err, ErrCandidateRejected) || !strings.Contains(err.Error(), "anchor is not an entry in this log") {
+		t.Fatalf("one-shot error = %v, want a rejected anchor", err)
+	}
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatalf("rejected candidate left a destination: %v", err)
+	}
+	result, err := f.follow.CheckOnce(ctx)
+	if result.Adopted || !result.Rejected {
+		t.Fatalf("adopted=%v rejected=%v err=%v, want a rejection", result.Adopted, result.Rejected, err)
+	}
+	checkSameAsCurrent(t, f.follow, result.Log, result.Verification, e1, keyK2)
 }
 
 func TestCurrentIndexReportsKeySetWithoutRecheckingEntries(t *testing.T) {
