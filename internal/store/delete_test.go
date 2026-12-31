@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -109,5 +111,61 @@ func writeTestFile(t *testing.T, path string, size int) {
 	}
 	if err := os.WriteFile(path, contents, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDiscardPartialKeepsTheDataset(t *testing.T) {
+	s := openTestStore(t)
+	id := strings.Repeat("a", 40)
+	for _, dir := range []string{id, filepath.Join("partial", id)} {
+		if err := os.MkdirAll(filepath.Join(s.Root(), dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // a second call finds nothing to remove
+		if err := s.DiscardPartial(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "partial", id)); !os.IsNotExist(err) {
+		t.Errorf("the partial download is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), id)); err != nil {
+		t.Errorf("the dataset folder is gone: %v", err)
+	}
+	if err := s.DiscardPartial("../" + id); err == nil {
+		t.Error("accepted a path")
+	}
+}
+
+// The erase of an eviction is recorded as complete only after it is flushed. A
+// folder that cannot be opened cannot be flushed.
+func TestDeleteFailsWhenItCannotBeFlushed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs folder permissions that hold")
+	}
+	s := openTestStore(t)
+	id := strings.Repeat("a", 40)
+	parent := filepath.Join(s.Root(), "partial")
+	if err := os.MkdirAll(filepath.Join(parent, id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o300); err != nil { // its entries can still be removed
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0o700)
+	for range 2 { // the second call finds no folder, but it is not flushed yet
+		if err := s.DiscardPartial(id); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("DiscardPartial = %v, want a failed flush", err)
+		}
+		if _, err := os.Lstat(filepath.Join(parent, id)); !os.IsNotExist(err) {
+			t.Errorf("the folder is still there: %v", err)
+		}
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DiscardPartial(id); err != nil {
+		t.Errorf("after the flush: %v", err)
 	}
 }

@@ -32,7 +32,8 @@ index current and store and seed a share of its datasets until interrupted.
 Every stored piece is checked again about every 30 days, and damage is repaired.
 A dataset the feed's operator deletes is no longer seeded. It is erased at the
 first complete feed check at least 30 days after this client first saw the
-delete. This build never evicts: when the budget is full it takes no new dataset.
+delete. When the budget is full, it takes a better-scoring new dataset by evicting
+its worst one, after a final check that five others hold that.
 
 --space is the budget for this feed: a whole number and a decimal unit, G or T,
 such as 200G. 1G is 1,000,000,000 bytes. The smallest budget is 10G.
@@ -433,6 +434,10 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		}
 	case follow.EventRescueJoined:
 		fmt.Fprintf(stdout, "rescue: dataset %s seen with %.2g holders; joining\n", event.DatasetID, event.Holders)
+	case follow.EventEviction:
+		fmt.Fprintf(stdout, "eviction: %s\n", reason)
+	case follow.EventEvictionWaits:
+		fmt.Fprintf(stdout, "eviction waits: %s\n", reason)
 	case follow.EventHoldSummary:
 		// Written at once: the feed loop reports events at the same time.
 		line := fmt.Sprintf("datasets held: %d; using %d of %d bytes; datasets waiting for space: %d; with a holder estimate: %d, below %d holders: %d; rescues not this client's turn yet: %d, without room: %d",

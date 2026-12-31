@@ -504,7 +504,7 @@ func TestHoldDoesNotRepeatACheckItCannotRecord(t *testing.T) {
 		}
 		f.check(os.Chmod(folder, mode))
 	}
-	v.holder.emit = func(Event) {} // the usual one measures the folder
+	v.unlistable = true
 	f.clock.Advance(SelfCheckCycle)
 	v.follow(f.datasets)
 	if checks != 1 {

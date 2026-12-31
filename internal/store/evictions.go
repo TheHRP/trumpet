@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,14 +60,21 @@ type Eviction struct {
 	Feed      string
 	DatasetID string
 	Bytes     int64
+	// Erased marks the entry that says the erase of the dataset's last eviction
+	// is complete. Its Bytes are zero.
+	Erased bool
 }
 
-// EvictionStatus reports the durable ledger's usability and any
-// automatic-eviction block written after a loss.
+// EvictionStatus reports the durable ledger's usability and its
+// automatic-eviction blocks.
 type EvictionStatus struct {
-	Valid        bool
-	Lost         bool
+	Valid bool
+	Lost  bool
+	// BlockedUntil ends the block written after a loss. It holds for every feed.
 	BlockedUntil time.Time
+	// FeedBlockedUntil ends the blocks that BlockEvictions wrote, by feed address.
+	// It is never nil when LoadEvictions gives no error.
+	FeedBlockedUntil map[string]time.Time
 }
 
 // LoadEvictions reads the durable eviction ledger, applying the seven-day
@@ -106,14 +115,14 @@ func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, 
 	// The file may be damaged beyond use but still carry a longer
 	// block from an earlier loss. Reading it for that one protective
 	// value can only delay eviction; never trust its allowances.
-	if best := s.bestEffortEvictionBlockLocked(); !best.IsZero() {
+	best, feeds := s.bestEffortEvictionBlocksLocked()
+	if !best.IsZero() {
 		bestSeconds, ok := unixSeconds(best)
 		if !ok {
 			return nil, status, errors.New("store: eviction block is outside the supported Unix-second range")
 		}
-		if bestSeconds > blockedUntilSeconds {
-			blockedUntilSeconds = bestSeconds
-		}
+		// Every loss changes the block, so that each feed notices it.
+		blockedUntilSeconds = max(blockedUntilSeconds, min(bestSeconds+1, maxUnixSeconds))
 	}
 	if !status.BlockedUntil.IsZero() {
 		statusSeconds, ok := unixSeconds(status.BlockedUntil)
@@ -128,23 +137,32 @@ func (s *Store) loadEvictionsLocked(now time.Time) ([]Eviction, EvictionStatus, 
 	status.Valid = false
 	status.Lost = true
 	status.BlockedUntil = blockedUntil
-	if writeErr := s.writeFileDirectLocked("evictions", []byte(evictionsHeader+"\nblocked-until="+fmt.Sprintf("%d", blockedUntilSeconds)+"\n"), false); writeErr != nil {
+	status.FeedBlockedUntil = feeds
+	contents := evictionsHeader + "\nblocked-until=" + fmt.Sprintf("%d", blockedUntilSeconds) + "\n"
+	for _, feed := range slices.Sorted(maps.Keys(feeds)) {
+		contents += fmt.Sprintf("blocked-until=%d\tfeed=%s\n", feeds[feed].Unix(), feed)
+	}
+	if writeErr := s.writeFileDirectLocked("evictions", []byte(contents), false); writeErr != nil {
 		return nil, status, errors.Join(err, writeErr)
 	}
 	return nil, status, nil
 }
 
-func (s *Store) bestEffortEvictionBlockLocked() time.Time {
+// bestEffortEvictionBlocksLocked returns the longest block of every feed, and that
+// of each single feed, from a damaged ledger. A block line that was cut short may
+// have lost its feed, so it counts for every feed.
+func (s *Store) bestEffortEvictionBlocksLocked() (all time.Time, feeds map[string]time.Time) {
+	feeds = make(map[string]time.Time)
 	path, err := resolvePath(s.root, "evictions")
 	if err != nil {
-		return time.Time{}
+		return all, feeds
 	}
 	contents, err := os.ReadFile(path)
 	if err != nil {
-		return time.Time{}
+		return all, feeds
 	}
-	var latest int64 = -1
-	for _, line := range strings.Split(string(contents), "\n") {
+	lines := strings.Split(string(contents), "\n")
+	for i, line := range lines {
 		fields, err := parseFields(line)
 		if err != nil {
 			continue
@@ -157,14 +175,17 @@ func (s *Store) bestEffortEvictionBlockLocked() time.Time {
 		if err != nil || !validUnixSeconds(seconds) {
 			continue
 		}
-		if seconds > latest {
-			latest = seconds
+		until := time.Unix(seconds, 0)
+		feed, one := fieldValue(fields, "feed")
+		if one && validPathComponent(feed) && i < len(lines)-1 {
+			if until.After(feeds[feed]) {
+				feeds[feed] = until
+			}
+		} else if until.After(all) {
+			all = until
 		}
 	}
-	if latest < 0 {
-		return time.Time{}
-	}
-	return time.Unix(latest, 0)
+	return all, feeds
 }
 
 func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
@@ -190,9 +211,8 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 	}
 
 	var entries []Eviction
-	status := EvictionStatus{Valid: true}
-	var blockedUntilSeconds int64
-	hasBlockedUntil := false
+	open := make(map[string]bool) // evicted, and the erase is not complete
+	status := EvictionStatus{Valid: true, FeedBlockedUntil: make(map[string]time.Time)}
 	for _, line := range lines[1 : len(lines)-1] {
 		if line == "" {
 			return nil, EvictionStatus{Lost: true}, nil
@@ -209,10 +229,15 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 			if err != nil || !validUnixSeconds(seconds) {
 				return nil, EvictionStatus{Lost: true}, nil
 			}
-			if !hasBlockedUntil || seconds > blockedUntilSeconds {
-				blockedUntilSeconds = seconds
-				hasBlockedUntil = true
-				status.BlockedUntil = time.Unix(seconds, 0)
+			until := time.Unix(seconds, 0)
+			feed, one := fieldValue(fields, "feed")
+			switch {
+			case one && !validPathComponent(feed):
+				return nil, EvictionStatus{Lost: true}, nil
+			case one && until.After(status.FeedBlockedUntil[feed]):
+				status.FeedBlockedUntil[feed] = until
+			case !one && until.After(status.BlockedUntil):
+				status.BlockedUntil = until
 			}
 			continue
 		}
@@ -241,26 +266,97 @@ func (s *Store) readEvictionsLocked() ([]Eviction, EvictionStatus, error) {
 		if err != nil || bytes < 0 {
 			return nil, EvictionStatus{Lost: true}, nil
 		}
+		// A damaged erase-complete line must not pass for an eviction: its dataset
+		// may have been downloaded again, and that copy would be erased.
+		_, marked := fieldValue(fields, evictionErased.Name)
+		erased := slices.Contains(fields, evictionErased)
+		if marked != erased || erased != (bytes == 0) || erased && !open[datasetID] {
+			return nil, EvictionStatus{Lost: true}, nil
+		}
+		open[datasetID] = !erased
 		entries = append(entries, Eviction{
 			Time:      time.Unix(seconds, 0),
 			Feed:      feed,
 			DatasetID: datasetID,
 			Bytes:     bytes,
+			Erased:    erased,
 		})
 	}
 	return entries, status, nil
 }
 
-// RecordEviction appends one ordinary eviction to the durable ledger.
+// evictionErased marks the entry that ends an eviction.
+var evictionErased = StateField{Name: "erased", Value: "yes"}
+
+// RecordEviction appends one ordinary eviction to the durable ledger. From then
+// on it is committed: UnfinishedEvictions names it until FinishEviction. It refuses
+// while a block is active, also one that it writes because the ledger is lost.
 func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Time) error {
+	return s.appendEviction(feed, datasetID, bytes, now, "")
+}
+
+// FinishEviction records that the files of a committed eviction are gone. It
+// counts no bytes. Without it, a restart could not tell an erase that a crash cut
+// short from a copy that was downloaded again later. When the ledger was lost since,
+// it no longer names the eviction, and there is nothing to record.
+func (s *Store) FinishEviction(eviction Eviction, now time.Time) error {
+	return s.appendEviction(eviction.Feed, eviction.DatasetID, 0, now, "\t"+evictionErased.Name+"="+evictionErased.Value)
+}
+
+// UnfinishedEvictions returns the evictions, of any feed, that are in the ledger
+// but whose erase is not known to be complete.
+func (s *Store) UnfinishedEvictions(now time.Time) ([]Eviction, error) {
+	entries, _, err := s.LoadEvictions(now)
+	if err != nil {
+		return nil, err
+	}
+	return unfinishedEvictions(entries), nil
+}
+
+func unfinishedEvictions(entries []Eviction) (unfinished []Eviction) {
+	for _, entry := range entries {
+		unfinished = slices.DeleteFunc(unfinished, func(e Eviction) bool { return e.DatasetID == entry.DatasetID })
+		if !entry.Erased {
+			unfinished = append(unfinished, entry)
+		}
+	}
+	return unfinished
+}
+
+// BlockEvictions disables automatic eviction for one feed until at least the given
+// time. An earlier block that lasts longer stays in force. The line names the feed,
+// so that it is not taken for a block after a loss, which ends every feed's credit.
+func (s *Store) BlockEvictions(feed string, until, now time.Time) error {
+	if !validPathComponent(feed) {
+		return fmt.Errorf("%w: invalid feed address", ErrInvalidPath)
+	}
+	seconds, ok := unixSeconds(until)
+	if !ok {
+		return errors.New("store: eviction block is outside the supported Unix-second range")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if _, err := s.ensureDurableLocked(now); err != nil {
+		return err
+	}
+	if _, _, err := s.loadEvictionsLocked(now); err != nil {
+		return err
+	}
+	return s.appendLineLocked("evictions", fmt.Sprintf("blocked-until=%d\tfeed=%s", seconds, feed))
+}
+
+func (s *Store) appendEviction(feed, datasetID string, bytes int64, now time.Time, extra string) error {
 	if !validPathComponent(feed) {
 		return fmt.Errorf("%w: invalid feed address", ErrInvalidPath)
 	}
 	if !ValidDatasetID(datasetID) {
 		return invalidDatasetIDError(datasetID)
 	}
-	if bytes < 0 {
-		return errors.New("store: evicted bytes cannot be negative")
+	if bytes < 0 || bytes == 0 && extra == "" {
+		return errors.New("store: evicted bytes must be positive")
 	}
 	nowSeconds, ok := unixSeconds(now)
 	if !ok {
@@ -276,11 +372,17 @@ func (s *Store) RecordEviction(feed, datasetID string, bytes int64, now time.Tim
 	if _, err := s.ensureDurableLocked(now); err != nil {
 		return err
 	}
-	_, _, err := s.loadEvictionsLocked(now)
+	entries, status, err := s.loadEvictionsLocked(now)
 	if err != nil {
 		return err
 	}
-	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes)
+	if extra != "" && !slices.ContainsFunc(unfinishedEvictions(entries), func(e Eviction) bool { return e.DatasetID == datasetID }) {
+		return nil
+	}
+	if extra == "" && (evictionBlockActive(now, status.BlockedUntil) || evictionBlockActive(now, status.FeedBlockedUntil[feed])) {
+		return errors.New("store: automatic eviction is blocked")
+	}
+	line := "time=" + fmt.Sprintf("%d", nowSeconds) + "\tfeed=" + feed + "\tdataset=" + datasetID + "\tbytes=" + fmt.Sprintf("%d", bytes) + extra
 	return s.appendLineLocked("evictions", line)
 }
 
@@ -357,7 +459,8 @@ func (s *Store) EvictedBytes(feed string, now time.Time) (int64, error) {
 	return s.EvictedBytesLast7Days(feed, now)
 }
 
-// EvictionBlocked reports the ledger's durable automatic-eviction block.
+// EvictionBlocked reports the ledger's durable automatic-eviction block after a
+// loss. The blocks of single feeds are in EvictionStatus.
 // At the exact blocked-until instant the block has expired.
 func (s *Store) EvictionBlocked(now time.Time) (bool, time.Time, error) {
 	s.mu.Lock()

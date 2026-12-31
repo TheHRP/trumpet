@@ -96,8 +96,11 @@ func (h *holder) sampleHolders(ctx context.Context) {
 	})
 	var datasets []holderestimate.Dataset
 	for id := range candidates {
-		if _, onDisk := h.state.Dataset(id); onDisk && !h.seeding[id] && h.checking {
-			continue // about to be seeded; a count now would leave this client out
+		if h.evicting[id] {
+			continue // still on disk, but no longer a copy
+		}
+		if _, onDisk := h.state.Dataset(id); onDisk && !h.seeding[id] && (h.checking || h.stopped != nil && h.stopped.dataset.DatasetID == id) {
+			continue // about to be seeded again; a count now would leave this client out
 		}
 		datasets = append(datasets, holderestimate.Dataset{
 			ID: id, U: place.U(h.opts.ClientID, datasetInfoHash(id)), Samples: h.state.HolderSamples(id),

@@ -184,6 +184,12 @@ const (
 	// EventRescueJoined means this client starts to download a rescue. Holders
 	// is its holder estimate.
 	EventRescueJoined EventKind = "rescue-joined"
+	// EventEviction means a dataset was evicted. Reason names the replacement,
+	// the count of other verified holders and the allowance used.
+	EventEviction EventKind = "eviction"
+	// EventEvictionWaits means a replacement waits, and nothing is evicted for it
+	// yet. Reason says why. Each distinct reason is reported once.
+	EventEvictionWaits EventKind = "eviction-waits"
 	// EventHoldProblem reports a dataset that is refused or not seeded, or a
 	// problem with the whole hold step when DatasetID is empty.
 	EventHoldProblem EventKind = "hold-problem"

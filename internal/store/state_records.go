@@ -395,6 +395,103 @@ func (s *State) LeaveRetry() time.Time {
 	return at
 }
 
+// EvictionCredit is the root state-cache record of one feed's eviction-credit
+// epoch: when it started, the budget credit accrues from, and how many entries of
+// the feed the eviction ledger held then.
+type EvictionCredit struct {
+	Start   time.Time
+	Budget  int64
+	Entries int
+	// Loss is the end of the ledger's block after a loss when the epoch started, or
+	// the zero time. Another one now says that the ledger was lost since.
+	Loss time.Time
+	// Clock is the latest clock reading, at most an hour old. Behind says that the
+	// epoch started while the clock was behind that reading.
+	Clock  time.Time
+	Behind bool
+}
+
+// SetEvictionCredit starts a feed's eviction-credit epoch.
+func (s *State) SetEvictionCredit(feed string, credit EvictionCredit) error {
+	behind := "no"
+	if credit.Behind {
+		behind = "yes"
+	}
+	return s.putKnown("eviction-credit", feed, []StateField{
+		{Name: "start", Value: formatUnix(credit.Start)},
+		{Name: "budget", Value: strconv.FormatInt(credit.Budget, 10)},
+		{Name: "entries", Value: strconv.Itoa(credit.Entries)},
+		{Name: "loss", Value: formatUnix(credit.Loss)},
+		{Name: "clock", Value: formatUnix(credit.Clock)},
+		{Name: "behind", Value: behind},
+	})
+}
+
+// EvictionCredit returns a feed's eviction-credit epoch, if there is one.
+func (s *State) EvictionCredit(feed string) (EvictionCredit, bool) {
+	record, ok := s.Record("eviction-credit", feed)
+	if !ok {
+		return EvictionCredit{}, false
+	}
+	credit, err := parseEvictionCredit(record)
+	return credit, err == nil
+}
+
+func parseEvictionCredit(record StateRecord) (credit EvictionCredit, err error) {
+	if credit.Start, err = auditTime(record, "start"); err != nil {
+		return EvictionCredit{}, err
+	}
+	if credit.Loss, err = auditTime(record, "loss"); err != nil {
+		return EvictionCredit{}, err
+	}
+	if credit.Clock, err = auditTime(record, "clock"); err != nil {
+		return EvictionCredit{}, err
+	}
+	behind, _ := fieldValue(record.Fields, "behind")
+	if behind != "yes" && behind != "no" {
+		return EvictionCredit{}, fmt.Errorf("invalid eviction credit: behind %q", behind)
+	}
+	credit.Behind = behind == "yes"
+	budget, _ := fieldValue(record.Fields, "budget")
+	entries, _ := fieldValue(record.Fields, "entries")
+	count, countErr := parseDecimal(entries)
+	if credit.Budget, err = parseDecimal(budget); err != nil || countErr != nil || count > math.MaxInt32 || credit.Start.IsZero() {
+		return EvictionCredit{}, fmt.Errorf("invalid eviction credit: start %v, budget %q, entries %q", credit.Start, budget, entries)
+	}
+	credit.Entries = int(count)
+	return credit, nil
+}
+
+// SetReplacement records the dataset that is staged as the replacement of a
+// feed's next eviction. An empty ID removes the record.
+func (s *State) SetReplacement(feed, datasetID string) error {
+	if datasetID == "" {
+		s.RemoveRecord("eviction-replacement", feed)
+		return nil
+	}
+	return s.putKnown("eviction-replacement", feed, []StateField{{Name: "dataset", Value: datasetID}})
+}
+
+// Replacement returns the dataset that SetReplacement recorded, or "".
+func (s *State) Replacement(feed string) string {
+	record, _ := s.Record("eviction-replacement", feed)
+	id, _ := fieldValue(record.Fields, "dataset")
+	return id
+}
+
+// SetEvictionRetry records the earliest time of the next stop-and-check of a
+// dataset that failed one.
+func (s *State) SetEvictionRetry(datasetID string, at time.Time) error {
+	return s.putKnown("eviction-retry", datasetID, []StateField{{Name: "time", Value: formatUnix(at)}})
+}
+
+// EvictionRetry returns the time that SetEvictionRetry recorded, or the zero time.
+func (s *State) EvictionRetry(datasetID string) time.Time {
+	record, _ := s.Record("eviction-retry", datasetID)
+	at, _ := auditTime(record, "time")
+	return at
+}
+
 // SetFollowChoices records the budget and the collection filters of the last
 // follow that passed the class gate. It replaces the earlier filters as a
 // whole and keeps unknown fields on every record that stays.
@@ -444,6 +541,20 @@ func validateKnownRecord(record StateRecord) error {
 	case "audit-clock", "leave-retry":
 		_, err := auditTime(record, "time")
 		return err
+	case "eviction-retry":
+		if !ValidDatasetID(record.Key) {
+			return invalidDatasetIDError(record.Key)
+		}
+		_, err := auditTime(record, "time")
+		return err
+	case "eviction-credit":
+		_, err := parseEvictionCredit(record)
+		return err
+	case "eviction-replacement":
+		if id, _ := fieldValue(record.Fields, "dataset"); !ValidDatasetID(id) {
+			return invalidDatasetIDError(id)
+		}
+		return nil
 	case "holders":
 		_, err := parseHolderSamples(record)
 		return err

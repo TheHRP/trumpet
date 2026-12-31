@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -445,7 +446,194 @@ func TestEvictionLossNeverShortensExistingBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !status.BlockedUntil.Equal(longer) {
-		t.Fatalf("blocked until = %v, want existing longer block %v", status.BlockedUntil, longer)
+	// One second more, so that every feed notices this loss too.
+	if !status.BlockedUntil.Equal(longer.Add(time.Second)) {
+		t.Fatalf("blocked until = %v, want one second after the existing longer block %v", status.BlockedUntil, longer)
+	}
+}
+
+// An eviction in the ledger stays unfinished until its erase is recorded, also
+// across a reopen, and the second line counts no bytes.
+func TestUnfinishedEvictions(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	first, second := strings.Repeat("4", 40), strings.Repeat("5", 40)
+	want := func(ids ...string) []Eviction {
+		t.Helper()
+		unfinished, err := s.UnfinishedEvictions(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, eviction := range unfinished {
+			got = append(got, eviction.DatasetID)
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("unfinished evictions = %v, want %v", got, ids)
+		}
+		return unfinished
+	}
+	want()
+	for _, id := range []string{first, second} {
+		if err := s.RecordEviction("feed", id, 100, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.FinishEviction(want(first, second)[0], now); err != nil {
+		t.Fatal(err)
+	}
+	want(second)
+	if total, err := s.EvictedBytesLast7Days("feed", now); err != nil || total != 200 {
+		t.Errorf("total = %d, %v, want 200", total, err)
+	}
+	// The same dataset, downloaded and evicted again.
+	if err := s.RecordEviction("feed", first, 100, now); err != nil {
+		t.Fatal(err)
+	}
+	want(second, first)
+}
+
+func TestBlockEvictionsKeepsALongerBlock(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("7", 40)
+	if err := s.RecordEviction("feed", id, 100, now); err != nil {
+		t.Fatal(err)
+	}
+	long := now.Add(48 * time.Hour)
+	for _, until := range []time.Time{long, now.Add(time.Hour)} {
+		if err := s.BlockEvictions("feed", until, now); err != nil {
+			t.Fatal(err)
+		}
+		_, status, err := s.LoadEvictions(now)
+		if err != nil || !status.Valid || !status.FeedBlockedUntil["feed"].Equal(long) {
+			t.Errorf("status = %+v, %v, want blocked until %v", status, err, long)
+		}
+		// Not for every feed, and not after a loss.
+		if _, other := status.FeedBlockedUntil["other"]; other || !status.BlockedUntil.IsZero() {
+			t.Errorf("status = %+v, want no block for other feeds", status)
+		}
+	}
+	if err := s.BlockEvictions("../feed", long, now); err == nil {
+		t.Error("accepted a path as the feed")
+	}
+
+	// Nothing is evicted during a block, but an erase can still be completed.
+	if err := s.RecordEviction("feed", id, 100, now); err == nil {
+		t.Error("recorded an eviction during a block")
+	}
+	if err := s.FinishEviction(Eviction{Feed: "feed", DatasetID: id}, now); err != nil {
+		t.Errorf("complete an erase during a block: %v", err)
+	}
+	if unfinished, err := s.UnfinishedEvictions(now); err != nil || len(unfinished) != 0 {
+		t.Errorf("unfinished evictions = %v, %v", unfinished, err)
+	}
+	if err := s.RecordEviction("other", id, 100, now); err != nil {
+		t.Errorf("record an eviction of a feed without a block: %v", err)
+	}
+
+	// A damaged ledger is lost for every feed. A longer block of one feed stays, and
+	// stays its own.
+	path, _ := s.EvictionsPath()
+	week := now.Add(30 * 24 * time.Hour)
+	if err := s.BlockEvictions("feed", week, now); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(contents, "torn"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, lost := range []bool{true, false} {
+		if _, status, err := s.LoadEvictions(now); err != nil || status.Lost != lost ||
+			!status.BlockedUntil.Equal(now.Add(evictionLossBlock)) || !status.FeedBlockedUntil["feed"].Equal(week) {
+			t.Errorf("after damage: %+v, %v, want feed blocked until %v and the others for 7 days", status, err, week)
+		}
+	}
+
+	// A torn line may have lost its feed.
+	if err := os.WriteFile(path, fmt.Appendf(nil, "%s\nblocked-until=%d\tfeed=fe", evictionsHeader, week.Unix()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, err := s.LoadEvictions(now); err != nil || status.BlockedUntil.Before(week) {
+		t.Errorf("after a torn line: %+v, %v, want every feed blocked until %v", status, err, week)
+	}
+}
+
+// The dataset was evicted, erased and downloaded again. Damage to the line that says
+// so must not make the client erase the new copy.
+func TestDamagedEraseLineIsALoss(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	id := strings.Repeat("7", 40)
+	eviction := fmt.Sprintf("time=%d\tfeed=feed\tdataset=%s\tbytes=", now.Unix(), id)
+	good := evictionsHeader + "\n" + eviction + "100\n" + eviction + "0\terased=yes\n"
+	for name, contents := range map[string]string{
+		"good":            good,
+		"value":           strings.Replace(good, "=yes", "=yew", 1),
+		"name":            strings.Replace(good, "erased", "erasee", 1),
+		"bytes":           strings.Replace(good, "bytes=0", "bytes=1", 1),
+		"name and bytes":  strings.Replace(good, "bytes=0\terased=yes", "bytes=\terased=yes", 1),
+		"dataset":         evictionsHeader + "\n" + eviction + "100\n" + strings.Replace(eviction, "77", "78", 1) + "0\terased=yes\n",
+		"evicted dataset": evictionsHeader + "\n" + strings.Replace(eviction, "77", "78", 1) + "100\n" + eviction + "0\terased=yes\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openTestStore(t)
+			if _, err := s.LoadDurable(now); err != nil {
+				t.Fatal(err)
+			}
+			path, _ := s.EvictionsPath()
+			if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, status, err := s.LoadEvictions(now)
+			if err != nil || status.Lost != (name != "good") {
+				t.Errorf("status = %+v, %v", status, err)
+			}
+			if unfinished, err := s.UnfinishedEvictions(now); err != nil || len(unfinished) != 0 {
+				t.Errorf("would erase %v, %v", unfinished, err)
+			}
+			// Nothing to complete, and no line that would be a new loss.
+			if err := s.FinishEviction(Eviction{Feed: "feed", DatasetID: id}, now); err != nil {
+				t.Error(err)
+			}
+			if _, status, err := s.LoadEvictions(now); err != nil || status.Lost {
+				t.Errorf("after FinishEviction: %+v, %v", status, err)
+			}
+		})
+	}
+}
+
+// The ledger goes away after the limits were read, just before the eviction.
+func TestRecordEvictionRefusesAfterALoss(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Unix(1_700_000_000, 0)
+	if _, err := s.LoadDurable(now); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := s.EvictionsPath()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordEviction("feed", strings.Repeat("7", 40), 100, now); err == nil {
+		t.Error("recorded an eviction in a lost ledger")
+	}
+	if entries, status, err := s.LoadEvictions(now); err != nil || len(entries) != 0 || !evictionBlockActive(now, status.BlockedUntil) {
+		t.Errorf("after the loss: %v, %+v, %v", entries, status, err)
 	}
 }

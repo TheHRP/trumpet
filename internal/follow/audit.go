@@ -28,7 +28,7 @@ func (h *holder) held() []audit.Held {
 		}
 		id := datasetInfoHash(dataset.DatasetID)
 		if score, err := place.Score(h.opts.ClientID, id, float64(dataset.Weight)); err == nil {
-			held = append(held, audit.Held{DatasetID: id, Score: score, Wanted: h.wanted[dataset.DatasetID]})
+			held = append(held, audit.Held{DatasetID: id, Score: score, Wanted: h.wanted[dataset.DatasetID], Victim: h.victims[dataset.DatasetID]})
 		}
 	}
 	return held
@@ -112,14 +112,7 @@ func (h *holder) auditRound(ctx context.Context, round audit.Round) error {
 // finishAudit takes one audit result, or the end of a round.
 func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 	if result.kind == audited {
-		if errors.Is(result.audit.Err, swarm.ErrOwnAddress) {
-			if peer, err := netip.ParseAddrPort(result.audit.Peer); err == nil {
-				h.ledger.LearnOwn(peer.Addr())
-			}
-		} else if _, here := h.state.Dataset(infoHashText(result.audit.DatasetID)); here {
-			// Not after its folder has gone, or the ledger would cover it again.
-			h.ledger.Record(result.audit)
-		}
+		h.recordAudit(h.ledger, result.audit)
 		h.saveLedger()
 		return
 	}
@@ -166,6 +159,18 @@ func (h *holder) finishAudit(ctx context.Context, result holdResult) {
 		h.replan(ctx)
 	}
 	h.startAudits(ctx)
+}
+
+// recordAudit puts one audit result in a ledger.
+func (h *holder) recordAudit(ledger *audit.Ledger, result audit.Result) {
+	if errors.Is(result.Err, swarm.ErrOwnAddress) {
+		if peer, err := netip.ParseAddrPort(result.Peer); err == nil {
+			ledger.LearnOwn(peer.Addr())
+		}
+	} else if _, here := h.state.Dataset(infoHashText(result.DatasetID)); here {
+		// Not after its folder has gone, or the ledger would cover it again.
+		ledger.Record(result)
+	}
 }
 
 // withdraw refuses a dataset and takes it out of service.

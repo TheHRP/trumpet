@@ -12,8 +12,7 @@ import (
 //
 // The ID is validated before a path is built. A dataset path that is itself a
 // symbolic link is refused, and RemoveAll never follows links inside the
-// folder. Later quarantine, eviction and emergency-erase work calls the store
-// rather than removing files itself.
+// folder. An eviction uses it.
 func (s *Store) DeleteDataset(datasetID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -25,6 +24,22 @@ func (s *Store) DeleteDataset(datasetID string) error {
 		return invalidDatasetIDError(datasetID)
 	}
 	_, _, err := s.deleteFolderLocked(datasetID)
+	return err
+}
+
+// DiscardPartial removes a dataset's partial download. A partial download is not
+// a copy, so this needs no eviction.
+func (s *Store) DiscardPartial(datasetID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	if !ValidDatasetID(datasetID) {
+		return invalidDatasetIDError(datasetID)
+	}
+	_, _, err := s.deleteFolderLocked(filepath.Join("partial", datasetID))
 	return err
 }
 
@@ -56,12 +71,18 @@ func datasetCopies(datasetID string) []string {
 	return []string{datasetID, filepath.Join("quarantine", datasetID), filepath.Join("partial", datasetID)}
 }
 
-// deleteFolderLocked is the client's single delete function for dataset files.
+// deleteFolderLocked is the client's single delete function for dataset files. It
+// succeeds only when the folder is gone also after a power loss, because an eviction
+// is then recorded as complete.
 // relative comes from a validated dataset ID, never from a caller's path.
 func (s *Store) deleteFolderLocked(relative string) (freed int64, found bool, err error) {
 	lexical := filepath.Join(s.root, relative)
 	info, err := os.Lstat(lexical)
 	if errors.Is(err, fs.ErrNotExist) {
+		// An earlier try may have removed it and then failed to flush.
+		if err := syncDirectory(filepath.Dir(lexical)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, false, err
+		}
 		return 0, false, nil
 	}
 	if err != nil {
@@ -89,5 +110,5 @@ func (s *Store) deleteFolderLocked(relative string) (freed int64, found bool, er
 		left, _ := treeBytes(resolved)
 		return max(before-left, 0), true, err
 	}
-	return before, true, nil
+	return before, true, syncDirectory(filepath.Dir(resolved))
 }

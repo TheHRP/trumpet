@@ -1,0 +1,600 @@
+package follow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"time"
+
+	"github.com/TheHRP/trumpet/internal/audit"
+	"github.com/TheHRP/trumpet/internal/auditround"
+	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/place"
+	"github.com/TheHRP/trumpet/internal/store"
+	"github.com/TheHRP/trumpet/internal/swarm"
+)
+
+const (
+	// A victim that fails its stop-and-check gets the next one after a random
+	// wait between these.
+	minEvictionRetry = 24 * time.Hour
+	maxEvictionRetry = 7 * 24 * time.Hour
+	// creditEpochBlock is how long a new eviction-credit epoch blocks eviction.
+	creditEpochBlock = 7 * 24 * time.Hour
+)
+
+// stopCheck is the stop-and-check of one victim. It lives in memory only, so a
+// restart serves the victim again and needs a new one.
+type stopCheck struct {
+	dataset index.Dataset
+	// ledger holds only audits that started after this client stopped serving the
+	// victim. Nil until the round has ended.
+	ledger *audit.Ledger
+}
+
+// evictionBatch is what the gate needs to know about the victims already evicted
+// for one replacement. A restart or a failed check ends it, and the victims that
+// are left are a new batch.
+type evictionBatch struct {
+	replacement         string
+	bytes, used, credit int64
+	evicted             []place.EvictionRecord
+}
+
+// evictionLimits are the allowance facts of this feed.
+type evictionLimits struct {
+	entries      []place.EvictionRecord
+	credit       int64
+	hasCredit    bool
+	blockedUntil time.Time
+}
+
+// evict moves the eviction cycle on by one step. It handles one replacement and
+// one victim at a time: it stages the replacement, stops and checks the worst
+// victim, and evicts it. free is the space outside the reserve after everything
+// that is planned, and waiting holds the wanted datasets that do not fit. It
+// returns the replacement if that is to be downloaded now.
+func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.FillResult, waiting []index.Dataset, free int64) (fetch index.Dataset, ok bool) {
+	now := h.clock.Now()
+	limits, err := h.evictionLimits(now)
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("no eviction: %w", err))
+		return fetch, false
+	}
+	if ctx.Err() != nil || len(h.evicting) > 0 || h.stopped != nil && h.stopped.ledger == nil {
+		return fetch, false // one eviction at a time
+	}
+	h.victims = nil
+
+	id := h.state.Replacement(h.feed)
+	replacement, staged := h.byID()[id]
+	if h.takenDown[id] {
+		return fetch, false // its download is ending, and then releaseReplacement gives it up
+	}
+	staged = staged && h.wanted[id] && !h.refused[id]
+	record, _ := h.state.Dataset(replacement.DatasetID)
+	if staged && record.Complete && (free >= 0 || h.checkReplacementSize(replacement) != nil) {
+		// The reserve is free again, or nothing may be evicted for it. Either way it
+		// is an ordinary dataset from now on.
+		h.setReplacement("")
+		staged = false
+	}
+	if h.checking && (!staged || record.Complete) {
+		return fetch, false // the worst may be among those still to be served after a start
+	}
+	unwanted := h.evictable(fill.HeldButNotWanted)
+	needed := -free
+	if !staged {
+		pair := place.PlanEviction(h.opts.ClientID, waiting, unwanted)
+		if !pair.OK {
+			return fetch, false
+		}
+		replacement = h.byID()[infoHashText(pair.Replacement.ID)]
+		own := usage.Partials[replacement.DatasetID]
+		plan := place.CheckStaging(place.StagingInput{
+			Budget: fill.Budget, Reserve: fill.Reserve, X: fill.Budget - fill.Reserve - free - own, Size: replacement.Size,
+		})
+		if plan.Refused {
+			h.evictionWaits(replacement.DatasetID, "", "no room to stage", fmt.Sprintf(
+				"dataset %s has %d bytes and must be downloaded before anything is evicted, but only %d bytes are free (%d outside the reserve of %d): %d too few",
+				replacement.DatasetID, plan.Size, plan.H, plan.F, plan.R, plan.Shortfall))
+		}
+		if !plan.Eviction {
+			return fetch, false
+		}
+		needed = plan.VictimBytes
+	}
+
+	victims, total := h.chooseVictims(replacement, unwanted, usage, needed)
+	if total >= needed {
+		h.victims = make(map[string]bool)
+		for _, victim := range victims {
+			h.victims[victim.DatasetID] = true
+		}
+	}
+	if staged && !record.Complete {
+		// Planned before. Every rule is checked again when it is here. One that is
+		// in its folder already waits for its piece check or a repair.
+		_, here := usage.Datasets[replacement.DatasetID]
+		return replacement, !here
+	}
+	if total < needed {
+		h.evictionWaits(replacement.DatasetID, "", "too few victims", fmt.Sprintf(
+			"dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", replacement.DatasetID, needed, total))
+		return fetch, false
+	}
+	if len(victims) == 0 || !h.updateLedger(now) {
+		return fetch, false
+	}
+
+	// gate asks the rules function about one victim. Before the replacement is
+	// staged it answers as if that were verified: it then decides only whether to
+	// download.
+	batch := h.batchFor(replacement.DatasetID, victims, limits, now)
+	gate := func(victim index.Dataset, count audit.VerifiedHolderCount) place.EvictionDecision {
+		pair := place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, []index.Dataset{victim})
+		inWindow, _ := place.EvictedBytesInWindow(batch.evicted, now, place.DefaultEvictionWindow)
+		return place.MayEvict(place.EvictionInput{
+			Candidate:            pair.Candidate,
+			SpaceNeeded:          pair.OK && needed > 0,
+			CandidateIsWorst:     h.victims[victim.DatasetID], // chooseVictims takes the worst that is left
+			ReplacementVerified:  !staged || h.replacementVerified(replacement),
+			VerifiedHolders:      count,
+			Evictions:            limits.entries,
+			BatchBytes:           batch.bytes,
+			BatchEvicted:         sumBytes(batch.evicted),
+			BatchEvictedInWindow: inWindow,
+			BatchUsed:            batch.used,
+			BatchCredit:          batch.credit,
+			Credit:               limits.credit,
+			HasCredit:            limits.hasCredit,
+			BlockedUntil:         limits.blockedUntil,
+			Budget:               h.opts.Budget,
+			Now:                  now,
+		})
+	}
+
+	worst := victims[0]
+	stopped := h.stopped != nil && h.stopped.dataset.DatasetID == worst.DatasetID
+	for i, victim := range victims {
+		if i == 0 && stopped {
+			continue // its post-stop count decides, below
+		}
+		count, _ := h.ledger.VerifiedHolders(datasetInfoHash(victim.DatasetID), now)
+		if decision := gate(victim, count); !decision.Allow {
+			h.refusedEviction(replacement, victim, decision, "")
+			return fetch, false
+		}
+	}
+	switch {
+	case !staged:
+		if err := h.checkReplacementSize(replacement); err != nil {
+			h.refuse(replacement, err)
+			return fetch, false
+		}
+		if !h.setReplacement(replacement.DatasetID) {
+			return fetch, false // unsaved, a restart would not know why the reserve is used
+		}
+		return replacement, true
+	case h.stopped != nil && !stopped:
+		return fetch, false // the plan has changed; finishStopCheck serves the old victim first
+	case !stopped:
+		// A wait longer than the longest comes from a clock that was set back.
+		if wait := h.state.EvictionRetry(worst.DatasetID).Sub(now); wait <= 0 || wait > maxEvictionRetry {
+			h.stopAndCheck(ctx, worst, now)
+		}
+		return fetch, false
+	}
+
+	count, _ := h.stopped.ledger.VerifiedHolders(datasetInfoHash(worst.DatasetID), now)
+	decision := gate(worst, count)
+	if !decision.Allow {
+		h.batch = nil
+		note := ""
+		if decision.Reason == place.ReasonTooFewVerifiedHolders {
+			retry := now.Add(minEvictionRetry + rand.N(maxEvictionRetry-minEvictionRetry))
+			if err := h.state.SetEvictionRetry(worst.DatasetID, retry); err != nil {
+				h.problem(worst.DatasetID, fmt.Errorf("record the next stop-and-check: %w", err))
+			}
+			h.saveState()
+			note = " while this client did not serve it; it is served again, and the next check is after " + retry.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		h.refusedEviction(replacement, worst, decision, note)
+		return fetch, false
+	}
+	if h.commitEviction(worst, now) {
+		batch.evicted = append(batch.evicted, place.EvictionRecord{Time: now, Bytes: worst.Size})
+		h.batch = batch
+		used, _ := place.EvictedBytesInWindow(append(limits.entries, place.EvictionRecord{Time: now, Bytes: worst.Size}), now, place.DefaultEvictionWindow)
+		h.emit(Event{Kind: EventEviction, DatasetID: worst.DatasetID, Name: worst.Name, Bytes: worst.Size, Reason: fmt.Sprintf(
+			"replaced dataset %s (score rank worst) with dataset %s; %d other verified holders; %d of %d bytes of the weekly allowance used",
+			worst.DatasetID, replacement.DatasetID, count.Int(), used, place.EvictionWeeklyAllowance(h.opts.Budget, place.EvictionParams{}))})
+	}
+	return fetch, false
+}
+
+// evictable returns the datasets that an eviction may take, from those fill does
+// not want, worst score first. One that is damaged, dropped or refused is not a
+// copy this client holds, one in quarantine is not in a dataset folder, and one that
+// is not served cannot be stopped for its check.
+func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
+	byID := make(map[string]index.Dataset)
+	for _, dataset := range unwanted {
+		byID[dataset.DatasetID] = dataset
+	}
+	var result []index.Dataset
+	for _, held := range slices.SortedFunc(slices.Values(h.held()), audit.WorstFirst) {
+		id := infoHashText(held.DatasetID)
+		_, dropped := h.drops[id]
+		served := h.seeding[id] || h.stopped != nil && h.stopped.dataset.DatasetID == id
+		if dataset, ok := byID[id]; ok && served && !dropped && !h.refused[id] && !h.damaged[id] {
+			result = append(result, dataset)
+		}
+	}
+	return result
+}
+
+// chooseVictims takes datasets from evictable until their folders free the bytes
+// needed. A folder can be smaller than the size in the add entry, which is what the
+// allowance counts. Each must score worse than the replacement.
+func (h *holder) chooseVictims(replacement index.Dataset, unwanted []index.Dataset, usage store.DiskUsage, needed int64) (victims []index.Dataset, total int64) {
+	for i, victim := range unwanted {
+		if total >= needed || !place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, unwanted[i:i+1]).OK {
+			break
+		}
+		victims = append(victims, victim)
+		total += usage.Datasets[victim.DatasetID]
+	}
+	return victims, total
+}
+
+// batchFor returns the batch in progress, or a new one when the plan is not the
+// rest of it.
+func (h *holder) batchFor(replacement string, victims []index.Dataset, limits evictionLimits, now time.Time) *evictionBatch {
+	left := int64(0)
+	for _, victim := range victims {
+		left += victim.Size
+	}
+	if b := h.batch; b != nil && b.replacement == replacement && b.bytes == left+sumBytes(b.evicted) {
+		return b
+	}
+	h.batch = nil
+	used, _ := place.EvictedBytesInWindow(limits.entries, now, place.DefaultEvictionWindow)
+	return &evictionBatch{replacement: replacement, bytes: left, used: used, credit: limits.credit}
+}
+
+func sumBytes(entries []place.EvictionRecord) (total int64) {
+	for _, entry := range entries {
+		total += entry.Bytes
+	}
+	return total
+}
+
+// replacementVerified reports whether every piece of the replacement has passed
+// its check, it has the size in its add entry, and it is served.
+func (h *holder) replacementVerified(replacement index.Dataset) bool {
+	id := replacement.DatasetID
+	record, _ := h.state.Dataset(id)
+	return record.Complete && h.seeding[id] && !h.damaged[id] && h.checkReplacementSize(replacement) == nil
+}
+
+// checkReplacementSize refuses a replacement that is smaller than its add entry
+// says: more would be evicted than it needs. A larger one is no dataset of the
+// feed at all. The error is nil also while its metadata is not here yet.
+func (h *holder) checkReplacementSize(replacement index.Dataset) error {
+	metadata, err := h.store.LoadDatasetTorrent(replacement.DatasetID)
+	if err != nil {
+		return nil
+	}
+	if size, err := store.CheckDatasetTorrent(replacement.DatasetID, metadata); err == nil && size != replacement.Size {
+		return fmt.Errorf("%w: it holds %d bytes, not the %d in its add entry, so nothing is evicted for it", errBadTorrent, size, replacement.Size)
+	}
+	return nil
+}
+
+// releaseReplacement gives up a replacement that is not complete, when fill no
+// longer wants it or when it no longer fits the budget. It was never held, so its
+// partial files are discarded and no eviction rule applies. A complete one that is
+// no longer wanted is an ordinary held dataset instead: it stays, and leaves only
+// by an eviction. released asks for a new fill.
+func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
+	id := h.state.Replacement(h.feed)
+	if _, here := usage.Datasets[id]; id == "" || here {
+		return false
+	}
+	replacement, listed := h.byID()[id]
+	if listed && slices.Contains(fill.WantedIDs, id) {
+		if err := h.checkReplacementSize(replacement); err != nil {
+			h.refuse(replacement, err)
+		} else if fill.FreeNow+fill.Reserve >= 0 {
+			return false
+		}
+	}
+	if cancel := h.jobs[id]; cancel != nil {
+		h.takenDown[id] = true // finish plans again when the job has ended
+		cancel()
+		return false
+	}
+	// The partial download of a deleted dataset follows the quarantine clock, and
+	// one that another feed lists is not this feed's to discard.
+	if listed && !takenDown(replacement.Status) {
+		if err := h.store.DiscardPartial(id); err != nil {
+			// Not tried again before a restart, so it does not block the next one.
+			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
+		}
+	}
+	h.setReplacement("")
+	return true
+}
+
+func (h *holder) setReplacement(id string) bool {
+	h.batch = nil
+	if err := h.state.SetReplacement(h.feed, id); err != nil {
+		h.problem(id, fmt.Errorf("record the replacement: %w", err))
+		return false
+	}
+	return h.saveState()
+}
+
+// stopAndCheck stops serving a victim, audit answers included, and audits its
+// other holders again. The victim is not served until finishStopCheck.
+func (h *holder) stopAndCheck(ctx context.Context, victim index.Dataset, now time.Time) {
+	id, infoHash := victim.DatasetID, datasetInfoHash(victim.DatasetID)
+	if !h.seeding[id] || h.jobs[id] != nil {
+		return // the next plan looks again
+	}
+	round, due := h.ledger.StopCheckRound(infoHash, now)
+	if !due {
+		return // the clock is not set
+	}
+	h.stopped = &stopCheck{dataset: victim}
+	// The torrent stays open, because the audits compare with this copy.
+	err := h.client.StopSeeding(infoHash)
+	delete(h.seeding, id)
+	if err != nil {
+		h.problem(id, fmt.Errorf("stop serving it for an eviction: %w", err))
+		h.resume(ctx)
+		return
+	}
+	ctx = h.startJob(ctx, id)
+	go func() {
+		result := holdResult{kind: stopChecked, dataset: victim}
+		var local *auditround.Copy
+		if local, result.err = h.openLocal(infoHash); result.err == nil {
+			defer local.Close()
+			// Its own runner: an ordinary round of another dataset may be running.
+			runner := auditround.Runner{Client: h.client, Clock: h.clock}
+			result.err = runner.Run(ctx, &round, local, func(r audit.Result) { result.audits = append(result.audits, r) })
+		}
+		h.results <- result
+	}()
+}
+
+// finishStopCheck takes the results of the audits after the stop, and plans with
+// them. The plan evicts the victim or leaves it, and then it is served again.
+func (h *holder) finishStopCheck(ctx context.Context, result holdResult) {
+	id, check := result.dataset.DatasetID, h.stopped
+	h.endJob(id)
+	stopped := h.takenDown[id]
+	delete(h.takenDown, id)
+	for _, r := range result.audits {
+		h.recordAudit(h.ledger, r)
+	}
+	h.saveLedger()
+	if errors.Is(result.err, swarm.ErrPieceMismatch) {
+		// Recorded also when the client is stopping, as after any audit.
+		h.stopped = nil
+		if _, here := h.state.Dataset(id); here {
+			h.damage(result.dataset)
+		}
+	}
+	if ctx.Err() != nil {
+		return // not evicted; the next start serves it again
+	}
+	_, dropped := h.drops[id]
+	if result.err != nil && h.stopped != nil && !stopped && !dropped {
+		h.problem(id, fmt.Errorf("the check before its eviction did not finish: %w", result.err))
+	}
+	if h.stopped != nil {
+		// Nothing counts after a round that ended with an error, or without this
+		// computer's addresses.
+		h.stopped.ledger = audit.NewLedger(nil, nil)
+		if h.updateLedger(h.clock.Now()) && result.err == nil {
+			h.stopped.ledger = h.ledger.Fresh()
+			for _, r := range result.audits {
+				h.recordAudit(h.stopped.ledger, r)
+			}
+		}
+	}
+	h.applyDrops(ctx)
+	h.replan(ctx)
+	switch h.stopped {
+	case nil:
+		h.replan(ctx) // the disk has changed, and the batch may go on
+	case check:
+		h.resume(ctx)
+	default: // this victim is damaged, and the plan has just stopped another
+	}
+}
+
+// resume serves a stopped victim again. Its next eviction needs a new
+// stop-and-check.
+func (h *holder) resume(ctx context.Context) {
+	id := h.stopped.dataset.DatasetID
+	h.stopped = nil
+	_, dropped := h.drops[id]
+	_, deleted := h.log.orders[id]
+	if record, _ := h.state.Dataset(id); !record.Complete || dropped || deleted {
+		return
+	}
+	torrent, found, err := h.client.Metadata(datasetInfoHash(id))
+	if err == nil && !found {
+		err = swarm.ErrTorrentNotFound
+	}
+	if err == nil {
+		err = h.seed(ctx, id, torrent.Metadata, h.client.ResumeSeeding)
+	}
+	if err != nil {
+		h.problem(id, fmt.Errorf("not served again yet: %w", err)) // openHeld tries again
+		return
+	}
+	h.seeding[id] = true
+}
+
+// commitEviction writes an allowed eviction to the ledger and erases the victim.
+// Only evict calls it, right after the rules function allowed the eviction with the
+// post-stop count. It reports whether the ledger holds the eviction. When the entry
+// cannot be written, h.stopped stays set and the victim is served again.
+func (h *holder) commitEviction(victim index.Dataset, now time.Time) (committed bool) {
+	id := victim.DatasetID
+	// Set before the ledger is read again: if that fails too, the entry may be
+	// there, and a committed victim is never served.
+	h.evicting[id] = true
+	if err := h.store.RecordEviction(h.feed, id, victim.Size, now); err != nil {
+		h.problem(id, fmt.Errorf("record its eviction: %w", err))
+	}
+	known := h.finishEvictions()
+	_, here := h.state.Dataset(id)
+	committed = known && (h.evicting[id] || !here)
+	if committed || !known {
+		h.stopped = nil
+	}
+	return committed
+}
+
+// finishEvictions erases every victim whose eviction the ledger holds, and is the
+// only code that erases for an eviction. commitEviction calls it right after an
+// allowed eviction is in the ledger. At a start it completes the erase that a crash
+// cut short, before anything is served. It reports false when the ledger cannot be
+// read.
+func (h *holder) finishEvictions() bool {
+	now := h.clock.Now()
+	unfinished, err := h.store.UnfinishedEvictions(now)
+	if err != nil {
+		h.problemOnce("", fmt.Errorf("read the eviction ledger: %w", err))
+		return false
+	}
+	clear(h.evicting)
+	for _, eviction := range unfinished {
+		id := eviction.DatasetID
+		h.evicting[id] = true
+		delete(h.seeding, id) // also when stopSeeding fails
+		err := h.stopSeeding(id)
+		if err == nil {
+			err = h.store.DeleteDataset(id)
+		}
+		if err == nil {
+			h.forget(id)
+			err = h.store.FinishEviction(eviction, now)
+		}
+		if err != nil {
+			h.problemOnce(id, fmt.Errorf("evicted, but its erase is not complete yet: %w", err))
+			continue
+		}
+		delete(h.evicting, id)
+	}
+	if len(unfinished) > 0 {
+		h.saveState()
+	}
+	return true
+}
+
+// evictionLimits reads the ledger and replays the eviction credit. It starts a new
+// credit epoch when there is none, when the budget has changed or when the ledger
+// was lost. That blocks eviction for seven days: a first start looks the same as a
+// lost state file. An epoch that starts while the clock is behind an earlier reading
+// starts again when the clock has caught up, or correcting it would end the block.
+func (h *holder) evictionLimits(now time.Time) (limits evictionLimits, err error) {
+	ledger, status, err := h.store.LoadEvictions(now)
+	if err != nil {
+		return limits, err
+	}
+	client, err := h.store.LoadClientID(now)
+	if err != nil {
+		return limits, err
+	}
+	for _, entry := range ledger {
+		if entry.Feed == h.feed {
+			limits.entries = append(limits.entries, place.EvictionRecord{Time: entry.Time, Bytes: entry.Bytes})
+		}
+	}
+	start := time.Unix(now.Unix(), 0)
+	epoch, known := h.state.EvictionCredit(h.feed)
+	known = known && epoch.Budget == h.opts.Budget && epoch.Entries <= len(limits.entries) &&
+		epoch.Loss.Equal(status.BlockedUntil) && (!epoch.Behind || start.Before(epoch.Clock))
+	switch {
+	case !known:
+		until := start.Add(creditEpochBlock)
+		if err := h.store.BlockEvictions(h.feed, until, now); err != nil {
+			return limits, err
+		}
+		if status.FeedBlockedUntil[h.feed].Before(until) {
+			status.FeedBlockedUntil[h.feed] = until
+		}
+		epoch = store.EvictionCredit{
+			Start: start, Budget: h.opts.Budget, Entries: len(limits.entries),
+			Loss: status.BlockedUntil, Clock: epoch.Clock, Behind: start.Before(epoch.Clock),
+		}
+		h.batch = nil // it was approved with the old credit
+		if !epoch.Behind {
+			epoch.Clock = start
+		}
+	case start.Sub(epoch.Clock) >= time.Hour:
+		epoch.Clock = start
+	default:
+		start = time.Time{} // nothing to record
+	}
+	if !start.IsZero() {
+		if err := h.state.SetEvictionCredit(h.feed, epoch); err != nil {
+			return limits, err
+		}
+		h.saveState()
+	}
+	limits.credit, limits.hasCredit = place.EvictionCreditFrom(limits.entries, epoch.Entries, epoch.Start, h.opts.Budget, now, place.EvictionParams{})
+	limits.blockedUntil = status.BlockedUntil
+	for _, until := range []time.Time{status.FeedBlockedUntil[h.feed], client.EvictionBlockedUntil()} {
+		if until.After(limits.blockedUntil) {
+			limits.blockedUntil = until
+		}
+	}
+	return limits, nil
+}
+
+// refusedEviction reports why the rules function refused a victim.
+func (h *holder) refusedEviction(replacement, victim index.Dataset, decision place.EvictionDecision, note string) {
+	text := string(decision.Reason)
+	switch decision.Reason {
+	case place.ReasonTooFewVerifiedHolders:
+		text += fmt.Sprintf(" (%d)", decision.VerifiedHolders)
+	case place.ReasonWeeklyLimitReached:
+		text += fmt.Sprintf(" (%d of %d bytes used)", decision.BytesUsed, decision.BytesAllowed)
+		if !decision.RetryAt.IsZero() {
+			text += "; possible after " + decision.RetryAt.UTC().Format("2006-01-02 15:04 UTC")
+		}
+	}
+	h.evictionWaits(replacement.DatasetID, victim.DatasetID, string(decision.Reason)+note, fmt.Sprintf(
+		"dataset %s stays, and dataset %s waits for its space: %s", victim.DatasetID, replacement.DatasetID, text+note))
+}
+
+// evictionWaits reports each distinct reason for one pair once.
+func (h *holder) evictionWaits(replacement, victim, reason, text string) {
+	if key := fmt.Sprint("eviction ", replacement, " ", victim, " ", reason); !h.reported[key] {
+		h.reported[key] = true
+		h.emit(Event{Kind: EventEvictionWaits, DatasetID: victim, Reason: text})
+	}
+}
+
+// downloading maps each download that has its full size reserved to that size: the
+// running ones, and a staged replacement also while it is idle.
+func (h *holder) downloading(usage store.DiskUsage, listed map[string]index.Dataset) map[string]int64 {
+	sizes := maps.Clone(h.active)
+	id := h.state.Replacement(h.feed)
+	_, here := usage.Datasets[id]
+	if dataset, ok := listed[id]; ok && !here && sizes[id] == 0 && !h.refused[id] && !takenDown(dataset.Status) {
+		sizes[id] = dataset.Size
+	}
+	return sizes
+}
