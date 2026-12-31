@@ -1,0 +1,5 @@
+trumpet-private-key 1
+locator-seed=f5dls52ig5noim6lgyqwzvb6qqwcqaqxkszfplykvo4aoiophkoq
+ed25519-seed=hfmn2pulvd5ffqin2rbg4n65wpk5qq4l7pbjeqqbcsb57mctdbia
+ml-dsa-65-seed=3djg5olxhlrtmjb4pgjzrm7iksrmahkl6qmarjvhuasjs4yzsk7q
+key=qfsnbfwznwtiy4d3mwdj7hxxp2ntipwgycjag2xzevyqoy4jlo5a
