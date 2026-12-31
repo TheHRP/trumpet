@@ -24,3 +24,5 @@ Go 1.27 as the floor: drops a release that is still supported for no gain today.
 A change that needs cgo is rejected. Raising the Go floor is a one-line change when a dependency demands it. If flag parsing grows painful, cobra can replace it without touching internal packages.
 
 [Decision 0008](0008-brass-family-one-repository-several-static-binaries.md) lets this repository build more than one program. This note then applies to each of them: every program is one static binary. Its "no helper process" has one exception there, for the Trombone worker.
+
+[Decision 0014](0014-go-1-27-for-crypto-mldsa.md) raises the floor to Go 1.27. TOOT-160 makes the change. Everything else in this note stays.
