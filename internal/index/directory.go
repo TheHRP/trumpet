@@ -303,7 +303,10 @@ type DirectoryVerification struct {
 	Keys          keys.KeySet
 	KeyStatements []keys.Statement
 	Statements    []keys.Statement
-	Log           Log
+	// Adopted is the old feed a fork adopts, then the feeds that one adopted
+	// itself, newest first.
+	Adopted []AdoptedFeed
+	Log     Log
 	// VerifiedLog is an alias for Log.
 	VerifiedLog Log
 	Entries     []Entry
@@ -1227,6 +1230,7 @@ func verifyDirectory(req directoryVerifyRequest) (DirectoryVerification, error) 
 	if err != nil {
 		return result, directoryStepError(DirectoryStepKeyStatements, "read "+IndexAdoptedDirectory, err)
 	}
+	result.Adopted = feeds
 	layoutIgnored := append(readDirectoryLayoutIgnored(root, parsedRoot.IsFork()), adoptedIgnored...)
 	ignored, keyStatements, observed, statementPaths, err := readDirectoryKeyStatements(root, req)
 	if err != nil {

@@ -88,6 +88,11 @@ func decideOrder(status index.DatasetStatus, quarantined bool, seen, checked, no
 // partial download is never seeded, so it stays where it is and is erased at
 // the same time as a complete copy would be. An error means that quarantine/
 // could not be read, so a dataset there may look absent.
+//
+// Only the log of the followed feed decides. This is the rule for a fork too: when
+// it lists a dataset that the old feed deleted, the dataset leaves quarantine, and
+// the old delete, which is not in the fork's log, can no longer erase it. A dataset
+// that the log does not know stays where it is.
 func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 	quarantined := make(map[string]bool)
 	onDisk := make(map[string]bool)

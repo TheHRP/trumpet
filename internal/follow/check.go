@@ -807,6 +807,9 @@ func (f *Follower) downloadAndAdopt(ctx context.Context, infoHash [20]byte, now 
 		if err == nil && f.hasHeld && f.heldDir != "" {
 			err = copyMatchingIndexFiles(f.heldDir, dir, torrent.Metadata)
 		}
+		if err == nil && !f.hasHeld {
+			f.copyAdoptedSegments(dir, torrent.Metadata, now)
+		}
 	}
 	if err != nil {
 		if repair {
