@@ -364,12 +364,26 @@ func (m *recordMessages) takesStatements(infoHash [20]byte, address string, conn
 	}
 }
 
-// historyItems returns the signatures of the held items of the key history. A
-// peer needs those before it can accept a record. The caller holds mu.
+// heldItems returns the items to pass on, those of the slots first. The caller
+// holds mu.
+func (m *recordMessages) heldItems() []feed.StatementItem {
+	items := slices.Collect(maps.Values(m.items))
+	for _, received := range slices.Concat(m.taken, m.verified) {
+		items = append(items, received.item)
+	}
+	return items
+}
+
+// historyItems returns the signatures of the items of the key history that a
+// peer needs before it can accept a record: one for each signer of a statement,
+// or a signer could hold records back with ever new items. The caller holds mu.
 func (m *recordMessages) historyItems() map[[64]byte]bool {
 	needed := make(map[[64]byte]bool)
-	for _, item := range m.items {
-		if m.history[item.Statement.StatementID()] {
+	seen := make(map[string]bool)
+	for _, item := range m.heldItems() {
+		id := item.Statement.StatementID()
+		if one := statementItemKey(item.Item) + id; m.history[id] && !seen[one] {
+			seen[one] = true
 			needed[item.Item.Signature] = true
 		}
 	}
@@ -390,10 +404,7 @@ func (m *recordMessages) sendStatements() (wait time.Duration, waiting bool) {
 	const window = StatementWindow + time.Second
 	m.mu.Lock()
 	now := m.clock.Now()
-	items := slices.Collect(maps.Values(m.items))
-	for _, received := range slices.Concat(m.verified, m.taken) {
-		items = append(items, received.item)
-	}
+	items := m.heldItems()
 	needed := m.historyItems()
 	rank := func(item feed.StatementItem) int {
 		switch {

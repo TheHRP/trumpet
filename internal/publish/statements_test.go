@@ -650,6 +650,43 @@ func TestLaterStatementIsPutWhateverItsTransportSequence(t *testing.T) {
 	}
 }
 
+// Clients take a new-operator-key with three signatures as a link, also one with
+// activation immediate, which publish asks four for. A version of publish that
+// did not ask can have put it into the index.
+func TestImmediateReplacementWithThreeSignaturesIsALink(t *testing.T) {
+	id, _, work, _ := publishForOnlineTest(t)
+	gap := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	saveTestItem(t, work, gap, 1, 5, false)
+	for signatures, want := range map[int]int{2: 1, 3: 0, 4: 0} {
+		link, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 3, gap.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationImmediate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for seed := range signatures {
+			link = link.AddSignature(testKey(t, byte(seed+1)))
+		}
+		rotation, err := keys.NewFeedKeyStatement(id.root.StatementID(), 4, link.StatementID(), testKey(t, 61).PublicKey(), id.root.StatementID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotation = rotation.AddSignature(id.operator)
+		online := &Online{work: mustOpenWork(t, work), root: id.root, verified: verifyWorkIndex(t, work, idAddress(t, id))}
+		online.verified.KeyStatements = append(slices.Clone(online.verified.KeyStatements), link, rotation)
+		items, err := online.statementItems()
+		if err != nil || len(items) != want {
+			t.Fatalf("%d signatures: statementItems = %d items, %v; want %d", signatures, len(items), err, want)
+		}
+		// It is put exactly when it leaves a client's feed key as it is.
+		var observed []keys.ObservedStatement
+		for _, statement := range append(online.verified.KeyStatements, gap) {
+			observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: testNow})
+		}
+		if same := bytes.Equal(keys.ResolveKeySet(id.root, observed, testNow).FeedKey, id.feed.PublicKey()); same != (want == 1) {
+			t.Fatalf("%d signatures: a client keeps the feed key = %v", signatures, same)
+		}
+	}
+}
+
 // A new-feed-key in the index that can never follow a statement does not stop
 // that one from being put.
 func TestFeedKeyWithAWrongSequenceHoldsNothingBack(t *testing.T) {

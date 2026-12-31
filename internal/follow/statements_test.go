@@ -847,6 +847,42 @@ func TestARecordWaitsForTheKeyHistoryItems(t *testing.T) {
 		}
 	}
 
+	// An item from a peer that is not stored yet counts too, but only one for
+	// each signer of a statement.
+	third, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.statement.StatementID(), f.trustees[0].PublicKey(), f.root.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	third = third.AddSignature(f.operator)
+	m.history[third.StatementID()] = true
+	for _, taken := range []bool{false, true} {
+		m.verified, m.taken = nil, nil
+		for i := range 3 {
+			payload := statementPayload(t, signedItem(t, third, f.operator, int64(10+i)))
+			m.checkStatement(receivedMessage{peer: "q", payload: payload, at: f.clock.Now()})
+		}
+		if len(m.verified) != 3 {
+			t.Fatalf("%d items were accepted, want 3", len(m.verified))
+		}
+		waiting := m.verified[0].item.Item.Signature
+		if taken {
+			m.takeStatements()
+		}
+		if len(m.historyItems()) != 2 {
+			t.Fatalf("%d items of the key history, want 2", len(m.historyItems()))
+		}
+		f.clock.Advance(StatementWindow + time.Second)
+		peer := connect()
+		peer.statementsOut = slices.Repeat([]time.Time{f.clock.Now()}, StatementMessages-1)
+		if turn(); slices.Contains(client.names, feed.RecordMessageName) {
+			t.Fatal("the record went before a statement that is not stored yet")
+		}
+		f.clock.Advance(StatementWindow + time.Second)
+		if turn(); !peer.passed[waiting] || !slices.Contains(client.names, feed.RecordMessageName) {
+			t.Fatal("the statement or the record was not sent when there was room")
+		}
+	}
+
 	// A peer that no longer takes statements gets the record all the same.
 	f.clock.Advance(StatementWindow + time.Second)
 	client.refuse = true

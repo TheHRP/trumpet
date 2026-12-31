@@ -108,11 +108,15 @@ func joinStatements(items []feed.StatementItem) map[string]keys.Statement {
 // rivals has the IDs of the statements that have enough signatures for each
 // place in key history. Two at one place are a fork. One that lacks signatures
 // is no rival, or a single trustee could hold back a statement of the majority.
+// It counts them as the key resolver of every client does, which is less strict
+// than statementWaits.
 func rivals(statements map[string]keys.Statement, set keys.KeySet) map[place][]string {
 	at := make(map[place][]string)
 	for id, statement := range statements {
-		reason := statementWaits(statement, set.OperatorKey, set.TrusteeKeys)
-		if statement.Kind.Known() && !statement.Kind.Side() && (reason == "" || reason == waitsForFlag) {
+		if !statement.Kind.Known() || statement.Kind.Side() {
+			continue
+		}
+		if _, err := statement.Authorize(set.OperatorKey, set.TrusteeKeys); err == nil {
 			key := place{statement.Previous, statement.Sequence}
 			at[key] = append(at[key], id)
 		}
@@ -191,9 +195,6 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	return added
 }
 
-// waitsForFlag is why a new-feed-key with a good signature waits.
-const waitsForFlag = "give it with --key-statement"
-
 // statementWaits says why statement cannot go into an index yet, or "". Nothing
 // says how many signatures an unknown kind needs, so one never waits.
 func statementWaits(statement keys.Statement, operator ed25519.PublicKey, trustees []ed25519.PublicKey) string {
@@ -205,7 +206,7 @@ func statementWaits(statement keys.Statement, operator ed25519.PublicKey, truste
 	case err != nil:
 		return authorization.Reason
 	case statement.Kind == keys.KindNewFeedKey:
-		return waitsForFlag
+		return "give it with --key-statement"
 	case statement.Activation == keys.ActivationImmediate && authorization.Threshold != keys.TrusteeThresholdImmediate:
 		return fmt.Sprintf("%d trustee signatures, need 4 for activation %s", authorization.TrusteeSignatures, statement.Activation)
 	}
