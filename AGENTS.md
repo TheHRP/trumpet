@@ -81,7 +81,7 @@ internal/audit/     one block audit against one holder; the verified-holder ledg
 internal/auditround/  runs one audit round over the swarm, for follow and publish: peer lookup, block choice and the check against the local copy
 internal/feed/      DHT root, record and key statement items: build, sign, verify, put, get, save and load; the record message's bytes
 internal/follow/    feed bootstrap and check loop, candidate verification, first-seen recording, atomic index adoption, repair, re-puts and record messages between peers; the hold step that downloads, seeds and announces datasets, samples their holders, joins rescues, audits other holders, evicts, and applies local drops, retire, delete and void
-docs/               guides, and benchmarks/ and licenses/ for measured results and third-party notices
+docs/               guides, and benchmarks/, licenses/ and vectors/ for measured results, third-party notices and worked examples
 docs/decisions/     one short note per cross-cutting choice
 scripts/            recover.sh, which restores a feed with stock tools only
 .github/workflows/  CI and advisory Ergo/Ponytail review
