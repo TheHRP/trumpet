@@ -178,6 +178,33 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | **Storage key** | The key that opens the inputs and results stored on a conductor's machine. It is kept outside the data directory. |
 | **Glissando** | A worker giving its machine back to the machine's person: ease, hold, hand off, and slide back up when idle. The person can stop it at once at any point. |
 
+## Open votes
+
+Proposed by [decision 0015](docs/decisions/0015-open-votes-with-delegation-on-ballot-box-feeds.md). Every term here is proposed. None of this is built, and the note recommends building it later, if at all. `trumpet` never reads or writes any of it.
+
+| Term | Meaning |
+| --- | --- |
+| **Assembly** | The voters that one set of keepers keeps a voter list for. The club or co-op behind it is a group in the everyday sense; the thing the files name is the assembly. |
+| **Assembly ID** | SHA-256 of the unsigned assembly file, which names the keepers' keys and the ballot boxes. Everything a count uses verifies back to it. |
+| **Keeper** | One of the parties, five to start with, who sign each voter list, open a vote and close it. Each act needs a majority. A keeper is not a trustee and uses no trustee key. |
+| **Voter** | A person whose voting key is on a vote's voter list. |
+| **Voting key** | The key a voter signs with, made for one assembly. It is never a family, module, feed, operator or trustee key. |
+| **Voter list** | The file that names every voting key that may vote, and the statement, signed by a majority of keepers, that pins one version of it. |
+| **Vote** | One question with fixed options and one topic, opened by a statement that a majority of keepers sign. It pins one version of the voter list. |
+| **Vote ID** | The Statement ID of the statement that opens a vote. |
+| **Topic** | A label that a vote carries and a delegation names. |
+| **Ballot** | A voter's signed choice in one vote: an option, `abstain`, or `none` to take an earlier ballot back. |
+| **Delegation** | A voter's signed statement that, on one topic and until a stated time, their vote follows another voter's. |
+| **Delegate** | The voter that a delegation names. |
+| **Ballot box** | An ordinary open feed that an assembly names as a place where ballots and delegations count. |
+| **Box keeper** | The party that runs a ballot box: it takes statements from voters and publishes them in its feed. |
+| **Promise** | A box keeper's signed answer that it holds a statement and will publish it in one of the next two datasets it adds. With a log that lacks the statement, it is proof against that box keeper. |
+| **Closing statement** | The statement, signed by a majority of keepers, that ends a vote. It names a cutoff in each ballot box. |
+| **Count** | The result of the counting rule for one vote: for each voter the path of their vote, and the totals. Anyone can make it again, and nothing signs it. |
+| **Provisional count** | A count made before a closing statement exists, on the ballot boxes as they are. |
+| **Not cast** | Said of a voter whose vote reaches no ballot: no ballot and no delegation, an expired delegation, a delegate who is not on the list, or a loop. It is not an abstention. |
+| **Votes carried** | The number of voters whose vote ends at one ballot, its own voter included. |
+
 ## Which word wins
 
 | Say | Not | Why |
@@ -206,3 +233,10 @@ Defined by [decision 0008](docs/decisions/0008-brass-family-one-repository-sever
 | mute | remove, delete, revoke (for a person) | A delete is a signed index entry. |
 | sheet music | score, task list | A score decides placement. |
 | hold (Glissando) | freeze, pause a lease | A freeze is a trustee notice. Outside Glissando, "hold" means having a dataset. |
+| box keeper (proposed) | collector, teller | A collector receives erase confirmations. |
+| promise (proposed) | receipt | A receipt sounds like proof that a ballot counts. A promise can be broken. |
+| assembly (proposed) | group (in a file or an identifier), section, electorate | A group size and a `group` entry belong to private feeds. A section is a Trombone circle. |
+| keeper (proposed) | trustee, admin | A trustee holds a feed's trustee key. |
+| voter (proposed) | member | A member belongs to a Trombone workstream. |
+| votes carried (proposed) | weight, voting power | A weight is a number on an add entry. |
+| not cast (proposed) | abstained, lost, spoilt | An abstention is a choice a voter signed. |

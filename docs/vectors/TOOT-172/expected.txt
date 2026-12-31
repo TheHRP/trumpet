@@ -1,0 +1,22 @@
+carried ben 3
+carried dee 2
+carried gus 1
+carried jo 1
+carried kim 1
+path ana ana>ben yes
+path ben ben yes
+path cai cai>ana>ben yes
+path dee dee no
+path eli eli>fay>eli not-cast:loop
+path fay fay>eli>fay not-cast:loop
+path gus gus no
+path hal hal not-cast:no-ballot
+path ivy ivy>zed not-cast:not-listed
+path jo jo abstain
+path kim kim yes
+path lou lou>dee no
+path mia mia not-cast:expired
+total abstain 1
+total no 3
+total not-cast 5
+total yes 4
