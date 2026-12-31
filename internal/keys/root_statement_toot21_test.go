@@ -299,7 +299,7 @@ func TestTOOT21ParseRootStatementRejectsMalformedFields(t *testing.T) {
 		"no final LF":       strings.TrimSuffix(toot21RootStatement, "\n"),
 		"extra line":        toot21RootStatement + "\n",
 		"CRLF":              strings.ReplaceAll(toot21RootStatement, "\n", "\r\n"),
-		"wrong version":     "trumpet-root 2\n" + body + "\n",
+		"wrong version":     "trumpet-root 3\n" + body + "\n",
 		"wrong magic":       "trumpet-statement 1\n" + body + "\n",
 		"unknown before":    "trumpet-root 1\nfuture=x " + body + "\n",
 		"duplicate unknown": "trumpet-root 1\n" + body + " future=x future=y\n",

@@ -121,6 +121,8 @@ type publishRun struct {
 	address   keys.FeedAddress
 	feedKey   keys.Key
 
+	// adopted is set only by Fork, for the first version of a fork.
+	adopted      []index.AdoptedFeed
 	existing     *index.DirectoryVerification
 	existingSegs [][]index.Entry
 	oldHead      string
@@ -549,6 +551,9 @@ func checkPolicy(root keys.RootStatement, policy []byte) error {
 
 func (r *publishRun) verifyExisting() error {
 	if r.first {
+		if r.root.IsFork() {
+			return errors.New("publish: the root statement is a fork's; start its work directory with `trumpet publish --fork <old index directory>` first")
+		}
 		r.oldHead = r.root.StatementID()
 		r.nextSeq = map[string]int{r.options.Collection: 1, catalog.Collection: 1}
 		return r.resolveKeys(nil)
@@ -691,6 +696,9 @@ func (r *publishRun) collectPublished() error {
 			return fmt.Errorf("publish: log lists invalid dataset ID %q: %w", row.DatasetID, err)
 		}
 		datasetDir := filepath.Join(r.work.DatasetsDir(), row.DatasetID)
+		if r.root.IsFork() && !fileExists(datasetDir) {
+			return fmt.Errorf("publish: collection %s has dataset %s, whose files are not in %s, so publish cannot tell which files are already published; put the dataset's folder there, or publish under another collection name", row.Collection, row.DatasetID, datasetDir)
+		}
 		if err := ensureRealDir(datasetDir, false); err != nil {
 			return fmt.Errorf("publish: dataset %s: %w", row.DatasetID, err)
 		}
@@ -965,7 +973,7 @@ func (r *publishRun) finish() (Result, error) {
 		}
 	}
 
-	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.statements, r.policy, allSegments)
+	written, err := index.WriteDirectoryResult(stage, r.rootBytes, r.statements, r.policy, allSegments, r.adopted)
 	if err != nil {
 		return result, fmt.Errorf("publish: write new index directory: %w", err)
 	}
