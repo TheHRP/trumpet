@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/audit"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -465,6 +467,13 @@ func TestCrashAfterTheLedgerEntryCompletesTheErase(t *testing.T) {
 	if v.serves(worst) {
 		t.Error("an evicted dataset is served again")
 	}
+	f.clock.Advance(day)
+	before := v.holder.state.HolderSamples(worst)
+	v.holder.sampleHolders(context.Background())
+	v.settle()
+	if after := v.holder.state.HolderSamples(worst); !reflect.DeepEqual(after, before) {
+		t.Errorf("an evicted dataset is sampled: %+v, before %+v", after, before)
+	}
 
 	v.restart()
 	v.at("45.34.1.1")
@@ -525,6 +534,9 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 		v.follow(f.datasets)
 		if partials, err := v.store.PartialDatasets(); err != nil || !slices.Equal(partials, []string{better.DatasetID}) {
 			t.Fatalf("partial downloads = %v, %v", partials, err)
+		}
+		if !v.holder.victims[worst] {
+			t.Error("the victim's holders have no priority during the download")
 		}
 		v.client.cut = 0
 		retire(f, better.DatasetID)
@@ -648,4 +660,29 @@ func TestReplacementSmallerThanItsEntryIsRefused(t *testing.T) {
 		t.Errorf("evicted %v, held %v", v.evictions(), v.folders())
 	}
 	wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "nothing is evicted for it")
+}
+
+// The volunteer's own drop ends the check. It is no problem, and no eviction.
+func TestDropEndsTheStopAndCheck(t *testing.T) {
+	t.Parallel()
+	f := newHoldFixture(t, 14)
+	peers := f.peers(6)
+	v, worst := f.full(evictionBudget)
+	f.better(holdSize)
+	gate := make(chan struct{})
+	v.untilStopped(gate)
+	handoff := v.requestDrop(worst)
+	v.holder.applyDrops(context.Background())
+	for _, peer := range peers { // no answer, so the end of the job is an error
+		f.check(peer.StopSeeding(datasetInfoHash(worst)))
+	}
+	close(gate)
+	v.settle()
+	v.wantAnswer(handoff, store.DropAnswer{Found: true, Freed: holdSize})
+	if got := v.evictions(); len(got) != 0 || slices.Contains(v.folders(), worst) {
+		t.Errorf("evicted %v, on disk %v", got, v.folders())
+	}
+	if got := v.reasons(EventHoldProblem); len(got) != 0 {
+		t.Errorf("problems = %q", got)
+	}
 }

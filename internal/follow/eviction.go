@@ -58,7 +58,6 @@ type evictionLimits struct {
 // that is planned, and waiting holds the wanted datasets that do not fit. It
 // returns the replacement if that is to be downloaded now.
 func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.FillResult, waiting []index.Dataset, free int64) (fetch index.Dataset, ok bool) {
-	h.victims = nil
 	now := h.clock.Now()
 	limits, err := h.evictionLimits(now)
 	if err != nil {
@@ -68,6 +67,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	if ctx.Err() != nil || len(h.evicting) > 0 || h.stopped != nil && h.stopped.ledger == nil {
 		return fetch, false // one eviction at a time
 	}
+	h.victims = nil
 
 	replacement, staged := h.byID()[h.state.Replacement(h.feed)]
 	staged = staged && h.wanted[replacement.DatasetID]
@@ -98,14 +98,21 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 			return fetch, false
 		}
 		needed = plan.VictimBytes
-	} else if !record.Complete {
+	}
+
+	victims, total := h.chooseVictims(replacement, unwanted, needed)
+	if total >= needed {
+		h.victims = make(map[string]bool)
+		for _, victim := range victims {
+			h.victims[victim.DatasetID] = true
+		}
+	}
+	if staged && !record.Complete {
 		// Planned before. Every rule is checked again when it is here. One that is
 		// in its folder already waits for its piece check or a repair.
 		_, here := usage.Datasets[replacement.DatasetID]
 		return replacement, !here
 	}
-
-	victims, total := h.chooseVictims(replacement, unwanted, needed)
 	if total < needed {
 		h.evictionWaits(replacement.DatasetID, "", "too few victims", fmt.Sprintf(
 			"dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", replacement.DatasetID, needed, total))
@@ -113,10 +120,6 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	}
 	if len(victims) == 0 || !h.updateLedger(now) {
 		return fetch, false
-	}
-	h.victims = make(map[string]bool)
-	for _, victim := range victims {
-		h.victims[victim.DatasetID] = true
 	}
 
 	// gate asks the rules function about one victim. Before the replacement is
@@ -202,32 +205,33 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 }
 
 // evictable returns the datasets that an eviction may take, from those fill does
-// not want. One that is damaged, dropped or refused is not a copy this client
+// not want, worst score first. One that is damaged, dropped or refused is not a copy this client
 // holds, and one in quarantine is not in a dataset folder.
 func (h *holder) evictable(unwanted []index.Dataset) []index.Dataset {
-	held := make(map[string]bool)
-	for _, dataset := range h.held() {
-		held[infoHashText(dataset.DatasetID)] = true
+	byID := make(map[string]index.Dataset)
+	for _, dataset := range unwanted {
+		byID[dataset.DatasetID] = dataset
 	}
-	return slices.DeleteFunc(slices.Clone(unwanted), func(dataset index.Dataset) bool {
-		_, dropped := h.drops[dataset.DatasetID]
-		return !held[dataset.DatasetID] || dropped || h.refused[dataset.DatasetID] || h.damaged[dataset.DatasetID]
-	})
+	var result []index.Dataset
+	for _, held := range slices.SortedFunc(slices.Values(h.held()), audit.WorstFirst) {
+		id := infoHashText(held.DatasetID)
+		_, dropped := h.drops[id]
+		if dataset, ok := byID[id]; ok && !dropped && !h.refused[id] && !h.damaged[id] {
+			result = append(result, dataset)
+		}
+	}
+	return result
 }
 
-// chooseVictims takes datasets worst first until they free the bytes needed. Each
-// must score worse than the replacement.
+// chooseVictims takes datasets from evictable until they free the bytes needed.
+// Each must score worse than the replacement.
 func (h *holder) chooseVictims(replacement index.Dataset, unwanted []index.Dataset, needed int64) (victims []index.Dataset, total int64) {
-	unwanted = slices.Clone(unwanted)
-	for total < needed {
-		pair := place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, unwanted)
-		if !pair.OK {
+	for i, victim := range unwanted {
+		if total >= needed || !place.PlanEviction(h.opts.ClientID, []index.Dataset{replacement}, unwanted[i:i+1]).OK {
 			break
 		}
-		i := slices.IndexFunc(unwanted, func(d index.Dataset) bool { return d.DatasetID == infoHashText(pair.Candidate.ID) })
-		victims = append(victims, unwanted[i])
-		total += unwanted[i].Size
-		unwanted = slices.Delete(unwanted, i, i+1)
+		victims = append(victims, victim)
+		total += victim.Size
 	}
 	return victims, total
 }
@@ -371,7 +375,8 @@ func (h *holder) finishStopCheck(ctx context.Context, result holdResult) {
 	if ctx.Err() != nil {
 		return // not evicted; the next start serves it again
 	}
-	if result.err != nil && h.stopped != nil && !stopped {
+	_, dropped := h.drops[id]
+	if result.err != nil && h.stopped != nil && !stopped && !dropped {
 		h.problem(id, fmt.Errorf("the check before its eviction did not finish: %w", result.err))
 	}
 	if h.stopped != nil {

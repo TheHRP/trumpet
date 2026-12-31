@@ -184,6 +184,7 @@ func TestBadAuditRecordsAreRefused(t *testing.T) {
 		"eviction-credit feed\tstart=1\tbudget=1",
 		"eviction-credit feed\tstart=1\tbudget=-1\tentries=0",
 		"eviction-credit feed\tbudget=1\tentries=0",
+		"eviction-credit feed\tstart=0\tbudget=1\tentries=0",
 		"eviction-replacement feed",
 		"eviction-replacement feed\tdataset=x",
 	} {

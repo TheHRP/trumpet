@@ -1090,8 +1090,8 @@ func (h *holder) forget(id string) bool {
 	delete(h.damaged, id)
 	audits := h.ledger.Forget(datasetInfoHash(id))
 	h.auditsForgotten = h.auditsForgotten || audits
-	h.state.RemoveRecord("eviction-retry", id)
-	return h.state.RemoveRecord("dataset", id) || audits
+	retry := h.state.RemoveRecord("eviction-retry", id)
+	return h.state.RemoveRecord("dataset", id) || audits || retry
 }
 
 // saveMetadata checks and saves the metadata a peer sent, so that the next plan

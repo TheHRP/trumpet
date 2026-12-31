@@ -430,8 +430,8 @@ func parseEvictionCredit(record StateRecord) (credit EvictionCredit, err error) 
 	budget, _ := fieldValue(record.Fields, "budget")
 	entries, _ := fieldValue(record.Fields, "entries")
 	count, countErr := parseDecimal(entries)
-	if credit.Budget, err = parseDecimal(budget); err != nil || countErr != nil || count > math.MaxInt32 {
-		return EvictionCredit{}, fmt.Errorf("invalid eviction credit: budget %q, entries %q", budget, entries)
+	if credit.Budget, err = parseDecimal(budget); err != nil || countErr != nil || count > math.MaxInt32 || credit.Start.IsZero() {
+		return EvictionCredit{}, fmt.Errorf("invalid eviction credit: start %v, budget %q, entries %q", credit.Start, budget, entries)
 	}
 	credit.Entries = int(count)
 	return credit, nil

@@ -427,3 +427,26 @@ func TestChooseUsesTheShuffle(t *testing.T) {
 		t.Errorf("chose %v, want %v", got, want)
 	}
 }
+
+// Twelve known holders would use up the round, and most of them are gone.
+func TestStopCheckLeavesPlacesForNewPeers(t *testing.T) {
+	ledger := newTestLedger()
+	now := ledgerStart.Add(day)
+	for n := range PriorityPeers {
+		ledger.Record(Result{Outcome: Pass, Peer: fmt.Sprintf("45.33.%d.1:6881", n), DatasetID: modelID(0), Time: now.Add(time.Duration(n-60) * time.Minute)})
+	}
+	round, due := ledger.StopCheckRound(modelID(0), now)
+	if !due || len(round.Refresh) != PriorityTarget || round.Refresh[0].Addr().String() != "45.33.11.1" {
+		t.Fatalf("round = %+v, %v, want the %d that passed last", round, due, PriorityTarget)
+	}
+	for n, peer := range round.Refresh {
+		outcome := NoAnswer
+		if n < 4 {
+			outcome = Pass
+		}
+		round.Took(peer, outcome)
+	}
+	if !round.LookUp() {
+		t.Error("the round asks no peer from the DHT")
+	}
+}
