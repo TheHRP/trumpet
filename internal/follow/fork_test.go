@@ -438,6 +438,20 @@ func TestCheckForkOnThisClientsEvidence(t *testing.T) {
 		}
 		check(t, a.fork(a.versionDir(1), entries[1].Hash()), index.ForkSeenOnly)
 	})
+	t.Run("a file was added to the old feed's index", func(t *testing.T) {
+		a, entries := oldFeed(t, true)
+		three := a.entry(entries[1].Hash(), 3)
+		longer := filepath.Join(t.TempDir(), "longer")
+		a.writeIndex(longer, a.log(t, entries, []index.Entry{three}))
+		added, err := os.ReadFile(filepath.Join(longer, "segments", "000002"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(a.currentDir(t), "segments", "000002"), added, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(t, a.fork(longer, three.Hash()), index.ForkUnreadable)
+	})
 	t.Run("a refused fork vouches for no other fork", func(t *testing.T) {
 		a, entries := oldFeed(t, true)
 		if err := os.WriteFile(filepath.Join(a.currentDir(t), "segments", "000001"), []byte("damaged\n"), 0o600); err != nil {

@@ -107,6 +107,10 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	// Without good metadata, a lost line can only make the check refuse.
 	metadata, err := f.opts.Store.LoadIndexVersionTorrent(address, infoHash)
 	if err == nil && swarm.VerifyMetadata(metadata, [20]byte(mustInfoHash(infoHash))) == nil {
+		// An extra file could add entries or statements that were never verified.
+		if err := verifyIndexFileSet(dir, metadata); err != nil {
+			return nil, err
+		}
 		if err := matchesTorrent(dir, infoHash, metadata); err != nil {
 			return nil, err
 		}

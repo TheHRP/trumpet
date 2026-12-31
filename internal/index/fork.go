@@ -410,6 +410,9 @@ func (l *Log) authorizeStretch(base, end int, set keys.KeySet) error {
 // authorizeAfterCutoff applies a fork's own keys again, after its cutoff only.
 // What the adopted entries do was decided by the old feed's keys and is kept.
 func (l *Log) authorizeAfterCutoff(set keys.KeySet) error {
+	if l.adopted > min(len(l.Entries), len(l.EntryInfo)) {
+		return errors.New("index: a fork's log has lost the statuses of its adopted entries")
+	}
 	l.EntryInfo = slices.Clone(l.EntryInfo[:l.adopted])
 	l.Ignored = slices.DeleteFunc(slices.Clone(l.Ignored), func(entry IgnoredEntry) bool { return entry.Position > l.adopted })
 	return l.authorizeStretch(l.adopted, len(l.Entries), set)

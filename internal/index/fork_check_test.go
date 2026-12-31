@@ -206,4 +206,30 @@ func TestVerifyAuthorizationKeepsTheAdoptedPart(t *testing.T) {
 	if len(log.EntryInfo) != 7 || len(log.Ignored) != 1 || log.Ignored[0].Position != 7 || !strings.Contains(log.Ignored[0].Reason, "add") {
 		t.Fatalf("ignored = %v, want entry 7 only", log.Ignored)
 	}
+
+	log.EntryInfo = nil
+	if err := VerifyAuthorization(&log, set); err == nil || log.OK() {
+		t.Fatalf("a log without its statuses is authorized: %v", err)
+	}
+}
+
+// An entry that did nothing in the old feed must not start to count when the
+// fork's keys are applied again: it can be a delete.
+func TestVerifyAuthorizationKeepsIgnoredAdoptedEntries(t *testing.T) {
+	old, entries := oldTenEntries(t)
+	forged, err := NewDelete(entries[9].Hash(), entries[1].DatasetID, forkKey(t, "thief"))
+	forkCheck(t, err)
+	old.write(t, []Entry{forged})
+	fork, _ := newFork(t, "fork", old.dir, forged.Hash())
+	fork.write(t, []Entry{addEntry(t, forged.Hash(), 4, fork.feedKey)})
+	verified := fork.verify(t)
+	log := verified.Log
+	before := log.Ignored
+	set := verified.KeySet
+	set.OperatorKey = forkKey(t, "thief").PublicKey()
+	forkCheck(t, VerifyAuthorization(&log, set))
+	ignored := func(entry IgnoredEntry) bool { return entry.Position == 11 }
+	if !slices.ContainsFunc(before, ignored) || !slices.ContainsFunc(log.Ignored, ignored) || !log.EntryInfo[10].Ignored || log.EntryInfo[10].OK() {
+		t.Fatalf("ignored = %v, was %v", log.Ignored, before)
+	}
 }
