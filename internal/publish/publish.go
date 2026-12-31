@@ -654,6 +654,9 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 		if _, err := feed.CheckStatement(statement, r.root.RootHash(), signers); err != nil {
 			return fmt.Errorf("publish: key statement %s cannot go into the index: %w", statement.StatementID(), err)
 		}
+		if authorization, err := statement.Authorize(r.root.OperatorKey, r.root.TrusteeKeys); statement.Kind == keys.KindNewFeedKey && err != nil {
+			return fmt.Errorf("publish: key statement %s cannot go into the index: %s", statement.StatementID(), authorization.Reason)
+		}
 	}
 	held := heldStatements(r.work, r.root, r.statements, r.now, r.stderr)
 	r.statements = append(r.statements, held...)

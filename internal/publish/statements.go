@@ -87,12 +87,19 @@ func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet,
 	return items, pathsErr
 }
 
+// place is what two rival statements of the key history share.
+type place struct {
+	previous string
+	sequence uint64
+}
+
 // heldStatements returns the statements among the work directory's items that
 // the next index version must add to carried, the ones it has already. The
 // signature lines of one statement's items are put together. The bytes of a
 // statement in an index never change, so a statement waits, with a note, until
 // it has enough signatures; and one that takes a place in key history waits
-// until it is the only one that extends that history. Files that cannot be read
+// until it is the only one that extends that history, and leaves the feed key as
+// it is, because only --key-statement rotates that. Files that cannot be read
 // are reported and hold up nothing else, such as a takedown.
 func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.Statement, now time.Time, stderr io.Writer) []keys.Statement {
 	observed := make([]keys.ObservedStatement, 0, len(carried))
@@ -136,10 +143,6 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 	})
 
 	var added []keys.Statement
-	type place struct {
-		previous string
-		sequence uint64
-	}
 	rivals := make(map[place]int)
 	ready := waiting[:0]
 	for _, statement := range waiting {
@@ -159,8 +162,8 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 			inHistory := slices.ContainsFunc(next.KeyHistoryStatements, func(link keys.Statement) bool {
 				return link.StatementID() == statement.StatementID()
 			})
-			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || !inHistory {
-				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history\n", statement.Kind.Name(), statement.StatementID())
+			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || !inHistory || !bytes.Equal(next.FeedKey, set.FeedKey) {
+				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history, or it would change the feed key\n", statement.Kind.Name(), statement.StatementID())
 				continue
 			}
 			observed = trial

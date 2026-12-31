@@ -233,6 +233,9 @@ func bootstrapFromRoot(ctx context.Context, dht swarm.DHT, result BootstrapResul
 		result.Ignored = append(result.Ignored, malformed...)
 		observed = append(observed, found...)
 		_, order = mergeBootstrapStatements(held, observed)
+		if spare == 0 {
+			break
+		}
 		next := SignersOf(root, resolveObserved(root, order, now))
 		slots = next.newlyNamed(signers)
 		slots = slots[:min(spare, len(slots))]

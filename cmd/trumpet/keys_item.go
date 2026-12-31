@@ -102,8 +102,9 @@ func runKeysItem(args []string, now time.Time, stdout, stderr io.Writer) int {
 // is an error, because it could hold the greatest sequence. So is an item that
 // already carries a later statement, or another one at the same key-history
 // sequence: a higher transport sequence must not put statement over it. Freezes
-// and vetoes take no place in key history, so the signer's newest one goes over
-// any earlier one.
+// and vetoes take no place in key history, so two at one sequence are no fork. A
+// veto still must not go over a later one, which also cancels what it cancels; a
+// freeze can.
 func previousItemSequence(folder string, next feed.Item, statement keys.Statement) (int64, error) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
@@ -131,13 +132,13 @@ func previousItemSequence(folder string, next feed.Item, statement keys.Statemen
 			return 0, fmt.Errorf("earlier item %q: %w", path, err)
 		}
 		previous = max(previous, held.Sequence)
-		if statement.Kind.Side() {
+		if statement.Kind == keys.KindFreeze {
 			continue
 		}
 		if earlier.Sequence > statement.Sequence {
 			return 0, fmt.Errorf("earlier item %q carries statement sequence %d, which is later than %d", path, earlier.Sequence, statement.Sequence)
 		}
-		if earlier.Sequence == statement.Sequence && earlier.StatementID() != statement.StatementID() {
+		if statement.Kind != keys.KindVeto && earlier.Sequence == statement.Sequence && earlier.StatementID() != statement.StatementID() {
 			return 0, fmt.Errorf("earlier item %q carries a different statement with sequence %d; that is a fork", path, statement.Sequence)
 		}
 	}

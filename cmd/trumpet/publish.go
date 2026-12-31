@@ -155,6 +155,10 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			flags.Usage()
 			return 2
 		}
+		if *workDir == "" {
+			fmt.Fprintln(stderr, "trumpet publish: --work-dir is empty")
+			return 2
+		}
 		if flags.NArg() == 0 {
 			fmt.Fprintln(stderr, "trumpet publish: --put-item requires at least one item file")
 			flags.Usage()

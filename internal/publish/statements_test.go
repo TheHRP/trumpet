@@ -254,6 +254,35 @@ func TestSuppliedCopiesAreMergedAndAGapIsFilled(t *testing.T) {
 	}
 }
 
+// A held statement that fills a gap before a new-feed-key would put that key in
+// force. It stays out, and the takedown or publish goes on.
+func TestHeldStatementDoesNotChangeTheFeedKey(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	gap := testTrusteeStatementChain(t, id, 2, 2, id.statement)[0]
+	head := verifyWorkIndex(t, work, idAddress(t, id)).Log.Entries
+	rotation, err := keys.NewFeedKeyStatement(id.root.StatementID(), 3, gap.StatementID(), testKey(t, 60).PublicKey(), head[len(head)-1].Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(source), "rotation")
+	writeTestFile(t, path, rotation.AddSignature(id.operator).Encode(), 0o644)
+	options := id.options(source, work)
+	options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	if _, err := Run(context.Background(), options); err != nil {
+		t.Fatal(err)
+	}
+	saveTestItem(t, work, gap, 1, 5, false)
+	var stderr bytes.Buffer
+	options = id.options(source, work)
+	options.Stderr = &stderr
+	if _, err := Run(context.Background(), options); err != nil || !strings.Contains(stderr.String(), "would change the feed key") {
+		t.Fatalf("Run = %v\n%s", err, stderr.String())
+	}
+	if slices.Contains(indexStatementIDs(t, work, id), gap.StatementID()) {
+		t.Fatal("the statement went into the index")
+	}
+}
+
 func TestPublishRefusesAForkOfItsOwn(t *testing.T) {
 	id, source, work, _ := publishForOnlineTest(t)
 	rival, err := keys.NewOperatorKeyStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 60).PublicKey(), keys.ActivationDelayed)
@@ -425,5 +454,15 @@ func TestStatementAheadOfTheIndexIsPut(t *testing.T) {
 	items, err := online.statementItems()
 	if err != nil || len(items) != 1 || !bytes.Equal(items[0].Value, feed.EncodeStatementValue(ahead.Encode())) {
 		t.Fatalf("statementItems = %d items, %v; want the one ahead of the index", len(items), err)
+	}
+
+	// With a rival for its place, neither is put.
+	rival, err := keys.NewTrusteeStatement(id.root.StatementID(), 2, id.statement.StatementID(), testKey(t, 61).PublicKey(), testKey(t, 4).PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveTestItem(t, work, rival.AddSignature(testKey(t, 2)), 2, 5, false)
+	if items, err := online.statementItems(); err != nil || len(items) != 0 {
+		t.Fatalf("statementItems = %d items, %v; want none of two rivals", len(items), err)
 	}
 }

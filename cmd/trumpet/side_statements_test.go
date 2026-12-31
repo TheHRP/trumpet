@@ -68,8 +68,9 @@ func TestFreezeIsPutByAMachineWithNoKey(t *testing.T) {
 	for _, bad := range [][]string{
 		{"publish", "--put-item"},
 		{"publish", "--put-item", args[2], "--feed-key", f.feedKey.path},
+		{"publish", "--put-item", args[2], "--work-dir", ""},
 	} {
-		if code, _, stderr := toot23Run(t, bad...); code != 2 || !strings.Contains(stderr, "--put-item") {
+		if code, _, stderr := toot23Run(t, bad...); code != 2 || stderr == "" {
 			t.Fatalf("%v = %d\n%s", bad, code, stderr)
 		}
 	}
@@ -101,7 +102,8 @@ func TestVetoStatement(t *testing.T) {
 		t.Fatalf("keys show = %d\n%s%s", code, stdout, stderr)
 	}
 
-	// The next veto takes the slot of the first, though both have one place.
+	// A veto of an earlier statement must not take the slot of this one, which
+	// also cancels what comes before it.
 	if code, _, stderr := f.item(f.operator, signed, f.out("veto-1.dht-item"), 100); code != 0 {
 		t.Fatal(stderr)
 	}
@@ -114,10 +116,24 @@ func TestVetoStatement(t *testing.T) {
 	if err := os.WriteFile(secondPath, second.AddSignature(f.operator.key).Encode(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, stderr := f.item(f.operator, secondPath, f.out("veto-2.dht-item"), 100); code != 0 {
-		t.Fatal(stderr)
+	if code, _, stderr := f.item(f.operator, secondPath, f.out("veto-2.dht-item"), 100); code == 0 || !strings.Contains(stderr, "later than 2") {
+		t.Fatalf("an earlier veto over a later one = %d\n%s", code, stderr)
 	}
-	if got := toot120Load(t, f.out("veto-2.dht-item")).Sequence; got != 101 {
+	// A freeze can go over one with a higher sequence.
+	for i, sequence := range []uint64{3, 2} {
+		freeze, err := keys.NewFreezeStatement(other, sequence, other, f.feedKey.key.PublicKey(), other, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := "freeze-" + string(rune('a'+i))
+		if err := os.WriteFile(filepath.Join(f.dir, name), freeze.AddSignature(f.trustees[0].key).Encode(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := f.item(f.trustees[0], filepath.Join(f.dir, name), f.out(name+".dht-item"), 100); code != 0 {
+			t.Fatal(stderr)
+		}
+	}
+	if got := toot120Load(t, f.out("freeze-b.dht-item")).Sequence; got != 101 {
 		t.Fatalf("transport sequence = %d, want 101", got)
 	}
 
@@ -131,6 +147,7 @@ func TestVetoStatement(t *testing.T) {
 		{"veto", "--statement", f.statement, "--out", filepath.Join(f.dir, "x")},
 		{"veto", "--out", filepath.Join(f.dir, "x")},
 		{"freeze", "--root", f.rootPath, "--out", filepath.Join(f.dir, "x")},
+		{"freeze", "--root", f.rootPath, "--feed-key", "", "--feed-after", "", "--operator", f.operator.public, "--operator-after", other, "--out", filepath.Join(f.dir, "x")},
 		{"freeze", "--root", f.rootPath, "--feed-key", f.feedKey.public, "--out", filepath.Join(f.dir, "x")},
 		{"freeze", "--root", f.rootPath, "--feed-key", f.feedKey.public, "--feed-after", "x", "--out", filepath.Join(f.dir, "x")},
 	} {

@@ -337,6 +337,10 @@ func TestStatementByANewSignerIsCheckedAgain(t *testing.T) {
 	}
 	item := signedItem(t, f.freeze(t).AddSignature(trustee), trustee, 1)
 	m.deliverStatement("p", statementPayload(t, item))
+	// Another peer cannot push it out.
+	for i := range int64(2 * maxUnknownStatements) {
+		m.deliverStatement("flood", statementPayload(t, signedItem(t, f.freeze(t).AddSignature(f.feedKey), f.feedKey, i+1)))
+	}
 	if len(m.takeStatements()) != 0 || m.invalidCount("p") != 0 {
 		t.Fatal("a freeze by an unknown signer was stored, or is a strike")
 	}
@@ -344,7 +348,9 @@ func TestStatementByANewSignerIsCheckedAgain(t *testing.T) {
 		OperatorKey: f.root.OperatorKey, TrusteeKeys: f.root.TrusteeKeys,
 		KeyHistoryStatements: []keys.Statement{{Kind: keys.KindNewTrustee, Trustee: trustee.PublicKey()}},
 	}))
-	m.checkStatement(<-m.statementQueue)
+	for len(m.statementQueue) > 0 {
+		m.checkStatement(<-m.statementQueue)
+	}
 	if _, held := m.items[statementItemKey(item)]; !held {
 		t.Fatal("the freeze was not checked again")
 	}
@@ -366,16 +372,18 @@ func TestRecordByANewKeyFromAPeerWaitsForItsStatement(t *testing.T) {
 	f.follow.messages = m.recordMessages
 	f.follow.syncMessages()
 	newKey, rotation := f.putRotation(first.Hash())
+	// A record by the old key, with a higher sequence, came before both.
+	m.deliver("old", encodeRecord(t, m.record(t, 50, 8, f.feedKey)))
 	if !m.deliverStatement("p", statementPayload(t, signedItem(t, rotation, f.operator, 2))) ||
 		!m.deliver("p", encodeRecord(t, m.record(t, 2, 9, newKey))) {
 		t.Fatal("a message was not checked")
 	}
-	if candidate, _ := m.newest(); candidate != nil || m.invalidCount("p") != 0 {
+	if candidate, _ := m.newest(); candidate == nil || candidate.IndexInfoHash != [20]byte{8} || m.invalidCount("p") != 0 {
 		t.Fatalf("candidate %v and %d strikes before the statement is applied", candidate, m.invalidCount("p"))
 	}
 	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
 	m.check(<-m.queue)
-	if candidate, _ := m.newest(); candidate == nil || m.invalidCount("p") != 0 {
+	if candidate, _ := m.newest(); candidate == nil || candidate.IndexInfoHash != [20]byte{9} || m.invalidCount("p") != 0 {
 		t.Fatalf("candidate %v and %d strikes, want the record", candidate, m.invalidCount("p"))
 	}
 	// Later, a record by an unknown key is a strike again.

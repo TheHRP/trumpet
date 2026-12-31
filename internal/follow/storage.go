@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TheHRP/trumpet/internal/feed"
@@ -846,8 +847,11 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 			f.unsavedStatements[id] = true
 		}
 	}
+	history := sync.OnceValue(func() []keys.Statement {
+		return keys.ResolveKeySet(f.root, f.heldObserved(), now).KeyHistoryStatements
+	})
 	for _, item := range passed {
-		f.holdStatementItem(item, now)
+		f.holdStatementItem(item, history)
 	}
 	for id := range f.unsavedStatements {
 		if err := f.opts.Store.SaveKeyStatement(f.storeAddress, id, f.statements[id].Encode()); err != nil {
@@ -872,7 +876,7 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 // which arrival order must not settle. An item outside the key history never
 // takes the place of one inside it, which has to be re-put, and always gives
 // way to it. The statements of both are remembered before.
-func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
+func (f *Follower) holdStatementItem(item feed.StatementItem, history func() []keys.Statement) {
 	key := statementItemKey(item.Item)
 	path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key)
 	if err != nil {
@@ -883,8 +887,8 @@ func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
 			if saved, err := feed.LoadItem(path); err == nil && sameItem(saved, item.Item) {
 				return // else an earlier write failed
 			}
-		} else if f.leavesHistory(held.Statement, item.Statement, now) ||
-			held.Item.Sequence >= item.Item.Sequence && !f.leavesHistory(item.Statement, held.Statement, now) {
+		} else if leavesHistory(held.Statement, item.Statement, history) ||
+			held.Item.Sequence >= item.Item.Sequence && !leavesHistory(item.Statement, held.Statement, history) {
 			return
 		}
 	}
@@ -898,12 +902,11 @@ func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
 
 // leavesHistory reports whether held is part of the key history and next, a
 // statement of the same kind, is not.
-func (f *Follower) leavesHistory(held, next keys.Statement, now time.Time) bool {
+func leavesHistory(held, next keys.Statement, history func() []keys.Statement) bool {
 	if next.Kind.Side() || !next.Kind.Known() || held.StatementID() == next.StatementID() {
 		return false
 	}
-	history := keys.ResolveKeySet(f.root, f.heldObserved(), now).KeyHistoryStatements
-	return hasStatementID(history, held.StatementID()) && !hasStatementID(history, next.StatementID())
+	return hasStatementID(history(), held.StatementID()) && !hasStatementID(history(), next.StatementID())
 }
 
 type metadataClient interface {

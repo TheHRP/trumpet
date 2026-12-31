@@ -229,6 +229,16 @@ func runKeysStatementFreeze(args []string, stdout, stderr io.Writer) int {
 	if *rootPath == "" || *out == "" {
 		return keysOneLineError(stderr, command, 2, "--root and --out are required")
 	}
+	empty := ""
+	flags.Visit(func(f *flag.Flag) {
+		if f.Value.String() == "" {
+			empty = f.Name
+		}
+	})
+	if empty != "" {
+		// An unset variable in a script must not leave a key out of the freeze.
+		return keysOneLineError(stderr, command, 2, "--%s is empty", empty)
+	}
 	if *feedKeyText == "" && *operatorText == "" {
 		return keysOneLineError(stderr, command, 2, "--feed-key, --operator or both are required")
 	}

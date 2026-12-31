@@ -48,9 +48,9 @@ const (
 	// their check and between it and the store. A client restarts among several
 	// peers that each send everything they hold.
 	maxQueuedStatements = 16 * StatementMessages
-	// maxUnknownStatements bounds the messages kept for a signer that may be
-	// named later: what one peer can send at once.
-	maxUnknownStatements = StatementMessages
+	// maxUnknownStatements bounds the messages kept of one peer for signers that
+	// may be named later.
+	maxUnknownStatements = 16
 	// maxCandidateSources bounds the peers dialled for one candidate.
 	maxCandidateSources = 8
 )
@@ -96,9 +96,6 @@ type recordMessages struct {
 	// records by an unknown key that came meanwhile, to be checked again then.
 	keysMayChange bool
 	early         []receivedMessage
-	// unknown has the last messages whose signer this client had not heard of.
-	// The statement that names the signer can come right behind.
-	unknown []receivedMessage
 }
 
 type receivedMessage struct {
@@ -128,6 +125,9 @@ type messagePeer struct {
 	passed        map[[64]byte]bool
 	statementsIn  []time.Time
 	statementsOut []time.Time
+	// unknown has the peer's last messages whose signer this client had not
+	// heard of. The statement that names the signer can come right behind.
+	unknown []receivedMessage
 }
 
 func newRecordMessages(client swarm.FollowerClient, clock Clock, root [32]byte) *recordMessages {
@@ -241,6 +241,11 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	m.mu.Lock()
 	changed := payload != nil && !bytes.Equal(payload, m.payload)
 	m.ready = true
+	if !bytes.Equal(m.feedKey, set.FeedKey) {
+		// Its key is replaced, and the sequence of the new key's records starts
+		// again.
+		m.candidate, m.sources = nil, nil
+	}
 	m.feedKey = set.FeedKey
 	m.oldKeys = nil
 	for _, term := range set.FeedKeyHistory {
@@ -304,13 +309,15 @@ func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, s
 	for _, item := range items {
 		m.holdItem(item)
 	}
-	for _, message := range m.unknown {
-		select {
-		case m.statementQueue <- message:
-		default:
+	for _, peer := range m.peers {
+		for _, message := range peer.unknown {
+			select {
+			case m.statementQueue <- message:
+			default:
+			}
 		}
+		peer.unknown = nil
 	}
-	m.unknown = nil
 }
 
 func sameItem(a, b feed.Item) bool {
@@ -553,8 +560,8 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 		// An honest peer can know a trustee this client has not heard of, or a
 		// newer statement format.
 		if errors.Is(err, feed.ErrUnknownSigner) {
-			m.unknown = append(m.unknown, message)
-			m.unknown = m.unknown[max(0, len(m.unknown)-maxUnknownStatements):]
+			peer.unknown = append(peer.unknown, message)
+			peer.unknown = peer.unknown[max(0, len(peer.unknown)-maxUnknownStatements):]
 		} else if !errors.Is(err, keys.ErrStatementVersion) {
 			peer.countInvalid(now)
 		}
@@ -768,12 +775,19 @@ func (f *Follower) syncMessages() {
 func (f *Follower) storePeerStatements(messages *recordMessages) {
 	f.mu.Lock()
 	arrived := messages.takeStatements()
-	// Twice, because the key history decides which item keeps its slot, and that
-	// takes all of them.
-	for range 2 {
-		for _, received := range arrived {
-			f.emitUpkeep("record a key statement", f.acceptStatements([]feed.StatementItem{received.item}, nil, received.at))
-		}
+	if len(arrived) > 0 {
+		// A held statement whose time was lost must not get an earlier one.
+		f.emitUpkeep("record a key statement", f.acceptStatements(nil, nil, f.now()))
+	}
+	// Statements first, each with its own time, then the items together, because
+	// the key history decides which item keeps its slot.
+	var items []feed.StatementItem
+	for _, received := range arrived {
+		f.emitUpkeep("record a key statement", f.acceptStatements(nil, []keys.Statement{received.item.Statement}, received.at))
+		items = append(items, received.item)
+	}
+	if len(arrived) > 0 {
+		f.emitUpkeep("record a key statement", f.acceptStatements(items, nil, f.now()))
 	}
 	if len(arrived) > 0 && f.haveRoot {
 		if set := keys.ResolveKeySet(f.root, f.heldObserved(), f.now()); set.OK() {

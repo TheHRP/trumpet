@@ -202,11 +202,12 @@ func (s StatementSigners) slots(turn int64) []statementSlot {
 
 // newlyNamed returns the slots of the keys that s names and before does not.
 func (s StatementSigners) newlyNamed(before StatementSigners) []statementSlot {
-	return slices.DeleteFunc(slices.Concat(s.inForce, s.others), func(slot statementSlot) bool {
-		return slices.ContainsFunc(slices.Concat(before.inForce, before.others), func(old statementSlot) bool {
-			return old.kind == slot.kind && bytes.Equal(old.signer, slot.signer)
-		})
-	})
+	id := func(slot statementSlot) string { return string(slot.signer) + string(slot.kind) }
+	old := make(map[string]bool)
+	for _, slot := range slices.Concat(before.inForce, before.others) {
+		old[id(slot)] = true
+	}
+	return slices.DeleteFunc(slices.Concat(s.inForce, s.others), func(slot statementSlot) bool { return old[id(slot)] })
 }
 
 // CheckStatement is the test every key statement passes before a client stores

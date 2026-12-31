@@ -153,6 +153,7 @@ type appendRun struct {
 
 	stagingIndex     string
 	indexTorrent     swarm.Torrent
+	indexOrder       []string
 	indexTorrentTemp string
 	indexInfoHash    [20]byte
 	indexInfoText    string
@@ -547,6 +548,7 @@ func (r *appendRun) stage() error {
 	r.indexInfoHash = indexTorrent.InfoHash
 	r.indexInfoText = dataset.FormatDatasetID(indexTorrent.InfoHash)
 	r.indexTorrent = indexTorrent
+	r.indexOrder = order
 	r.indexTorrentTemp, err = writeTempInWork(r.work, indexTorrent.Metadata, 0o644)
 	if err != nil {
 		return fmt.Errorf("publish: stage index torrent: %w", err)
@@ -667,6 +669,7 @@ func (r *appendRun) commit() error {
 		return fmt.Errorf("publish: write publish state: %w", err)
 	}
 	indexCommitted = true
+	_ = writeIndexOrder(r.work, r.indexOrder)
 	if oldIndexExists {
 		_ = os.RemoveAll(backup)
 	}

@@ -1379,8 +1379,21 @@ func (o *Online) statementItems() ([]feed.Item, error) {
 	slices.SortStableFunc(held, func(a, b feed.StatementItem) int {
 		return cmp.Compare(a.Statement.Sequence, b.Statement.Sequence)
 	})
+	// Of two rivals for one place neither is put ahead of the index, as neither
+	// goes into it.
+	first := make(map[place]string)
+	rivals := make(map[place]bool)
 	for _, item := range held {
-		if parent, ok := follows[item.Statement.Previous]; ok && item.Kind.Known() && !item.Kind.Side() && item.Statement.Sequence == parent+1 {
+		if item.Kind.Known() && !item.Kind.Side() {
+			at, id := place{item.Statement.Previous, item.Statement.Sequence}, item.Statement.StatementID()
+			if first[at] == "" {
+				first[at] = id
+			}
+			rivals[at] = rivals[at] || first[at] != id
+		}
+	}
+	for _, item := range held {
+		if parent, ok := follows[item.Statement.Previous]; ok && item.Kind.Known() && !item.Kind.Side() && item.Statement.Sequence == parent+1 && !rivals[place{item.Statement.Previous, item.Statement.Sequence}] {
 			follows[item.Statement.StatementID()] = item.Statement.Sequence
 		}
 	}
