@@ -578,36 +578,57 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 		f, v, worst, better := stagedReplacement(t)
 		retire(f, better.DatasetID)
 		next := f.better(holdSize)
-		v.follow(f.datasets)
+		v.feedCheck()
 		v.wantWaiting(worst, next.DatasetID)
 		if slices.Contains(v.folders(), better.DatasetID) || v.holder.seeding[better.DatasetID] {
 			t.Error("the unwanted replacement is still held")
 		}
 		wantReason(t, v.reasons(EventDatasetErased), better.DatasetID, "it was staged in the reserve")
 	})
-	// A newer index that is not here yet may want it again.
-	t.Run("complete, a newer index is known", func(t *testing.T) {
-		f, v, worst, better := stagedReplacement(t)
-		retire(f, better.DatasetID)
-		next := f.better(holdPiece) // it would fit in the reserve beside the first
-		v.holder.check(context.Background(), heldLog{datasets: f.datasets, outdated: func() bool { return true }})
-		v.settle()
-		v.wantWaiting(worst, better.DatasetID)
-		if slices.Contains(v.client.fetched, next.DatasetID) {
-			t.Error("another replacement was downloaded into the reserve")
-		}
-		v.follow(f.datasets)
-		v.wantWaiting(worst, next.DatasetID)
-		if slices.Contains(v.folders(), better.DatasetID) {
-			t.Error("the newest index does not want it, and it is still held")
-		}
-	})
+	// A newer index that is not here may want it again. Three ways to not know: the
+	// record of a newer index is here, the check failed, or none has ended yet.
+	for _, why := range []string{"newer record", "failed check", "start"} {
+		t.Run("complete, a newer index may exist, "+why, func(t *testing.T) {
+			f, v, worst, better := stagedReplacement(t)
+			retire(f, better.DatasetID)
+			next := f.better(holdPiece) // it would fit in the reserve beside the first
+			if why == "start" {
+				v.restart()
+				v.at("45.34.1.1")
+			}
+			hold := func() {
+				log := heldLog{datasets: f.datasets, outdated: func() bool { return why == "newer record" }}
+				if why == "newer record" {
+					log.checked = f.clock.Now()
+				}
+				v.holder.check(context.Background(), log)
+				v.settle()
+			}
+			hold()
+			f.clock.Advance(replacementWait - time.Minute)
+			hold()
+			v.wantWaiting(worst, better.DatasetID)
+			if slices.Contains(v.client.fetched, next.DatasetID) {
+				t.Error("another replacement was downloaded into the reserve")
+			}
+			if why == "start" {
+				v.feedCheck()
+			} else {
+				f.clock.Advance(time.Minute) // a record whose index nobody serves blocks nothing for ever
+				hold()
+			}
+			v.wantWaiting(worst, next.DatasetID)
+			if slices.Contains(v.folders(), better.DatasetID) {
+				t.Error("it is still held after the wait")
+			}
+		})
+	}
 	// Its folder cannot be erased, but it is not served and does not keep its place.
 	t.Run("complete, not removable", func(t *testing.T) {
 		f, v, _, better := stagedReplacement(t)
 		v.client.releaseErr = errors.New("still open")
 		retire(f, better.DatasetID)
-		v.follow(f.datasets)
+		v.feedCheck()
 		record, _ := v.holder.state.Dataset(better.DatasetID)
 		if record.Complete || v.serves(better.DatasetID) {
 			t.Errorf("record = %+v, served %v", record, v.serves(better.DatasetID))
@@ -615,7 +636,7 @@ func TestReplacementThatIsNoLongerWanted(t *testing.T) {
 		wantReason(t, v.reasons(EventHoldProblem), better.DatasetID, "erase the replacement that was given up")
 		v.restart()
 		v.at("45.34.1.1")
-		v.follow(f.datasets)
+		v.feedCheck()
 		if slices.Contains(v.folders(), better.DatasetID) {
 			t.Error("the next start did not erase it")
 		}
@@ -1018,17 +1039,27 @@ func TestDeletedReplacementIsNotPassedOver(t *testing.T) {
 	}
 }
 
-// At a start it still waits to be opened when it is erased.
+// At a start it still waits to be opened when it is erased. When that fails, it must
+// not be served from the queue either.
 func TestErasedReplacementIsNotOpened(t *testing.T) {
 	t.Parallel()
-	f, v, _, better := stagedReplacement(t)
-	i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
-	f.datasets[i].Status = index.StatusRetired
-	v.restart()
-	v.at("45.34.1.1")
-	v.follow(f.datasets)
-	if got := v.reasons(EventHoldProblem); len(got) != 0 || slices.Contains(v.folders(), better.DatasetID) {
-		t.Errorf("problems = %q, on disk %v", got, v.folders())
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("erase fails %v", fails), func(t *testing.T) {
+			f, v, _, better := stagedReplacement(t)
+			i := slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })
+			f.datasets[i].Status = index.StatusRetired
+			v.restart()
+			v.at("45.34.1.1")
+			if fails {
+				v.client.releaseErr = errors.New("still open")
+			}
+			v.feedCheck()
+			record, _ := v.holder.state.Dataset(better.DatasetID)
+			if got := v.reasons(EventHoldProblem); (len(got) != 0) != fails || slices.Contains(v.folders(), better.DatasetID) != fails ||
+				record.Complete || v.serves(better.DatasetID) {
+				t.Errorf("problems = %q, on disk %v, record %+v, served %v", got, v.folders(), record, v.serves(better.DatasetID))
+			}
+		})
 	}
 }
 

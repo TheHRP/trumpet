@@ -99,9 +99,12 @@ type holder struct {
 	// replacement that ends. Only a try that finds it set counts as failed. A hold step
 	// for a peer's newer index leaves it alone, so frequent publishing hides no try.
 	tryCounts bool
-	// replacementWaits is set while a complete replacement that this log does not want
-	// is kept, because a newer index may want it.
-	replacementWaits bool
+	// logChecked is set while log comes from a feed check that completed. After any
+	// other check, or before the first, a newer index may have been missed.
+	logChecked bool
+	// replacementWaits is since when a complete replacement that log does not want is
+	// kept, because a newer index may want it. Zero when none is.
+	replacementWaits time.Time
 	// refused holds datasets that no retry in this process can help: a bad
 	// torrent, or a link in the folder. Fill does not see them, so they keep no
 	// space from the datasets after them.
@@ -338,7 +341,8 @@ func (h *holder) run(ctx context.Context, logs <-chan heldLog) {
 // check runs the hold step for a verified log and reports the summary.
 func (h *holder) check(ctx context.Context, log heldLog) {
 	h.log = log
-	h.tryCounts = h.tryCounts || !log.checked.IsZero()
+	h.logChecked = !log.checked.IsZero()
+	h.tryCounts = h.tryCounts || h.logChecked
 	h.round++
 	if h.state == nil {
 		state, err := h.store.Rescan(h.clock.Now())

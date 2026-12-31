@@ -30,6 +30,10 @@ const (
 	replacementTries = int64(24 * time.Hour / DefaultCheckInterval)
 	// replacementPause is how long a replacement that was given up is passed over.
 	replacementPause = 7 * 24 * time.Hour
+	// replacementWait is how long a complete replacement that is not wanted is kept for
+	// a newer index. Without a limit, a record whose index nobody serves would block
+	// every eviction.
+	replacementWait = 24 * time.Hour
 )
 
 // stopCheck is the stop-and-check of one victim. It lives in memory only, so a
@@ -77,8 +81,8 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 
 	id := h.state.Replacement(h.feed)
 	replacement, staged := h.byID()[id]
-	if h.takenDown[id] || h.replacementWaits {
-		return fetch, false // releaseReplacement gives it up when its download has ended, or the newer index is here
+	if h.takenDown[id] || !h.replacementWaits.IsZero() {
+		return fetch, false // releaseReplacement gives it up when its download or its wait has ended
 	}
 	staged = staged && h.wanted[id] && !h.refused[id]
 	record, _ := h.state.Dataset(replacement.DatasetID)
@@ -309,10 +313,14 @@ func (h *holder) checkReplacementSize(replacement index.Dataset) error {
 // nothing new. It is then erased at once, complete or not: the reserve is only a
 // place to stage. This is no eviction, so no eviction rule applies. A complete one
 // that no longer needs the reserve, or that has too few holders, is an ordinary held
-// dataset instead, and one that a newer index may still want waits for that index.
-// released asks for a new fill.
+// dataset instead, and one that a newer index may still want waits for that index, up to
+// replacementWait. released asks for a new fill.
 func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
-	h.replacementWaits = false
+	now, since := h.clock.Now(), h.replacementWaits
+	h.replacementWaits = time.Time{}
+	if since.IsZero() {
+		since = now
+	}
 	id := h.state.Replacement(h.feed)
 	if id == "" {
 		return false
@@ -337,8 +345,8 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		// fetch it again.
 		h.setReplacement("")
 		return false
-	case here && complete && !wanted && h.log.outdated():
-		h.replacementWaits = true
+	case here && complete && !wanted && now.Sub(since) < replacementWait && (!h.logChecked || h.log.outdated()):
+		h.replacementWaits = since
 		return false
 	case !here && wanted:
 		if err := h.checkReplacementSize(replacement); err != nil {
@@ -348,12 +356,15 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 		}
 	}
 	if cancel := h.jobs[id]; cancel != nil {
-		h.takenDown[id] = true // finish plans again when the job has ended
+		h.takenDown[id] = true     // finish plans again when the job has ended
+		h.replacementWaits = since // or a wait that is over would start again
 		cancel()
 		return false
 	}
 	switch {
 	case here:
+		// After a start it may still wait to be opened.
+		h.queue = slices.DeleteFunc(h.queue, func(next queuedOpen) bool { return next.dataset.DatasetID == id })
 		err := h.stopSeeding(id)
 		if err == nil {
 			err = h.store.DeleteDataset(id)
@@ -365,8 +376,6 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 			return true
 		}
 		h.forget(id)
-		// After a start it may still wait to be opened.
-		h.queue = slices.DeleteFunc(h.queue, func(next queuedOpen) bool { return next.dataset.DatasetID == id })
 		event := datasetEvent(EventDatasetErased, replacement, nil)
 		event.Bytes, event.Reason = bytes, "it was staged in the reserve as a replacement, and is given up"
 		h.emit(event)
@@ -381,14 +390,13 @@ func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult
 	}
 	// One that is refused is not tried again before a restart, and then at once.
 	if listed && !dropped && !h.refused[id] && !takenDown(replacement.Status) {
-		if err := h.state.SetReplacementGivenUp(id, h.clock.Now()); err != nil {
+		if err := h.state.SetReplacementGivenUp(id, now); err != nil {
 			h.problem(id, fmt.Errorf("record that it was given up: %w", err))
+		} else if wanted && stalled {
+			h.emit(Event{Kind: EventEvictionWaits, Reason: fmt.Sprintf(
+				"dataset %s is given up as a replacement, because no holder sent anything new at %d feed checks in a row; others go first for %d days",
+				id, tries, replacementPause/(24*time.Hour))})
 		}
-	}
-	if wanted && stalled {
-		h.emit(Event{Kind: EventEvictionWaits, Reason: fmt.Sprintf(
-			"dataset %s is given up as a replacement, because no holder sent anything new at %d feed checks in a row; others go first for %d days",
-			id, tries, replacementPause/(24*time.Hour))})
 	}
 	h.setReplacement("")
 	return true
