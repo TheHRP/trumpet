@@ -135,7 +135,7 @@ Defined in ARCHITECTURE.md under [Post-quantum signatures](ARCHITECTURE.md#post-
 | **Key item** | The DHT item beside the root item that gives a new client the public key files of the operator and the trustees. |
 | **Run** | One or more entries in a row in one segment that share their signature lines. |
 | **Run message** | The short text that a run's signers sign: the hash of the entry before the run and of its last entry. No file holds it. |
-| **Carried file** | A statement file that is too large for a DHT item, cut into pieces for the DHT and joined again by the reader. |
+| **Carried file** | A statement file, or the public key files of the key item, too large for a DHT item, cut into pieces for the DHT and joined again by the reader. |
 | **Carrier item** | A BEP 44 immutable item with one piece of a carried file. |
 | **Unusable slot** | A signer's place in the DHT whose item is correctly signed on the envelope but gives no valid statement, because a carrier is missing or the content is wrong. Enough of them keep a wait open. |
 | **Index-version statement** | The feed key's signed statement of which index torrent is version N. A follower downloads an index only after checking it. |
