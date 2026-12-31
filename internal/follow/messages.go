@@ -91,6 +91,11 @@ type recordMessages struct {
 	items map[string]feed.StatementItem
 	// verified has the items from peers that Follower.Run has yet to store.
 	verified []peerStatement
+	// unapplied is set from when a statement is verified until the follower's
+	// next key set has it. early has the last records by another key that came
+	// meanwhile, because the statement can name that key.
+	unapplied bool
+	early     []receivedMessage
 	// unknown has the last messages whose signer this client had not heard of.
 	// The statement that names the signer can come right behind.
 	unknown []receivedMessage
@@ -243,6 +248,13 @@ func (m *recordMessages) update(set keys.KeySet, held, usable *feed.Record, adop
 	}
 	m.held = held
 	m.payload = payload
+	for _, message := range m.early {
+		select {
+		case m.queue <- message:
+		default:
+		}
+	}
+	m.early = nil
 	var closed [][20]byte
 	for infoHash := range m.swarms {
 		if !slices.Contains(adopted, infoHash) {
@@ -281,6 +293,7 @@ func (m *recordMessages) updateStatements(items map[string]feed.StatementItem, s
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.signers = signers
+	m.unapplied = len(m.verified) > 0
 	for _, item := range items {
 		m.holdItem(item)
 	}
@@ -550,6 +563,7 @@ func (m *recordMessages) checkStatement(message receivedMessage) {
 		peer.passed[item.Signature] = true
 	}
 	m.verified = append(m.verified, peerStatement{item: accepted, at: message.at})
+	m.unapplied = true
 	signal(m.found)
 }
 
@@ -574,6 +588,11 @@ func (m *recordMessages) check(message receivedMessage) {
 		record, err = feed.AcceptRecord(item, m.root, m.feedKey, m.held)
 	}
 	if err != nil {
+		if m.unapplied && errors.Is(err, feed.ErrWrongKey) && !m.staleRecord(item, err) {
+			m.early = append(m.early, message)
+			m.early = m.early[max(0, len(m.early)-maxQueuedMessages):]
+			return
+		}
 		if !m.staleRecord(item, err) {
 			now := m.clock.Now()
 			m.peer(message.peer, now).countInvalid(now)

@@ -284,6 +284,9 @@ func runKeysStatementVeto(args []string, stdout, stderr io.Writer) int {
 	if vetoed.Kind != keys.KindNewOperatorKey && vetoed.Kind != keys.KindNewTrustee {
 		return keysOneLineError(stderr, command, 2, "%s cannot be vetoed; only an operator or trustee replacement can", vetoed.Kind.Name())
 	}
+	if vetoed.Activation == keys.ActivationImmediate {
+		return keysOneLineError(stderr, command, 2, "a replacement with activation immediate cannot be vetoed")
+	}
 	statement, err := keys.NewVetoStatement(vetoed)
 	if err != nil {
 		return keysOneLineError(stderr, command, 2, "%v", err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -226,6 +227,33 @@ func TestSuppliedStatementNeedsItsSignatures(t *testing.T) {
 	}
 }
 
+// Two files of one supplied statement count together, and a held statement can
+// fill a gap in the key history.
+func TestSuppliedCopiesAreMergedAndAGapIsFilled(t *testing.T) {
+	id, source, work, _ := publishForOnlineTest(t)
+	chain := testTrusteeStatementChain(t, id, 2, 3, id.statement)
+	options := id.options(source, work)
+	add := func(name string, statement keys.Statement) {
+		path := filepath.Join(filepath.Dir(source), name)
+		writeTestFile(t, path, statement.Encode(), 0o644)
+		options.KeyStatementPaths = append(options.KeyStatementPaths, path)
+	}
+	add("freeze-1", testFreeze(t, id, 2, id.statement.StatementID(), 1, 2))
+	add("freeze-2", testFreeze(t, id, 2, id.statement.StatementID(), 2, 3))
+	add("third", chain[1])
+	if result, err := Run(context.Background(), options); err != nil || result.NewStatements != 2 {
+		t.Fatalf("Run = %+v, %v", result, err)
+	}
+	saveTestItem(t, work, chain[0], 1, 5, false)
+	if result, err := Run(context.Background(), id.options(source, work)); err != nil || result.NewStatements != 1 {
+		t.Fatalf("Run = %+v, %v; want the statement that fills the gap", result, err)
+	}
+	verified := verifyWorkIndex(t, work, idAddress(t, id))
+	if n := len(verified.KeySet.KeyHistoryStatements); n != 3 {
+		t.Fatalf("the key history has %d statements, want 3", n)
+	}
+}
+
 // An items folder that cannot be read is reported, and the items beside it
 // still go into the index.
 func TestUnreadableItemsFolderDoesNotStopPublish(t *testing.T) {
@@ -233,13 +261,21 @@ func TestUnreadableItemsFolderDoesNotStopPublish(t *testing.T) {
 	writeTestFile(t, filepath.Join(work, statementItemsDir), nil, 0o600)
 	freeze := testFreeze(t, id, 2, id.statement.StatementID(), 1, 2, 3)
 	saveTestItem(t, work, freeze, 1, 5, false)
+	// A freeze under the kind code of a veto.
+	salt := append(append([]byte(feed.StatementSaltPrefix), rootHash(id)...), 5)
+	bad := feed.Item{Salt: salt, Sequence: 1, Value: feed.EncodeStatementValue(freeze.Encode())}
+	copy(bad.Key[:], testKey(t, 1).PublicKey())
+	copy(bad.Signature[:], testKey(t, 1).Sign(swarm.SigningBytes(salt, 1, bad.Value)))
+	if err := feed.SaveItem(filepath.Join(work, "bad"+statementItemSuffix), bad); err != nil {
+		t.Fatal(err)
+	}
 	var stderr bytes.Buffer
 	options := id.options(source, work)
 	options.Stderr = &stderr
 	if _, err := Run(context.Background(), options); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stderr.String(), "warning: read key-statement items") || !slices.Contains(indexStatementIDs(t, work, id), freeze.StatementID()) {
+	if !strings.Contains(stderr.String(), "warning: read key-statement items") || !strings.Contains(stderr.String(), "bad"+statementItemSuffix) || !slices.Contains(indexStatementIDs(t, work, id), freeze.StatementID()) {
 		t.Fatalf("the freeze is not in the index, or nothing was reported:\n%s", stderr.String())
 	}
 }
@@ -294,6 +330,19 @@ func TestPutItemsAndPutThemAgain(t *testing.T) {
 	}
 	if stdout, err := put("", paths...); err != nil || strings.Count(stdout, freeze.StatementID()) != 3 || stored(dht) != 4 {
 		t.Fatalf("PutItems = %v, %d items stored\n%s", err, stored(dht), stdout)
+	}
+
+	// Of two items for one slot the newest is put, whatever the order.
+	older := filepath.Join(base, "older")
+	if err := os.Mkdir(older, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	olderPath := saveTestItem(t, older, freeze, 1, 4, false)
+	if stdout, err := put("", paths[1], olderPath); err != nil || !strings.Contains(stdout, "skipped "+olderPath) {
+		t.Fatalf("PutItems = %v\n%s", err, stdout)
+	}
+	if stdout, err := put("", olderPath, paths[1]); err != nil || !strings.Contains(stdout, "skipped "+olderPath) {
+		t.Fatalf("PutItems = %v\n%s", err, stdout)
 	}
 
 	// One bad file stops everything, and so does another feed's work directory.

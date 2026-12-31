@@ -121,7 +121,13 @@ func TestVetoStatement(t *testing.T) {
 		t.Fatalf("transport sequence = %d, want 101", got)
 	}
 
+	immediate := filepath.Join(f.dir, "immediate")
+	if code, _, stderr := toot23Run(t, "keys", "statement", "operator", "--root", f.rootPath, "--sequence", "2", "--previous", previous,
+		"--new", f.trustees[0].public, "--activation", "immediate", "--out", immediate); code != 0 {
+		t.Fatal(stderr)
+	}
 	for _, args := range [][]string{
+		{"veto", "--statement", immediate, "--out", filepath.Join(f.dir, "x")},
 		{"veto", "--statement", f.statement, "--out", filepath.Join(f.dir, "x")},
 		{"veto", "--out", filepath.Join(f.dir, "x")},
 		{"freeze", "--root", f.rootPath, "--out", filepath.Join(f.dir, "x")},

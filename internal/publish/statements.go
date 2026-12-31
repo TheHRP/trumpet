@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,9 +65,14 @@ func statementItemPaths(work *WorkDir) ([]string, error) {
 func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet, stderr io.Writer) ([]feed.StatementItem, error) {
 	paths, pathsErr := statementItemPaths(work)
 	signers := feed.SignersOf(root, set)
+	rootHash := root.RootHash()
+	salt := append([]byte(feed.StatementSaltPrefix), rootHash[:]...)
 	var items []feed.StatementItem
 	for _, path := range paths {
 		item, err := feed.LoadItem(path)
+		if err == nil && !bytes.HasPrefix(item.Salt, salt) {
+			continue
+		}
 		var accepted feed.StatementItem
 		if err == nil {
 			accepted, err = feed.AcceptStatementItem(item, root.RootHash(), signers)
@@ -73,7 +80,6 @@ func workStatementItems(work *WorkDir, root keys.RootStatement, set keys.KeySet,
 		switch {
 		case err == nil:
 			items = append(items, accepted)
-		case errors.Is(err, feed.ErrWrongSalt), errors.Is(err, feed.ErrStatementFeed):
 		case stderr != nil:
 			fmt.Fprintf(stderr, "trumpet publish: %s: %v\n", filepath.Base(path), err)
 		}
@@ -150,8 +156,10 @@ func heldStatements(work *WorkDir, root keys.RootStatement, carried []keys.State
 		if statement.Kind.Known() && !statement.Kind.Side() {
 			trial := append(observed[:len(observed):len(observed)], keys.ObservedStatement{Statement: statement, FirstSeen: now})
 			next := keys.ResolveKeySet(root, trial, now)
-			last := len(next.KeyHistoryStatements) - 1
-			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || last < 0 || next.KeyHistoryStatements[last].StatementID() != statement.StatementID() {
+			inHistory := slices.ContainsFunc(next.KeyHistoryStatements, func(link keys.Statement) bool {
+				return link.StatementID() == statement.StatementID()
+			})
+			if rivals[place{statement.Previous, statement.Sequence}] > 1 || next.Forked || !inHistory {
 				fmt.Fprintf(stderr, "trumpet publish: %s %s is not in the index yet: it is not the one statement that extends the key history\n", statement.Kind.Name(), statement.StatementID())
 				continue
 			}
@@ -196,12 +204,14 @@ type PutItemsOptions struct {
 // PutItems puts ready-made key-statement items into the DHT. It needs no
 // private key and no feed address, so any machine can run it. Nothing is put
 // unless every file is a complete item whose signer signed the statement in it;
-// followers decide whether that signer counts.
+// followers decide whether that signer counts. Of several items for one DHT slot
+// only the newest is put.
 func PutItems(ctx context.Context, options PutItemsOptions) error {
 	if len(options.Paths) == 0 {
 		return errors.New("publish: --put-item requires at least one item file")
 	}
 	items := make([]feed.StatementItem, 0, len(options.Paths))
+	newest := make(map[string]feed.Item)
 	for _, path := range options.Paths {
 		item, err := feed.LoadItem(path)
 		if err != nil {
@@ -217,6 +227,14 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 			return fmt.Errorf("publish: item %q: %w", path, err)
 		}
 		items = append(items, accepted)
+		slot := string(item.Key[:]) + string(item.Salt)
+		held, ok := newest[slot]
+		if ok && held.Sequence == item.Sequence && !bytes.Equal(held.Value, item.Value) {
+			return fmt.Errorf("publish: item %q: another item of this signer and kind has the same transport sequence %d", path, item.Sequence)
+		}
+		if !ok || item.Sequence > held.Sequence {
+			newest[slot] = item
+		}
 	}
 	if options.WorkDir != "" {
 		if err := keepItems(options.WorkDir, items); err != nil {
@@ -234,7 +252,14 @@ func PutItems(ctx context.Context, options PutItemsOptions) error {
 	}
 	var errs []error
 	for i, item := range items {
+		if newest[string(item.Item.Key[:])+string(item.Item.Salt)].Sequence > item.Item.Sequence {
+			fmt.Fprintf(options.Stdout, "skipped %s: a newer item of this signer and kind is given too\n", options.Paths[i])
+			continue
+		}
 		if err := feed.PutStatementItem(ctx, timedDHT{DHT: client, clock: clock}, item.Item); err != nil {
+			if ctx.Err() != nil && len(errs) > 0 {
+				break // the interrupt must not hide what failed before it
+			}
 			errs = append(errs, fmt.Errorf("publish: put %q: %w", options.Paths[i], err))
 			continue
 		}
@@ -275,7 +300,7 @@ func keepItems(path string, items []feed.StatementItem) error {
 			return fmt.Errorf("publish: keep item: %w", err)
 		}
 	}
-	return nil
+	return errors.Join(syncDirectory(dir), syncDirectory(work.Root))
 }
 
 func keepItem(dir, name string, item feed.Item) error {

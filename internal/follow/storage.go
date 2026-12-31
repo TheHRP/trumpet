@@ -822,12 +822,13 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 	}
 	signers := feed.SignersOf(f.root, sets...)
 	statements = slices.Clone(statements)
+	var passed []feed.StatementItem
 	for _, item := range items {
 		accepted, err := feed.AcceptStatementItem(item.Item, f.address.RootHash, signers)
 		if err != nil {
 			continue
 		}
-		f.holdStatementItem(accepted)
+		passed = append(passed, accepted)
 		statements = append(statements, accepted.Statement)
 	}
 	for _, statement := range statements {
@@ -840,6 +841,9 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 		if merged := f.rememberStatement(statement); !known || len(merged.Signatures) > len(held.Signatures) {
 			f.unsavedStatements[id] = true
 		}
+	}
+	for _, item := range passed {
+		f.holdStatementItem(item, now)
 	}
 	for id := range f.unsavedStatements {
 		if err := f.opts.Store.SaveKeyStatement(f.storeAddress, id, f.statements[id].Encode()); err != nil {
@@ -861,18 +865,40 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 
 // holdStatementItem keeps the newest verified item of each target, in memory
 // and in a cache on disk. An equal sequence with another value is a conflict,
-// which arrival order must not settle.
-func (f *Follower) holdStatementItem(item feed.StatementItem) {
+// which arrival order must not settle. An item outside the key history never
+// takes the place of one inside it, which has to be re-put. The statements of
+// both are remembered before.
+func (f *Follower) holdStatementItem(item feed.StatementItem, now time.Time) {
 	key := statementItemKey(item.Item)
-	if held, ok := f.statementItems[key]; ok && held.Item.Sequence >= item.Item.Sequence {
+	path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key)
+	if err != nil {
 		return
 	}
-	f.statementItems[key] = item
-	if path, err := f.opts.Store.KeyStatementItemPath(f.storeAddress, key); err == nil {
-		if err := f.opts.Store.MakeDir(filepath.Dir(path)); err == nil {
-			_ = feed.SaveItem(path, item.Item)
+	if held, ok := f.statementItems[key]; ok {
+		if sameItem(held.Item, item.Item) {
+			if _, err := os.Lstat(path); err == nil {
+				return // else an earlier write failed
+			}
+		} else if held.Item.Sequence >= item.Item.Sequence || f.leavesHistory(held.Statement, item.Statement, now) {
+			return
 		}
 	}
+	f.statementItems[key] = item
+	err = f.opts.Store.MakeDir(filepath.Dir(path))
+	if err == nil {
+		err = feed.SaveItem(path, item.Item)
+	}
+	f.emitUpkeep("store a key-statement item", err)
+}
+
+// leavesHistory reports whether held is part of the key history and next, a
+// statement of the same kind, is not.
+func (f *Follower) leavesHistory(held, next keys.Statement, now time.Time) bool {
+	if next.Kind.Side() || !next.Kind.Known() || held.StatementID() == next.StatementID() {
+		return false
+	}
+	history := keys.ResolveKeySet(f.root, f.heldObserved(), now).KeyHistoryStatements
+	return hasStatementID(history, held.StatementID()) && !hasStatementID(history, next.StatementID())
 }
 
 type metadataClient interface {

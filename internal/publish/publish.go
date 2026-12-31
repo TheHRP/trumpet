@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -449,7 +450,7 @@ func (r *publishRun) loadIdentity() error {
 	}
 
 	var supplied []keys.Statement
-	seenStatements := make(map[string]bool)
+	seenStatements := make(map[string]int)
 	for _, path := range r.options.KeyStatementPaths {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -464,10 +465,18 @@ func (r *publishRun) loadIdentity() error {
 			return fmt.Errorf("publish: key statement %q is invalid", path)
 		}
 		name := index.KeyStatementFileName(statement.Sequence, id)
-		if seenStatements[name] {
+		if i, seen := seenStatements[name]; seen {
+			// Another copy of one statement can have other signature lines.
+			for _, line := range statement.Signatures {
+				if !slices.ContainsFunc(supplied[i].Signatures, func(have keys.Signature) bool {
+					return bytes.Equal(have.Signer, line.Signer) && bytes.Equal(have.Bytes, line.Bytes)
+				}) {
+					supplied[i].Signatures = append(supplied[i].Signatures, line)
+				}
+			}
 			continue
 		}
-		seenStatements[name] = true
+		seenStatements[name] = len(supplied)
 		supplied = append(supplied, statement)
 	}
 

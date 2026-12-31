@@ -173,11 +173,33 @@ func TestFreezeReachesFollowersByDHTAndByPeer(t *testing.T) {
 }
 
 // The items lapse from the DHT, and one follower brings them back.
-func TestHeldFreezeIsPutAgain(t *testing.T) {
+func TestHeldItemsArePutAgain(t *testing.T) {
+	for _, kind := range []keys.StatementKind{keys.KindFreeze, keys.KindVeto, "future-kind"} {
+		t.Run(string(kind), func(t *testing.T) { testHeldItemIsPutAgain(t, kind) })
+	}
+}
+
+func testHeldItemIsPutAgain(t *testing.T, kind keys.StatementKind) {
 	f := newFixture(t)
 	f.adoptOne(t)
 	freeze := f.freeze(t)
 	item := signedItem(t, freeze, f.trustees[0], 5)
+	switch kind {
+	case keys.KindVeto:
+		veto, err := keys.NewVetoStatement(f.statement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		freeze = veto.AddSignature(f.operator)
+		item = signedItem(t, freeze, f.operator, 5)
+	case "future-kind":
+		// No lookup asks for a kind it does not know, so a peer brings it.
+		freeze = f.unknownKind(t, f.trustees[1])
+		item = f.rawItem(freeze, 9, f.trustees[1], 5)
+		if err := f.follow.acceptStatements([]feed.StatementItem{{Item: item}}, nil, f.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.putStatement(t, item)
 	mustCheck(t, f.follow)
 	seen := f.clock.Now()
@@ -260,9 +282,42 @@ func TestFailedStatementWriteIsRetried(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	f.dht.LoseAll()
 	follower, _ := f.restart(t)
-	mustCheck(t, follower)
+	_, _ = follower.CheckOnce(context.Background())
 	f.requireStored(t, follower, freeze, seen)
+}
+
+// An operator item that does not fit the key history, with a later transport
+// sequence, does not stop the one that does from being kept and put.
+func TestItemOutsideHistoryDoesNotTakeTheSlot(t *testing.T) {
+	f := newFixture(t)
+	f.adoptOne(t)
+	stray, err := keys.NewFeedKeyStatement(f.root.StatementID(), 2, f.root.StatementID(), f.trustees[0].PublicKey(), f.root.StatementID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray = stray.AddSignature(f.operator)
+	item := signedItem(t, stray, f.operator, 50)
+	target := statementItemKey(item)
+	path, err := f.store.KeyStatementItemPath(f.follow.storeAddress, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An item file whose write failed is written again.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	mustCheck(t, f.follow)
+	f.putStatement(t, item)
+	mustCheck(t, f.follow)
+	if _, held := f.follow.statements[stray.StatementID()]; !held {
+		t.Fatal("the stray statement was not stored")
+	}
+	saved, err := feed.LoadItem(path)
+	if err != nil || !sameItem(saved, f.follow.statementItems[target].Item) || f.follow.statementItems[target].Statement.StatementID() != f.statement.StatementID() {
+		t.Fatalf("the slot has transport sequence %d, %v; want the item of the key history", saved.Sequence, err)
+	}
 }
 
 // A freeze by a trustee this client has not heard of is checked again once the
@@ -293,6 +348,35 @@ func TestStatementByANewSignerIsCheckedAgain(t *testing.T) {
 	}
 	if stored := m.takeStatements(); len(stored) != 3 {
 		t.Fatalf("%d statements wait to be stored, want 3", len(stored))
+	}
+}
+
+// A record by the new feed key that comes right behind the statement that names
+// it waits for that statement, and is not a strike.
+func TestRecordByANewKeyFromAPeerWaitsForItsStatement(t *testing.T) {
+	f := newFixture(t)
+	first, _, _ := f.adoptOne(t)
+	m := &messageFixture{f: f, recordMessages: newRecordMessages(f.client, f.clock, f.address.RootHash)}
+	f.follow.messages = m.recordMessages
+	f.follow.syncMessages()
+	newKey, rotation := f.putRotation(first.Hash())
+	if !m.deliverStatement("p", statementPayload(t, signedItem(t, rotation, f.operator, 2))) ||
+		!m.deliver("p", encodeRecord(t, m.record(t, 2, 9, newKey))) {
+		t.Fatal("a message was not checked")
+	}
+	if candidate, _ := m.newest(); candidate != nil || m.invalidCount("p") != 0 {
+		t.Fatalf("candidate %v and %d strikes before the statement is applied", candidate, m.invalidCount("p"))
+	}
+	f.follow.checkPeerRecord(context.Background(), m.recordMessages)
+	m.check(<-m.queue)
+	if candidate, _ := m.newest(); candidate == nil || m.invalidCount("p") != 0 {
+		t.Fatalf("candidate %v and %d strikes, want the record", candidate, m.invalidCount("p"))
+	}
+	// Later, a record by an unknown key is a strike again.
+	f.clock.Advance(2 * RecordMessageInterval)
+	m.deliver("p", encodeRecord(t, m.record(t, 3, 9, f.trustees[0])))
+	if m.invalidCount("p") != 1 {
+		t.Fatalf("%d strikes, want 1", m.invalidCount("p"))
 	}
 }
 
