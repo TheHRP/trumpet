@@ -606,7 +606,7 @@ func (r *appendRun) noEffect(position int) string {
 		return "a freeze of its key has a cutoff that is not in this log"
 	case status.Entry.Kind == index.KindVoid:
 		for _, target := range log.EntryInfo {
-			if target.Hash == status.Entry.Target && target.Frozen {
+			if target.Hash == status.Entry.Target && target.Frozen && target.Entry.Kind != index.KindAdd {
 				return "a freeze already ignores the entry it voids"
 			}
 		}
@@ -615,8 +615,8 @@ func (r *appendRun) noEffect(position int) string {
 			return "a freeze already ignores the add of its dataset"
 		}
 	}
-	// A delete of a dataset that only a frozen key added still counts, for the
-	// clients that have a copy.
+	// A delete of a dataset that only a frozen key added, or a void of that add, still
+	// counts for the clients that have a copy.
 	return ""
 }
 

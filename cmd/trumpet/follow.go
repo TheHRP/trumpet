@@ -511,7 +511,7 @@ func printFreeze(report follow.FreezeReport, stdout io.Writer) {
 			role, keys.EncodePublicKey(freeze.Key), freeze.After, freeze.StatementID)
 	}
 	if report.CutoffMissing {
-		fmt.Fprintln(&b, "FREEZE: the index held here does not have that entry, so entries from before the freeze keep their effect for now, and no quarantine that rests on the key ends")
+		fmt.Fprintln(&b, "FREEZE: the index held here does not have that entry, so entries that this client had before the freeze keep their effect for now, newer ones wait, and no quarantine that rests on the key ends")
 	}
 	fmt.Fprintf(&b, "FREEZE: entries now ignored: %d; datasets with another status: %d; a freeze erases nothing\n", report.Ignored, len(report.Changed))
 	status := func(status index.DatasetStatus) string {

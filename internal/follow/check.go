@@ -54,6 +54,7 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	now := f.now()
 	result := Result{Address: f.address, RootID: f.address.RootStatementID(), RootStatementID: f.address.RootStatementID(), FeedID: f.address.RootStatementID(), Now: now}
 	var checkErr error
+	freezes := len(f.reportedFreezes)
 	if elapsed := now.Sub(f.heldChecked); f.hasHeld && f.seeded && (elapsed < 0 || elapsed >= SelfCheckCycle) {
 		// The index is served meanwhile, also after an error that proves nothing.
 		switch err := f.verifyPieces(ctx, f.heldInfoHash); {
@@ -101,7 +102,6 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 
 	// 1. Bootstrap or refresh the key set. A missing root-item cache is not
 	// allowed to block this when the verified root is already held.
-	freezes := len(f.reportedFreezes)
 	if err := f.refreshKeys(ctx, now); err != nil {
 		checkErr = errors.Join(checkErr, err)
 	}

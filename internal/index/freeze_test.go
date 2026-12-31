@@ -250,3 +250,80 @@ func TestAForkAdoptsAFreeze(t *testing.T) {
 		}
 	}
 }
+
+// The operator's key is stolen, and the thief names a feed key and adds with it. The
+// fork adopts the freeze that takes this back, and still knows whose add it was.
+func TestAForkOfAFeedWithACutFeedKey(t *testing.T) {
+	old, entries := oldTenEntries(t)
+	first := old.statements[0]
+	thief := forkKey(t, "thief")
+	stolen, err := keys.NewFeedKeyStatement(old.root.StatementID(), 2, first.StatementID(), thief.PublicKey(), entries[3].Hash())
+	forkCheck(t, err)
+	stolen, err = stolen.AddSignatureChecked(old.operator)
+	forkCheck(t, err)
+	junk := addEntry(t, entries[3].Hash(), 7, thief)
+	log := append(slices.Clone(entries[:4]), junk)
+	freeze := func(feedKey ed25519.PublicKey, feedAfter string, operator ed25519.PublicKey, operatorAfter string, sequence uint64, previous string) keys.Statement {
+		t.Helper()
+		statement, err := keys.NewFreezeStatement(old.root.StatementID(), sequence, previous, feedKey, feedAfter, operator, operatorAfter)
+		forkCheck(t, err)
+		for _, seed := range []string{trustee1SeedHex, trustee2SeedHex, trustee3SeedHex} {
+			statement, err = statement.AddSignatureChecked(testKey(t, seed))
+			forkCheck(t, err)
+		}
+		return statement
+	}
+	cut := freeze(nil, "", old.operator.PublicKey(), entries[3].Hash(), 2, first.StatementID())
+	// It hangs from the cut statement, the only one that names the thief's key.
+	hung := freeze(thief.PublicKey(), old.root.StatementID(), nil, "", 3, stolen.StatementID())
+	late := freeze(nil, "", old.operator.PublicKey(), junk.Hash(), 2, first.StatementID())
+	for _, test := range []struct {
+		name       string
+		statements []keys.Statement
+		cutoff     string
+		adopted    int
+	}{
+		{"with its freeze", []keys.Statement{first, stolen, cut}, junk.Hash(), 3},
+		{"with a freeze that hangs from it", []keys.Statement{first, stolen, cut, hung}, junk.Hash(), 4},
+		{"without the later freeze", []keys.Statement{first, stolen, late, hung}, entries[3].Hash(), 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			feed := old
+			feed.dir, feed.statements = t.TempDir(), test.statements
+			feed.write(t, [][]Entry{log})
+			if rows := FrozenDatasets(feed.verify(t).Log); len(rows) != 1 || rows[0].DatasetID != junk.DatasetID {
+				t.Fatalf("the old feed has frozen datasets %+v", rows)
+			}
+			fork, _ := newFork(t, "fork", feed.dir, test.cutoff)
+			verified := fork.verify(t)
+			if got := len(verified.Adopted[0].Statements); got != test.adopted {
+				t.Errorf("%d statements are adopted, want %d", got, test.adopted)
+			}
+			frozen := 0
+			if test.cutoff == junk.Hash() {
+				frozen = 1
+			}
+			if rows := FrozenDatasets(verified.Log); len(rows) != frozen {
+				t.Errorf("the fork has frozen datasets %+v, want %d", rows, frozen)
+			}
+		})
+	}
+}
+
+// A fork's own freeze can count from the very start of the log it adopted.
+func TestAForksFreezeFromTheStart(t *testing.T) {
+	old, entries := oldTenEntries(t)
+	fork, _ := newFork(t, "fork", old.dir, entries[9].Hash())
+	freeze, err := keys.NewFreezeStatement(fork.root.StatementID(), 2, fork.statements[0].StatementID(), fork.feedKey.PublicKey(), old.root.StatementID(), nil, "")
+	forkCheck(t, err)
+	for _, number := range []string{"1", "2", "3"} {
+		freeze, err = freeze.AddSignatureChecked(forkKey(t, "fork trustee "+number))
+		forkCheck(t, err)
+	}
+	log := fork.verify(t).Log
+	set := resolveWith(t, fork.root, fork.statements[0], freeze)
+	forkCheck(t, VerifyAuthorization(&log, set))
+	if len(log.UnplacedFreezes) != 0 {
+		t.Fatal("the cutoff has no place")
+	}
+}

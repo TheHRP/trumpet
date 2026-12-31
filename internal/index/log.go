@@ -154,6 +154,8 @@ type Log struct {
 	locations []entryLocation
 	// earlier has the entries before this stretch of a fork's log.
 	earlier []entryLocation
+	// start is the StartingHash of the whole log, in a stretch of a fork's log.
+	start string
 	// startsAtEntry means StartingHash is an entry of an older stretch of the
 	// same log, as after a fork's cutoff, and not a root Statement ID.
 	startsAtEntry bool
@@ -640,8 +642,9 @@ func authorizeLogEntries(log *Log, set keys.KeySet) error {
 			status.Ignored = true
 			status.Reason = reason
 			// A freeze of the operator key also takes back the feed keys it named later.
-			status.Frozen = entry.Kind == KindAdd && slices.ContainsFunc(cut, func(key ed25519.PublicKey) bool {
-				return slices.ContainsFunc(entry.Signers(), func(signer ed25519.PublicKey) bool { return publicKeyBytesEqual(signer, key) })
+			signers := entry.Signers()
+			status.Frozen = entry.Kind == KindAdd && len(signers) == 1 && slices.ContainsFunc(cut, func(key ed25519.PublicKey) bool {
+				return publicKeyBytesEqual(signers[0], key)
 			})
 		}
 		if status.Ignored {
@@ -687,7 +690,7 @@ func (l *Log) placeFreezes(freezes []keys.KeyFreeze) []placedFreeze {
 	if len(freezes) == 0 {
 		return nil
 	}
-	positions := map[string]int{l.StartingHash: 0}
+	positions := map[string]int{l.StartingHash: 0, l.start: 0}
 	for _, location := range l.earlier {
 		positions[location.hash] = 0
 	}

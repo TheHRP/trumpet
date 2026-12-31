@@ -883,7 +883,12 @@ func (f *Follower) acceptStatements(items []feed.StatementItem, statements []key
 	}
 	// Every held statement, so that one whose time was lost gets a new one.
 	unseen := make(map[store.FirstSeenKey]time.Time)
-	for id := range f.statements {
+	for id, statement := range f.statements {
+		if _, err := statement.Authorize(f.root.OperatorKey, f.root.TrusteeKeys); err != nil && statement.Kind == keys.KindFreeze {
+			// Entries seen before a freeze counts keep their effect while its cutoff is
+			// missing, so its time is when it has enough signatures.
+			continue
+		}
 		key := statementFirstSeenKey(id)
 		if _, seen := f.firstSeen[key]; !seen {
 			unseen[key] = now

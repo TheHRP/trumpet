@@ -113,6 +113,18 @@ func (f *Follower) shareFreezes(verification *index.DirectoryVerification) error
 		}
 		f.resolveHeld()
 	}
+	lacks := func(set keys.KeySet) func(keys.KeyFreeze) bool {
+		return func(freeze keys.KeyFreeze) bool {
+			return !slices.ContainsFunc(set.Freezes, func(held keys.KeyFreeze) bool { return held.StatementID == freeze.StatementID })
+		}
+	}
+	if slices.ContainsFunc(verification.KeySet.Freezes, lacks(f.keySet)) {
+		// It hangs from a key statement that only this index has.
+		if err := f.acceptStatements(nil, verification.KeyStatements, now, verification.KeySet); err != nil {
+			return err
+		}
+		f.resolveHeld()
+	}
 	observed := slices.DeleteFunc(f.heldObserved(), func(held keys.ObservedStatement) bool { return held.Statement.Kind != keys.KindFreeze })
 	if len(observed) == 0 {
 		return nil
@@ -121,13 +133,22 @@ func (f *Follower) shareFreezes(verification *index.DirectoryVerification) error
 		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: now})
 	}
 	if set := keys.ResolveKeySet(verification.Root, observed, now); set.OK() {
+		// The index can lack the key statement that a held freeze hangs from.
+		freezes := slices.Clone(set.Freezes)
+		for _, freeze := range f.keySet.Freezes {
+			if lacks(set)(freeze) {
+				freezes = append(freezes, freeze)
+			}
+		}
+		set = set.WithFreezes(freezes)
 		verification.KeySet, verification.Keys = set, set
 	}
 	return nil
 }
 
 // ignoreNewEntries applies the rule for a freeze whose cutoff is not in log: an
-// entry by its key counts only if this client saw it no later than the freeze.
+// entry by its key counts only if this client saw it no later than the freeze with
+// enough signatures.
 func (f *Follower) ignoreNewEntries(log *index.Log) {
 	if len(log.UnplacedFreezes) == 0 {
 		return

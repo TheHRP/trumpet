@@ -221,7 +221,7 @@ func TestAFreezeKeepsAStagedReplacement(t *testing.T) {
 	t.Parallel()
 	frozen := func(v *volunteer, f *holdFixture, id string) {
 		f.datasets[slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == id })].Status = index.StatusRetired
-		v.holder.check(context.Background(), heldLog{datasets: f.datasets, frozen: map[string]bool{id: true}, checked: f.clock.Now(), outdated: func() bool { return false }})
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, frozen: map[string]bool{id: true}, checked: f.clock.Now(), outdated: func() bool { return false }, maybeOutdated: func() bool { return false }})
 		v.settle()
 	}
 	t.Run("partial", func(t *testing.T) {
@@ -250,7 +250,7 @@ func TestAFreezeKeepsAStagedReplacement(t *testing.T) {
 		f, v, _, better := stagedReplacement(t)
 		f.datasets[slices.IndexFunc(f.datasets, func(d index.Dataset) bool { return d.DatasetID == better.DatasetID })].Status = index.StatusRetired
 		no := func() bool { return false }
-		v.holder.check(context.Background(), heldLog{datasets: f.datasets, checked: f.clock.Now(), outdated: no, rekeyed: func() bool { return true }})
+		v.holder.check(context.Background(), heldLog{datasets: f.datasets, checked: f.clock.Now(), outdated: no, maybeOutdated: no, rekeyed: func() bool { return true }})
 		v.settle()
 		if !slices.Contains(v.folders(), better.DatasetID) || v.holder.state.Replacement("feed") != better.DatasetID {
 			t.Errorf("on disk %v, staged %q", v.folders(), v.holder.state.Replacement("feed"))
@@ -590,6 +590,104 @@ func TestAMissingCutoffIgnoresOnlyNewEntries(t *testing.T) {
 	follower, _ := f.restart(t)
 	mustCheck(t, follower)
 	check(follower)
+}
+
+// A freeze counts from its third signature. A delete that arrived between the second
+// and the third had its effect by then, and keeps it.
+func TestADeleteBeforeTheLastSignatureKeepsItsEffect(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, entries), 1)
+	f.putFreeze(f.freezeAfter("", absentCutoff, 2))
+	mustCheck(t, f.follow)
+	f.clock.Advance(time.Hour)
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	f.publish(f.versionDir(2), f.log(t, entries, []index.Entry{deleted}), 2)
+	mustCheck(t, f.follow)
+	f.clock.Advance(time.Hour)
+	f.putStatement(t, signedItem(t, f.freezeAfter("", absentCutoff, 3), f.trustees[2], 1))
+	mustCheck(t, f.follow)
+	if got := statusOf(t, f.follow, entries[0].DatasetID); len(f.follow.keySet.Freezes) != 1 || got != index.StatusDeleted {
+		t.Fatalf("%d freezes, and the dataset is %q", len(f.follow.keySet.Freezes), got)
+	}
+}
+
+// The freeze hangs from a key statement that only the refused index has.
+func TestAFreezeInARefusedIndexBringsItsKeyStatement(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	held := f.publish(f.versionDir(1), f.log(t, entries[:1]), 1)
+	mustCheck(t, f.follow)
+	next, second := f.rotation(entries[0].Hash())
+	freeze, err := keys.NewFreezeStatement(f.root.StatementID(), 3, second.StatementID(), next.PublicKey(), entries[0].Hash(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		freeze = freeze.AddSignature(trustee)
+	}
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	f.publishIndex(f.versionDir(2), []keys.Statement{f.statement, second, freeze}, f.log(t, entries[:1]), 2, f.feedKey)
+	if _, err := f.follow.CheckOnce(context.Background()); !errors.Is(err, ErrCandidateRejected) {
+		t.Fatalf("CheckOnce = %v, want a refusal", err)
+	}
+	check := func(follower *Follower) {
+		t.Helper()
+		requireHeld(t, follower, held)
+		if len(follower.keySet.Freezes) != 1 || follower.keySet.HasFeedKey() {
+			t.Fatalf("%d freezes, feed key %s", len(follower.keySet.Freezes), follower.keySet.FeedKeyStatus())
+		}
+	}
+	check(f.follow)
+	follower, _ := f.restart(t)
+	mustCheck(t, follower)
+	check(follower)
+}
+
+// An index can lack the cut key statement that a held freeze hangs from. The freeze
+// still counts for it.
+func TestAnIndexWithoutTheStatementAFreezeHangsFrom(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, entries), 1)
+	mustCheck(t, f.follow)
+	_, second := f.rotation(entries[1].Hash())
+	cuts := f.freezeAfter("", entries[1].Hash(), 3)
+	feedKey, err := keys.NewFreezeStatement(f.root.StatementID(), 3, second.StatementID(), f.feedKey.PublicKey(), entries[0].Hash(), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		feedKey = feedKey.AddSignature(trustee)
+	}
+	if err := f.follow.acceptStatements(nil, []keys.Statement{second, cuts}, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.follow.resolveHeld()
+	if err := f.follow.acceptStatements(nil, []keys.Statement{feedKey}, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.follow.resolveHeld()
+	verification, err := index.VerifyDirectory(f.address, f.versionDir(1), f.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.follow.shareFreezes(&verification); err != nil {
+		t.Fatal(err)
+	}
+	if len(verification.KeySet.Freezes) != 2 || verification.KeySet.HasFeedKey() {
+		t.Fatalf("%d freezes, feed key %s", len(verification.KeySet.Freezes), verification.KeySet.FeedKeyStatus())
+	}
+}
+
+// After a start the held freeze goes to the hold step before the check goes on.
+func TestAFreezeFoundAtTheStartEndsTheFirstCheck(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	f.putFreeze(f.freezeAfter("", entries[1].Hash(), 3))
+	mustCheck(t, f.follow)
+	follower, _ := f.restart(t)
+	follower.following = true
+	if first, second := mustCheck(t, follower), mustCheck(t, follower); !first.again || second.again {
+		t.Fatalf("again = %v, then %v", first.again, second.again)
+	}
 }
 
 // A delete that waits for a cutoff starts its 30 days when the cutoff arrives and

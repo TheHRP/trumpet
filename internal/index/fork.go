@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -150,8 +151,7 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 			}
 		}
 		if old.KeySet.Cuts(statement) {
-			// It has no effect in the old feed, and the fork may leave the freeze out.
-			left = true
+			left = true // see below
 			continue
 		}
 		switch {
@@ -181,6 +181,8 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 		}
 		return nil, refuse(statement, "this release does not apply this kind")
 	}
+	var counts []keys.KeyFreeze
+	var freezes []keys.Statement
 	for _, freeze := range freezeStatements(old.KeySet) {
 		before, after := 0, 0
 		for _, named := range old.KeySet.Freezes {
@@ -202,7 +204,26 @@ func adoptableStatements(old DirectoryVerification, positions map[string]int, en
 			continue // it changes nothing up to the cutoff
 		case after > 0:
 			return nil, refuse(freeze, "it has one cutoff before the fork's cutoff and one after it")
-		case freeze.Previous != old.Root.StatementID() && !slices.ContainsFunc(adopted, func(link keys.Statement) bool { return link.StatementID() == freeze.Previous }):
+		}
+		freezes = append(freezes, freeze)
+		for _, named := range old.KeySet.Freezes {
+			if named.StatementID == freeze.StatementID() {
+				counts = append(counts, named)
+			}
+		}
+	}
+	// A new-feed-key that an adopted freeze cut goes with it, without effect, so that
+	// the adds under its key still count as frozen. Any other cut one stays out.
+	for _, ignored := range old.KeySet.Ignored {
+		if ignored.Authorized && (keys.KeySet{Freezes: counts}).Cuts(ignored.Statement) && positions[statementAnchor(ignored.Statement)] <= end {
+			adopted = append(adopted, ignored.Statement)
+		}
+	}
+	for _, freeze := range freezes {
+		if freeze.Previous != old.Root.StatementID() && !slices.ContainsFunc(adopted, func(link keys.Statement) bool { return link.StatementID() == freeze.Previous }) {
+			if freeze.Operator == nil && !slices.ContainsFunc(adopted, func(link keys.Statement) bool { return bytes.Equal(link.FeedKey, freeze.FeedKey) }) {
+				continue // the fork does not know the key it freezes
+			}
 			return nil, refuse(freeze, "it counts before the cutoff but hangs from a statement that is not adopted")
 		}
 		adopted = append(adopted, freeze)
@@ -432,6 +453,7 @@ func (l *Log) authorizeStretch(base, end int, set keys.KeySet) error {
 		Entries:       l.Entries[base:end],
 		locations:     l.locations[base:end],
 		earlier:       l.locations[:base],
+		start:         l.StartingHash,
 		startsAtEntry: base > 0,
 	}
 	if base > 0 {
@@ -486,7 +508,7 @@ func resolveAdoptedKeys(feed AdoptedFeed, now time.Time) (keys.KeySet, error) {
 	}
 	// The fork commits to Statement IDs, which do not cover signature lines. A
 	// statement that no longer counts has lost one, so the copy was altered.
-	if count := len(set.KeyHistoryStatements) + len(freezeStatements(set)); count != len(feed.Statements) {
+	if count := len(set.KeyHistoryStatements) + len(freezeStatements(set)) + len(set.CutFeedKeys()); count != len(feed.Statements) {
 		return set, fmt.Errorf("%w: %d of the %d adopted statements count", ErrAdoptedStatement, count, len(feed.Statements))
 	}
 	return set, nil

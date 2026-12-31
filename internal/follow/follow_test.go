@@ -2829,7 +2829,7 @@ func TestFreshFollowerStopsAtFork(t *testing.T) {
 
 // putRotation puts a new-feed-key statement for sequence 2 in the DHT, and
 // nowhere else, and returns the key it names and the statement.
-func (f *fixture) putRotation(after string) (keys.Key, keys.Statement) {
+func (f *fixture) rotation(after string) (keys.Key, keys.Statement) {
 	f.t.Helper()
 	next, err := keys.NewFromSeed(bytes.Repeat([]byte{0x91}, 32))
 	if err != nil {
@@ -2839,7 +2839,12 @@ func (f *fixture) putRotation(after string) (keys.Key, keys.Statement) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	statement = statement.AddSignature(f.operator)
+	return next, statement.AddSignature(f.operator)
+}
+
+func (f *fixture) putRotation(after string) (keys.Key, keys.Statement) {
+	f.t.Helper()
+	next, statement := f.rotation(after)
 	salt, err := feed.StatementSalt(f.address.RootHash, keys.KindNewFeedKey)
 	if err != nil {
 		f.t.Fatal(err)

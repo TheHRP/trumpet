@@ -807,7 +807,6 @@ func TestAppendWithAFreezeOfAnEarlierKey(t *testing.T) {
 	}
 
 	head := toot39ExportTestHead(t, work, filepath.Join(base, "head-2.txt")).Head
-	log := verifyWorkIndex(t, work, idAddress(t, id)).Log
 	old := published.Datasets[0].ID
 	appendWith := func(freeze keys.Statement, err error, entry index.Entry) error {
 		t.Helper()
@@ -839,7 +838,6 @@ func TestAppendWithAFreezeOfAnEarlierKey(t *testing.T) {
 	}
 	freeze, err := freezeFirst()
 	refused("a retire of a dataset that a frozen key added", appendWith(freeze, err, retire))
-	refused("a void of an add by a frozen key", appendWith(freeze, err, toot39SignOperatorEntry(t, index.KindVoid, head, log.Entries[0].Hash(), id.operator)))
 	missing, err := freezeOperator(strings.Repeat("a", 51) + "q")
 	refused("an entry with a freeze whose cutoff is missing", appendWith(missing, err, retire))
 
@@ -907,5 +905,17 @@ func TestAppendDeletesWhatAFrozenKeyAdded(t *testing.T) {
 	}
 	if len(result.SeedStops) != 1 || result.SeedStops[0].DatasetID != published.Datasets[0].ID {
 		t.Fatalf("the archive stops seeding %+v, want the deleted dataset", result.SeedStops)
+	}
+	// So does a void of the add.
+	voided := published.Datasets[1].ID
+	log := verifyWorkIndex(t, work, idAddress(t, id)).Log
+	added := log.Entries[slices.IndexFunc(log.Entries, func(entry index.Entry) bool { return entry.DatasetID == voided })]
+	toot39WriteEntryFile(t, path, toot39SignOperatorEntry(t, index.KindVoid, log.Head, added.Hash(), id.operator))
+	if _, err := Append(context.Background(), AppendOptions{WorkDir: work, EntryFiles: []string{path}, NoSeed: true, Now: testNow, Stderr: &bytes.Buffer{}}); err != nil {
+		t.Fatal(err)
+	}
+	log = verifyWorkIndex(t, work, idAddress(t, id)).Log
+	if rows := index.FrozenDatasets(log); !slices.ContainsFunc(rows, func(row index.Dataset) bool { return row.DatasetID == voided && row.Status == index.StatusVoided }) {
+		t.Errorf("the voided dataset is not among %+v", rows)
 	}
 }
