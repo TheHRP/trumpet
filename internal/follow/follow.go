@@ -310,7 +310,9 @@ type Follower struct {
 
 	mu     sync.Mutex
 	loaded bool
-	checks int64 // the number of feed checks started
+	// following is set by Run. Until then a fork's entries get no first-seen time.
+	following bool
+	checks    int64 // the number of feed checks started
 
 	eventMu sync.Mutex
 	events  []Event
