@@ -1,6 +1,7 @@
 package follow
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,15 @@ const (
 	maxEvictionRetry = 7 * 24 * time.Hour
 	// creditEpochBlock is how long a new eviction-credit epoch blocks eviction.
 	creditEpochBlock = 7 * 24 * time.Hour
+	// A replacement is given up after this many tries in a row with no new verified
+	// piece. Each completed feed check allows one try, so this is about a day.
+	replacementTries = int64(24 * time.Hour / DefaultCheckInterval)
+	// replacementPause is how long a replacement that was given up is passed over.
+	replacementPause = 7 * 24 * time.Hour
+	// replacementWait is how long a complete replacement that is not wanted is kept for
+	// a newer index. Without a limit, a record whose index nobody serves would block
+	// every eviction.
+	replacementWait = 24 * time.Hour
 )
 
 // stopCheck is the stop-and-check of one victim. It lives in memory only, so a
@@ -71,8 +81,8 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 
 	id := h.state.Replacement(h.feed)
 	replacement, staged := h.byID()[id]
-	if h.takenDown[id] {
-		return fetch, false // its download is ending, and then releaseReplacement gives it up
+	if h.takenDown[id] || !h.replacementWaits.IsZero() {
+		return fetch, false // releaseReplacement gives it up when its download or its wait has ended
 	}
 	staged = staged && h.wanted[id] && !h.refused[id]
 	record, _ := h.state.Dataset(replacement.DatasetID)
@@ -88,24 +98,9 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 	unwanted := h.evictable(fill.HeldButNotWanted)
 	needed := -free
 	if !staged {
-		pair := place.PlanEviction(h.opts.ClientID, waiting, unwanted)
-		if !pair.OK {
+		if replacement, needed, ok = h.planReplacement(usage, fill, waiting, unwanted, free, now); !ok {
 			return fetch, false
 		}
-		replacement = h.byID()[infoHashText(pair.Replacement.ID)]
-		own := usage.Partials[replacement.DatasetID]
-		plan := place.CheckStaging(place.StagingInput{
-			Budget: fill.Budget, Reserve: fill.Reserve, X: fill.Budget - fill.Reserve - free - own, Size: replacement.Size,
-		})
-		if plan.Refused {
-			h.evictionWaits(replacement.DatasetID, "", "no room to stage", fmt.Sprintf(
-				"dataset %s has %d bytes and must be downloaded before anything is evicted, but only %d bytes are free (%d outside the reserve of %d): %d too few",
-				replacement.DatasetID, plan.Size, plan.H, plan.F, plan.R, plan.Shortfall))
-		}
-		if !plan.Eviction {
-			return fetch, false
-		}
-		needed = plan.VictimBytes
 	}
 
 	victims, total := h.chooseVictims(replacement, unwanted, usage, needed)
@@ -122,8 +117,7 @@ func (h *holder) evict(ctx context.Context, usage store.DiskUsage, fill place.Fi
 		return replacement, !here
 	}
 	if total < needed {
-		h.evictionWaits(replacement.DatasetID, "", "too few victims", fmt.Sprintf(
-			"dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", replacement.DatasetID, needed, total))
+		h.evictionWaits(replacement.DatasetID, "", "too few victims", tooFewVictims(replacement.DatasetID, needed, total))
 		return fetch, false
 	}
 	if len(victims) == 0 || !h.updateLedger(now) {
@@ -314,39 +308,181 @@ func (h *holder) checkReplacementSize(replacement index.Dataset) error {
 	return nil
 }
 
-// releaseReplacement gives up a replacement that is not complete, when fill no
-// longer wants it or when it no longer fits the budget. It was never held, so its
-// partial files are discarded and no eviction rule applies. A complete one that is
-// no longer wanted is an ordinary held dataset instead: it stays, and leaves only
-// by an eviction. released asks for a new fill.
+// releaseReplacement gives up the staged replacement when fill no longer wants it,
+// when it no longer fits the budget, or when replacementTries tries in a row brought
+// nothing new. It is then erased at once, complete or not: the reserve is only a
+// place to stage. This is no eviction, so no eviction rule applies. A complete one
+// that no longer needs the reserve, or that has too few holders, is an ordinary held
+// dataset instead, and one that a newer index may still want waits for that index, up to
+// replacementWait. released asks for a new fill.
 func (h *holder) releaseReplacement(usage store.DiskUsage, fill place.FillResult) (released bool) {
+	now, since := h.clock.Now(), h.replacementWaits
+	h.replacementWaits = time.Time{}
+	if since.IsZero() {
+		since = now
+	}
 	id := h.state.Replacement(h.feed)
-	if _, here := usage.Datasets[id]; id == "" || here {
+	if id == "" {
 		return false
 	}
 	replacement, listed := h.byID()[id]
-	if listed && slices.Contains(fill.WantedIDs, id) {
+	wanted := listed && slices.Contains(fill.WantedIDs, id)
+	tries, _ := h.state.ReplacementTries(h.feed)
+	stalled := tries >= replacementTries
+	bytes, here := usage.Datasets[id]
+	record, _ := h.state.Dataset(id)
+	complete := record.Complete && !h.damaged[id]
+	_, dropped := h.drops[id]
+	switch {
+	case here && (h.refused[id] || dropped || takenDown(replacement.Status)):
+		return false // left alone, or applyDrops or applyOrders has it
+	case here && wanted && (!stalled || h.seeding[id]):
+		return false
+	case here && listed && !complete && !h.damaged[id] && h.tried[id] != h.round:
+		return false // its piece check has not ended, for example after a start
+	case here && (!listed || complete && (fill.FreeNow >= 0 || h.holderEstimate(id).BelowFloor())):
+		// Another feed may list it, it has left the reserve, or a rescue would only
+		// fetch it again.
+		h.setReplacement("")
+		return false
+	case here && complete && !wanted && now.Sub(since) < replacementWait && (!h.logChecked || h.log.outdated()):
+		h.replacementWaits = since
+		return false
+	case !here && wanted:
 		if err := h.checkReplacementSize(replacement); err != nil {
 			h.refuse(replacement, err)
-		} else if fill.FreeNow+fill.Reserve >= 0 {
+		} else if fill.FreeNow+fill.Reserve >= 0 && !stalled {
 			return false
 		}
 	}
 	if cancel := h.jobs[id]; cancel != nil {
-		h.takenDown[id] = true // finish plans again when the job has ended
+		h.takenDown[id] = true     // finish plans again when the job has ended
+		h.replacementWaits = since // or a wait that is over would start again
 		cancel()
 		return false
 	}
-	// The partial download of a deleted dataset follows the quarantine clock, and
-	// one that another feed lists is not this feed's to discard.
-	if listed && !takenDown(replacement.Status) {
+	switch {
+	case here:
+		// After a start it may still wait to be opened.
+		h.queue = slices.DeleteFunc(h.queue, func(next queuedOpen) bool { return next.dataset.DatasetID == id })
+		err := h.stopSeeding(id)
+		if err == nil {
+			err = h.store.DeleteDataset(id)
+		}
+		if err != nil {
+			// Not served again. The next start tries again, unless another replacement
+			// has been staged by then.
+			h.withdraw(replacement, fmt.Errorf("erase the replacement that was given up: %w", err))
+			return true
+		}
+		h.forget(id)
+		event := datasetEvent(EventDatasetErased, replacement, nil)
+		event.Bytes, event.Reason = bytes, "it was staged in the reserve as a replacement, and is given up"
+		h.emit(event)
+	// The partial download of a deleted dataset follows the quarantine clock, one
+	// that another feed lists is not this feed's to discard, and a rescue goes on
+	// with its own.
+	case listed && !takenDown(replacement.Status) && h.state.Rescue(id).Joined != store.RescueJoining:
 		if err := h.store.DiscardPartial(id); err != nil {
 			// Not tried again before a restart, so it does not block the next one.
 			h.refuse(replacement, fmt.Errorf("discard the partial download: %w", err))
 		}
 	}
+	// One that is refused is not tried again before a restart, and then at once.
+	if listed && !dropped && !h.refused[id] && !takenDown(replacement.Status) {
+		if err := h.state.SetReplacementGivenUp(id, now); err != nil {
+			h.problem(id, fmt.Errorf("record that it was given up: %w", err))
+		} else if wanted && stalled {
+			h.emit(Event{Kind: EventEvictionWaits, Reason: fmt.Sprintf(
+				"dataset %s is given up as a replacement, because no holder sent anything new at %d feed checks in a row; others go first for %d days",
+				id, tries, replacementPause/(24*time.Hour))})
+		}
+	}
 	h.setReplacement("")
 	return true
+}
+
+// countReplacementTry counts a failed try to download, repair or open the
+// replacement. One that brought a new verified piece starts the count again. One with
+// no completed feed check since the try before it does not count: the client may be
+// offline, which says nothing about the holders.
+func (h *holder) countReplacementTry(verified int64) {
+	tries, most := h.state.ReplacementTries(h.feed)
+	switch {
+	case verified > most:
+		tries, most = 0, verified
+	case h.tryCounts:
+		tries++
+	default:
+		return
+	}
+	h.tryCounts = false
+	if err := h.state.SetReplacementTries(h.feed, tries, most); err != nil {
+		h.problem("", fmt.Errorf("record the tries of the replacement: %w", err))
+	}
+	h.saveState()
+}
+
+// planReplacement returns the best waiting dataset that can be staged now, and the
+// bytes that its victims must free. One that does not fit, or needs more victims than
+// there are, does not hold back the next. One that was given up is passed over for
+// replacementPause, and then comes after every dataset that was never given up or was
+// given up longer ago. So a feed full of datasets that nobody serves delays the others,
+// but cannot keep them out.
+func (h *holder) planReplacement(usage store.DiskUsage, fill place.FillResult, waiting, unwanted []index.Dataset, free int64, now time.Time) (replacement index.Dataset, needed int64, ok bool) {
+	if len(unwanted) == 0 {
+		return replacement, 0, false
+	}
+	givenUp := make(map[string]int64)
+	for _, dataset := range waiting {
+		at := h.state.ReplacementGivenUp(dataset.DatasetID)
+		// A time in the future comes from a clock that was set back.
+		if since := now.Sub(at); since < 0 || since >= replacementPause {
+			givenUp[dataset.DatasetID] = at.Unix() // the zero time is the first
+		}
+	}
+	// Fill's order is the score order.
+	queue := slices.DeleteFunc(slices.Clone(fill.Wanted), func(dataset index.Dataset) bool {
+		_, waits := givenUp[dataset.DatasetID]
+		return !waits
+	})
+	slices.SortStableFunc(queue, func(a, b index.Dataset) int {
+		return cmp.Compare(givenUp[a.DatasetID], givenUp[b.DatasetID])
+	})
+	reported := false
+	report := func(id, reason, text string) {
+		if !reported { // the first is enough
+			h.evictionWaits(id, "", reason, text)
+		}
+		reported = true
+	}
+	for _, next := range queue {
+		id := next.DatasetID
+		if !place.PlanEviction(h.opts.ClientID, []index.Dataset{next}, unwanted[:1]).OK {
+			continue // it scores worse than every victim
+		}
+		plan := place.CheckStaging(place.StagingInput{
+			Budget: fill.Budget, Reserve: fill.Reserve, X: fill.Budget - fill.Reserve - free - usage.Partials[id], Size: next.Size,
+		})
+		if plan.Refused {
+			report(id, "no room to stage", fmt.Sprintf(
+				"dataset %s has %d bytes and must be downloaded before anything is evicted, but only %d bytes are free (%d outside the reserve of %d): %d too few",
+				id, plan.Size, plan.H, plan.F, plan.R, plan.Shortfall))
+		}
+		if !plan.Eviction {
+			continue
+		}
+		if _, total := h.chooseVictims(next, unwanted, usage, plan.VictimBytes); total < plan.VictimBytes {
+			report(id, "too few victims", tooFewVictims(id, plan.VictimBytes, total))
+			continue
+		}
+		return next, plan.VictimBytes, true
+	}
+	return replacement, 0, false
+}
+
+func tooFewVictims(id string, needed, total int64) string {
+	return fmt.Sprintf("dataset %s needs %d bytes, and the datasets held but not wanted that score worse have only %d", id, needed, total)
 }
 
 func (h *holder) setReplacement(id string) bool {
