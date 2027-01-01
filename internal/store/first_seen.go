@@ -328,8 +328,8 @@ func (s *Store) RecordFirstSeenBatch(keys []FirstSeenKey, now time.Time) (map[Fi
 }
 
 // ForgetFirstSeen takes back records that were written for a feed that is not
-// followed after all. Never use it for anything else: a lost time cannot be found
-// again.
+// followed after all, and those of orders that a freeze ignores. Never use it for
+// anything else: a lost time cannot be found again.
 func (s *Store) ForgetFirstSeen(keys []FirstSeenKey, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

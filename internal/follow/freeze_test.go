@@ -14,6 +14,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/feed"
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/store"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
@@ -1021,7 +1022,7 @@ func TestAFrozenAddAndTheDeleteOfAnotherFeed(t *testing.T) {
 			if !ok {
 				t.Fatal("no index is held")
 			}
-			follower.forgetNeverCounted(&held)
+			follower.settleFrozen(&held)
 			log, ok := newHeldLog(held.Log, f.clock.Now())
 			if !ok {
 				t.Fatal("the log is not authorized")
@@ -1095,4 +1096,199 @@ func TestAFrozenAddAndTheDeleteOfAnotherFeed(t *testing.T) {
 		v.wantHeld(f.datasets[0].DatasetID, junk.DatasetID)
 		v.wantNothingErased()
 	})
+}
+
+// orderTime returns when an entry began to count here, and false when it does not.
+func orderTime(t *testing.T, f *fixture, entry index.Entry) (time.Time, bool) {
+	t.Helper()
+	at, counts, err := f.store.FirstSeen(store.FirstSeenEntry, entry.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at, counts
+}
+
+// A freeze can arrive long before the key statement that it hangs from, and counts
+// only then. A delete that counted meanwhile goes on counting while the cutoff is
+// missing, so it stays in quarantine from its first day, and is not erased early.
+func TestAFreezeThatArrivesBeforeItsKeyStatement(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	last := f.entry(deleted.Hash(), 3)
+	next, second := f.rotation(last.Hash())
+	freeze, err := keys.NewFreezeStatement(f.root.StatementID(), 3, second.StatementID(), nil, "", f.operator.PublicKey(), last.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trustee := range f.trustees[:3] {
+		freeze = freeze.AddSignature(trustee)
+	}
+	f.publish(f.versionDir(1), f.log(t, entries), 1)
+	f.putFreeze(freeze)
+	mustCheck(t, f.follow)
+	f.clock.Advance(10 * day)
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	f.publish(f.versionDir(2), f.log(t, entries, []index.Entry{deleted}), 2)
+	mustCheck(t, f.follow)
+	began := f.clock.Now()
+	check := func(what string, freezes int, paused bool) {
+		t.Helper()
+		held, _ := f.follow.CurrentIndex()
+		f.follow.settleFrozen(&held)
+		log, ok := newHeldLog(held.Log, f.clock.Now())
+		at, counts := orderTime(t, f, deleted)
+		if !ok || len(f.follow.keySet.Freezes) != freezes || log.orders[entries[0].DatasetID] != deleted.Hash() || log.paused[entries[0].DatasetID] != paused || !counts || !at.Equal(began) {
+			t.Fatalf("%s: %d freezes, orders %v, paused %v, counts since %v (%v), want %v", what, len(f.follow.keySet.Freezes), log.orders, log.paused, at, counts, began)
+		}
+	}
+	check("before the key statement", 0, false)
+
+	f.clock.Advance(10 * day)
+	if err := f.follow.acceptStatements(nil, []keys.Statement{second}, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.follow.resolveHeld()
+	check("with the key statement", 1, true)
+
+	f.clock.Advance(30 * day)
+	copyTree(t, f.versionDir(2), f.versionDir(3))
+	f.publishIndex(f.versionDir(3), []keys.Statement{f.statement, second}, f.log(t, entries, []index.Entry{deleted}, []index.Entry{last}), 1, next)
+	mustCheck(t, f.follow)
+	check("with the cutoff", 1, false)
+}
+
+// An order that a freeze ignores loses its time. If it ever counts again, as in a
+// fork without the freeze, its 30 days run again in full.
+func TestAnOrderThatStopsCountingLosesItsTime(t *testing.T) {
+	f, entries, deleted := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, append(entries, deleted)), 1)
+	mustCheck(t, f.follow)
+	counting, _ := f.follow.CurrentIndex()
+	f.clock.Advance(40 * day)
+	f.putFreeze(f.freezeAfter("", entries[1].Hash(), 3))
+	mustCheck(t, f.follow)
+	held, _ := f.follow.CurrentIndex()
+	f.follow.settleFrozen(&held)
+	if at, counts := orderTime(t, f, deleted); counts {
+		t.Fatalf("the frozen delete still counts since %v", at)
+	}
+	if _, counts := orderTime(t, f, entries[0]); !counts {
+		t.Fatal("an add that counts has no time")
+	}
+	if err := f.follow.recordCandidateFirstSeen(&counting, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if at, _ := orderTime(t, f, deleted); !at.Equal(f.clock.Now()) {
+		t.Fatalf("the delete counts since %v, want now", at)
+	}
+}
+
+// The hold step sees a frozen add only if it counted here once, whatever froze it and
+// in whatever order.
+func TestOnlyAnAddThatCountedIsHeldAfterAFreeze(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, entries[:1]), 1)
+	mustCheck(t, f.follow)
+	signed := func(freeze keys.Statement, err error) keys.Statement {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, trustee := range f.trustees[:3] {
+			freeze = freeze.AddSignature(trustee)
+		}
+		return freeze
+	}
+	add := func(previous string, number byte, key keys.Key) index.Entry {
+		t.Helper()
+		entry, err := index.NewAdd(previous, strings.Repeat("0", 39)+string('0'+number), "data-00000"+string('0'+number), 4096, "data", 1, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entry
+	}
+	root, first := entries[0].Hash(), f.statement.StatementID()
+	thief, _ := f.rotation(root)
+	early := add(root, 5, thief) // before the thief's key may sign
+	between := add(early.Hash(), 6, f.feedKey)
+	_, afterBetween := f.rotation(between.Hash())
+	_, afterRoot := f.rotation(root)
+	junk := add(root, 7, thief)
+	cut := func(after string) keys.Statement {
+		return signed(keys.NewFreezeStatement(f.root.StatementID(), 2, first, nil, "", f.operator.PublicKey(), after))
+	}
+	frozen := signed(keys.NewFreezeStatement(f.root.StatementID(), 3, afterRoot.StatementID(), thief.PublicKey(), root, nil, ""))
+	for _, test := range []struct {
+		name   string
+		log    []index.Entry
+		entry  index.Entry
+		stages [][]keys.Statement // the log is adopted with the first, then the rest arrive
+		held   bool
+	}{
+		{"signed before its key may sign", []index.Entry{entries[0], early, between}, early, [][]keys.Statement{{afterBetween}, {cut(between.Hash())}}, false},
+		{"its key was frozen already", []index.Entry{entries[0], junk}, junk, [][]keys.Statement{{afterRoot, frozen}, {cut(root)}}, false},
+		{"it counted before both freezes", []index.Entry{entries[0], junk}, junk, [][]keys.Statement{{afterRoot}, {frozen}, {cut(root)}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := f.store.ForgetFirstSeen([]store.FirstSeenKey{entryFirstSeenKey(test.entry.Hash())}, f.clock.Now()); err != nil {
+				t.Fatal(err)
+			}
+			observed := []keys.ObservedStatement{{Statement: f.statement, FirstSeen: f.clock.Now()}}
+			var held index.DirectoryVerification
+			for n, stage := range test.stages {
+				for _, statement := range stage {
+					observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: f.clock.Now()})
+				}
+				set := keys.ResolveKeySet(f.root, observed, f.clock.Now())
+				held = index.DirectoryVerification{Root: f.root, KeySet: set, Log: f.log(t, test.log)}
+				if err := index.VerifyAuthorization(&held.Log, set); err != nil {
+					t.Fatal(err)
+				}
+				if n == 0 {
+					if err := f.follow.recordCandidateFirstSeen(&held, f.clock.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.clock.Advance(time.Hour)
+			}
+			if entry := held.Log.EntryInfo[len(test.log)-1]; test.entry.Hash() == entry.Hash && !entry.Frozen {
+				t.Fatal("the add is not frozen")
+			}
+			f.follow.settleFrozen(&held)
+			log, ok := newHeldLog(held.Log, f.clock.Now())
+			if got := log.frozen[test.entry.DatasetID]; !ok || got != test.held {
+				t.Errorf("held = %v (%v), want %v", got, ok, test.held)
+			}
+		})
+	}
+}
+
+// One index brings the freeze and the add that it ignores, and the check of that index
+// takes a while.
+func TestAnIndexThatBringsAFreezeAndAFrozenAdd(t *testing.T) {
+	f, entries, _ := newFreezeFixture(t)
+	f.publish(f.versionDir(1), f.log(t, entries[:1]), 1)
+	mustCheck(t, f.follow)
+	f.clock.Advance(time.Hour)
+	next, second := f.rotation(entries[1].Hash())
+	copyTree(t, f.versionDir(1), f.versionDir(2))
+	f.publishIndex(f.versionDir(2), []keys.Statement{f.statement, second, f.freezeAfter(entries[0].Hash(), "", 3)}, f.log(t, entries[:1], entries[1:]), 1, next)
+	ended := f.clock.Now() // the download
+	f.clock.Advance(3 * time.Second)
+	verification, err := index.VerifyDirectory(f.address, f.versionDir(2), ended)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.follow.shareFreezes(&verification); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.follow.reauthorizeVerification(&verification); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.follow.recordCandidateFirstSeen(&verification, ended); err != nil {
+		t.Fatal(err)
+	}
+	f.follow.settleFrozen(&verification)
+	if log, ok := newHeldLog(verification.Log, ended); !ok || log.frozen[entries[1].DatasetID] {
+		t.Fatal("the hold step sees an add that never counted")
+	}
 }

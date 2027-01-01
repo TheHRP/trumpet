@@ -804,6 +804,7 @@ func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now tim
 			if verification.Log.Err != nil {
 				return index.DirectoryVerification{}, candidateVerificationError(verification.Log.Err)
 			}
+			f.ignoreNewEntries(&verification.Log)
 			adoptAuthorization(&verification, verification.KeySet)
 		}
 		return verification, nil

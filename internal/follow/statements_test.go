@@ -511,8 +511,8 @@ func TestStatementsBeforeAFailedLookupCount(t *testing.T) {
 	if !bytes.Equal(f.follow.keySet.FeedKey, newKey.PublicKey()) {
 		t.Fatalf("the feed key is %s, want the new one", f.follow.keySet.FeedKeyStatus())
 	}
-	if _, held := f.follow.statements[freeze.StatementID()]; !held || len(recordedTimes(t, f.follow, freeze.StatementID())) != 0 {
-		t.Fatal("the freeze is not stored, or has a time before it has enough signatures")
+	if _, held := f.follow.statements[freeze.StatementID()]; !held || len(recordedTimes(t, f.follow, freeze.StatementID())) != 1 {
+		t.Fatal("the freeze is not stored")
 	}
 }
 

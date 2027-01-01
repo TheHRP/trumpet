@@ -151,7 +151,7 @@ func TestACutoffThatIsNotInTheLog(t *testing.T) {
 		t.Fatal("only the operator's entries rest on the freeze")
 	}
 	shared := log
-	log.IgnoreNew(func(hash string, _ keys.KeyFreeze) bool {
+	log.IgnoreNew(func(hash string) bool {
 		return hash == entries[9].Hash() || hash == entries[6].Hash()
 	})
 	if got := ignoredPositions(log); !slices.Equal(got, []int{10}) || log.RestsOnUnplacedFreeze(10) {
@@ -228,9 +228,9 @@ func TestAForkAdoptsAFreeze(t *testing.T) {
 	own, _ := newFork(t, "own", old.dir, entries[9].Hash())
 	log := own.verify(t).Log
 	log.UnplacedFreezes = []keys.KeyFreeze{{Key: old.operator.PublicKey(), Operator: true, After: missingCutoff}}
-	log.IgnoreNew(func(string, keys.KeyFreeze) bool { return true })
+	log.IgnoreNew(func(string) bool { return true })
 	for position := 1; position <= 10; position++ {
-		if log.RestsOnUnplacedFreeze(position) || log.HeldBack(position) {
+		if log.RestsOnUnplacedFreeze(position) {
 			t.Errorf("adopted entry %d rests on a freeze of the fork", position)
 		}
 	}

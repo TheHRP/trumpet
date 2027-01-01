@@ -210,7 +210,7 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		if !ok {
 			return
 		}
-		f.forgetNeverCounted(&held)
+		f.settleFrozen(&held)
 		log, ok := newHeldLog(held.Log, checked)
 		if !ok {
 			return

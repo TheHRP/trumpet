@@ -6,6 +6,7 @@ import (
 
 	"github.com/TheHRP/trumpet/internal/index"
 	"github.com/TheHRP/trumpet/internal/keys"
+	"github.com/TheHRP/trumpet/internal/store"
 )
 
 // FreezeReport says what the freezes named in Keys changed for this client.
@@ -147,48 +148,55 @@ func (f *Follower) shareFreezes(verification *index.DirectoryVerification) error
 }
 
 // ignoreNewEntries applies the rule for a freeze whose cutoff is not in log: an
-// entry by its key counts only if this client saw it no later than the freeze with
-// enough signatures.
+// entry by its key counts only if it counted for this client before.
 func (f *Follower) ignoreNewEntries(log *index.Log) {
 	if len(log.UnplacedFreezes) == 0 {
 		return
 	}
 	// Without the times every entry looks new, which erases nothing.
 	seen, _, _ := f.opts.Store.LoadFirstSeenSnapshot(f.now())
-	log.IgnoreNew(func(hash string, freeze keys.KeyFreeze) bool {
-		at, held := seen[entryFirstSeenKey(hash)]
-		since, known := f.firstSeen[statementFirstSeenKey(freeze.StatementID)]
-		return !held || known && at.After(since)
+	log.IgnoreNew(func(hash string) bool {
+		_, counted := seen[entryFirstSeenKey(hash)]
+		return !counted
 	})
 }
 
-// forgetNeverCounted takes the mark of a freeze from the adds that this client first
-// saw no earlier than that freeze. They never counted here, so no copy on disk can
-// come from them, and the hold step must not act on them: another followed feed may
-// have deleted the dataset. held is a copy of the held index.
-func (f *Follower) forgetNeverCounted(held *index.DirectoryVerification) {
+// settleFrozen compares the entries that a freeze ignores with the times of the
+// entries that counted for this client. held is a copy of the held index.
+//
+// An add without a time never counted, so no copy on disk can come from it. It loses
+// the mark of the freeze, or the hold step would act on it, and another followed feed
+// may have deleted the dataset. An order with a time has stopped counting. It loses
+// the time, so that its 30 days run again in full if it ever counts again, as in a
+// fork that leaves the freeze out.
+func (f *Follower) settleFrozen(held *index.DirectoryVerification) {
 	if !slices.ContainsFunc(held.Log.EntryInfo, func(entry index.LogEntry) bool { return entry.Frozen }) {
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	seen, _, err := f.opts.Store.LoadFirstSeenSnapshot(f.now())
+	now := f.now()
+	seen, _, err := f.opts.Store.LoadFirstSeenSnapshot(now)
 	if err != nil {
 		return // what cannot be told apart stays held
 	}
-	fork := f.forkSince(held.KeyStatements, seen)
+	var stopped []store.FirstSeenKey
 	held.Log.EntryInfo = slices.Clone(held.Log.EntryInfo)
 	for i := range held.Log.EntryInfo {
 		entry := &held.Log.EntryInfo[i]
-		at, known := seen[entryFirstSeenKey(entry.Hash)]
-		if entry.Frozen && slices.ContainsFunc(entry.FrozenBy, func(id string) bool {
-			since, ok := seen[statementFirstSeenKey(id)]
-			if !ok && held.Root.IsFork() {
-				since = fork // a freeze of the old feed that came with the fork
-			}
-			return !since.IsZero() && (!known || !at.Before(since))
-		}) {
-			entry.Frozen = false
+		if !entry.Frozen {
+			continue
 		}
+		key := entryFirstSeenKey(entry.Hash)
+		_, counted := seen[key]
+		switch {
+		case entry.Entry.Kind == index.KindAdd:
+			entry.Frozen = counted
+		case counted:
+			stopped = append(stopped, key)
+		}
+	}
+	if err := f.opts.Store.ForgetFirstSeen(stopped, now); err != nil {
+		f.emitUpkeep("forget when a frozen entry began to count", err)
 	}
 }
