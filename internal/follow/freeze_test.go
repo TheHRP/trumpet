@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1209,18 +1210,16 @@ func TestAnOrderThatStopsCountingLosesItsTime(t *testing.T) {
 	held, _ := f.follow.CurrentIndex()
 	h := newHoldFixture(t, 1)
 	v := h.volunteer(1, roomForAll)
-	h.clock.Advance(FeedReturnWait)
 	v.holder.store, v.holder.log = f.store, heldLog{stopped: f.follow.settle(&held)}
 	// Another followed feed, such as a fork without the freeze, can count the delete.
-	// It keeps its time then, and also while nobody knows yet.
+	// It keeps its time then.
 	other := v.second(roomForAll)
-	v.holder.forgetStopped()
 	other.ready, other.log = true, heldLog{orders: map[string]string{entries[0].DatasetID: deleted.Hash()}}
 	v.holder.forgetStopped()
 	if _, counts := orderTime(t, f, deleted); !counts {
 		t.Fatal("the delete lost its time, but it counts in another feed")
 	}
-	other.log.orders = nil
+	other.ready, other.log = false, heldLog{} // not read yet
 	v.holder.forgetStopped()
 	if at, counts := orderTime(t, f, deleted); counts {
 		t.Fatalf("the frozen delete still counts since %v", at)
@@ -1233,6 +1232,48 @@ func TestAnOrderThatStopsCountingLosesItsTime(t *testing.T) {
 	}
 	if at, _ := orderTime(t, f, deleted); !at.Equal(f.clock.Now()) {
 		t.Fatalf("the delete counts since %v, want now", at)
+	}
+}
+
+// A delete that a freeze ignores in one feed waits its full 30 days in a fork that
+// counts it later, whether or not the fork was read when the freeze came.
+func TestAFrozenDeleteWaitsInFullInAFork(t *testing.T) {
+	for _, read := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fork read before the freeze: %v", read), func(t *testing.T) {
+			f := newHoldFixture(t, 1)
+			id := f.datasets[0].DatasetID
+			v := f.volunteer(1, roomForAll)
+			f.clock.Advance(FeedReturnWait)
+			with := func(status index.DatasetStatus) heldLog {
+				log := withStatus(status, f.datasets...)
+				log.checked = f.clock.Now()
+				return log
+			}
+			v.checkFeed(v.holder, with(index.StatusListed))
+			deleted := with(index.StatusDeleted)
+			v.checkFeed(v.holder, deleted)
+			v.wantQuarantined(id)
+			fork := v.second(roomForAll)
+			if read {
+				v.checkFeed(fork, with(index.StatusListed))
+			}
+			f.clock.Advance(40 * day)
+			frozen := with(index.StatusListed) // the freeze undoes the delete
+			frozen.stopped = []store.FirstSeenKey{entryFirstSeenKey(deleted.orders[id])}
+			v.checkFeed(v.holder, frozen)
+			v.holder.leave()
+			for range 30 {
+				v.checkFeed(fork, with(index.StatusDeleted))
+				if !v.onDisk(id) {
+					t.Fatal("erased before the delete had counted in the fork for 30 days")
+				}
+				f.clock.Advance(day)
+			}
+			v.checkFeed(fork, with(index.StatusDeleted))
+			if v.onDisk(id) {
+				t.Fatal("not erased after 30 days")
+			}
+		})
 	}
 }
 

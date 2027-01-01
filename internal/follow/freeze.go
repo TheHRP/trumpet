@@ -211,16 +211,16 @@ func (f *Follower) settle(held *index.DirectoryVerification) (stopped []store.Fi
 // forgetStopped takes the time from the orders of this feed that a freeze ignores, so
 // that their 30 days run again in full if they ever count again, as in a fork that
 // leaves the freeze out. An order that counts in another followed feed keeps its time,
-// or its wait there would never end.
+// or its wait there would never end. A feed that is not read yet does not hold this
+// back: if it is a fork where the order counts later, the old time would end that wait
+// early. If the order counted there already, its wait starts again, which only delays
+// an erase.
 func (h *holder) forgetStopped() {
-	if len(h.log.stopped) == 0 || h.awaitsFeeds() {
+	if len(h.log.stopped) == 0 {
 		return
 	}
 	stopped := slices.Clone(h.log.stopped)
 	for _, other := range h.others() {
-		if !other.ready {
-			return // it may count them
-		}
 		for _, hash := range other.log.orders {
 			stopped = slices.DeleteFunc(stopped, func(key store.FirstSeenKey) bool { return key.Hash == hash })
 		}
