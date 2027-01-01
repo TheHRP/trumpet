@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { changedPaths, RIVER_PILOT_MODEL, snapshot } from "../river-pilot.mjs";
+import { changedPaths, openRiverPilot, RIVER_PILOT_MODEL, snapshot } from "../river-pilot.mjs";
 
 const localReview = join(dirname(dirname(fileURLToPath(import.meta.url))), "local-review.mjs");
 const AWS = /AWS|Bedrock|\bPi\b/;
@@ -143,15 +143,15 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
   // What `thread wait` prints with each exit code, as the app did on 2027-01-01.
   const exits = [
     [1, { outcome: "failed", reply: "The model is over its limit." }, /could not finish the review[\s\S]*over its limit/],
-    [2, { approval: { id: "a1", text: "Run rm?" } }, /asked for an answer or an approval/],
+    [2, { approval: { id: "a1", text: "Run rm?" } }, /asked for an answer or an approval/, "idle"],
     [3, { state: "running" }, /timed out after 30 minutes/],
     [64, "", /did not accept the command line/],
     [69, { error: "no River Pilot daemon answers" }, /is not running, or is too old[\s\S]*Open the River Pilot app/],
     [70, { error: "no such thread" }, /refused the call[\s\S]*no such thread/],
   ];
-  for (const [code, output, expected] of exits) {
+  for (const [code, output, expected, status = "running"] of exits) {
     test(`River Pilot exit code ${code} is a failed review with a plain message`, async () => {
-      const fake = setup({ wait: `say(${JSON.stringify(output)}); finish(${code});` });
+      const fake = setup({ wait: `settle("${status}"); say(${JSON.stringify(output)}); finish(${code});` });
       try {
         const run = await review(fake);
         assert.equal(run.status, 1);
@@ -174,6 +174,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     ["not signed in", { models: `say({ models: [], errors: [], unavailable: [{ provider: "river", reason: "Sign in to River" }] });` }, {}, /is not signed in[\s\S]*Sign in to River/],
     ["signed out during the run", { wait: `say({ outcome: "failed", reply: "Sign in to River again." }); settle("failed"); finish(1);` }, {}, /is not signed in/],
     ["refusing to start a thread", { start: `say({ error: "no such folder" }); finish(70);` }, {}, /refused the call[\s\S]*no such folder/],
+    ["printing no model list", { models: `say("hello");` }, {}, /did not list its models/],
     ["without the model", {}, { RIVER_PILOT_MODEL: "river/other" }, /does not offer the model river\/other[\s\S]*Kimi-K3\.1-Pro/],
     ["not installed", {}, { RIVER_PILOT_CLI: "/nonexistent/river-pilot" }, /is not installed/],
     ["an unknown backend", {}, { REVIEW_BACKEND: "river" }, /unknown REVIEW_BACKEND: river/],
@@ -241,6 +242,45 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.equal(t1.stopped, true);
       assert.equal(t1.placement, "retired");
       assert.equal(fake.left(), "");
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a relative RIVER_PILOT_CLI works", async () => {
+    const fake = setup();
+    try {
+      const run = await review(fake, { RIVER_PILOT_CLI: relative(fake.repo, fake.env.RIVER_PILOT_CLI) });
+      assert.equal(run.status, 0, run.stderr);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a reply that quotes a credential saved for Pi is no review", async () => {
+    const fake = setup({ wait: `settle("idle"); say({ reply: ${JSON.stringify(`${REVIEW}\nsaved-pi-secret`)} }); finish(0);` });
+    try {
+      writeFileSync(join(fake.temp, "..", "auth.json"), JSON.stringify({ "amazon-bedrock": { key: "saved-pi-secret" } }));
+      const run = await review(fake, { PI_CODING_AGENT_DIR: dirname(fake.temp) });
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /credential_guard/);
+      assert.doesNotMatch(run.stdout + run.stderr, /saved-pi-secret/);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a stop while a thread starts never waits for it, and stops it", async () => {
+    const fake = setup({ start: "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);" });
+    try {
+      const river = openRiverPilot({ env: fake.env, temp: fake.temp, redact: String, activeChildren: new Set() });
+      const reviewing = river.review({ chunk: { index: 0, count: 2 }, prompt: "p", cwd: fake.temp, label: "" });
+      river.abort();
+      await assert.rejects(reviewing, /was stopped/);
+      const { calls, threads } = fake.state();
+      assert.ok(!calls.some((args) => args[1] === "wait"));
+      assert.equal(threads.t1.stopped, true);
+      assert.equal(threads.t1.placement, "retired");
     } finally {
       fake.remove();
     }

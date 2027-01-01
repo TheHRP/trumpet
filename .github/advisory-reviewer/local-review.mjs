@@ -427,6 +427,20 @@ export function prepareAgentDir(temp, env) {
   return { agentDir, sourceAgent, hasStoredAuth: existsSync(authSource), secrets };
 }
 
+/** Pi's saved credentials, for a reviewer that could read them from disk. */
+function storedPiSecrets(env) {
+  const agent = env.PI_CODING_AGENT_DIR?.trim() || defaultAgentDir();
+  const secrets = [];
+  for (const name of ["auth.json", "models.json"]) {
+    try {
+      collectCredentialSecrets(JSON.parse(readFileSync(join(agent, name), "utf8")), "", secrets);
+    } catch {
+      // Absent or malformed: there is nothing to look for.
+    }
+  }
+  return secrets;
+}
+
 function secretValues(env, extra = []) {
   return [
     env.AWS_ACCESS_KEY_ID,
@@ -615,8 +629,9 @@ function riverMalformedHint() {
 function snapshotCheckout(root) {
   const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout;
   const files = snapshot(root, names.split("\0").filter(Boolean));
-  files.set("(HEAD)", git(root, ["rev-parse", "HEAD"]).stdout);
-  files.set("(index)", git(root, ["ls-files", "--stage", "-z"]).stdout);
+  // Git tracks nothing under .git, so these cannot be names of files above.
+  files.set(".git/HEAD", git(root, ["rev-parse", "HEAD"]).stdout);
+  files.set(".git/index", git(root, ["ls-files", "--stage", "-z"]).stdout);
   return files;
 }
 
@@ -726,7 +741,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
     let runtime;
     let agentDir;
-    let secrets = secretValues(env);
+    let secrets;
     const baseLine = `review base: ${base} (merge-base ${mergeBase.slice(0, 12)})`;
     if (backend === "river-pilot") {
       if (git(temp, ["rev-parse", "--git-dir"]).status === 0) {
@@ -735,12 +750,14 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           "Point TMPDIR outside every checkout: this reviewer must not be able to reach one from its copy.",
         );
       }
+      secrets = secretValues(env, storedPiSecrets(env));
       river = openRiverPilot({
         env, temp, activeChildren, redact: (text) => redact(text, secrets),
       });
       console.error(baseLine);
       console.error(`review runtime: River Pilot, ${river.cli}`);
       console.error(`review model: ${river.model}, effort ${RIVER_PILOT_EFFORT}, Ponytail ${PONYTAIL_VERSION}`);
+      console.error(`review threads: "${river.runTitle} chunk ...", under Retired in River Pilot afterwards`);
       console.error("warning: River Pilot cannot limit this reviewer's tools. It is only asked to read and search.");
     } else {
       runtime = resolvePiRuntime(env);
@@ -960,6 +977,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           if (fatal) return;
           if (!(error instanceof ReviewSetupError) || error.kind === "credential_guard") {
             fatal = error;
+            river?.abort();
             for (const child of activeChildren) killChild(child);
             return;
           }

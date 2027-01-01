@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   LOCAL_MAX_STDOUT_BYTES,
   LOCAL_REVIEW_TIMEOUT_MS,
@@ -37,6 +37,7 @@ const FAILURES = {
   69: ["runtime", "River Pilot is not running, or is too old", "Open the River Pilot app, update it if it asks, then re-run."],
   70: ["refused", "River Pilot refused the call", "The reason River Pilot gave is above."],
 };
+const SIGN_IN = /\bsign(?:ed)?[ -](?:in|out)\b/i;
 const SIGN_IN_HINT = "Open River Pilot, sign in under Settings > Providers, then re-run.";
 
 function parseJson(text) {
@@ -54,10 +55,10 @@ function failure(run, label, redact) {
     .find((text) => typeof text === "string" && text.trim());
   const detail = said ? redact(said.trim()) : "";
   const [kind, message, hint] = run.timedOut
-    ? FAILURES[3]
+    ? ["runtime", "River Pilot did not answer in time", "Check that the app is not stuck, then re-run."]
     : FAILURES[run.code] ||
       ["runtime", `River Pilot ended with ${run.code === null ? `signal ${run.signal}` : `status ${run.code}`}`, ""];
-  if ((kind === "model_error" || kind === "refused") && /\bsign(?:ed)? (?:in|out)\b/i.test(detail)) {
+  if ((kind === "model_error" || kind === "refused") && SIGN_IN.test(detail)) {
     return new ReviewSetupError(`River Pilot is not signed in${label}`, `${detail}\n${SIGN_IN_HINT}`, "auth");
   }
   return new ReviewSetupError(`${message}${label}`, [detail, hint].filter(Boolean).join("\n"), kind);
@@ -86,7 +87,8 @@ export function changedPaths(before, after) {
 
 /** Check the app and the model, and return what one review run needs. */
 export function openRiverPilot({ env, temp, redact, activeChildren }) {
-  const cli = env.RIVER_PILOT_CLI?.trim() || RIVER_PILOT_CLI;
+  // Absolute, because the threads are started from another folder.
+  const cli = resolve(env.RIVER_PILOT_CLI?.trim() || RIVER_PILOT_CLI);
   const model = env.RIVER_PILOT_MODEL?.trim() || RIVER_PILOT_MODEL;
   if (!existsSync(cli)) {
     throw new ReviewSetupError(
@@ -94,6 +96,7 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       "Install the River Pilot app, or point RIVER_PILOT_CLI at its river-pilot program.",
     );
   }
+  let aborted = false;
   const call = (...args) => {
     const run = spawnSync(cli, ["cli", ...args, "--json"], {
       env,
@@ -101,20 +104,24 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       timeout: CALL_TIMEOUT_MS,
       maxBuffer: LOCAL_MAX_STDOUT_BYTES,
     });
-    if (run.error && run.status === null && run.error.code !== "ETIMEDOUT") {
+    const timedOut = run.error?.code === "ETIMEDOUT";
+    if (run.error && !timedOut) {
       throw new ReviewSetupError(`River Pilot could not be started: ${run.error.message}`);
     }
-    return { ...run, code: run.status };
+    return { ...run, code: run.status, timedOut };
   };
 
   const listing = call("backend", "models");
   if (listing.code !== 0) throw failure(listing, "", redact);
   const models = parseJson(listing.stdout);
-  const ids = (models?.models ?? []).map((entry) => entry.id);
+  if (!Array.isArray(models?.models)) {
+    throw new ReviewSetupError("River Pilot did not list its models", FAILURES[64][2], "runtime");
+  }
+  const ids = models.models.map((entry) => entry.id);
   if (!ids.includes(model)) {
-    const reasons = [...(models?.unavailable ?? []), ...(models?.errors ?? [])]
+    const reasons = [...(models.unavailable ?? []), ...(models.errors ?? [])]
       .map((entry) => redact(String(entry?.reason ?? entry?.error ?? JSON.stringify(entry))));
-    if (reasons.some((reason) => /\bsign in\b/i.test(reason)) || (ids.length === 0 && reasons.length === 0)) {
+    if (reasons.some((reason) => SIGN_IN.test(reason)) || (ids.length === 0 && reasons.length === 0)) {
       throw new ReviewSetupError("River Pilot is not signed in", [...reasons, SIGN_IN_HINT].join("\n"), "auth");
     }
     throw new ReviewSetupError(
@@ -125,17 +132,19 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
 
   // Every thread of this run has this in its title, so that one still being
   // created when the run is interrupted is found too.
-  const runTitle = `Trumpet review ${basename(temp)}`;
+  const runTitle = `Trumpet review ${basename(temp).slice(-6)}`;
 
-  /** Stop and retire this run's threads, or only the one with this title. */
-  const retire = (title = runTitle) => {
+  /**
+   * Retire this run's threads, or only the one with this title. Each is stopped
+   * first unless it has finished: one that waits for an approval can look idle.
+   */
+  const retire = (title = runTitle, finished = false) => {
     try {
       const list = call("thread", "list");
       const threads = parseJson(list.stdout);
       if (list.code !== 0 || !Array.isArray(threads)) throw new Error("the threads could not be listed");
       for (const thread of threads.filter((entry) => entry.title?.startsWith(title))) {
-        const settled = ["idle", "failed"].includes(thread.status);
-        if (!settled && call("thread", "stop", thread.id).code !== 0) throw new Error("a thread could not be stopped");
+        if (!finished && call("thread", "stop", thread.id).code !== 0) throw new Error("a thread could not be stopped");
         if (call("thread", "move", thread.id, "retired").code !== 0) throw new Error("a thread could not be retired");
       }
     } catch (error) {
@@ -144,6 +153,8 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
   };
 
   const run = async (args, input, timeoutMs) => {
+    // A stop kills the commands that run; this keeps the next from starting.
+    if (aborted) throw new ReviewSetupError("the review was stopped", "", "aborted");
     let child;
     try {
       return await runPiProcess({
@@ -174,6 +185,7 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       readFileSync(REVIEW_CONTRACT_FILE, "utf8"),
       prompt,
     ].join("\n\n");
+    let finished = false;
     try {
       // Two commands, not `new --wait`: a key makes the start safe to repeat,
       // and the wait then needs only the two ids.
@@ -195,11 +207,12 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
         "--timeout", String(LOCAL_REVIEW_TIMEOUT_MS / 1000),
       ], undefined, LOCAL_REVIEW_TIMEOUT_MS + CALL_TIMEOUT_MS);
       if (waited.code !== 0) throw failure(waited, label, redact);
+      finished = true;
       return parseJson(waited.stdout)?.reply;
     } finally {
-      retire(title);
+      retire(title, finished);
     }
   };
 
-  return { cli, model, review, retire };
+  return { cli, model, runTitle, review, retire, abort: () => { aborted = true; } };
 }
