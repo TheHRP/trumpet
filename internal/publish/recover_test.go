@@ -17,11 +17,11 @@ import (
 const recoverScriptPath = "../../scripts/recover.sh"
 
 // requireStockRecoveryTools skips the test where the stock tools are not
-// available. Windows has neither sh nor sha256sum in a plain install, so the
-// test skips there and runs on the Linux CI runner.
+// available. Windows has neither sh nor sha256sum or shasum in a plain install,
+// so the test skips there and runs on the Linux CI runner.
 func requireStockRecoveryTools(t *testing.T) string {
 	t.Helper()
-	tools := []string{"sh", "sha256sum", "awk", "grep", "sed", "cat", "mkdir", "cp"}
+	tools := []string{"sh", "awk", "grep", "sed", "cat", "mkdir", "cp"}
 	var missing []string
 	sh := ""
 	for _, tool := range tools {
@@ -32,6 +32,11 @@ func requireStockRecoveryTools(t *testing.T) string {
 		}
 		if tool == "sh" {
 			sh = path
+		}
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		if _, err := exec.LookPath("shasum"); err != nil {
+			missing = append(missing, "sha256sum or shasum")
 		}
 	}
 	if len(missing) > 0 {
@@ -392,16 +397,17 @@ func TestRecoverScriptRefusesNonEmptyOutput(t *testing.T) {
 }
 
 func TestRecoverScriptRunsWithOnlyAllowedToolsOnPath(t *testing.T) {
-	tools := []string{"sh", "grep", "sed", "awk", "cat", "mkdir", "cp", "sha256sum"}
-	bin := t.TempDir()
-	for _, tool := range tools {
-		path, err := exec.LookPath(tool)
-		if err != nil {
-			t.Skipf("stock recovery tool %s is missing", tool)
+	tools := []string{"sh", "grep", "sed", "awk", "cat", "mkdir", "cp"}
+	// Run with sha256sum where it exists, and with shasum alone where it does,
+	// so the macOS fallback is exercised on any host that has shasum.
+	var checksums []string
+	for _, tool := range []string{"sha256sum", "shasum"} {
+		if _, err := exec.LookPath(tool); err == nil {
+			checksums = append(checksums, tool)
 		}
-		if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
-			t.Skipf("cannot build a restricted tool directory: %v", err)
-		}
+	}
+	if len(checksums) == 0 {
+		t.Skip("neither sha256sum nor shasum is available")
 	}
 
 	base := t.TempDir()
@@ -434,18 +440,32 @@ func TestRecoverScriptRunsWithOnlyAllowedToolsOnPath(t *testing.T) {
 	datasetsDir := filepath.Join(base, "datasets")
 	writeRecoveryFiles(t, datasetsDir, id, map[string][]byte{"a.txt": []byte("contents\n")})
 
-	out := filepath.Join(base, "out")
-	cmd := exec.Command(filepath.Join(bin, "sh"), recoverScriptPath, indexDir, datasetsDir, out)
-	cmd.Env = []string{"PATH=" + bin, "LC_ALL=C"}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("recover.sh needs a tool outside the allowlist: %v\n%s", err, output)
-	}
-	contents, err := os.ReadFile(filepath.Join(out, "demo", "a.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(contents) != "contents\n" {
-		t.Fatalf("restored %q, want the published file", contents)
+	for _, checksum := range checksums {
+		t.Run(checksum, func(t *testing.T) {
+			bin := t.TempDir()
+			for _, tool := range append(append([]string(nil), tools...), checksum) {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skipf("stock recovery tool %s is missing", tool)
+				}
+				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+					t.Skipf("cannot build a restricted tool directory: %v", err)
+				}
+			}
+			out := filepath.Join(t.TempDir(), "out")
+			cmd := exec.Command(filepath.Join(bin, "sh"), recoverScriptPath, indexDir, datasetsDir, out)
+			cmd.Env = []string{"PATH=" + bin, "LC_ALL=C"}
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("recover.sh needs a tool outside the allowlist: %v\n%s", err, output)
+			}
+			contents, err := os.ReadFile(filepath.Join(out, "demo", "a.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(contents) != "contents\n" {
+				t.Fatalf("restored %q, want the published file", contents)
+			}
+		})
 	}
 }
