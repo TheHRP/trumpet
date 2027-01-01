@@ -58,6 +58,8 @@ type orderFixture struct {
 	*holdFixture
 	keys    *fixture
 	entries []index.Entry
+	// statements are the ones besides the first feed key's.
+	statements []keys.Statement
 }
 
 func newOrderFixture(t *testing.T, count int) *orderFixture {
@@ -110,7 +112,11 @@ func (f *orderFixture) void(target string) string {
 func (f *orderFixture) log() index.Log {
 	f.t.Helper()
 	log := f.keys.log(f.t, f.entries)
-	set := keys.ResolveKeySet(f.keys.root, []keys.ObservedStatement{{Statement: f.keys.statement, FirstSeen: f.clock.Now()}}, f.clock.Now())
+	observed := []keys.ObservedStatement{{Statement: f.keys.statement, FirstSeen: f.clock.Now()}}
+	for _, statement := range f.statements {
+		observed = append(observed, keys.ObservedStatement{Statement: statement, FirstSeen: f.clock.Now()})
+	}
+	set := keys.ResolveKeySet(f.keys.root, observed, f.clock.Now())
 	f.check(index.VerifyAuthorization(&log, set))
 	return log
 }
@@ -636,12 +642,22 @@ func TestCompletedCheck(t *testing.T) {
 		{"a damaged held index could not be replaced", false, errors.Join(ErrHeldIndexDamaged, ErrCandidateRejected), time.Time{}},
 		{"a lookup failed and the index was refused before", true, other, time.Time{}},
 	} {
-		result := Result{Now: now, Rejected: test.rejected, IndexInfoHash: [20]byte{1}}
+		result := Result{Now: now, Rejected: test.rejected, IndexInfoHash: [20]byte{1}, freezesAsked: now.Add(time.Second)}
 		if got := completedCheck(result, test.err, [20]byte{1}); !got.Equal(test.want) {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
 		}
 		if got := completedCheck(result, test.err, [20]byte{2}); !got.IsZero() {
 			t.Errorf("%s, then another index from a peer: got %v", test.name, got)
+		}
+		// A freeze slot that last answered an hour ago holds the time back, and one
+		// that never answered leaves none.
+		result.freezesAsked = now.Add(-time.Hour)
+		if got := completedCheck(result, test.err, [20]byte{1}); !test.want.IsZero() && !got.Equal(now.Add(-time.Hour)) || test.want.IsZero() && !got.IsZero() {
+			t.Errorf("%s, with an old answer: got %v", test.name, got)
+		}
+		result.freezesAsked = time.Time{}
+		if got := completedCheck(result, test.err, [20]byte{1}); !got.IsZero() {
+			t.Errorf("%s, with a freeze slot that gave no answer: got %v", test.name, got)
 		}
 	}
 }

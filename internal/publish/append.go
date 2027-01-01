@@ -257,12 +257,9 @@ func Append(args ...any) (AppendResult, error) {
 		if err != nil {
 			return AppendResult{}, fmt.Errorf("publish: read feed key: %w", err)
 		}
-		if !options.NoSeed && !bytes.Equal(feedKey.PublicKey(), verified.KeySet.FeedKey) {
-			return AppendResult{}, errors.New("publish: --feed-key is not the current feed key")
-		}
 		// An offline append may be given the old hint key to restore
 		// root.item after a rotation, so it is not required to be the
-		// current feed key.
+		// current feed key. An online one checks it against the new version.
 		run.feedKey = feedKey
 	}
 	run.oldSegments = make([][]index.Entry, len(verified.Log.Segments))
@@ -360,7 +357,7 @@ func AppendEntries(args ...any) (AppendResult, error) {
 func (r *appendRun) readAndVerifyEntries() error {
 	state := r.verified.Log.State()
 	datasets := make(map[string]index.Dataset, len(state.Datasets))
-	for _, dataset := range state.Datasets {
+	for _, dataset := range append(state.Datasets, index.FrozenDatasets(r.verified.Log)...) {
 		datasets[dataset.DatasetID] = dataset
 	}
 	existing := make(map[string]index.Entry, len(r.verified.Log.Entries))
@@ -526,9 +523,20 @@ func (r *appendRun) stage() error {
 	if err := index.CheckAppendOnly(r.verified.Log, staged.Log); err != nil {
 		return fmt.Errorf("publish: new index is not an append-only extension: %w", err)
 	}
+	if err := currentFeedKey(staged.KeySet); err != nil {
+		return err
+	}
+	if !r.options.NoSeed && !bytes.Equal(r.feedKey.PublicKey(), staged.KeySet.FeedKey) {
+		return errors.New("publish: --feed-key is not the current feed key")
+	}
 	r.staged = staged
 	r.finalState = staged.Log.State()
-	r.seedStops, r.seedResumes = seedReconciliation(r.finalState, r.work)
+	for i := range r.newEntries {
+		if reason := r.noEffect(len(r.verified.Log.Entries) + i + 1); reason != "" {
+			return fmt.Errorf("publish: append entry %d would have no effect: %s", i+1, reason)
+		}
+	}
+	r.seedStops, r.seedResumes = seedReconciliation(staged.Log, r.work)
 
 	// A side statement can arrive after one with a higher sequence, so the
 	// recorded order of the earlier versions goes before the implied one.
@@ -560,17 +568,7 @@ func (r *appendRun) stage() error {
 	if err != nil {
 		return fmt.Errorf("publish: encode feed address: %w", err)
 	}
-	feedKeyText := keys.EncodePublicKey(r.verified.KeySet.FeedKey)
-	if len(r.verified.KeySet.FeedKey) != keys.PublicKeySize {
-		// Operator entries do not need a feed key, but the online-half cache
-		// does. Keep an existing cache usable rather than writing an empty
-		// feed key. The address itself always comes from the durable copy.
-		if state, ok, stateErr := readPublishStateForRoot(r.work, r.verified.Root.RootHash()); stateErr == nil && ok {
-			feedKeyText = state.FeedKey
-		} else {
-			return errors.New("publish: the verified key set names no feed key for publish state")
-		}
-	}
+	feedKeyText := keys.EncodePublicKey(staged.KeySet.FeedKey)
 	r.nextRecord, err = nextRecordSequence(r.work, feedKeyText, r.verified.Root.RootHash(), r.indexInfoText)
 	if err != nil {
 		return err
@@ -594,6 +592,32 @@ func (r *appendRun) stage() error {
 	}
 	ok = true
 	return nil
+}
+
+// noEffect says why a freeze takes the effect from the new entry at a 1-based
+// position, or "".
+func (r *appendRun) noEffect(position int) string {
+	log := r.staged.Log
+	status := log.EntryInfo[position-1]
+	switch {
+	case !status.OK():
+		return status.Reason
+	case log.RestsOnUnplacedFreeze(position):
+		return "a freeze of its key has a cutoff that is not in this log"
+	case status.Entry.Kind == index.KindVoid:
+		for _, target := range log.EntryInfo {
+			if target.Hash == status.Entry.Target && target.Frozen && target.Entry.Kind != index.KindAdd {
+				return "a freeze already ignores the entry it voids"
+			}
+		}
+	case status.Entry.Kind == index.KindRetire:
+		if _, known := r.finalState.Dataset(status.Entry.DatasetID); !known {
+			return "a freeze already ignores the add of its dataset"
+		}
+	}
+	// A delete of a dataset that only a frozen key added, or a void of that add, still
+	// counts for the clients that have a copy.
+	return ""
 }
 
 func (r *appendRun) commit() error {
@@ -686,9 +710,10 @@ func (r *appendRun) commit() error {
 // for, not only the changes made by this batch. An offline append may have
 // left a takedown or restoration pending, so an online run reconciles the
 // whole state: every deleted or voided dataset is stopped, and every listed
-// or retired dataset the archive holds is seeded again.
-func seedReconciliation(state index.LogState, work *WorkDir) (stops, resumes []DeletedDataset) {
-	for _, dataset := range state.Datasets {
+// or retired dataset the archive holds is seeded again. One that only a frozen key
+// added is treated as clients treat it: retired, or taken down.
+func seedReconciliation(log index.Log, work *WorkDir) (stops, resumes []DeletedDataset) {
+	for _, dataset := range append(log.State().Datasets, index.FrozenDatasets(log)...) {
 		row := DeletedDataset{
 			DatasetID: dataset.DatasetID,
 			Name:      dataset.Name,

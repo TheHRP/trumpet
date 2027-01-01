@@ -3,6 +3,7 @@ package retrieve
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"io/fs"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/TheHRP/trumpet/internal/catalog"
 	"github.com/TheHRP/trumpet/internal/dataset"
 	"github.com/TheHRP/trumpet/internal/index"
+	"github.com/TheHRP/trumpet/internal/keys"
 	"github.com/TheHRP/trumpet/internal/publish"
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
@@ -298,6 +300,46 @@ func TestRebuildDatasetStatus(t *testing.T) {
 	}
 	f.operate(index.NewDelete, first[0].ID)
 	f.rebuild(t.TempDir()).want(t, 0, 0)
+}
+
+// A frozen feed key does not stop an offline rebuild. What it signed after the
+// cutoff does not count.
+func TestRebuildUnderAFrozenFeedKey(t *testing.T) {
+	f := newFeedFixture(t, "open")
+	f.publish("demo", map[string]string{"a.txt": "a"})
+	indexDir, clean := filepath.Join(f.work, publish.IndexDirectory), filepath.Join(t.TempDir(), "clean")
+	verified, err := index.VerifyDirectory(f.address, indexDir, feedTestNow)
+	f.check(err)
+	f.publish("demo", map[string]string{"junk.txt": "junk"})
+	f.check(os.CopyFS(clean, os.DirFS(indexDir)))
+	freezeAfter := func(feedAfter string, operator ed25519.PublicKey, operatorAfter string) {
+		freeze, err := keys.NewFreezeStatement(verified.Root.StatementID(), 2, verified.KeyStatements[0].StatementID(), f.feedKey.PublicKey(), feedAfter, operator, operatorAfter)
+		f.check(err)
+		for fill := byte(1); fill <= 3; fill++ {
+			trustee, err := keys.NewFromSeed(bytes.Repeat([]byte{fill}, 32))
+			f.check(err)
+			freeze = freeze.AddSignature(trustee)
+		}
+		f.check(os.WriteFile(filepath.Join(indexDir, filepath.FromSlash(index.KeyStatementPath(freeze))), freeze.Encode(), 0o644))
+	}
+	freezeAfter(verified.Log.Head, nil, "")
+	dest := t.TempDir()
+	f.rebuild(dest, offlineFrom(f.volunteer())).want(t, 1, 0)
+	wantTree(t, tree(t, dest), map[string]string{".": "folder", "demo": "folder", "demo/a.txt": "file a"})
+
+	// Without its cutoff a freeze leaves open which entries count: adds by a feed key,
+	// and deletes by an operator key, whose files would be missing without a word.
+	for name, lacks := range map[string]func(){
+		"operator key": func() { freezeAfter(verified.Log.Head, f.operator.PublicKey(), strings.Repeat("a", 51)+"q") },
+		"feed key":     func() { freezeAfter(strings.Repeat("a", 51)+"q", nil, "") },
+	} {
+		lacks()
+		if got := f.rebuild(t.TempDir(), offlineFrom(f.volunteer())); !errors.Is(got.err, ErrUnverifiedFeed) || !strings.Contains(got.err.Error(), "after an entry that this index does not have") {
+			t.Errorf("%s: Rebuild with a cutoff that the index lacks = %v", name, got.err)
+		}
+		f.check(os.RemoveAll(indexDir))
+		f.check(os.CopyFS(indexDir, os.DirFS(clean)))
+	}
 }
 
 // A feed key holder can sign a dataset whose manifest points outside the

@@ -150,6 +150,9 @@ const (
 	// EventUpkeepFailed means a re-put or the removal of an old version
 	// failed. The next check tries again.
 	EventUpkeepFailed EventKind = "upkeep-failed"
+	// EventFreezeApplied means a freeze counts from now on, or was already in force
+	// when this process loaded its index. Freeze says what it does.
+	EventFreezeApplied EventKind = "freeze-applied"
 	// EventDatasetStarted means a dataset's files began to download, or went
 	// on from an earlier attempt.
 	EventDatasetStarted EventKind = "dataset-started"
@@ -213,6 +216,7 @@ type Event struct {
 	Until     time.Time
 	Holders   float64
 	Hold      HoldSummary
+	Freeze    FreezeReport
 	Reason    string
 	Err       error
 }
@@ -236,6 +240,11 @@ type Result struct {
 	Reason          error
 
 	check int64 // the number of this check, from Follower.checks
+	// freezesAsked is Follower.freezesAsked at the end of the check.
+	freezesAsked time.Time
+	// again is set when the check stopped at a new freeze, so that the hold step
+	// comes first. Run then checks again at once.
+	again bool
 }
 
 // FirstSeenRecorder is the durable first-seen log the one-shot path needs.
@@ -337,6 +346,14 @@ type Follower struct {
 	haveRootItem bool
 	keySet       keys.KeySet
 	haveKeySet   bool
+	// reportedFreezes has the Statement IDs of the freezes reported by this process.
+	reportedFreezes map[string]bool
+	// settled is the held log and the keys for which settle last wrote the times.
+	settled string
+	// freezeAnswers is when each trustee's freeze slot last gave an answer. It is
+	// kept in memory only, so after a restart every slot is asked again before
+	// anything is erased.
+	freezeAnswers map[string]time.Time
 
 	record *feed.Record
 
@@ -428,6 +445,8 @@ func New(opts Options) (*Follower, error) {
 		firstSeen:         make(map[store.FirstSeenKey]time.Time),
 		lastPut:           make(map[[64]byte]time.Time),
 		retiring:          make(map[[20]byte]retiringIndex),
+		reportedFreezes:   make(map[string]bool),
+		freezeAnswers:     make(map[string]time.Time),
 	}, nil
 }
 

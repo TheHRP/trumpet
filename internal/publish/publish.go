@@ -687,8 +687,8 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 			return fmt.Errorf("publish: key statements %s have the same place in key history, sequence %d; new clients would stop there", strings.Join(ids, " and "), statement.Sequence)
 		}
 	}
-	if !set.HasFeedKey() {
-		return errors.New("publish: key statements do not name a current feed key")
+	if err := currentFeedKey(set); err != nil {
+		return err
 	}
 	if !bytes.Equal(set.FeedKey, r.feedKey.PublicKey()) {
 		return fmt.Errorf("publish: key statements name %s as the current feed key, not the --feed-key %s", keys.EncodePublicKey(set.FeedKey), r.feedKey.PublicKeyText())
@@ -707,6 +707,18 @@ func (r *publishRun) resolveKeys(existing []keys.Statement) error {
 		}
 	}
 	return nil
+}
+
+// currentFeedKey returns an error when set has no feed key that clients accept an
+// index from.
+func currentFeedKey(set keys.KeySet) error {
+	switch {
+	case set.HasFeedKey():
+		return nil
+	case set.NamesFeedKey():
+		return errors.New("publish: the trustees froze the current feed key, so clients refuse every index under it; the operator must first name a new feed key with a new-feed-key statement, given with --key-statement")
+	}
+	return errors.New("publish: key statements do not name a current feed key")
 }
 
 func (r *publishRun) suppliedStatements() []keys.Statement {

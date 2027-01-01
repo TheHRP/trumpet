@@ -21,12 +21,24 @@ type heldLog struct {
 	// orders maps each deleted or voided dataset to the hash of the delete or
 	// void in force. Its first-seen time starts the quarantine.
 	orders map[string]string
+	// paused holds the datasets whose order rests on a key with a freeze whose
+	// cutoff is not in the log. Nobody knows whether the order counts, so the
+	// quarantine goes on.
+	paused map[string]bool
+	// frozen holds the datasets that no entry lists any more because of a freeze.
+	// They look retired in datasets.
+	frozen map[string]bool
+	// stopped has the orders that a freeze ignores but that still have a time.
+	stopped []store.FirstSeenKey
 	// checked is when the last feed check started, if it completed. It is zero
 	// after any other check, and then nothing is erased.
 	checked time.Time
 	// outdated reports whether a newer index has arrived since. The hold step
 	// runs beside the feed loop, so that can happen in the middle of it.
 	outdated func() bool
+	// rekeyed reports whether the keys that decide what counts have changed since,
+	// for example by a freeze. The log as they read it then follows at once.
+	rekeyed func() bool
 	// maybeOutdated is outdated for a plan that can come at any time: it does not
 	// wait for a feed check that is running, but then answers yes.
 	maybeOutdated func() bool
@@ -41,11 +53,16 @@ func newHeldLog(log index.Log, checked time.Time) (heldLog, bool) {
 	if !log.OK() || len(log.EntryInfo) != len(log.Entries) {
 		return heldLog{}, false
 	}
-	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), checked: checked}
+	held := heldLog{datasets: index.FoldLog(log).Datasets, orders: make(map[string]string), paused: make(map[string]bool), frozen: make(map[string]bool), checked: checked}
+	for _, dataset := range index.FrozenDatasets(log) {
+		held.datasets = append(held.datasets, dataset)
+		held.frozen[dataset.DatasetID] = true
+	}
 	for _, dataset := range held.datasets {
 		if takenDown(dataset.Status) {
 			position := max(dataset.DeletePosition, dataset.VoidPosition)
 			held.orders[dataset.DatasetID] = log.Entries[position-1].Hash()
+			held.paused[dataset.DatasetID] = log.RestsOnUnplacedFreeze(position)
 		}
 	}
 	return held, true
@@ -151,6 +168,12 @@ func (h *holder) applyOrders(ctx context.Context, dropsBlocked bool) error {
 			}
 			continue
 		}
+		if h.log.frozen[id] && h.active[id] > 0 && !h.damaged[id] {
+			// No longer wanted. What it has so far stays in partial/.
+			h.takenDown[id] = true
+			cancel()
+			continue
+		}
 		_, dropped := h.drops[id]
 		if !quarantined[id] || dropped || dropsBlocked || activeErr != nil || h.tried[id] == h.round {
 			continue
@@ -224,6 +247,9 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 		return waitToErase, time.Time{}, fmt.Errorf("read when its takedown was first seen: %w", err)
 	}
 	action, until := decideOrder(dataset.Status, true, seen, h.log.checked, h.clock.Now(), h.opts.Quarantine)
+	if h.log.paused[dataset.DatasetID] {
+		action = waitToErase
+	}
 	// The latest wait of all feeds that took it down counts, and each needs a
 	// completed check of its own.
 	if h.othersOutdated() {
@@ -241,7 +267,7 @@ func (h *holder) decide(dataset index.Dataset) (orderAction, time.Time, error) {
 		if end.After(until) {
 			until = end
 		}
-		if next != eraseNow {
+		if next != eraseNow || other.log.paused[dataset.DatasetID] {
 			action = waitToErase
 		}
 	}

@@ -367,6 +367,8 @@ func waitCause(err error) error {
 			cause = feed.ErrDHTUnavailable
 		case errors.Is(part, follow.ErrNoRecord):
 			cause = follow.ErrNoRecord
+		case errors.Is(part, feed.ErrFeedKeyFrozen):
+			cause = feed.ErrFeedKeyFrozen
 		case errors.Is(part, feed.ErrNoFeedKeyNamed):
 			// A check adds this whenever it has no key history, so it says
 			// nothing beside a failed lookup.
@@ -439,6 +441,8 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 		fmt.Fprintf(stdout, "index repaired: %x: %s\n", event.InfoHash, reason)
 	case follow.EventCandidateRejected:
 		fmt.Fprintf(stderr, "trumpet follow: index rejected: %x: %s\n", event.InfoHash, reason)
+	case follow.EventFreezeApplied:
+		printFreeze(event.Freeze, stdout)
 	case follow.EventDatasetStarted:
 		fmt.Fprintf(stdout, "dataset started: %s (%s, %d bytes)\n", event.DatasetID, printable(event.Name), event.Bytes)
 	case follow.EventDatasetCompleted:
@@ -492,6 +496,37 @@ func printFollowEvent(event follow.Event, stdout, stderr io.Writer) {
 	default:
 		fmt.Fprintf(stderr, "trumpet follow: %s; trying again at the next check: %s\n", event.Kind, reason)
 	}
+}
+
+// printFreeze prints what a freeze changed in one write, because the hold step
+// prints at the same time.
+func printFreeze(report follow.FreezeReport, stdout io.Writer) {
+	var b strings.Builder
+	for _, freeze := range report.Keys {
+		role := "feed key"
+		if freeze.Operator {
+			role = "operator key"
+		}
+		fmt.Fprintf(&b, "FREEZE: the trustees froze %s %s: nothing it signed after entry %s counts (statement %s)\n",
+			role, keys.EncodePublicKey(freeze.Key), freeze.After, freeze.StatementID)
+	}
+	if report.CutoffMissing {
+		fmt.Fprintln(&b, "FREEZE: the index held here does not have that entry, so entries that this client had before the freeze keep their effect for now, newer ones wait, and no quarantine that rests on the key ends")
+	}
+	fmt.Fprintf(&b, "FREEZE: entries now ignored: %d; datasets with another status: %d; a freeze erases nothing\n", report.Ignored, len(report.Changed))
+	status := func(status index.DatasetStatus) string {
+		if status == "" {
+			return "not listed"
+		}
+		return string(status)
+	}
+	for _, change := range report.Changed[:min(len(report.Changed), maxForkEntries)] {
+		fmt.Fprintf(&b, "FREEZE: dataset %s (%s): %s, was %s\n", change.DatasetID, printable(change.Name), status(change.After), status(change.Before))
+	}
+	if more := len(report.Changed) - maxForkEntries; more > 0 {
+		fmt.Fprintf(&b, "FREEZE: and %d more\n", more)
+	}
+	fmt.Fprint(stdout, b.String())
 }
 
 // printable escapes characters that could move the cursor, recolour or reorder

@@ -102,7 +102,7 @@ func (f *Follower) recordForkEntries() (undo func() error, err error) {
 		}
 		return nil
 	}
-	return undo, f.recordCandidateFirstSeen(f.held, f.now())
+	return undo, f.recordCandidateFirstSeen(f.currentHeld(), f.now())
 }
 
 // heldOldFeed returns this client's own copies of the feed with this root Statement
@@ -179,8 +179,11 @@ func (f *Follower) readHeldFeed(address string, now time.Time) (*index.Directory
 	old.held, old.hasHeld = &verification, true
 	// A key statement can arrive before the index version that carries it.
 	set := keys.ResolveKeySet(verification.Root, old.heldObserved(), now)
-	if set.OK() && !set.Forked && set.HasFeedKey() && keySetContains(set, verification.KeySet) {
+	if set.OK() && !set.Forked && set.NamesFeedKey() && keySetContains(set, verification.KeySet) {
 		old.keySet, old.haveKeySet = set, true
+	} else if len(set.Freezes) > 0 {
+		// The index's own keys decide then, but a freeze counts all the same.
+		old.keySet, old.haveKeySet = verification.KeySet.WithFreezes(set.Freezes), true
 	}
 	held := old.currentHeld()
 	if !held.Log.OK() {

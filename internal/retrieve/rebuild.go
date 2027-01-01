@@ -237,8 +237,10 @@ func folderLog(address, from string) (index.Log, error) {
 			failure = err
 		case verified.KeySet.Forked:
 			failure = follow.ErrForkedKeyHistory
-		case !verified.KeySet.HasFeedKey():
+		case len(verified.KeySet.FeedKeyHistory) == 0: // none named, or a freeze cut them all
 			failure = feed.ErrNoFeedKeyNamed
+		case len(verified.Log.UnplacedFreezes) > 0:
+			failure = errors.New("the trustees froze a key after an entry that this index does not have, so nobody can tell which of its entries count")
 		default:
 			return verified.Log, nil
 		}

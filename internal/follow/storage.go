@@ -145,7 +145,7 @@ func (f *Follower) loadCurrent(ctx context.Context, now time.Time) error {
 	f.setHeld(&version.verification, version.dir, infoHash)
 	f.seeded = true
 	f.seededHash = version.infoHash
-	return f.recordCandidateFirstSeen(&version.verification, now)
+	return f.recordCandidateFirstSeen(f.currentHeld(), now)
 }
 
 // verifyVersion proves that a version directory holds exactly the index its
@@ -171,7 +171,7 @@ func (f *Follower) verifyVersion(ctx context.Context, infoHashHex string, now ti
 		f.root = verification.Root
 		f.haveRoot = true
 	}
-	if directoryErr == nil && !(verification.KeySet.OK() && verification.KeySet.HasFeedKey()) {
+	if directoryErr == nil && !(verification.KeySet.OK() && verification.KeySet.NamesFeedKey()) {
 		directoryErr = feed.ErrNoFeedKeyNamed
 	}
 	if directoryErr == nil {
@@ -313,7 +313,7 @@ func (f *Follower) verifyCleanAnchor(ctx context.Context, infoHash, dir string, 
 	if err != nil {
 		return index.DirectoryVerification{}, err
 	}
-	if len(verification.IgnoredFiles) > 0 || !verification.KeySet.HasFeedKey() {
+	if len(verification.IgnoredFiles) > 0 || !verification.KeySet.NamesFeedKey() {
 		return index.DirectoryVerification{}, ErrUnverifiedIndex
 	}
 	if f.hasHeld && f.held != nil {
@@ -378,7 +378,7 @@ func (f *Follower) loadVerifiedRoot(ctx context.Context, now time.Time) {
 		f.invalidateHeldVersion(infoHash)
 		return
 	}
-	if !verification.KeySet.HasFeedKey() {
+	if !verification.KeySet.NamesFeedKey() {
 		f.oneShotPointerUnverified = true
 		f.invalidateHeldVersion(infoHash)
 		return
@@ -431,12 +431,12 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 		f.root = verification.Root
 		f.haveRoot = true
 	}
-	if verification.KeySet.OK() && verification.KeySet.HasFeedKey() {
+	if verification.KeySet.OK() && verification.KeySet.NamesFeedKey() {
 		switch {
 		case !f.haveKeySet:
 			f.keySet = verification.KeySet
 			f.haveKeySet = true
-		case verification.KeySet.Forked && f.keySet.HasFeedKey():
+		case verification.KeySet.Forked && f.keySet.NamesFeedKey():
 			// A candidate that carries the fork must not roll the
 			// follower back to the key that was current before the fork.
 			// Keep the newer key and merge the candidate's history so every
@@ -448,6 +448,8 @@ func (f *Follower) setHeld(verification *index.DirectoryVerification, dir, infoH
 			f.keySet = verification.KeySet
 		}
 	}
+	// The index can lack a freeze that this client holds.
+	f.resolveHeld()
 }
 
 func (f *Follower) verifyDirectory(dir string, now time.Time, extend bool) (index.DirectoryVerification, error) {
@@ -575,6 +577,11 @@ func (f *Follower) recordFirstSeenKeys(keys []store.FirstSeenKey, now time.Time)
 	return nil
 }
 
+// recordCandidateFirstSeen stores the key statements of an index, and when each of
+// its entries first counted for this client. One that does not count gets no time: a
+// delete's 30 days start when it counts, and a time tells later, whatever a freeze
+// says by then, that the entry has counted here. The statuses in verification must
+// be those of the keys and freezes that this client goes by.
 func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerification, now time.Time) error {
 	if verification == nil {
 		return nil
@@ -599,15 +606,10 @@ func (f *Follower) recordCandidateFirstSeen(verification *index.DirectoryVerific
 		return err
 	}
 	keys := make([]store.FirstSeenKey, 0, len(entries))
-	for i, entry := range entries {
-		hash := entry.Hash()
-		if i < len(verification.Log.EntryInfo) && verification.Log.EntryInfo[i].Hash != "" {
-			hash = verification.Log.EntryInfo[i].Hash
+	for i := range entries {
+		if status, ok := verification.Log.StatusAt(i + 1); ok && status.OK() {
+			keys = append(keys, entryFirstSeenKey(status.Hash))
 		}
-		if hash == "" {
-			continue
-		}
-		keys = append(keys, entryFirstSeenKey(hash))
 	}
 	if len(keys) == 0 {
 		return nil

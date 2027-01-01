@@ -41,6 +41,9 @@ func (f *Follower) Run(ctx context.Context) error {
 		// because the DHT did not answer.
 		f.checkPeerRecord(ctx, messages)
 		hold(completedCheck(result, checkErr, f.heldHash()), result.check)
+		if result.again && ctx.Err() == nil {
+			continue
+		}
 		next := f.clock.After(f.opts.CheckInterval)
 		for waiting := true; waiting; {
 			if err := f.opts.Store.CheckPresent(); err != nil {
@@ -52,9 +55,9 @@ func (f *Follower) Run(ctx context.Context) error {
 			case <-next:
 				waiting = false
 			case <-messages.found:
-				before := f.heldHash()
+				before := f.heldVersion()
 				f.checkPeerRecord(ctx, messages)
-				if f.heldHash() != before {
+				if f.heldVersion() != before {
 					hold(time.Time{}, 0)
 				}
 			case <-f.nextRetirement():
@@ -102,15 +105,20 @@ func (f *Follower) Leave() {
 // holds the index the current record names, or fetched and refused it. Only such
 // a check can end a quarantine: any other may have missed an entry that lists
 // the dataset again. An index adopted from a peer since the check has not been
-// checked, so held must still be the one the check ended with. The lookups
-// include the freezes of every trustee key in force. TOOT-70 adds the rule for
-// replaced trustees, whose lookups take turns.
+// checked, so held must still be the one the check ended with.
+//
+// A freeze can undo the delete too, and the slots of replaced trustees take turns.
+// So when one of the freeze slots gave its last answer before this check, that
+// earlier time is returned, and zero when one has given none.
 func completedCheck(result Result, err error, held [20]byte) time.Time {
-	if result.IndexInfoHash != held {
+	if result.IndexInfoHash != held || result.again {
 		return time.Time{}
 	}
 	if err != nil && !(result.Rejected && errors.Is(err, ErrCandidateRejected)) {
 		return time.Time{}
+	}
+	if result.freezesAsked.Before(result.Now) {
+		return result.freezesAsked
 	}
 	return result.Now
 }
@@ -119,6 +127,13 @@ func (f *Follower) heldHash() [20]byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.heldInfoHash
+}
+
+// heldVersion names the held index and the keys that decide what it says.
+func (f *Follower) heldVersion() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return infoHashText(f.heldInfoHash) + authorizationVersion(f.keySet)
 }
 
 // republish re-puts the held record, the root item and the allowed statement

@@ -19,10 +19,11 @@ import (
 	"github.com/TheHRP/trumpet/internal/swarm"
 )
 
-// freeze is a freeze of the feed key that three trustees signed.
+// freeze is a freeze of the operator key that three trustees signed. It changes
+// neither the keys in force nor an add.
 func (f *fixture) freeze(t *testing.T) keys.Statement {
 	t.Helper()
-	statement, err := keys.NewFreezeStatement(f.root.StatementID(), 2, f.statement.StatementID(), f.feedKey.PublicKey(), f.root.StatementID(), nil, "")
+	statement, err := keys.NewFreezeStatement(f.root.StatementID(), 2, f.statement.StatementID(), nil, "", f.operator.PublicKey(), f.root.StatementID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +502,7 @@ func TestStatementsBeforeAFailedLookupCount(t *testing.T) {
 	first, _, _ := f.adoptOne(t)
 	newKey, _ := f.putRotation(first.Hash())
 	freeze := f.freeze(t)
+	freeze.Signatures = freeze.Signatures[:1] // or it would cut the new key's statement
 	f.putStatement(t, signedItem(t, freeze, f.trustees[0], 1))
 	f.follow.opts.Client = deafClient{f.client, [32]byte(f.trustees[4].PublicKey())}
 	if _, err := f.follow.CheckOnce(context.Background()); !errors.Is(err, feed.ErrDHTUnavailable) {

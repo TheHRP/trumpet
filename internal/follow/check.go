@@ -35,6 +35,7 @@ func (f *Follower) CheckOnce(ctx context.Context) (Result, error) {
 	}
 	result, err := f.checkOnceLocked(ctx)
 	result.check = check
+	result.freezesAsked = f.freezesAsked(result.Now)
 	if ctx.Err() == nil {
 		// A rejected candidate has already been reported as one.
 		if err != nil && !errors.Is(err, ErrCandidateRejected) {
@@ -53,6 +54,7 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	now := f.now()
 	result := Result{Address: f.address, RootID: f.address.RootStatementID(), RootStatementID: f.address.RootStatementID(), FeedID: f.address.RootStatementID(), Now: now}
 	var checkErr error
+	freezes := len(f.reportedFreezes)
 	if elapsed := now.Sub(f.heldChecked); f.hasHeld && f.seeded && (elapsed < 0 || elapsed >= SelfCheckCycle) {
 		// The index is served meanwhile, also after an error that proves nothing.
 		switch err := f.verifyPieces(ctx, f.heldInfoHash); {
@@ -108,8 +110,22 @@ func (f *Follower) checkOnceLocked(ctx context.Context) (Result, error) {
 	if f.keySet.Forked && !hadVerifiedState {
 		return result, errors.Join(checkErr, ErrForkedKeyHistory)
 	}
-	if !f.haveKeySet || !f.keySet.HasFeedKey() {
+	if !f.haveKeySet || !f.keySet.NamesFeedKey() {
 		return result, errors.Join(checkErr, feed.ErrNoFeedKeyNamed)
+	}
+	if f.following && len(f.reportedFreezes) > freezes {
+		// The hold step acts on the freeze first. An index download could hold it
+		// up for hours, and whoever has the frozen key could arrange that.
+		result.again = true
+		return f.fillResult(result), checkErr
+	}
+	if !f.keySet.HasFeedKey() {
+		// The feed key is frozen, so no record counts, and there is none to follow.
+		// The held index stays, and the check is complete with it.
+		if !f.hasHeld {
+			checkErr = errors.Join(checkErr, feed.ErrFeedKeyFrozen)
+		}
+		return f.fillResult(result), checkErr
 	}
 
 	// 2. Fetch the record under the current feed key.
@@ -245,6 +261,9 @@ func keyHistoryVersion(set keys.KeySet) string {
 	for _, statement := range set.KeyHistoryStatements {
 		ids = append(ids, statement.StatementID())
 	}
+	for _, freeze := range set.Freezes {
+		ids = append(ids, freeze.StatementID)
+	}
 	return fmt.Sprintf("%t|%s", set.Forked, strings.Join(ids, ","))
 }
 
@@ -314,12 +333,24 @@ func lastFeedKeySequence(set keys.KeySet) uint64 {
 // applyKeySet makes a resolved key set the current one. A fork does not take
 // away the feed key that is already known.
 func (f *Follower) applyKeySet(set keys.KeySet) {
-	if set.Forked && f.haveKeySet && f.keySet.HasFeedKey() {
+	if set.Forked && f.haveKeySet && f.keySet.NamesFeedKey() {
 		set = mergeForkedKeySet(f.keySet, set)
 	}
+	before := f.currentHeld()
 	f.keySet = set
 	f.haveKeySet = true
 	f.noteKeyHistory()
+	f.reportFreezes(before)
+}
+
+// resolveHeld resolves the key set again from the statements this client holds.
+func (f *Follower) resolveHeld() {
+	if !f.haveRoot {
+		return
+	}
+	if set := keys.ResolveKeySet(f.root, f.heldObserved(), f.now()); set.OK() {
+		f.applyKeySet(set)
+	}
 }
 
 // mergeForkedKeySet combines a verified pre-fork key set with the resolver's
@@ -332,18 +363,26 @@ func mergeForkedKeySet(old, fork keys.KeySet) keys.KeySet {
 	merged.ForkSequence = fork.ForkSequence
 	merged.KeyHistoryStatements = mergeStatementLists(old.KeyHistoryStatements, fork.KeyHistoryStatements)
 	merged.Ignored = fork.Ignored
-	if !fork.HasFeedKey() {
-		return merged
+	// Freezes hold on the branch that is kept too.
+	if !fork.NamesFeedKey() {
+		return merged.WithFreezes(fork.Freezes)
 	}
 	newer := lastFeedKeySequence(fork) > lastFeedKeySequence(old)
-	sameKey := bytes.Equal(fork.FeedKey, old.FeedKey)
+	sameKey := bytes.Equal(lastFeedKey(fork), lastFeedKey(old))
 	if newer || (lastFeedKeySequence(fork) == lastFeedKeySequence(old) && sameKey) {
-		merged.FeedKey = fork.FeedKey
 		merged.OperatorKey = fork.OperatorKey
 		merged.TrusteeKeys = fork.TrusteeKeys
 		merged.FeedKeyHistory = fork.FeedKeyHistory
 	}
-	return merged
+	return merged.WithFreezes(fork.Freezes)
+}
+
+// lastFeedKey returns the last feed key that key history names, frozen or not.
+func lastFeedKey(set keys.KeySet) []byte {
+	if len(set.FeedKeyHistory) == 0 {
+		return nil
+	}
+	return set.FeedKeyHistory[len(set.FeedKeyHistory)-1].FeedKey
 }
 
 // refreshKeys bootstraps from the root item when no root is held, or refreshes
@@ -362,6 +401,9 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 		result, err = feed.Bootstrap(ctx, f.storeAddress, f.dht(), held, staged, now)
 	}
 	f.keyTurns++
+	for _, trustee := range result.FreezeAnswers {
+		f.freezeAnswers[string(trustee)] = now
+	}
 	if err != nil && len(result.KeySet.OperatorKey) != keys.PublicKeySize {
 		// The DHT fetch can fail before the resolver runs. The statements
 		// already held, and those found before the failure, are still
@@ -397,8 +439,8 @@ func (f *Follower) refreshKeys(ctx context.Context, now time.Time) error {
 	}
 	if result.KeySet.OK() && len(result.KeySet.OperatorKey) == keys.PublicKeySize {
 		f.applyKeySet(result.KeySet)
-		if f.keySet.HasFeedKey() && errors.Is(err, feed.ErrNoFeedKeyNamed) {
-			err = nil // a fork keeps the feed key from before it
+		if f.keySet.NamesFeedKey() && errors.Is(err, feed.ErrNoFeedKeyNamed) {
+			err = nil // a fork keeps the feed key from before it, or it is frozen
 		}
 	}
 	if acceptErr := f.acceptStatements(result.StatementItems, nil, now); acceptErr != nil {
@@ -599,10 +641,10 @@ func (f *Follower) mergedKeySetFor(candidate keys.KeySet) keys.KeySet {
 	if !f.haveKeySet {
 		return candidate
 	}
-	if candidate.Forked && f.keySet.HasFeedKey() {
+	if candidate.Forked && f.keySet.NamesFeedKey() {
 		return mergeForkedKeySet(f.keySet, candidate)
 	}
-	if candidate.HasFeedKey() && keySetContains(candidate, f.keySet) {
+	if candidate.NamesFeedKey() && keySetContains(candidate, f.keySet) {
 		return candidate
 	}
 	return f.keySet
@@ -615,6 +657,7 @@ func (f *Follower) reauthorizeVerification(verification *index.DirectoryVerifica
 	if err := index.VerifyAuthorization(&verification.Log, merged); err != nil {
 		return err
 	}
+	f.ignoreNewEntries(&verification.Log)
 	adoptAuthorization(verification, merged)
 	return nil
 }
@@ -624,11 +667,15 @@ func (f *Follower) reauthorizeVerification(verification *index.DirectoryVerifica
 // the copy has the statuses currentHeld reports. Never use it on a new
 // candidate: a missing feed-key anchor makes a candidate invalid.
 func (f *Follower) reauthorizeHeldCopy(verification *index.DirectoryVerification) error {
+	if err := f.shareFreezes(verification); err != nil {
+		return err
+	}
 	merged := f.mergedKeySetFor(verification.KeySet)
 	authorizeHeldLog(&verification.Log, merged)
 	if verification.Log.Err != nil {
 		return verification.Log.Err
 	}
+	f.ignoreNewEntries(&verification.Log)
 	adoptAuthorization(verification, merged)
 	return nil
 }
@@ -672,6 +719,9 @@ func authorizationVersion(set keys.KeySet) string {
 	for _, term := range set.FeedKeyHistory {
 		parts = append(parts, term.StatementID)
 	}
+	for _, freeze := range set.Freezes {
+		parts = append(parts, freeze.StatementID)
+	}
 	return strings.Join(parts, ",")
 }
 
@@ -693,8 +743,9 @@ func (f *Follower) currentHeld() *index.DirectoryVerification {
 		// only when the keys that decide have changed.
 		if version != authorizationVersion(f.held.KeySet) {
 			authorizeHeldLog(&current.Log, f.keySet)
-			adoptAuthorization(&current, f.keySet)
 		}
+		f.ignoreNewEntries(&current.Log)
+		adoptAuthorization(&current, f.keySet)
 		f.heldCurrent = &current
 		f.heldCurrentVersion = version
 	}
@@ -737,13 +788,25 @@ func (f *Follower) verifyCandidateDirectory(dir string, metadata []byte, now tim
 	if len(verification.IgnoredFiles) > 0 {
 		return index.DirectoryVerification{}, candidateVerificationError(fmt.Errorf("index contains files outside the layout: %s", strings.Join(verification.IgnoredFiles, ", ")))
 	}
+	if err := f.shareFreezes(&verification); err != nil {
+		return index.DirectoryVerification{}, err
+	}
 	if err := f.checkCandidateKeysMode(&verification, repair); err != nil {
 		return index.DirectoryVerification{}, candidateVerificationError(err)
 	}
 	if repair {
 		// This is the version the pointer already names, so it becomes the
 		// held index just as an undamaged copy would when loaded: with the
-		// keys it carries. currentHeld applies the follower's own key set.
+		// keys it carries. currentHeld applies the follower's own key set. Only the
+		// freezes are in both by now, so the statuses must follow them here.
+		if len(verification.KeySet.Freezes) > 0 {
+			authorizeHeldLog(&verification.Log, verification.KeySet)
+			if verification.Log.Err != nil {
+				return index.DirectoryVerification{}, candidateVerificationError(verification.Log.Err)
+			}
+			f.ignoreNewEntries(&verification.Log)
+			adoptAuthorization(&verification, verification.KeySet)
+		}
 		return verification, nil
 	}
 	if err := f.reauthorizeVerification(&verification); err != nil {
@@ -997,11 +1060,11 @@ func statementIDSet(statements []keys.Statement) map[string]bool {
 
 // keySetContains reports whether every key-history statement in subset is
 // present in superset. Key history is append-only, so a candidate must not
-// drop a statement the follower has already verified.
+// drop a statement the follower has already verified, unless a freeze cut it.
 func keySetContains(superset, subset keys.KeySet) bool {
 	have := statementIDSet(keySetHistory(superset))
-	for id := range statementIDSet(keySetHistory(subset)) {
-		if !have[id] {
+	for _, statement := range keySetHistory(subset) {
+		if id := statement.StatementID(); id != "" && !have[id] && !superset.Cuts(statement) {
 			return false
 		}
 	}
@@ -1033,15 +1096,15 @@ func (f *Follower) checkCandidateKeysMode(verification *index.DirectoryVerificat
 	if verification == nil || !verification.KeySet.OK() {
 		return errors.New("candidate key history is invalid")
 	}
-	if !f.haveKeySet || !f.keySet.HasFeedKey() {
-		if !verification.KeySet.HasFeedKey() {
-			return errors.New("candidate key history names no feed key")
-		}
-		return nil
-	}
 	candidate := verification.KeySet
-	if !candidate.HasFeedKey() {
+	if !candidate.NamesFeedKey() {
 		return errors.New("candidate key history names no feed key")
+	}
+	if !repair && !candidate.HasFeedKey() {
+		return errors.New("candidate's current feed key is frozen")
+	}
+	if !f.haveKeySet || !f.keySet.NamesFeedKey() {
+		return nil
 	}
 	if repair {
 		// The record names exactly the pointer's info hash, so the bytes are
@@ -1064,6 +1127,9 @@ func (f *Follower) checkCandidateKeysMode(verification *index.DirectoryVerificat
 		}
 		candidateAuthorized := authorizedStatementIDs(candidate)
 		for _, statement := range f.keySet.KeyHistoryStatements {
+			if f.keySet.Cuts(statement) {
+				continue
+			}
 			if statement.Sequence <= f.keySet.ForkSequence {
 				if !hasStatementID(candidate.KeyHistoryStatements, statement.StatementID()) {
 					return errors.New("candidate key history diverges at the fork")
@@ -1074,7 +1140,7 @@ func (f *Follower) checkCandidateKeysMode(verification *index.DirectoryVerificat
 				return errors.New("candidate key history omits a verified key statement")
 			}
 		}
-		if f.keySet.HasFeedKey() {
+		if f.keySet.NamesFeedKey() {
 			terms := f.keySet.FeedKeyHistory
 			if len(terms) > 0 && !candidateAuthorized[terms[0].StatementID] {
 				return errors.New("candidate does not carry the preserved feed key")
@@ -1543,7 +1609,7 @@ func (f *Follower) copyHeldRecordOneShot(ctx context.Context, dir string, destin
 	if f.keySet.Forked {
 		heldAuthorized := authorizedStatementIDs(f.held.KeySet)
 		for _, statement := range f.keySet.KeyHistoryStatements {
-			if !heldAuthorized[statement.StatementID()] {
+			if !heldAuthorized[statement.StatementID()] && !f.keySet.Cuts(statement) {
 				return result, errors.New("follow: held index does not carry the known key-history fork")
 			}
 		}
@@ -1624,7 +1690,7 @@ func (f *Follower) copyBaselineOneShot(ctx context.Context, dir string, destinat
 	if f.keySet.Forked {
 		baselineAuthorized := authorizedStatementIDs(f.oneShotBaseline.KeySet)
 		for _, statement := range f.keySet.KeyHistoryStatements {
-			if !baselineAuthorized[statement.StatementID()] {
+			if !baselineAuthorized[statement.StatementID()] && !f.keySet.Cuts(statement) {
 				return result, errors.New("follow: baseline does not carry the known key-history fork")
 			}
 		}
@@ -1710,13 +1776,13 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 	hadVerifiedState := f.hasHeld || f.oneShotAnchor != nil
 
 	refreshErr := f.refreshKeys(ctx, now)
-	refreshOK := refreshErr == nil && f.haveKeySet && f.keySet.HasFeedKey()
+	refreshOK := refreshErr == nil && f.haveKeySet && f.keySet.NamesFeedKey()
 	baseline := f.oneShotBaseline
 	anchor := f.oneShotAnchor
 	if baseline == nil && anchor != nil {
 		f.root = anchor.Root
 		f.haveRoot = true
-		if !f.haveKeySet || !f.keySet.HasFeedKey() {
+		if !f.haveKeySet || !f.keySet.NamesFeedKey() {
 			f.keySet = anchor.KeySet
 			f.haveKeySet = true
 		}
@@ -1732,7 +1798,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 				// fail-closed state with an older, unforked baseline; a
 				// candidate could then settle the fork.
 				baselineUsable = false
-			case f.haveKeySet && f.keySet.HasFeedKey():
+			case f.haveKeySet && f.keySet.NamesFeedKey():
 				// Keep a usable key set even when the refresh failed. The
 				// baseline is only a data answer when it carries the same
 				// key history; otherwise it would roll back a rotation.
@@ -1746,7 +1812,7 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 				baselineUsable = true
 			}
 		}
-	} else if refreshErr != nil && !(f.hasHeld && f.haveKeySet && f.keySet.HasFeedKey()) {
+	} else if refreshErr != nil && !(f.hasHeld && f.haveKeySet && f.keySet.NamesFeedKey()) {
 		return result, refreshErr
 	}
 	result.Root = f.root
@@ -1754,8 +1820,18 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 	if f.keySet.Forked && !hadVerifiedState {
 		return result, ErrForkedKeyHistory
 	}
-	if !f.haveKeySet || !f.keySet.HasFeedKey() {
+	if !f.haveKeySet || !f.keySet.NamesFeedKey() {
 		return result, feed.ErrNoFeedKeyNamed
+	}
+	if !f.keySet.HasFeedKey() {
+		// No record can name a newer index than the one held.
+		switch {
+		case baseline != nil:
+			return f.copyBaselineOneShot(ctx, dir, destinationExisted, now, result)
+		case f.hasHeld && f.held != nil:
+			return f.copyHeldRecordOneShot(ctx, dir, destinationExisted, now, result)
+		}
+		return result, feed.ErrFeedKeyFrozen
 	}
 
 	baselineMatchesKeys := baseline != nil && keySetContains(f.keySet, baseline.KeySet) && keySetContains(baseline.KeySet, f.keySet)
@@ -1910,6 +1986,9 @@ func (f *Follower) fetchOneShotLocked(ctx context.Context, dir string) (Result, 
 	destinationVerification, err := f.verifyDirectory(dir, now, f.hasHeld || f.oneShotAnchor != nil)
 	if err == nil {
 		err = verifyIndexFileSet(dir, torrent.Metadata)
+	}
+	if err == nil {
+		err = f.shareFreezes(&destinationVerification)
 	}
 	if err == nil {
 		err = f.reauthorizeVerification(&destinationVerification)
