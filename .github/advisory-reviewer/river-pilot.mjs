@@ -66,21 +66,28 @@ function failure(run, label, redact) {
   return new ReviewSetupError(`${message}${label}`, [detail, hint].filter(Boolean).join("\n"), kind);
 }
 
-/** What every file is now: its mode and a hash of its content, by path. */
+/**
+ * What every file is now: its mode and a hash of its content, by path. A file
+ * that cannot be read, or whose name is not valid UTF-8 and so does not find it,
+ * gets a symbol. No two symbols are equal, so it always counts as changed.
+ */
 export function snapshot(root, names) {
   const files = new Map();
   for (const name of names ?? readdirSync(root, { recursive: true })) {
-    if (name.includes("\uFFFD")) {
-      // Not valid UTF-8, so this name would not find the file, or a change to it.
-      throw new ReviewSetupError(`a file name is not valid UTF-8, so changes to it cannot be seen: ${name}`);
-    }
     const path = join(root, name);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat) continue;
-    const content = stat.isSymbolicLink()
-      ? readlinkSync(path)
-      : stat.isFile() ? readFileSync(path) : "";
-    files.set(name, `${stat.mode} ${createHash("sha256").update(content).digest("hex")}`);
+    try {
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) {
+        if (name.includes("\uFFFD")) files.set(name, Symbol("lost name"));
+        continue;
+      }
+      const content = stat.isSymbolicLink()
+        ? readlinkSync(path)
+        : stat.isFile() ? readFileSync(path) : "";
+      files.set(name, `${stat.mode} ${createHash("sha256").update(content).digest("hex")}`);
+    } catch {
+      files.set(name, Symbol("unreadable"));
+    }
   }
   return files;
 }
@@ -136,30 +143,32 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
     );
   }
 
-  // Every thread of this run has this in its title, so that one still being
-  // created when the run is interrupted is found too.
   const runTitle = `Trumpet review ${basename(temp).slice(-6)}`;
 
   /**
-   * Retire this run's threads, or only the one with this title. Each is stopped
-   * first unless it has finished: one that waits for an approval can look idle.
+   * Retire the thread with this title. It is found by title, so that one whose
+   * start was not answered is found too, and stopped first unless it has
+   * finished: one that waits for an approval can look idle.
    */
-  const retire = (title = runTitle, finished = false) => {
+  const retire = (title, finished) => {
     try {
       const list = call("thread", "list");
       const threads = parseJson(list.stdout);
-      if (list.code !== 0 || !Array.isArray(threads)) throw new Error("the threads could not be listed");
-      for (const thread of threads.filter((entry) => entry.title?.startsWith(title))) {
-        if (!finished && call("thread", "stop", thread.id).code !== 0) throw new Error("a thread could not be stopped");
-        if (call("thread", "move", thread.id, "retired").code !== 0) throw new Error("a thread could not be retired");
+      let ok = list.code === 0 && Array.isArray(threads);
+      for (const { id } of ok ? threads.filter((thread) => thread.title === title) : []) {
+        if (!finished && call("thread", "stop", id).code !== 0) ok = false;
+        if (call("thread", "move", id, "retired").code !== 0) ok = false;
       }
-    } catch (error) {
-      console.error(`warning: ${error.message}; look for "${title}" in River Pilot, stop it and retire it.`);
+      if (ok) return;
+    } catch {
+      // The warning below says what to do.
     }
+    console.error(`warning: could not stop and retire the thread "${title}"; do it in River Pilot.`);
   };
 
   const run = async (args, input, timeoutMs) => {
-    // A stop kills the commands that run; this keeps the next from starting.
+    // A stop kills a wait, and this keeps the next command from starting. A start
+    // is never killed: its thread could then appear after retire has looked.
     if (aborted) throw new ReviewSetupError("the review was stopped", "", "aborted");
     let child;
     try {
@@ -173,7 +182,7 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
         idleTimeoutMs: timeoutMs,
         maxStdoutBytes: LOCAL_MAX_STDOUT_BYTES,
         onChild: (spawned) => {
-          if (spawned) activeChildren.add(child = spawned);
+          if (spawned && input === undefined) activeChildren.add(child = spawned);
           else activeChildren.delete(child);
         },
       });
@@ -183,7 +192,7 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
   };
 
   /** Review one chunk in its own thread and return the reply's text. */
-  const review = async ({ chunk, prompt, cwd, label }) => {
+  const reviewThread = async ({ chunk, prompt, cwd, label }) => {
     const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}`;
     const message = [
       SAFETY,
@@ -214,11 +223,28 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       ], undefined, LOCAL_REVIEW_TIMEOUT_MS + CALL_TIMEOUT_MS);
       if (waited.code !== 0) throw failure(waited, label, redact);
       finished = true;
-      return parseJson(waited.stdout)?.reply;
+      const reply = parseJson(waited.stdout)?.reply;
+      if (typeof reply !== "string" || !reply.trim()) {
+        throw new ReviewSetupError(`River Pilot sent an empty reply${label}`, "Re-run the review.", "malformed");
+      }
+      return reply;
     } finally {
       retire(title, finished);
     }
   };
 
-  return { cli, model, runTitle, review, retire, abort: () => { aborted = true; } };
+  const reviewing = new Set();
+  return {
+    cli,
+    model,
+    runTitle,
+    review(options) {
+      const promise = reviewThread(options);
+      reviewing.add(promise);
+      return promise.finally(() => reviewing.delete(promise));
+    },
+    abort: () => { aborted = true; },
+    /** Resolves when every thread has been retired. */
+    settled: () => Promise.allSettled(reviewing),
+  };
 }

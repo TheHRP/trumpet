@@ -627,7 +627,7 @@ function riverMalformedHint() {
 
 /** The checkout as it is now, without ignored files. */
 function snapshotCheckout(root) {
-  const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout;
+  const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout ?? "";
   const files = snapshot(root, names.split("\0").filter(Boolean));
   // Git tracks nothing under .git, so these cannot be names of files above.
   files.set(".git/HEAD", git(root, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).stdout);
@@ -654,12 +654,22 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
   };
   const signalNumbers = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+  let interrupted = false;
+  // The files that changed since a River Pilot review began, or null.
+  let changes = () => null;
   const signalHandlers = Object.entries(signalNumbers).map(([signal, number]) => {
     const handler = () => {
       for (const child of activeChildren) killChild(child);
-      river?.retire();
-      cleanup();
-      process.exit(128 + number);
+      const end = () => {
+        const changed = changes();
+        if (changed) console.error(`\nmake review: ${changed}`);
+        cleanup();
+        process.exit(128 + number);
+      };
+      if (!river || interrupted) return end(); // a second Ctrl-C does not wait
+      interrupted = true;
+      river.abort();
+      river.settled().then(end);
     };
     process.on(signal, handler);
     return [signal, handler];
@@ -967,7 +977,27 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     // failure, and credential material in a review, stops the whole run.
     let fatal = null;
     const queue = [...prepared.chunks];
-    const before = river && { copy: snapshot(temp), checkout: snapshotCheckout(root) };
+    if (river) {
+      const before = { copy: snapshot(temp), checkout: snapshotCheckout(root) };
+      const unseen = [...before.checkout].filter(([, state]) => typeof state === "symbol");
+      if (unseen.length > 0) {
+        throw new ReviewSetupError(
+          `cannot watch these files of your checkout for changes: ${unseen.map(([name]) => name).join(", ")}`,
+          "Make them readable, with names in valid UTF-8, or move them away.",
+        );
+      }
+      changes = () => {
+        const changed = changedPaths(before.checkout, snapshotCheckout(root)).map((name) => `your checkout: ${name}`);
+        try {
+          changed.push(...changedPaths(before.copy, snapshot(temp)).map((name) => `review copy: ${name}`));
+        } catch {
+          changed.push("review copy: it cannot be read any more");
+        }
+        return changed.length === 0 ? null
+          : `files changed while River Pilot was reviewing:\n  ${changed.slice(0, 20).join("\n  ")}` +
+            `${changed.length > 20 ? `\n  and ${changed.length - 20} more` : ""}`;
+      };
+    }
     const worker = async () => {
       while (!fatal && queue.length > 0) {
         const chunk = queue.shift();
@@ -996,20 +1026,15 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
     };
     await Promise.all(Array.from({ length: LOCAL_REVIEW_CONCURRENCY }, worker));
-    if (before) {
-      // Checked first: what the reviewers changed matters more than any review.
-      const changed = [
-        ...changedPaths(before.copy, snapshot(temp)).map((name) => `review copy: ${name}`),
-        ...changedPaths(before.checkout, snapshotCheckout(root)).map((name) => `your checkout: ${name}`),
-      ];
-      if (changed.length > 0) {
-        throw new ReviewSetupError(
-          `files changed while River Pilot was reviewing:\n  ${changed.slice(0, 20).join("\n  ")}` +
-            `${changed.length > 20 ? `\n  and ${changed.length - 20} more` : ""}`,
-          "No review is printed: it may describe changed code. A change in your checkout is the reviewer's unless you or another program made it; look at it before you go on. Nothing was undone.",
-          "changed",
-        );
-      }
+    if (interrupted) await new Promise(() => {}); // the signal handler ends the run
+    // Checked first: what the reviewers changed matters more than any review.
+    const changed = changes();
+    if (changed) {
+      throw new ReviewSetupError(
+        changed,
+        "No review is printed: it may describe changed code. A change in your checkout is the reviewer's unless you or another program made it; look at it before you go on. Nothing was undone.",
+        "changed",
+      );
     }
     if (fatal) throw fatal;
 

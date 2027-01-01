@@ -175,6 +175,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     ["not signed in", { models: `say({ models: [], errors: [], unavailable: [{ provider: "river", reason: "Sign in to River" }] });` }, {}, /is not signed in[\s\S]*Sign in to River/],
     ["signed out during the run", { wait: `say({ outcome: "failed", reply: "Sign in to River again." }); settle("failed"); finish(1);` }, {}, /is not signed in/],
     ["refusing to start a thread", { start: `say({ error: "no such folder" }); finish(70);` }, {}, /refused the call[\s\S]*no such folder/],
+    ["sending an empty reply", { wait: `settle("idle"); say({ reply: "" }); finish(0);` }, {}, /sent an empty reply/],
     ["printing too much", { wait: `say("x".repeat(33 * 1024 * 1024));` }, {}, /printed more output than/],
     ["printing no model list", { models: `say("hello");` }, {}, /did not list its models/],
     ["without the model", {}, { RIVER_PILOT_MODEL: "river/other" }, /does not offer the model river\/other[\s\S]*Kimi-K3\.1-Pro/],
@@ -211,6 +212,8 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
   });
 
   for (const [name, change, expected] of [
+    ["and unreadable file", `require("node:fs").chmodSync(join(repo, "tracked.txt"), 0);`, /your checkout: tracked\.txt/],
+    ["and then deleted copy", `writeFileSync(join(repo, "new.txt"), "x"); require("node:fs").rmSync(join(cwd, ".."), { recursive: true });`, /your checkout: new\.txt[\s\S]*review copy: it cannot be read/],
     ["copy", `writeFileSync(join(cwd, "tracked.txt"), "three\\n");`, /review copy: head\/tracked\.txt/],
     ["checkout", `writeFileSync(join(repo, "new.txt"), "x");`, /your checkout: new\.txt/],
     ["branch at the same commit", `git("checkout", "-q", "-b", "other");`, /your checkout: \.git\/HEAD/],
@@ -229,27 +232,34 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     });
   }
 
-  test("an interrupt stops and retires the River Pilot thread and removes the copy", async () => {
-    const fake = setup({ wait: "setInterval(() => {}, 1000); return;" });
-    try {
-      const child = spawn(process.execPath, [localReview, "--base", "HEAD"], {
-        cwd: fake.repo, env: fake.env, stdio: "ignore",
-      });
-      const closed = new Promise((resolve) => child.on("close", resolve));
-      for (let tries = 0; tries < 400; tries += 1) {
-        if (fake.state().calls.some((args) => args[1] === "wait")) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
+  for (const [when, steps] of [
+    ["waits", { wait: `writeFileSync(join(repo, "new.txt"), "x"); setInterval(() => {}, 1000); return;` }],
+    ["starts", { start: `writeFileSync(join(repo, "new.txt"), "x"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);` }],
+  ]) {
+    test(`an interrupt while a thread ${when} stops it, names a changed file and removes the copy`, async () => {
+      const fake = setup(steps);
+      try {
+        const child = spawn(process.execPath, [localReview, "--base", "HEAD"], {
+          cwd: fake.repo, env: fake.env, stdio: ["ignore", "ignore", "pipe"],
+        });
+        let stderr = "";
+        child.stderr.on("data", (data) => { stderr += data; });
+        const closed = new Promise((resolve) => child.on("close", resolve));
+        for (let tries = 0; tries < 400 && !existsSync(join(fake.repo, "new.txt")); tries += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        child.kill("SIGINT");
+        assert.equal(await closed, 130);
+        const { t1 } = fake.state().threads;
+        assert.equal(t1.stopped, true);
+        assert.equal(t1.placement, "retired");
+        assert.match(stderr, /your checkout: new\.txt/);
+        assert.equal(fake.left(), "");
+      } finally {
+        fake.remove();
       }
-      child.kill("SIGINT");
-      assert.equal(await closed, 130);
-      const { t1 } = fake.state().threads;
-      assert.equal(t1.stopped, true);
-      assert.equal(t1.placement, "retired");
-      assert.equal(fake.left(), "");
-    } finally {
-      fake.remove();
-    }
-  });
+    });
+  }
 
   test("a relative RIVER_PILOT_CLI works", async () => {
     const fake = setup();
@@ -315,8 +325,11 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       mkdirSync(join(dir, "added"));
       assert.deepEqual(changedPaths(before, snapshot(dir)), ["added", "edited", "mode", "removed"]);
       assert.ok(existsSync(join(dir, "same")));
+      // A name that does not find its file never counts as unchanged.
+      const lost = () => snapshot(dir, ["same", "bad\uFFFD"]);
+      assert.deepEqual(changedPaths(lost(), lost()), ["bad\uFFFD"]);
       writeFileSync(join(dir, "bad\uFFFD"), "");
-      assert.throws(() => snapshot(dir), /not valid UTF-8/);
+      assert.deepEqual(changedPaths(lost(), lost()), []);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
