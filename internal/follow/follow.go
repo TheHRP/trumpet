@@ -348,6 +348,8 @@ type Follower struct {
 	haveKeySet   bool
 	// reportedFreezes has the Statement IDs of the freezes reported by this process.
 	reportedFreezes map[string]bool
+	// settled is the held log and the keys for which settle last wrote the times.
+	settled string
 	// freezeAnswers is when each trustee's freeze slot last gave an answer. It is
 	// kept in memory only, so after a restart every slot is asked again before
 	// anything is erased.

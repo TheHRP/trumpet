@@ -1022,7 +1022,7 @@ func TestAFrozenAddAndTheDeleteOfAnotherFeed(t *testing.T) {
 			if !ok {
 				t.Fatal("no index is held")
 			}
-			follower.settleFrozen(&held)
+			follower.settle(&held)
 			log, ok := newHeldLog(held.Log, f.clock.Now())
 			if !ok {
 				t.Fatal("the log is not authorized")
@@ -1074,6 +1074,46 @@ func TestAFrozenAddAndTheDeleteOfAnotherFeed(t *testing.T) {
 		if v.onDisk(junk.DatasetID) || v.count(EventDatasetRestored) != 0 {
 			t.Errorf("feed B's delete did not end; events: %+v", v.events)
 		}
+	})
+
+	// The add is in the held index before the statement that names its key arrives.
+	t.Run("a copy of an add that began to count late stays", func(t *testing.T) {
+		f, v, b, _, hold := setup(t)
+		k := f.keys
+		next, second := k.rotation(f.entries[0].Hash())
+		junk := f.datasets[1]
+		add, err := index.NewAdd(f.entries[0].Hash(), junk.DatasetID, junk.Name, junk.Size, junk.Collection, junk.Weight, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.publish(k.versionDir(1), k.log(t, f.entries[:1], []index.Entry{add}), 1)
+		mustCheck(t, k.follow)
+		v.checkFeed(b, withStatus(index.StatusListed))
+		v.checkFeed(v.holder, hold(k.follow))
+		v.wantHeld(f.datasets[0].DatasetID)
+		k.clock.Advance(time.Hour)
+		k.putRotation(f.entries[0].Hash())
+		mustCheck(t, k.follow)
+		v.checkFeed(v.holder, hold(k.follow))
+		v.wantHeld(f.datasets[0].DatasetID, junk.DatasetID)
+		deleted := checked(f, index.StatusDeleted, junk)
+		v.sees(deleted, junk.DatasetID)
+		v.checkFeed(b, deleted)
+		f.clock.Advance(40 * day)
+		k.clock.Advance(time.Hour)
+		freeze, err := keys.NewFreezeStatement(k.root.StatementID(), 3, second.StatementID(), next.PublicKey(), f.entries[0].Hash(), nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, trustee := range k.trustees[:3] {
+			freeze = freeze.AddSignature(trustee)
+		}
+		k.putFreeze(freeze)
+		mustCheck(t, k.follow)
+		v.checkFeed(v.holder, hold(k.follow))
+		v.checkFeed(b, checked(f, index.StatusDeleted, junk))
+		v.wantHeld(f.datasets[0].DatasetID, junk.DatasetID)
+		v.wantNothingErased()
 	})
 
 	t.Run("a copy from before the freeze stays", func(t *testing.T) {
@@ -1133,7 +1173,7 @@ func TestAFreezeThatArrivesBeforeItsKeyStatement(t *testing.T) {
 	check := func(what string, freezes int, paused bool) {
 		t.Helper()
 		held, _ := f.follow.CurrentIndex()
-		f.follow.settleFrozen(&held)
+		f.follow.settle(&held)
 		log, ok := newHeldLog(held.Log, f.clock.Now())
 		at, counts := orderTime(t, f, deleted)
 		if !ok || len(f.follow.keySet.Freezes) != freezes || log.orders[entries[0].DatasetID] != deleted.Hash() || log.paused[entries[0].DatasetID] != paused || !counts || !at.Equal(began) {
@@ -1167,7 +1207,21 @@ func TestAnOrderThatStopsCountingLosesItsTime(t *testing.T) {
 	f.putFreeze(f.freezeAfter("", entries[1].Hash(), 3))
 	mustCheck(t, f.follow)
 	held, _ := f.follow.CurrentIndex()
-	f.follow.settleFrozen(&held)
+	h := newHoldFixture(t, 1)
+	v := h.volunteer(1, roomForAll)
+	h.clock.Advance(FeedReturnWait)
+	v.holder.store, v.holder.log = f.store, heldLog{stopped: f.follow.settle(&held)}
+	// Another followed feed, such as a fork without the freeze, can count the delete.
+	// It keeps its time then, and also while nobody knows yet.
+	other := v.second(roomForAll)
+	v.holder.forgetStopped()
+	other.ready, other.log = true, heldLog{orders: map[string]string{entries[0].DatasetID: deleted.Hash()}}
+	v.holder.forgetStopped()
+	if _, counts := orderTime(t, f, deleted); !counts {
+		t.Fatal("the delete lost its time, but it counts in another feed")
+	}
+	other.log.orders = nil
+	v.holder.forgetStopped()
 	if at, counts := orderTime(t, f, deleted); counts {
 		t.Fatalf("the frozen delete still counts since %v", at)
 	}
@@ -1253,7 +1307,7 @@ func TestOnlyAnAddThatCountedIsHeldAfterAFreeze(t *testing.T) {
 			if entry := held.Log.EntryInfo[len(test.log)-1]; test.entry.Hash() == entry.Hash && !entry.Frozen {
 				t.Fatal("the add is not frozen")
 			}
-			f.follow.settleFrozen(&held)
+			f.follow.settle(&held)
 			log, ok := newHeldLog(held.Log, f.clock.Now())
 			if got := log.frozen[test.entry.DatasetID]; !ok || got != test.held {
 				t.Errorf("held = %v (%v), want %v", got, ok, test.held)
@@ -1287,7 +1341,7 @@ func TestAnIndexThatBringsAFreezeAndAFrozenAdd(t *testing.T) {
 	if err := f.follow.recordCandidateFirstSeen(&verification, ended); err != nil {
 		t.Fatal(err)
 	}
-	f.follow.settleFrozen(&verification)
+	f.follow.settle(&verification)
 	if log, ok := newHeldLog(verification.Log, ended); !ok || log.frozen[entries[1].DatasetID] {
 		t.Fatal("the hold step sees an add that never counted")
 	}

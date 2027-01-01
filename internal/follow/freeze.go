@@ -1,6 +1,7 @@
 package follow
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
@@ -161,26 +162,34 @@ func (f *Follower) ignoreNewEntries(log *index.Log) {
 	})
 }
 
-// settleFrozen compares the entries that a freeze ignores with the times of the
-// entries that counted for this client. held is a copy of the held index.
+// settle brings the times of the entries up to date with held, a copy of the held
+// index, before the hold step acts on it.
 //
-// An add without a time never counted, so no copy on disk can come from it. It loses
-// the mark of the freeze, or the hold step would act on it, and another followed feed
-// may have deleted the dataset. An order with a time has stopped counting. It loses
-// the time, so that its 30 days run again in full if it ever counts again, as in a
-// fork that leaves the freeze out.
-func (f *Follower) settleFrozen(held *index.DirectoryVerification) {
-	if !slices.ContainsFunc(held.Log.EntryInfo, func(entry index.LogEntry) bool { return entry.Frozen }) {
-		return
-	}
+// An entry of an index that is held already can begin to count, when a key statement
+// arrives by itself. It gets its time here.
+//
+// An add that a freeze ignores and that has no time never counted, so no copy on disk
+// can come from it. It loses the mark of the freeze, or the hold step would act on it,
+// and another followed feed may have deleted the dataset. An order that a freeze
+// ignores and that has a time has stopped counting: it is returned in stopped.
+func (f *Follower) settle(held *index.DirectoryVerification) (stopped []store.FirstSeenKey) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := f.now()
+	if version := held.Log.Head + authorizationVersion(held.KeySet); version != f.settled {
+		if err := f.recordCandidateFirstSeen(held, now); err != nil {
+			f.emitUpkeep("record which entries count", err) // tried again at the next hold step
+		} else {
+			f.settled = version
+		}
+	}
+	if !slices.ContainsFunc(held.Log.EntryInfo, func(entry index.LogEntry) bool { return entry.Frozen }) {
+		return nil
+	}
 	seen, _, err := f.opts.Store.LoadFirstSeenSnapshot(now)
 	if err != nil {
-		return // what cannot be told apart stays held
+		return nil // what cannot be told apart stays held
 	}
-	var stopped []store.FirstSeenKey
 	held.Log.EntryInfo = slices.Clone(held.Log.EntryInfo)
 	for i := range held.Log.EntryInfo {
 		entry := &held.Log.EntryInfo[i]
@@ -196,7 +205,27 @@ func (f *Follower) settleFrozen(held *index.DirectoryVerification) {
 			stopped = append(stopped, key)
 		}
 	}
-	if err := f.opts.Store.ForgetFirstSeen(stopped, now); err != nil {
-		f.emitUpkeep("forget when a frozen entry began to count", err)
+	return stopped
+}
+
+// forgetStopped takes the time from the orders of this feed that a freeze ignores, so
+// that their 30 days run again in full if they ever count again, as in a fork that
+// leaves the freeze out. An order that counts in another followed feed keeps its time,
+// or its wait there would never end.
+func (h *holder) forgetStopped() {
+	if len(h.log.stopped) == 0 || h.awaitsFeeds() {
+		return
+	}
+	stopped := slices.Clone(h.log.stopped)
+	for _, other := range h.others() {
+		if !other.ready {
+			return // it may count them
+		}
+		for _, hash := range other.log.orders {
+			stopped = slices.DeleteFunc(stopped, func(key store.FirstSeenKey) bool { return key.Hash == hash })
+		}
+	}
+	if err := h.store.ForgetFirstSeen(stopped, h.clock.Now()); err != nil {
+		h.problemOnce("", fmt.Errorf("forget when a frozen delete began to count: %w", err))
 	}
 }

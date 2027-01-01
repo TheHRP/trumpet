@@ -210,11 +210,12 @@ func (f *Follower) startHold(ctx context.Context, messages *recordMessages) (not
 		if !ok {
 			return
 		}
-		f.settleFrozen(&held)
+		stopped := f.settle(&held)
 		log, ok := newHeldLog(held.Log, checked)
 		if !ok {
 			return
 		}
+		log.stopped = stopped
 		log.outdated = func() bool { return f.outdated(held, check, messages) }
 		log.maybeOutdated = func() bool {
 			// A check holds the lock while it runs, for minutes at worst.
@@ -283,6 +284,7 @@ func (h *holder) check(ctx context.Context, log heldLog) {
 	}
 	h.tryCounts = h.tryCounts || h.logChecked
 	h.round++
+	h.forgetStopped()
 	if h.state == nil {
 		state, err := h.store.Rescan(h.clock.Now())
 		if err != nil {

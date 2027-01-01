@@ -28,6 +28,8 @@ type heldLog struct {
 	// frozen holds the datasets that no entry lists any more because of a freeze.
 	// They look retired in datasets.
 	frozen map[string]bool
+	// stopped has the orders that a freeze ignores but that still have a time.
+	stopped []store.FirstSeenKey
 	// checked is when the last feed check started, if it completed. It is zero
 	// after any other check, and then nothing is erased.
 	checked time.Time
