@@ -154,6 +154,52 @@ For debugging, `KEEP_REVIEW_TEMP=1 make review` keeps the temporary review
 files and the separate auth copy and prints their paths. Both contain
 sensitive data; delete them when done.
 
+### Reviewing with River Pilot instead
+
+```sh
+REVIEW_BACKEND=river-pilot make review BASE=origin/main
+REVIEW_BACKEND=river-pilot RIVER_PILOT_MODEL=river/deepseek-ai/DeepSeek-V4.1-Flash-1214 make review
+```
+
+This runs the model step in the River Pilot app, with
+`river/moonshotai/Kimi-K3.1-Pro` unless `RIVER_PILOT_MODEL` names another model.
+Everything else is the same: the diff and its chunks, the Ponytail prompt, the
+review contract, the merging, the limits and the output checks. Without
+`REVIEW_BACKEND`, `make review` uses Pi. CI always does.
+
+The app must be installed, running and signed in. The runner uses the app's own
+command line and never reads its sign-in. `RIVER_PILOT_CLI` names the program
+when it is not in `/Applications`.
+
+**The risk: this reviewer is not limited to reading.** River Pilot 0.1.0 has no
+setting that limits a thread's tools, and its commands run with your
+permissions, without a sandbox. The prompt tells the reviewer to read and search
+only, but nothing enforces that. Text in the reviewed code could talk it into
+running a command. So review only code you trust, and know what the runner does
+and does not do about it:
+
+- Each run works in a new temporary folder outside every checkout, with no
+  `.git` and no remote. The folder is removed at the end.
+- After the run, the runner compares that folder and your checkout with how they
+  were before. If anything changed, it lists the files, prints no review and
+  exits nonzero. Your checkout is compared by its tracked and untracked files,
+  `HEAD` and the index, so an edit that you make during the review counts too.
+- It does **not** notice a change to an ignored file, to the rest of `.git`, or
+  anywhere else on the machine, and it does not notice what was read or sent. It
+  undoes nothing.
+- It never answers a question or approves anything. A thread that asks is
+  stopped, and its chunk has failed.
+
+**What River receives.** The app lists both models above as free with trace
+sharing required. River therefore gets the diff and whatever else the reviewer
+reads, and may keep it. Do not use this backend for code that is not public.
+
+Each chunk is one thread, named `Trumpet review ...`. The runner moves it to
+Retired when it ends, where you can still read it. A timeout (30 minutes per
+chunk) or Ctrl-C stops the thread first. If the app stops answering, the runner
+names the threads that you must stop yourself. The report ends with the backend,
+the model and a note that no cost is available, because River Pilot reports none.
+
 ## What runs
 
 `.github/workflows/advisory-review.yml` has two jobs:

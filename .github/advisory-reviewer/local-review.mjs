@@ -57,6 +57,7 @@ import {
   sanitizeReviewText,
 } from "./review-output.mjs";
 import { aggregateReviewTexts } from "./review-aggregate.mjs";
+import { changedPaths, openRiverPilot, RIVER_PILOT_EFFORT, snapshot } from "./river-pilot.mjs";
 
 export { classifyParsedFailure };
 
@@ -65,7 +66,11 @@ const USAGE = `Usage:
   node .github/advisory-reviewer/local-review.mjs [--base <branch-or-commit>]
 
 BASE defaults to main. The review covers committed, staged and unstaged
-changes to tracked files between BASE and the working tree.`;
+changes to tracked files between BASE and the working tree.
+
+REVIEW_BACKEND=river-pilot runs the review in the River Pilot app instead of Pi;
+RIVER_PILOT_MODEL chooses its model. Read docs/ADVISORY_REVIEW.md first: that
+reviewer's tools are not limited.`;
 
 export class ReviewSetupError extends Error {
   constructor(message, hint, kind = "setup") {
@@ -486,16 +491,18 @@ export function describePiProgress(stdout) {
 }
 
 export function runPiProcess({
-  command, args, cwd, env, timeoutMs, idleTimeoutMs, maxStdoutBytes, onChild,
+  command, args, cwd, env, input, timeoutMs, idleTimeoutMs, maxStdoutBytes, onChild,
 }) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
     onChild?.(child);
+    child.stdin?.on("error", () => {}); // it may exit without reading
+    child.stdin?.end(input);
 
     let stdout = "";
     let stdoutBytes = 0;
@@ -600,9 +607,23 @@ export function classifyPiRun(run) {
   return evidence ? { kind: "auth", evidence } : { kind: "model_error" };
 }
 
+function riverMalformedHint() {
+  return "River Pilot's reply did not follow the review format. Re-run the review; the thread is under Retired in River Pilot, with the whole reply.";
+}
+
+/** The checkout as it is now, without ignored files. */
+function snapshotCheckout(root) {
+  const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout;
+  const files = snapshot(root, names.split("\0").filter(Boolean));
+  files.set("(HEAD)", git(root, ["rev-parse", "HEAD"]).stdout);
+  files.set("(index)", git(root, ["ls-files", "--stage", "-z"]).stdout);
+  return files;
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env) {
   let temp;
   let agentTemp;
+  let river = null;
   const activeChildren = new Set();
   const cleanup = () => {
     for (const directory of [temp, agentTemp]) {
@@ -621,6 +642,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const signalHandlers = Object.entries(signalNumbers).map(([signal, number]) => {
     const handler = () => {
       for (const child of activeChildren) killChild(child);
+      river?.retire();
       cleanup();
       process.exit(128 + number);
     };
@@ -635,6 +657,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return 0;
     }
     checkNodeVersion();
+    const backend = env.REVIEW_BACKEND?.trim() || "pi";
+    if (backend !== "pi" && backend !== "river-pilot") {
+      throw new ReviewSetupError(
+        `unknown REVIEW_BACKEND: ${backend}`,
+        "Use river-pilot, or leave it unset for the default reviewer.",
+      );
+    }
 
     const rootResult = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
     if (rootResult.status !== 0) {
@@ -695,20 +724,36 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       );
     }
 
-    const runtime = resolvePiRuntime(env);
-    agentTemp = mkdtempSync(join(tmpdir(), "trumpet-review-agent-"));
-    const {
-      agentDir,
-      sourceAgent,
-      hasStoredAuth,
-      secrets: credentialSecrets,
-    } = prepareAgentDir(agentTemp, env);
-    const secrets = secretValues(env, credentialSecrets);
-
-    console.error(`review base: ${base} (merge-base ${mergeBase.slice(0, 12)})`);
-    console.error(`review runtime: ${runtime.label}`);
-    console.error(`review auth: ${sourceAgent}${hasStoredAuth ? "/auth.json" : " (ambient credentials)"}`);
-    console.error(`review model: ${MODEL}, Ponytail ${PONYTAIL_VERSION}, read/search-only tools`);
+    let runtime;
+    let agentDir;
+    let secrets = secretValues(env);
+    const baseLine = `review base: ${base} (merge-base ${mergeBase.slice(0, 12)})`;
+    if (backend === "river-pilot") {
+      if (git(temp, ["rev-parse", "--git-dir"]).status === 0) {
+        throw new ReviewSetupError(
+          `the temporary folder ${temp} is inside a git checkout`,
+          "Point TMPDIR outside every checkout: this reviewer must not be able to reach one from its copy.",
+        );
+      }
+      river = openRiverPilot({
+        env, temp, activeChildren, redact: (text) => redact(text, secrets),
+      });
+      console.error(baseLine);
+      console.error(`review runtime: River Pilot, ${river.cli}`);
+      console.error(`review model: ${river.model}, effort ${RIVER_PILOT_EFFORT}, Ponytail ${PONYTAIL_VERSION}`);
+      console.error("warning: River Pilot cannot limit this reviewer's tools. It is only asked to read and search.");
+    } else {
+      runtime = resolvePiRuntime(env);
+      agentTemp = mkdtempSync(join(tmpdir(), "trumpet-review-agent-"));
+      const agent = prepareAgentDir(agentTemp, env);
+      agentDir = agent.agentDir;
+      secrets = secretValues(env, agent.secrets);
+      console.error(baseLine);
+      console.error(`review runtime: ${runtime.label}`);
+      console.error(`review auth: ${agent.sourceAgent}${agent.hasStoredAuth ? "/auth.json" : " (ambient credentials)"}`);
+      console.error(`review model: ${MODEL}, Ponytail ${PONYTAIL_VERSION}, read/search-only tools`);
+    }
+    const malformed = river ? riverMalformedHint : malformedHint;
     if (prepared.chunks.length > 1) {
       console.error(
         `review chunks: ${prepared.chunks.length} model call(s) of at most ${LOCAL_MAX_DIFF_BYTES / 1024} KiB each, up to ${LOCAL_REVIEW_CONCURRENCY} at once.`,
@@ -743,23 +788,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     let estimatedCostUsd = 0;
 
-    const reviewChunk = async (chunk) => {
-      const chunkStarted = Date.now();
-      const chunkLabel = chunk.count > 1
-        ? ` (chunk ${chunk.index + 1}/${chunk.count})`
-        : "";
-      if (chunk.count > 1) {
-        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
-      }
-      const prompt = buildReviewPrompt({
-        headDir,
-        baseDir,
-        diffFile: chunk.file,
-        diffTruncated: chunk.truncated,
-        local: true,
-        untrackedCount,
-        chunk,
-      });
+    const reviewWithPi = async (chunk, prompt, chunkLabel) => {
       const args = buildPiArgs({ agentDir, prompt });
 
       let run;
@@ -860,13 +889,36 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           "malformed",
         );
       }
+      return parsed;
+    };
+
+    const reviewChunk = async (chunk) => {
+      const chunkStarted = Date.now();
+      const chunkLabel = chunk.count > 1
+        ? ` (chunk ${chunk.index + 1}/${chunk.count})`
+        : "";
+      if (chunk.count > 1) {
+        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
+      }
+      const prompt = buildReviewPrompt({
+        headDir,
+        baseDir,
+        diffFile: chunk.file,
+        diffTruncated: chunk.truncated,
+        local: true,
+        untrackedCount,
+        chunk,
+      });
+      const parsed = river
+        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel }) }
+        : await reviewWithPi(chunk, prompt, chunkLabel);
 
       const sanitized = sanitizeReviewText(parsed.text, secrets);
       if (!sanitized.ok) {
         const kind = sanitized.reason === "output_limit" ? "output_limit" : sanitized.reason;
         throw new ReviewSetupError(
           `review output was rejected (${sanitized.reason}: ${sanitized.detail})${chunkLabel}`,
-          kind === "output_limit" ? limitHint("output_limit") : malformedHint(),
+          kind === "output_limit" ? limitHint("output_limit") : malformed(),
           kind,
         );
       }
@@ -877,7 +929,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       if (!mergeable.ok) {
         throw new ReviewSetupError(
           `review output was rejected (${mergeable.reason}: ${mergeable.detail})${chunkLabel}`,
-          malformedHint(),
+          malformed(),
           mergeable.reason,
         );
       }
@@ -888,7 +940,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       if (chunk.count > 1) {
         console.error(
           `finished chunk ${chunk.index + 1}/${chunk.count} in ` +
-            `${((Date.now() - chunkStarted) / 1000).toFixed(1)}s, $${costUsd.toFixed(4)}`,
+            `${((Date.now() - chunkStarted) / 1000).toFixed(1)}s` +
+            (river ? "" : `, $${costUsd.toFixed(4)}`),
         );
       }
     };
@@ -897,6 +950,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     // failure, and credential material in a review, stops the whole run.
     let fatal = null;
     const queue = [...prepared.chunks];
+    const before = river && { copy: snapshot(temp), checkout: snapshotCheckout(root) };
     const worker = async () => {
       while (!fatal && queue.length > 0) {
         const chunk = queue.shift();
@@ -924,6 +978,21 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
     };
     await Promise.all(Array.from({ length: LOCAL_REVIEW_CONCURRENCY }, worker));
+    if (before) {
+      // Checked first: what the reviewers changed matters more than any review.
+      const changed = [
+        ...changedPaths(before.copy, snapshot(temp)).map((name) => `review copy: ${name}`),
+        ...changedPaths(before.checkout, snapshotCheckout(root)).map((name) => `your checkout: ${name}`),
+      ];
+      if (changed.length > 0) {
+        throw new ReviewSetupError(
+          `files changed while River Pilot was reviewing:\n  ${changed.slice(0, 20).join("\n  ")}` +
+            `${changed.length > 20 ? `\n  and ${changed.length - 20} more` : ""}`,
+          "No review is printed: it may describe changed code. A change in your checkout is the reviewer's unless you or another program made it; look at it before you go on. Nothing was undone.",
+          "changed",
+        );
+      }
+    }
     if (fatal) throw fatal;
 
     // flat() drops the holes left by chunks with no entry.
@@ -945,7 +1014,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const kind = aggregated.reason === "output_limit" ? "output_limit" : "malformed";
       throw new ReviewSetupError(
         `could not aggregate chunk reviews (${aggregated.detail})`,
-        kind === "output_limit" ? limitHint("output_limit") : malformedHint(),
+        kind === "output_limit" ? limitHint("output_limit") : malformed(),
         kind,
       );
     }
@@ -953,17 +1022,23 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (!sanitized.ok) {
       throw new ReviewSetupError(
         `aggregated review output was rejected (${sanitized.reason}: ${sanitized.detail})`,
-        sanitized.reason === "output_limit" ? limitHint("output_limit") : malformedHint(),
+        sanitized.reason === "output_limit" ? limitHint("output_limit") : malformed(),
         sanitized.reason,
       );
     }
 
     const durationMs = Date.now() - started;
     console.log(sanitized.text);
+    if (river) {
+      console.log(
+        `\nReviewer: River Pilot, model ${river.model}, effort ${RIVER_PILOT_EFFORT}. ` +
+          "Cost: not available; River Pilot does not report one.",
+      );
+    }
     console.error(
       `\nreview completed in ${(durationMs / 1000).toFixed(1)}s ` +
         `across ${completed.length} of ${prepared.chunks.length} chunk(s), ` +
-        `estimated model cost $${estimatedCostUsd.toFixed(4)}.` +
+        (river ? "model cost not available." : `estimated model cost $${estimatedCostUsd.toFixed(4)}.`) +
         `${failed.length > 0 ? ` Partial review: chunk(s) ${failed.map(({ chunk }) => chunk.index + 1).join(", ")} failed.` : ""}`,
     );
     return 0;

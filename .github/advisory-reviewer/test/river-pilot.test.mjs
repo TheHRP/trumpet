@@ -1,0 +1,278 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { changedPaths, RIVER_PILOT_MODEL, snapshot } from "../river-pilot.mjs";
+
+const localReview = join(dirname(dirname(fileURLToPath(import.meta.url))), "local-review.mjs");
+const AWS = /AWS|Bedrock|\bPi\b/;
+
+const REVIEW = [
+  "What this change does: Changes one file. Load is one caller.",
+  "### Should fix",
+  "1. **Finding** (`tracked.txt:L1-L1`)",
+  "   - **Problem:** It breaks.",
+  "Verdict: fix 1 first.",
+].join("\n");
+
+/**
+ * A repository with one change, and a fake River Pilot that keeps its threads
+ * in a file and logs its calls. `models` is JavaScript that replaces what the
+ * model list does; `start` and `wait` run first in `thread new` and `wait`.
+ */
+function setup({ models, start, wait = "" } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "trumpet-river-test-"));
+  const repo = join(dir, "repo");
+  const temp = join(dir, "tmp"); // so that a test sees what a run leaves behind
+  mkdirSync(repo);
+  mkdirSync(temp);
+  const git = (...args) => {
+    const run = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+  };
+  git("init", "-q");
+  git("config", "user.name", "Local Review Test");
+  git("config", "user.email", "local-review@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  writeFileSync(join(repo, "tracked.txt"), "one\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "base");
+  writeFileSync(join(repo, "tracked.txt"), "two\n");
+
+  const state = join(dir, "state.json");
+  writeFileSync(state, JSON.stringify({ calls: [], threads: {} }));
+  const cli = join(dir, "river-pilot");
+  writeFileSync(cli, `#!${process.execPath}
+const { readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const [, , , ...args] = process.argv;
+const repo = ${JSON.stringify(repo)};
+const file = ${JSON.stringify(state)};
+const state = JSON.parse(readFileSync(file, "utf8"));
+const save = () => { writeFileSync(file + ".new", JSON.stringify(state)); renameSync(file + ".new", file); };
+const say = (value) => console.log(typeof value === "string" ? value : JSON.stringify(value));
+const option = (name) => args[args.indexOf(name) + 1];
+state.calls.push(args);
+save();
+const finish = (code) => process.exit(code);
+const command = args.slice(0, 2).join(" ");
+if (command === "backend models") {
+  ${models ?? `say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }], errors: [], unavailable: [] });`}
+} else if (command === "thread new") {
+  const message = readFileSync(0, "utf8");
+  ${start ?? ""}
+  state.threads.t1 = { title: option("--title"), status: "running", placement: "active", cwd: option("--cwd"), message };
+  save();
+  say({ threadId: "t1", requestId: "r1" });
+} else if (command === "thread wait") {
+  const { cwd } = state.threads.t1;
+  const settle = (status) => { state.threads.t1.status = status; save(); };
+  ${wait}
+  settle("idle");
+  say({ state: "completed", outcome: "replied", reply: ${JSON.stringify(REVIEW)}, threadId: "t1", requestId: "r1" });
+} else if (command === "thread list") {
+  say(Object.entries(state.threads).filter(([, t]) => t.placement !== "retired").map(([id, t]) => ({ id, title: t.title, status: t.status })));
+} else if (command === "thread stop") {
+  state.threads[args[2]].status = "idle";
+  state.threads[args[2]].stopped = true;
+  save();
+  say({ done: "Stopped" });
+} else if (command === "thread move") {
+  state.threads[args[2]].placement = args[3];
+  save();
+  say({ done: "Moved" });
+} else {
+  finish(64);
+}
+`, { mode: 0o755 });
+
+  const env = { ...process.env, REVIEW_BACKEND: "river-pilot", RIVER_PILOT_CLI: cli, TMPDIR: temp };
+  delete env.RIVER_PILOT_MODEL;
+  delete env.KEEP_REVIEW_TEMP;
+  return {
+    repo, temp, env, git,
+    state: () => JSON.parse(readFileSync(state, "utf8")),
+    left: () => spawnSync("ls", ["-A", temp], { encoding: "utf8" }).stdout,
+    remove: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/** Run one review to its end without blocking the other tests. */
+function review(fake, env = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [localReview, "--base", "HEAD"], {
+      cwd: fake.repo, env: { ...fake.env, ...env }, timeout: 60_000,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (data) => { stdout += data; });
+    child.stderr.on("data", (data) => { stderr += data; });
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+describe("River Pilot backend", { skip: process.platform === "win32", concurrency: 8 }, () => {
+  test("River Pilot reviews a copy and its report names the backend and the model", async () => {
+    const fake = setup();
+    try {
+      const run = await review(fake);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /1\. \*\*Finding\*\*/);
+      assert.match(run.stdout, new RegExp(`Reviewer: River Pilot, model ${RIVER_PILOT_MODEL}.*Cost: not available`));
+      assert.doesNotMatch(run.stdout + run.stderr, /\$0/);
+      assert.match(run.stderr, /cannot limit this reviewer's tools/);
+
+      const { calls, threads } = fake.state();
+      const { cwd, message, placement, stopped } = threads.t1;
+      assert.ok(!cwd.startsWith(fake.repo) && cwd.includes("trumpet-review-"), cwd);
+      assert.match(message, /Read and search only/);
+      assert.match(message, /Your final answer must use exactly one of these forms/);
+      assert.match(message, /Review the local working-tree change/);
+      assert.equal(placement, "retired");
+      assert.equal(stopped, undefined, "a finished thread needs no stop");
+      assert.ok(!calls.some((args) => ["approve", "answer"].includes(args[0])));
+      assert.equal(fake.left(), "", "the copy is removed");
+    } finally {
+      fake.remove();
+    }
+  });
+
+  // What `thread wait` prints with each exit code, as the app did on 2027-01-01.
+  const exits = [
+    [1, { outcome: "failed", reply: "The model is over its limit." }, /could not finish the review[\s\S]*over its limit/],
+    [2, { approval: { id: "a1", text: "Run rm?" } }, /asked for an answer or an approval/],
+    [3, { state: "running" }, /timed out after 30 minutes/],
+    [64, "", /did not accept the command line/],
+    [69, { error: "no River Pilot daemon answers" }, /is not running, or is too old[\s\S]*Open the River Pilot app/],
+    [70, { error: "no such thread" }, /refused the call[\s\S]*no such thread/],
+  ];
+  for (const [code, output, expected] of exits) {
+    test(`River Pilot exit code ${code} is a failed review with a plain message`, async () => {
+      const fake = setup({ wait: `say(${JSON.stringify(output)}); finish(${code});` });
+      try {
+        const run = await review(fake);
+        assert.equal(run.status, 1);
+        assert.equal(run.stdout, "");
+        assert.match(run.stderr, expected);
+        assert.doesNotMatch(run.stderr, AWS);
+        const { calls, threads } = fake.state();
+        assert.ok(!calls.some((args) => ["approve", "answer"].includes(args[0])));
+        assert.equal(threads.t1.stopped, true, "an unfinished thread is stopped");
+        assert.equal(threads.t1.placement, "retired");
+        assert.equal(fake.left(), "");
+      } finally {
+        fake.remove();
+      }
+    });
+  }
+
+  const setupFailures = [
+    ["not running", { models: `say({ error: "no River Pilot daemon answers" }); finish(69);` }, {}, /is not running, or is too old/],
+    ["not signed in", { models: `say({ models: [], errors: [], unavailable: [{ provider: "river", reason: "Sign in to River" }] });` }, {}, /is not signed in[\s\S]*Sign in to River/],
+    ["signed out during the run", { wait: `say({ outcome: "failed", reply: "Sign in to River again." }); settle("failed"); finish(1);` }, {}, /is not signed in/],
+    ["refusing to start a thread", { start: `say({ error: "no such folder" }); finish(70);` }, {}, /refused the call[\s\S]*no such folder/],
+    ["without the model", {}, { RIVER_PILOT_MODEL: "river/other" }, /does not offer the model river\/other[\s\S]*Kimi-K3\.1-Pro/],
+    ["not installed", {}, { RIVER_PILOT_CLI: "/nonexistent/river-pilot" }, /is not installed/],
+    ["an unknown backend", {}, { REVIEW_BACKEND: "river" }, /unknown REVIEW_BACKEND: river/],
+  ];
+  for (const [name, steps, env, expected] of setupFailures) {
+    test(`River Pilot ${name} is reported plainly`, async () => {
+      const fake = setup(steps);
+      try {
+        const run = await review(fake, env);
+        assert.equal(run.status, 1);
+        assert.equal(run.stdout, "");
+        assert.match(run.stderr, expected);
+        assert.doesNotMatch(run.stderr, AWS);
+        assert.equal(fake.left(), "");
+      } finally {
+        fake.remove();
+      }
+    });
+  }
+
+  test("a River Pilot reply outside the report format is no review", async () => {
+    const fake = setup({ wait: `settle("idle"); say({ outcome: "replied", reply: "All good!" }); finish(0);` });
+    try {
+      const run = await review(fake);
+      assert.equal(run.status, 1);
+      assert.equal(run.stdout, "");
+      assert.match(run.stderr, /missing review preamble[\s\S]*did not follow the review format/);
+      assert.doesNotMatch(run.stderr, AWS);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  for (const [name, change, expected] of [
+    ["copy", `writeFileSync(join(cwd, "tracked.txt"), "three\\n");`, /review copy: head\/tracked\.txt/],
+    ["checkout", `writeFileSync(join(repo, "new.txt"), "x");`, /your checkout: new\.txt/],
+  ]) {
+    test(`a changed ${name} fails the run and prints no review`, async () => {
+      const fake = setup({ wait: change });
+      try {
+        const run = await review(fake);
+        assert.equal(run.status, 1);
+        assert.equal(run.stdout, "");
+        assert.match(run.stderr, expected);
+      } finally {
+        fake.remove();
+      }
+    });
+  }
+
+  test("an interrupt stops and retires the River Pilot thread and removes the copy", async () => {
+    const fake = setup({ wait: "setInterval(() => {}, 1000); return;" });
+    try {
+      const child = spawn(process.execPath, [localReview, "--base", "HEAD"], {
+        cwd: fake.repo, env: fake.env, stdio: "ignore",
+      });
+      const closed = new Promise((resolve) => child.on("close", resolve));
+      for (let tries = 0; tries < 400; tries += 1) {
+        if (fake.state().calls.some((args) => args[1] === "wait")) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      child.kill("SIGINT");
+      assert.equal(await closed, 130);
+      const { t1 } = fake.state().threads;
+      assert.equal(t1.stopped, true);
+      assert.equal(t1.placement, "retired");
+      assert.equal(fake.left(), "");
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("the copy may not be inside a git checkout", async () => {
+    const fake = setup();
+    try {
+      const inside = join(fake.repo, "tmp");
+      mkdirSync(inside);
+      const run = await review(fake, { TMPDIR: inside });
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /is inside a git checkout/);
+      assert.ok(!fake.state().calls.length);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("snapshot sees a changed, added, removed and re-moded file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "trumpet-river-snapshot-"));
+    try {
+      for (const name of ["same", "edited", "removed", "mode"]) writeFileSync(join(dir, name), name);
+      const before = snapshot(dir);
+      writeFileSync(join(dir, "edited"), "other");
+      rmSync(join(dir, "removed"));
+      spawnSync("chmod", ["+x", join(dir, "mode")]);
+      mkdirSync(join(dir, "added"));
+      assert.deepEqual(changedPaths(before, snapshot(dir)), ["added", "edited", "mode", "removed"]);
+      assert.ok(existsSync(join(dir, "same")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
