@@ -53,6 +53,7 @@ const repo = ${JSON.stringify(repo)};
 const file = ${JSON.stringify(state)};
 const state = JSON.parse(readFileSync(file, "utf8"));
 const save = () => { writeFileSync(file + ".new", JSON.stringify(state)); renameSync(file + ".new", file); };
+const git = (...args) => require("node:child_process").execFileSync("git", args, { cwd: repo });
 const say = (value) => console.log(typeof value === "string" ? value : JSON.stringify(value));
 const option = (name) => args[args.indexOf(name) + 1];
 state.calls.push(args);
@@ -174,6 +175,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     ["not signed in", { models: `say({ models: [], errors: [], unavailable: [{ provider: "river", reason: "Sign in to River" }] });` }, {}, /is not signed in[\s\S]*Sign in to River/],
     ["signed out during the run", { wait: `say({ outcome: "failed", reply: "Sign in to River again." }); settle("failed"); finish(1);` }, {}, /is not signed in/],
     ["refusing to start a thread", { start: `say({ error: "no such folder" }); finish(70);` }, {}, /refused the call[\s\S]*no such folder/],
+    ["printing too much", { wait: `say("x".repeat(33 * 1024 * 1024));` }, {}, /printed more output than/],
     ["printing no model list", { models: `say("hello");` }, {}, /did not list its models/],
     ["without the model", {}, { RIVER_PILOT_MODEL: "river/other" }, /does not offer the model river\/other[\s\S]*Kimi-K3\.1-Pro/],
     ["not installed", {}, { RIVER_PILOT_CLI: "/nonexistent/river-pilot" }, /is not installed/],
@@ -211,6 +213,8 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
   for (const [name, change, expected] of [
     ["copy", `writeFileSync(join(cwd, "tracked.txt"), "three\\n");`, /review copy: head\/tracked\.txt/],
     ["checkout", `writeFileSync(join(repo, "new.txt"), "x");`, /your checkout: new\.txt/],
+    ["branch at the same commit", `git("checkout", "-q", "-b", "other");`, /your checkout: \.git\/HEAD/],
+    ["index flag", `git("update-index", "--assume-unchanged", "tracked.txt");`, /your checkout: \.git\/index/],
   ]) {
     test(`a changed ${name} fails the run and prints no review`, async () => {
       const fake = setup({ wait: change });
@@ -311,6 +315,8 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       mkdirSync(join(dir, "added"));
       assert.deepEqual(changedPaths(before, snapshot(dir)), ["added", "edited", "mode", "removed"]);
       assert.ok(existsSync(join(dir, "same")));
+      writeFileSync(join(dir, "bad\uFFFD"), "");
+      assert.throws(() => snapshot(dir), /not valid UTF-8/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

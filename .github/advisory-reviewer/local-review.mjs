@@ -630,8 +630,8 @@ function snapshotCheckout(root) {
   const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout;
   const files = snapshot(root, names.split("\0").filter(Boolean));
   // Git tracks nothing under .git, so these cannot be names of files above.
-  files.set(".git/HEAD", git(root, ["rev-parse", "HEAD"]).stdout);
-  files.set(".git/index", git(root, ["ls-files", "--stage", "-z"]).stdout);
+  files.set(".git/HEAD", git(root, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).stdout);
+  files.set(".git/index", git(root, ["ls-files", "--stage", "-v", "-z"]).stdout); // -v shows flags such as assume-unchanged
   return files;
 }
 

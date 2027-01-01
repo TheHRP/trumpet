@@ -56,6 +56,8 @@ function failure(run, label, redact) {
   const detail = said ? redact(said.trim()) : "";
   const [kind, message, hint] = run.timedOut
     ? ["runtime", "River Pilot did not answer in time", "Check that the app is not stuck, then re-run."]
+    : run.overflow
+    ? ["output_limit", "River Pilot printed more output than the local runner allows", "Re-run the review."]
     : FAILURES[run.code] ||
       ["runtime", `River Pilot ended with ${run.code === null ? `signal ${run.signal}` : `status ${run.code}`}`, ""];
   if ((kind === "model_error" || kind === "refused") && SIGN_IN.test(detail)) {
@@ -68,6 +70,10 @@ function failure(run, label, redact) {
 export function snapshot(root, names) {
   const files = new Map();
   for (const name of names ?? readdirSync(root, { recursive: true })) {
+    if (name.includes("\uFFFD")) {
+      // Not valid UTF-8, so this name would not find the file, or a change to it.
+      throw new ReviewSetupError(`a file name is not valid UTF-8, so changes to it cannot be seen: ${name}`);
+    }
     const path = join(root, name);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;
