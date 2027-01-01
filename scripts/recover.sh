@@ -17,6 +17,16 @@ die() {
     exit 1
 }
 
+# macOS 14 has no sha256sum; macOS 15.2 has it in /sbin. Use shasum -a 256
+# where sha256sum is missing.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    die "neither sha256sum nor shasum was found"
+fi
+
 [ "$#" -eq 3 ] || {
     printf 'usage: %s INDEX_FOLDER DATASETS_FOLDER OUTPUT_FOLDER\n' "$0" >&2
     exit 2
@@ -196,7 +206,7 @@ entry_records() {
                 previous=*) ;;
                 *) exit 1 ;;
             esac
-            hex=$(printf '%s\n%s\n' "$magic" "$body" | sha256sum | sed 's/^\([0-9a-f]\{64\}\).*$/\1/') || exit 1
+            hex=$(printf '%s\n%s\n' "$magic" "$body" | sha256 | sed 's/^\([0-9a-f]\{64\}\).*$/\1/') || exit 1
             [ "${#hex}" -eq 64 ] || exit 1
             printf '%s\t%s\t%s\n' "$hex" "$magic" "$body"
         done
@@ -206,7 +216,7 @@ entry_records() {
 }
 
 # Entries are hashed only when the log has a void to resolve. A large feed
-# therefore does not start one sha256sum process per entry.
+# therefore does not start one hash process per entry.
 has_voids=0
 for segment in "$index"/segments/*; do
     [ -f "$segment" ] || continue
@@ -839,7 +849,7 @@ RECOVER_ACTIONS
 [ "$actions_done" -eq 1 ] || die "recovery plan did not finish"
 
 if [ -n "$checks" ]; then
-    printf '%s' "$checks" | (cd "$out" && sha256sum -c -) || exit 1
+    printf '%s' "$checks" | (cd "$out" && sha256 -c -) || exit 1
 fi
 
 printf 'recovered files are in %s\n' "$out"

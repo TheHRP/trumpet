@@ -8,7 +8,8 @@ CI runs that script on a feed made by `publish` and compares the restored tree
 with the published one.
 
 The commands below are the manual form of the same procedure. They use only
-`sh`, `grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum`. One
+`sh`, `grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum` (or
+`shasum -a 256` on macOS versions that have no `sha256sum`). One
 difference is cost: the manual loop copies every ordinary version and lets
 later copies overwrite it, while `scripts/recover.sh` resolves the winners
 first and writes each path once. Prefer the script for a feed with many
