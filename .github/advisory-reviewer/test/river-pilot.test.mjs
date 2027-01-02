@@ -20,7 +20,7 @@ const REVIEW = [
 
 /**
  * A repository with one change, and a fake River Pilot that keeps each thread in
- * a file, t1 for chunk 1 and t1b for its second model, and logs its calls. `models` is JavaScript that replaces
+ * a file, t1 for chunk 1 and t1b for its second attempt, and logs its calls. `models` is JavaScript that replaces
  * what the model list does; `start`, `wait`, `list`, `stop` and `move` run first in
  * those thread commands.
  */
@@ -52,7 +52,7 @@ const { join } = require("node:path");
 const [, , , ...args] = process.argv;
 const repo = ${JSON.stringify(repo)};
 const dir = ${JSON.stringify(state)};
-const readState = () => Object.fromEntries(readdirSync(dir).filter((name) => /^t\\d+b?$/.test(name))
+const readState = () => Object.fromEntries(readdirSync(dir).filter((name) => /^t\\d+[b-d]?$/.test(name))
   .map((name) => [name, JSON.parse(readFileSync(join(dir, name), "utf8"))]));
 const update = (id, change) => {
   const now = { ...readState()[id], ...change };
@@ -70,7 +70,7 @@ if (command === "backend models") {
   ${models ?? `say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }, { id: ${JSON.stringify(RIVER_PILOT_SECOND_MODEL)} }], errors: [], unavailable: [] });`}
 } else if (command === "thread new") {
   const message = readFileSync(0, "utf8");
-  const id = "t" + option("--title").match(/chunk (\\d+) of/)[1] + (option("--title").includes("second") ? "b" : "");
+  const id = "t" + option("--title").match(/chunk (\\d+) of/)[1] + ({ 2: "b", 3: "c", 4: "d" }[option("--title").match(/attempt (\\d)/)?.[1]] ?? "");
   ${start}
   update(id, { title: option("--title"), status: "running", placement: "active", cwd: option("--cwd"), model: option("--model"), message });
   say({ threadId: id, requestId: "r1" });
@@ -112,7 +112,7 @@ if (command === "backend models") {
       calls: existsSync(join(state, "calls"))
         ? readFileSync(join(state, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line))
         : [],
-      threads: Object.fromEntries(readdirSync(state).filter((name) => /^t\d+b?$/.test(name))
+      threads: Object.fromEntries(readdirSync(state).filter((name) => /^t\d+[b-d]?$/.test(name))
         .map((name) => [name, JSON.parse(readFileSync(join(state, name), "utf8"))])),
     }),
     piStarted: () => existsSync(join(state, "pi")),
@@ -321,8 +321,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
 
   test("a chunk that runs out of time is reviewed once more by the second model, one thread at a time", async () => {
     const fake = setup({
-      start: `if (Object.values(readState()).some((thread) => thread.placement !== "retired")) finish(70);`,
-      wait: `sleep(200); if (id === "t1") ${TIMES_OUT}`,
+      wait: `if (id === "t1") ${TIMES_OUT}`,
     });
     try {
       addTwoChunks(fake);
@@ -335,8 +334,11 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.match(run.stdout, new RegExp(
         `model ${RIVER_PILOT_SECOND_MODEL} \\(chunk 1\\); model ${RIVER_PILOT_MODEL} \\(chunk 2\\)\\. Cost`,
       ));
-      assert.equal(fake.state().threads.t1.stopped, true);
-      assert.equal(fake.state().threads.t2b, undefined);
+      const { calls, threads } = fake.state();
+      assert.deepEqual(calls.map((args) => args[1]).filter((name) => ["new", "move"].includes(name)),
+        ["new", "move", "new", "move", "new", "move"]);
+      assert.equal(threads.t1.stopped, true);
+      assert.equal(threads.t2b, undefined);
     } finally {
       fake.remove();
     }
@@ -349,6 +351,44 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.equal(run.status, 0, run.stderr);
       assert.match(run.stderr, /missing review preamble\); reviewing it once more/);
       assert.match(run.stdout, new RegExp(`effort high, model ${RIVER_PILOT_SECOND_MODEL} \\(chunk 1\\)\\. Cost`));
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("one app error costs no chunk: the chunk is reviewed again by the same model", async () => {
+    // Each chunk meets one app error, and chunk 1 then also runs out of time.
+    const fake = setup({ wait: `
+      if (id === "t1" || id === "t2") { say({ error: "no River Pilot daemon answers" }); finish(69); }
+      if (id === "t1b") ${TIMES_OUT}
+    ` });
+    try {
+      addTwoChunks(fake);
+      const run = await review(fake);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stderr, /is not running, or is too old \(chunk 2\/2\); reviewing it once more with river\/deepseek/);
+      assert.match(run.stderr, /across 2 of 2 chunk\(s\), model cost not available\.\n/);
+      const { threads } = fake.state();
+      assert.deepEqual(Object.fromEntries(Object.entries(threads).map(([id, { model }]) => [id, model])), {
+        t1: RIVER_PILOT_MODEL, t1b: RIVER_PILOT_MODEL, t1c: RIVER_PILOT_SECOND_MODEL,
+        t2: RIVER_PILOT_MODEL, t2b: RIVER_PILOT_MODEL,
+      });
+      assert.equal(new Set(Object.values(threads).map((thread) => thread.title)).size, 5);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("an app that fails a chunk twice is down, and no other chunk is started", async () => {
+    const fake = setup({ wait: `if (id !== "t1") { say({ error: "no River Pilot daemon answers" }); finish(69); }` });
+    try {
+      addTwoChunks(fake);
+      writeFileSync(join(fake.repo, "c.txt"), "x\n".repeat(4000));
+      fake.git("add", "c.txt");
+      const run = await review(fake);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stderr, /Partial review: chunk\(s\) 2, 3 failed/);
+      assert.deepEqual(Object.keys(fake.state().threads).sort(), ["t1", "t2", "t2b"]);
     } finally {
       fake.remove();
     }

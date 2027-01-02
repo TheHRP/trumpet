@@ -133,7 +133,7 @@ renumbered into a single review. The limits differ:
 | Chunk size | 16 KiB | 48 KiB | 256 KiB |
 | Chunks reviewed | 144 | 48 | 4 |
 | Chunks running at once | 1 | 8 | 1 |
-| Time per chunk | 6 minutes, then 15 for the second model | 30 minutes | 10 minutes for all chunks |
+| Time per chunk | 6 minutes, then 15 for the second model; 15 when there is only one | 30 minutes | 10 minutes for all chunks |
 | Findings in the merged review | 200 | 200 | 12 |
 | Merged review | 60,000 characters | 60,000 characters | 20,000 characters |
 
@@ -145,8 +145,8 @@ severe are left out and `Not checked` says how many.
 A local chunk that fails costs only itself: the others are kept, and `Not
 checked` names the failed chunk, its files and the kind of failure. The reason
 is on stderr. After a failed login or a reviewer that cannot start, no waiting chunk
-is started. There is no review only when every chunk fails, or when a chunk's
-output contains credential material, which stops the run. Findings are
+is started. River Pilot gets one more try at the chunk first. There is no review
+only when every chunk fails, or when a chunk's output contains credential material, which stops the run. Findings are
 printed by severity and then in diff order; when a chunk finishes makes no
 difference.
 
@@ -168,7 +168,7 @@ nonzero and say that no review was produced. Those messages are
 setup/infrastructure failures, not code findings.
 
 For debugging, `KEEP_REVIEW_TEMP=1 make review` keeps the temporary review
-files and the separate auth copy and prints their paths. Both contain
+files, and with Pi the separate auth copy, and prints their paths. They contain
 sensitive data; delete them when done.
 
 ### The River Pilot reviewer
@@ -184,7 +184,11 @@ is stopped and `river/moonshotai/Kimi-K3.1-Pro` reviews that chunk once more, wi
 Kimi is fast, but more of its findings were false. The last line of the report
 says which model reviewed each chunk. A chunk that fails with both leaves the
 review partial. Chunks are reviewed one at a time, because River's free tier does
-not cope well with many requests at once.
+not cope well with many requests at once. A large review therefore takes long: a
+hard chunk takes 8 to 12 minutes, and #115 has 14 chunks. Keep the computer on
+power and awake. If the app misses an answer, for example because the computer
+slept, the same model reviews that chunk once more; if the app then fails again,
+the chunks that are left are not reviewed.
 
 ```sh
 RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review   # this model only, with no second one
@@ -221,10 +225,9 @@ sharing required. River therefore gets the diff and whatever else the reviewer
 reads, and may keep it. Each run says so in one line before it starts. Do not
 use this reviewer for code that is not public.
 
-Each chunk is one thread, named `Trumpet review ...`, or two when the second
-model reviews it again. The runner moves a thread to Retired when it ends, where
-you can still read it. A timeout or Ctrl-C stops the thread first. If the app
-stops answering, the runner
+Each attempt at a chunk is one thread, named `Trumpet review ...`. The runner
+moves a thread to Retired when it ends, where you can still read it. A timeout
+or Ctrl-C stops the thread first. If the app stops answering, the runner
 names the threads that you must stop yourself; a second Ctrl-C does not wait for
 the app at all. A message to a retired review thread starts it again, but its copy
 of the code is gone. The report ends with the backend,
@@ -506,9 +509,9 @@ your usage limits there. The entries about AWS, Bedrock and Pi are for CI and
 - **Timeout notice:** the review did not finish within its deadline. The diff
   is split into chunks first; reduce the change size, or edit
   the limits in `review-config.mjs` for local runs: `RIVER_PILOT_FIRST_TIMEOUT_MS`
-  for the first model, `RIVER_PILOT_TIMEOUT_MS` for the second model or one you
-  chose yourself, and `LOCAL_REVIEW_TIMEOUT_MS` with Pi. CI keeps one 10-minute
-  budget for all chunks.
+  for the first model when a second one can follow, `RIVER_PILOT_TIMEOUT_MS` for
+  the second model or the only one, and `LOCAL_REVIEW_TIMEOUT_MS` with Pi. CI
+  keeps one 10-minute budget for all chunks.
 - **Model error:** check Bedrock service health/quota and that
   `us.amazon.ergo-1.0` is still available. The existing CI jobs are unaffected.
 - **Malformed/output-limit notice:** inspect the run's artifacts and logs. Raw

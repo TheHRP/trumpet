@@ -194,9 +194,9 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   };
 
   /** Review one chunk in its own thread and return the reply's text. */
-  const reviewThread = async ({ chunk, prompt, cwd, label, model }) => {
+  const reviewThread = async ({ chunk, prompt, cwd, label, model, attempt = 1 }) => {
     const timeoutMs = secondModel && model !== secondModel ? RIVER_PILOT_FIRST_TIMEOUT_MS : RIVER_PILOT_TIMEOUT_MS;
-    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${model === secondModel ? ", second model" : ""}`;
+    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${attempt > 1 ? `, attempt ${attempt}` : ""}`;
     const message = [
       SAFETY,
       readFileSync(PONYTAIL_PROMPT_FILE, "utf8"),

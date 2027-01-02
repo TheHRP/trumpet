@@ -615,7 +615,7 @@ function limitHint(kind) {
     : "the model's output-token/JSON-stream limit or the 20,000-character review cap";
   return [
     `The review exceeded ${what}. This is an oversized-review failure, not an authentication failure.`,
-    "Re-run with a smaller change or a smaller chunk size in review-config.mjs (RIVER_PILOT_MAX_DIFF_BYTES, or LOCAL_MAX_DIFF_BYTES for Pi). The MAX_REVIEW_CHUNKS limits control coverage, not chunk size; any hard limit is reported in Not checked.",
+    "Re-run with a smaller change or a smaller chunk size in review-config.mjs (RIVER_PILOT_MAX_DIFF_BYTES, or LOCAL_MAX_DIFF_BYTES for Pi). RIVER_PILOT_MAX_REVIEW_CHUNKS, or LOCAL_MAX_REVIEW_CHUNKS for Pi, controls coverage, not chunk size; any hard limit is reported in Not checked.",
   ].join("\n");
 }
 
@@ -961,7 +961,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return parsed;
     };
 
-    const reviewOnce = async (chunk, model, chunkStarted) => {
+    const reviewOnce = async (chunk, model, attempt, chunkStarted) => {
       const chunkLabel = chunk.count > 1
         ? ` (chunk ${chunk.index + 1}/${chunk.count})`
         : "";
@@ -975,7 +975,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         chunk,
       });
       const parsed = river
-        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel, model }) }
+        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel, model, attempt }) }
         : await reviewWithPi(chunk, prompt, chunkLabel);
 
       const sanitized = sanitizeReviewText(parsed.text, secrets);
@@ -1016,12 +1016,23 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       if (chunk.count > 1) {
         console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
       }
-      try {
-        await reviewOnce(chunk, river?.model, chunkStarted);
-      } catch (error) {
-        if (!river?.secondModel || !["timeout", "malformed"].includes(error.kind)) throw error;
-        console.error(`${error.message}; reviewing it once more with ${river.secondModel}`);
-        await reviewOnce(chunk, river.secondModel, chunkStarted);
+      let model = river?.model;
+      let appFailed = false;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await reviewOnce(chunk, model, attempt, chunkStarted);
+        } catch (error) {
+          if (!river || fatal || interrupted) throw error;
+          if (error.kind === "runtime" && !appFailed) {
+            // The app can miss one answer, for example while the computer sleeps.
+            appFailed = true;
+          } else if (["timeout", "malformed"].includes(error.kind) && river.secondModel && model !== river.secondModel) {
+            model = river.secondModel;
+          } else {
+            throw error;
+          }
+          console.error(`${error.message}; reviewing it once more with ${model}`);
+        }
       }
     };
 
