@@ -21,10 +21,10 @@ const REVIEW = [
 /**
  * A repository with one change, and a fake River Pilot that keeps each thread in
  * a file, t1 for chunk 1, and logs its calls. `models` is JavaScript that replaces
- * what the model list does; `start`, `wait`, `list` and `move` run first in those
- * thread commands.
+ * what the model list does; `start`, `wait`, `list`, `stop` and `move` run first in
+ * those thread commands.
  */
-function setup({ models, start = "", wait = "", list = "", move = "" } = {}) {
+function setup({ models, start = "", wait = "", list = "", stop = "", move = "" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "trumpet-river-test-"));
   const repo = join(dir, "repo");
   const temp = join(dir, "tmp"); // so that a test sees what a run leaves behind
@@ -85,6 +85,7 @@ if (command === "backend models") {
   ${list}
   say(Object.entries(readState()).filter(([, t]) => t.placement !== "retired").map(([id, t]) => ({ id, title: t.title, status: t.status })));
 } else if (command === "thread stop") {
+  ${stop}
   update(args[2], { status: "idle", stopped: true });
   say({ done: "Stopped" });
 } else if (command === "thread move") {
@@ -266,6 +267,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
         assert.equal(t1.stopped, true);
         assert.equal(t1.placement, "retired");
         assert.match(stderr, /your checkout: new\.txt/);
+        assert.doesNotMatch(stderr, /SIGKILL/);
         assert.equal(fake.left(), "");
       } finally {
         fake.remove();
@@ -290,6 +292,17 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.notEqual(t1.title, t2.title);
       assert.deepEqual([t1.stopped, t1.placement], [undefined, "retired"]);
       assert.deepEqual([t2.stopped, t2.placement], [true, "retired"]);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a thread that cannot be stopped is named and stays active", async () => {
+    const fake = setup({ wait: `say({ state: "running" }); finish(3);`, stop: `finish(70);` });
+    try {
+      const run = await review(fake);
+      assert.match(run.stderr, /warning: could not stop and retire/);
+      assert.equal(fake.state().threads.t1.placement, "active");
     } finally {
       fake.remove();
     }

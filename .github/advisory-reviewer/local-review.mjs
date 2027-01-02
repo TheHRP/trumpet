@@ -622,7 +622,7 @@ export function classifyPiRun(run) {
 }
 
 function riverMalformedHint() {
-  return "River Pilot's reply did not follow the review format. Re-run the review; the thread is under Retired in River Pilot, with the whole reply.";
+  return "River Pilot's reply did not follow the review format. Re-run the review; its thread in River Pilot, normally under Retired, has the whole reply.";
 }
 
 /** The checkout as it is now, without ignored files. */
@@ -1005,7 +1005,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         try {
           await reviewChunk(chunk);
         } catch (error) {
-          if (fatal) return;
+          if (fatal || interrupted) return;
           if (!(error instanceof ReviewSetupError) || error.kind === "credential_guard") {
             fatal = error;
             river?.abort();

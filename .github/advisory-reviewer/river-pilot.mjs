@@ -170,7 +170,8 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
       // A thread that is not listed may still be starting, so that is no success.
       if (thread) {
         const stopped = finished || await succeeds("thread", "stop", thread.id);
-        if (await succeeds("thread", "move", thread.id, "retired") && stopped) return;
+        // One that still runs stays among the active threads, where it is seen.
+        if (stopped && await succeeds("thread", "move", thread.id, "retired")) return;
       }
     } catch {
       // The warning says what to do.
