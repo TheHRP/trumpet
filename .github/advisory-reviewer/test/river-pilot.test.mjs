@@ -298,11 +298,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
   };
 
   test("each chunk has its own thread, and one that fails with both models leaves the others alone", async () => {
-    // Chunk 1 is still being reviewed when chunk 2 has been stopped and retired.
-    const fake = setup({ wait: `
-      if (id !== "t1") ${TIMES_OUT}
-      for (let tries = 0; tries < 400 && readState().t2b?.placement !== "retired"; tries += 1) sleep(50);
-    ` });
+    const fake = setup({ wait: `if (id !== "t1") ${TIMES_OUT}` });
     try {
       addTwoChunks(fake);
       const run = await review(fake);
@@ -321,24 +317,24 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     }
   });
 
-  test("a chunk that runs out of time is reviewed once more by the second model", async () => {
-    // The first thread must be stopped before the second one starts.
+  test("a chunk that runs out of time is reviewed once more by the second model, one thread at a time", async () => {
     const fake = setup({
-      start: `if (id === "t2b" && readState().t2?.placement !== "retired") finish(70);`,
-      wait: `if (id === "t2") ${TIMES_OUT}`,
+      start: `if (Object.values(readState()).some((thread) => thread.placement !== "retired")) finish(70);`,
+      wait: `sleep(200); if (id === "t1") ${TIMES_OUT}`,
     });
     try {
       addTwoChunks(fake);
       const run = await review(fake);
       assert.equal(run.status, 0, run.stderr);
-      assert.match(run.stderr, /timed out after 15 minutes \(chunk 2\/2\); reviewing it once more with river\/moonshotai\/Kimi/);
+      assert.match(run.stderr, /timed out after 15 minutes \(chunk 1\/2\); reviewing it once more with river\/moonshotai\/Kimi/);
+      assert.match(run.stderr, /2 model call\(s\) of at most 16 KiB each, one at a time/);
       assert.match(run.stderr, /across 2 of 2 chunk\(s\), model cost not available\.\n/);
       assert.doesNotMatch(run.stdout + run.stderr, /failed|Partial/);
       assert.match(run.stdout, new RegExp(
-        `model ${RIVER_PILOT_MODEL} \\(chunk 1\\); model ${RIVER_PILOT_SECOND_MODEL} \\(chunk 2\\)\\. Cost`,
+        `model ${RIVER_PILOT_SECOND_MODEL} \\(chunk 1\\); model ${RIVER_PILOT_MODEL} \\(chunk 2\\)\\. Cost`,
       ));
-      assert.equal(fake.state().threads.t2.stopped, true);
-      assert.equal(fake.state().threads.t1b, undefined);
+      assert.equal(fake.state().threads.t1.stopped, true);
+      assert.equal(fake.state().threads.t2b, undefined);
     } finally {
       fake.remove();
     }

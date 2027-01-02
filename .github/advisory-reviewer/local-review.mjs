@@ -49,6 +49,7 @@ import {
   REVIEW_CONTRACT_FILE,
   RIVER_PILOT_MAX_DIFF_BYTES,
   RIVER_PILOT_MAX_REVIEW_CHUNKS,
+  RIVER_PILOT_REVIEW_CONCURRENCY,
   withPinnedModelConfig,
 } from "./review-config.mjs";
 import {
@@ -703,8 +704,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       );
     }
     const limits = backend === "pi"
-      ? { maxBytes: LOCAL_MAX_DIFF_BYTES, maxChunks: LOCAL_MAX_REVIEW_CHUNKS }
-      : { maxBytes: RIVER_PILOT_MAX_DIFF_BYTES, maxChunks: RIVER_PILOT_MAX_REVIEW_CHUNKS };
+      ? {
+          maxBytes: LOCAL_MAX_DIFF_BYTES,
+          maxChunks: LOCAL_MAX_REVIEW_CHUNKS,
+          concurrency: LOCAL_REVIEW_CONCURRENCY,
+        }
+      : {
+          maxBytes: RIVER_PILOT_MAX_DIFF_BYTES,
+          maxChunks: RIVER_PILOT_MAX_REVIEW_CHUNKS,
+          concurrency: RIVER_PILOT_REVIEW_CONCURRENCY,
+        };
 
     const rootResult = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
     if (rootResult.status !== 0) {
@@ -816,7 +825,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const malformed = river ? riverMalformedHint : malformedHint;
     if (prepared.chunks.length > 1) {
       console.error(
-        `review chunks: ${prepared.chunks.length} model call(s) of at most ${limits.maxBytes / 1024} KiB each, up to ${LOCAL_REVIEW_CONCURRENCY} at once.`,
+        `review chunks: ${prepared.chunks.length} model call(s) of at most ${limits.maxBytes / 1024} KiB each, ${limits.concurrency > 1 ? `up to ${limits.concurrency} at once` : "one at a time"}.`,
       );
     }
     if (prepared.hardLimited) {
@@ -1066,7 +1075,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         }
       }
     };
-    await Promise.all(Array.from({ length: LOCAL_REVIEW_CONCURRENCY }, worker));
+    await Promise.all(Array.from({ length: limits.concurrency }, worker));
     if (interrupted) await new Promise(() => {}); // the signal handler ends the run
     // Checked first: what the reviewers changed matters more than any review.
     const changed = changes();

@@ -132,7 +132,7 @@ renumbered into a single review. The limits differ:
 | --- | ---: | ---: | ---: |
 | Chunk size | 16 KiB | 48 KiB | 256 KiB |
 | Chunks reviewed | 144 | 48 | 4 |
-| Chunks running at once | 8 | 8 | 1 |
+| Chunks running at once | 1 | 8 | 1 |
 | Time | 15 minutes per chunk and model | 30 minutes per chunk | 10 minutes for all chunks |
 | Findings in the merged review | 200 | 200 | 12 |
 | Merged review | 60,000 characters | 60,000 characters | 20,000 characters |
@@ -182,7 +182,8 @@ not finish within 15 minutes, or its reply breaks the report format, its thread
 is stopped and `river/moonshotai/Kimi-K3.1-Pro` reviews that chunk once more.
 Kimi is fast, but more of its findings were false. The last line of the report
 says which model reviewed each chunk. A chunk that fails with both leaves the
-review partial.
+review partial. Chunks are reviewed one at a time, because River's free tier does
+not cope well with many requests at once.
 
 ```sh
 RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review   # this model only, with no second one

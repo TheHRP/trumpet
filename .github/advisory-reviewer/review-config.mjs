@@ -27,6 +27,8 @@ export const LOCAL_REVIEW_CONCURRENCY = 8;
 // one, and 144 of them cover the same 1 MiB.
 export const RIVER_PILOT_MAX_DIFF_BYTES = 16 * 1024;
 export const RIVER_PILOT_MAX_REVIEW_CHUNKS = 144;
+// River's free tier does not cope well with many requests at the same time.
+export const RIVER_PILOT_REVIEW_CONCURRENCY = 1;
 // For each model that tries a chunk. On PR 115, 19 DeepSeek reviews of 16 KiB
 // chunks finished, the slowest after 14.4 minutes; 9 more were still running
 // after 30. Kimi took at most 4.5 minutes.
