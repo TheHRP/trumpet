@@ -160,10 +160,10 @@ either local timeout reports how far Pi got.
 
 A successful review exits 0 whether or not it has findings: it is advisory.
 Failures are classified and reported separately: timeout/deadline,
-authentication/authorization (only when Pi reports auth evidence), model or
+authentication/authorization (only when River Pilot or Pi reports it), model or
 service errors, malformed output, and context/output-limit (oversized review)
 failures. Non-auth failures never claim a credentials problem. Missing Node,
-Git, Pi, a bad base, an empty diff and invalid reviewer output also exit
+Git, River Pilot or Pi, a bad base, an empty diff and invalid reviewer output also exit
 nonzero and say that no review was produced. Those messages are
 setup/infrastructure failures, not code findings.
 
@@ -221,9 +221,10 @@ sharing required. River therefore gets the diff and whatever else the reviewer
 reads, and may keep it. Each run says so in one line before it starts. Do not
 use this reviewer for code that is not public.
 
-Each chunk is one thread, named `Trumpet review ...`. The runner moves it to
-Retired when it ends, where you can still read it. A timeout or Ctrl-C stops the
-thread first. If the app stops answering, the runner
+Each chunk is one thread, named `Trumpet review ...`, or two when the second
+model reviews it again. The runner moves a thread to Retired when it ends, where
+you can still read it. A timeout or Ctrl-C stops the thread first. If the app
+stops answering, the runner
 names the threads that you must stop yourself; a second Ctrl-C does not wait for
 the app at all. A message to a retired review thread starts it again, but its copy
 of the code is gone. The report ends with the backend,
@@ -488,6 +489,11 @@ The fixtures are in `test/advisory-review/fixtures/`.
 
 ## Troubleshooting
 
+When `make review` runs in River Pilot, the message itself names the fix: open
+the app, sign in under Settings > Providers, or check the model's service and
+your usage limits there. The entries about AWS, Bedrock and Pi are for CI and
+`REVIEW_BACKEND=pi`.
+
 - **Setup comment on every PR:** the role variable is empty. Add
   `TRUMPET_BEDROCK_REVIEW_ROLE_ARN`; no AWS keys are needed.
 - **AWS credentials notice:** check the role trust conditions, the OIDC
@@ -498,10 +504,11 @@ The fixtures are in `test/advisory-review/fixtures/`.
   model access. Timeout, malformed-output, context-limit and model/service
   notices do not claim an auth failure.
 - **Timeout notice:** the review did not finish within its deadline. The diff
-  is split into chunks first; reduce the change size or raise
-  `RIVER_PILOT_TIMEOUT_MS` for local runs (`LOCAL_REVIEW_TIMEOUT_MS` with Pi).
-  CI keeps one 10-minute budget for
-  all chunks.
+  is split into chunks first; reduce the change size, or edit
+  the limits in `review-config.mjs` for local runs: `RIVER_PILOT_FIRST_TIMEOUT_MS`
+  for the first model, `RIVER_PILOT_TIMEOUT_MS` for the second model or one you
+  chose yourself, and `LOCAL_REVIEW_TIMEOUT_MS` with Pi. CI keeps one 10-minute
+  budget for all chunks.
 - **Model error:** check Bedrock service health/quota and that
   `us.amazon.ergo-1.0` is still available. The existing CI jobs are unaffected.
 - **Malformed/output-limit notice:** inspect the run's artifacts and logs. Raw
