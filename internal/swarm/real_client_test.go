@@ -18,6 +18,7 @@ import (
 	peer_store "github.com/anacrolix/dht/v2/peer-store"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+	pp "github.com/anacrolix/torrent/peer_protocol"
 	"github.com/anacrolix/torrent/storage"
 )
 
@@ -280,6 +281,60 @@ func TestRealSeedFetchAndPeers(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("remove left the data file behind: %v", err)
+	}
+}
+
+// Peers can only report whether a peer claims every piece once the torrent has
+// its metadata. Before then, the piece count is unknown, and asking the
+// torrent for it panics. A connected have-all peer on an info-hash-only torrent must come
+// back without claiming all pieces.
+func TestRealPeersBeforeMetadata(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dirA := t.TempDir()
+	// Without the extension protocol, the seeder never offers metadata, so the
+	// torrent stays info-hash-only while the peer connection is up. Fast stays
+	// on, so the seeder announces every piece.
+	seeder := newTestReal(t, dirA, func(cfg *torrent.ClientConfig) {
+		cfg.Extensions = pp.NewPeerExtensionBytes(pp.ExtensionBitDht, pp.ExtensionBitFast)
+	})
+	client := newTestReal(t, t.TempDir(), nil)
+	source := filepath.Join(dirA, "payload")
+	writeFakeFile(t, source, "a.bin", fakeTestBytes(realTestPieceLength, 3))
+	seeded, err := seeder.Seed(ctx, source, realTestPieceLength)
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tr, _ := client.torrent.AddTorrentOpt(torrent.AddTorrentOpts{
+		InfoHash:         metainfo.Hash(seeded.InfoHash),
+		DeferStorageOpen: true,
+	})
+	defer tr.Drop()
+	addRealPeer(t, client, seeded.InfoHash, realPeerAddr(t, seeder))
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if tr.Info() != nil {
+			t.Fatal("metadata arrived before Peers was called")
+		}
+		if len(tr.PeerConns()) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for a connected peer without metadata")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	peers, err := client.Peers(seeded.InfoHash)
+	if err != nil {
+		t.Fatalf("peers: %v", err)
+	}
+	if len(peers) != 1 || peers[0].ClaimsAll {
+		t.Fatalf("peers = %+v, want one peer that does not claim all pieces", peers)
+	}
+	if host, _, err := net.SplitHostPort(peers[0].Address); err != nil || host != "127.0.0.1" {
+		t.Fatalf("peer address = %q, want a loopback address", peers[0].Address)
 	}
 }
 
