@@ -44,8 +44,9 @@ GitHub variable and AWS OIDC role described below.
 The port also includes `make review`, a local entry point to the same reviewer. It is for
 reviewing real work before a pull request exists. It needs no GitHub
 configuration and does not use GitHub OIDC, repository AWS keys, a credential
-broker, a PR comment, or sudo. It prints the review to stdout and never edits
-code, stages files, or posts anything.
+broker, a PR comment, or sudo. It prints the review to stdout and never stages
+files or posts anything. Its default reviewer, Pi, can only read and search.
+[River Pilot](#reviewing-with-river-pilot-instead) has no such limit.
 
 ```sh
 make review                      # diff against local main
@@ -99,7 +100,7 @@ symlinks inside that snapshot, and rejects output that contains known
 credential material. SIGINT and SIGTERM kill every running reviewer and remove
 both temporary directories.
 
-The reviewer runs with the same vendored Ponytail prompt, review contract,
+With Pi, the reviewer runs with the same vendored Ponytail prompt, review contract,
 `us.amazon.ergo-1.0` model, thinking setting and `read,grep,find,ls` allowlist
 as CI. It receives a temporary base checkout, a temporary snapshot of tracked
 working-tree files, and a bounded diff; the live checkout is not the reviewer's
@@ -153,6 +154,59 @@ setup/infrastructure failures, not code findings.
 For debugging, `KEEP_REVIEW_TEMP=1 make review` keeps the temporary review
 files and the separate auth copy and prints their paths. Both contain
 sensitive data; delete them when done.
+
+### Reviewing with River Pilot instead
+
+```sh
+REVIEW_BACKEND=river-pilot make review BASE=origin/main
+REVIEW_BACKEND=river-pilot RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review
+```
+
+This runs the model step in the River Pilot app, with
+`river/deepseek-ai/DeepSeek-V4.1-Flash-1214` unless `RIVER_PILOT_MODEL` names another model.
+Everything else is the same: the diff and its chunks, the Ponytail prompt, the
+review contract, the merging, the limits and the output checks. Without
+`REVIEW_BACKEND`, `make review` uses Pi. CI always does.
+
+The app must be installed, running and signed in. The runner uses the app's own
+command line and never reads its sign-in. `RIVER_PILOT_CLI` names the program
+when it is not in `/Applications`.
+
+Use it for small changes, as a second opinion. On the 2,300-line change of #115
+before its fixes, every DeepSeek run was partial: the chunks with the hardest
+files reached the 30-minute limit. What it did report was good. Kimi finished in
+minutes, but many of its findings were false. The comparison is on #116.
+
+**The risk: this reviewer is not limited to reading.** River Pilot 0.1.0 has no
+setting that limits a thread's tools, and its commands run with your
+permissions, without a sandbox. The prompt tells the reviewer to read and search
+only, but nothing enforces that. Text in the reviewed code could talk it into
+running a command. So review only code you trust, and know what the runner does
+and does not do about it:
+
+- Each run works in a new temporary folder outside every checkout, with no
+  `.git` and no remote. The folder is removed at the end.
+- After the run, the runner compares that folder and your checkout with how they
+  were before. If anything changed, it lists the files, prints no review and
+  exits nonzero. Your checkout is compared by its tracked and untracked files,
+  `HEAD` and the index, so an edit that you make during the review counts too.
+- It does **not** notice a change to an ignored file, to the rest of `.git`, or
+  anywhere else on the machine, and it does not notice what was read or sent. It
+  undoes nothing.
+- It never answers a question or approves anything. A thread that asks is
+  stopped, and its chunk has failed.
+
+**What River receives.** The app lists both models above as free with trace
+sharing required. River therefore gets the diff and whatever else the reviewer
+reads, and may keep it. Do not use this backend for code that is not public.
+
+Each chunk is one thread, named `Trumpet review ...`. The runner moves it to
+Retired when it ends, where you can still read it. A timeout (30 minutes per
+chunk) or Ctrl-C stops the thread first. If the app stops answering, the runner
+names the threads that you must stop yourself; a second Ctrl-C does not wait for
+the app at all. A message to a retired review thread starts it again, but its copy
+of the code is gone. The report ends with the backend,
+the model and a note that no cost is available, because River Pilot reports none.
 
 ## What runs
 

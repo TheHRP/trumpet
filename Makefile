@@ -76,6 +76,8 @@ e2e:
 
 # Local advisory review. This needs Node and a Pi/Bedrock authentication; it is
 # deliberately not part of `check`, which stays offline and Go-only.
+# REVIEW_BACKEND=river-pilot uses the River Pilot app instead; read its risk in
+# docs/ADVISORY_REVIEW.md first.
 review:
 	@command -v git >/dev/null 2>&1 || { echo "git is required for make review"; exit 1; }
 	@command -v node >/dev/null 2>&1 || { echo "node >= 22.19.0 is required for make review"; exit 1; }
