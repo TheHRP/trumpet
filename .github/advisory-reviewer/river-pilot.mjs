@@ -1,5 +1,5 @@
-// `REVIEW_BACKEND=river-pilot make review`: the model step of a local review,
-// run as threads of the River Pilot app. CI never uses this. The app has no
+// The model step of `make review`, unless REVIEW_BACKEND=pi: each chunk is run
+// as threads of the River Pilot app. CI never uses this. The app has no
 // setting that limits a thread's tools, so a reviewer here can edit files and
 // run commands; snapshot() is how a run notices that it did.
 import { createHash } from "node:crypto";
@@ -7,14 +7,16 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "
 import { basename, join, resolve } from "node:path";
 import {
   LOCAL_MAX_STDOUT_BYTES,
-  LOCAL_REVIEW_TIMEOUT_MS,
   PONYTAIL_PROMPT_FILE,
   REVIEW_CONTRACT_FILE,
+  RIVER_PILOT_TIMEOUT_MS,
 } from "./review-config.mjs";
 import { ReviewSetupError, runPiProcess } from "./local-review.mjs";
 
 export const RIVER_PILOT_CLI = "/Applications/River Pilot.app/Contents/MacOS/river-pilot";
 export const RIVER_PILOT_MODEL = "river/deepseek-ai/DeepSeek-V4.1-Flash-1214";
+// Reviews a chunk that the first model did not finish in time.
+export const RIVER_PILOT_SECOND_MODEL = "river/moonshotai/Kimi-K3.1-Pro";
 export const RIVER_PILOT_EFFORT = "high";
 const CALL_TIMEOUT_MS = 60_000;
 // Stopping and retiring answer at once, unless the app hangs.
@@ -30,18 +32,21 @@ const SAFETY = [
   "Your last message must be the whole review in the contract's format, starting with \"What this change does:\", and nothing else.",
 ].join("\n");
 
+// A run never falls back to Ergo by itself, because Ergo costs money.
+const ERGO_HINT = "Or review with Ergo, which is paid: REVIEW_BACKEND=pi make review.";
+
 const FAILURES = {
   1: ["model_error", "River Pilot could not finish the review", "Open River Pilot to check the model's service and your usage limits, then re-run."],
   2: ["needs_user", "the River Pilot thread asked for an answer or an approval", "make review never answers or approves anything, so the thread was stopped. Re-run the review."],
-  3: ["timeout", `the River Pilot review timed out after ${LOCAL_REVIEW_TIMEOUT_MS / 60_000} minutes`, "Re-run with a smaller diff, or raise LOCAL_REVIEW_TIMEOUT_MS in review-config.mjs."],
+  3: ["timeout", `the River Pilot review timed out after ${RIVER_PILOT_TIMEOUT_MS / 60_000} minutes`, "Re-run with a smaller diff, or raise RIVER_PILOT_TIMEOUT_MS in review-config.mjs."],
   64: ["runtime", "River Pilot did not accept the command line", "This version of the app may have changed its options; compare `river-pilot cli thread new --help` with river-pilot.mjs."],
-  69: ["runtime", "River Pilot is not running, or is too old", "Open the River Pilot app, update it if it asks, then re-run."],
+  69: ["runtime", "River Pilot is not running, or is too old", `Open the River Pilot app, update it if it asks, then re-run.\n${ERGO_HINT}`],
   70: ["refused", "River Pilot refused the call", "The reason River Pilot gave is above."],
 };
 const SIGN_IN = /\bsign(?:ed)?[ -](?:in|out)\b/i;
 // The app's own sentence. A failed review can quote code that mentions signing in.
 const SIGN_IN_REPLY = /^sign in to\b/i;
-const SIGN_IN_HINT = "Open River Pilot, sign in under Settings > Providers, then re-run.";
+const SIGN_IN_HINT = `Open River Pilot, sign in under Settings > Providers, then re-run.\n${ERGO_HINT}`;
 
 function parseJson(text) {
   try {
@@ -105,11 +110,13 @@ export function changedPaths(before, after) {
 export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   // Absolute, so that it names one file and is never looked up on PATH.
   const cli = resolve(env.RIVER_PILOT_CLI?.trim() || RIVER_PILOT_CLI);
-  const model = env.RIVER_PILOT_MODEL?.trim() || RIVER_PILOT_MODEL;
+  const chosen = env.RIVER_PILOT_MODEL?.trim();
+  const model = chosen || RIVER_PILOT_MODEL;
+  const secondModel = chosen ? null : RIVER_PILOT_SECOND_MODEL;
   if (!existsSync(cli)) {
     throw new ReviewSetupError(
       `River Pilot is not installed: ${cli} does not exist`,
-      "Install the River Pilot app, or point RIVER_PILOT_CLI at its river-pilot program.",
+      `Install the River Pilot app, or point RIVER_PILOT_CLI at its river-pilot program.\n${ERGO_HINT}`,
     );
   }
   let aborted = false;
@@ -186,8 +193,8 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   };
 
   /** Review one chunk in its own thread and return the reply's text. */
-  const reviewThread = async ({ chunk, prompt, cwd, label }) => {
-    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}`;
+  const reviewThread = async ({ chunk, prompt, cwd, label }, model, suffix = "") => {
+    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${suffix}`;
     const message = [
       SAFETY,
       readFileSync(PONYTAIL_PROMPT_FILE, "utf8"),
@@ -219,17 +226,28 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
       unlessAborted();
       const waited = await call([
         "thread", "wait", ids.threadId, ids.requestId,
-        "--timeout", String(LOCAL_REVIEW_TIMEOUT_MS / 1000),
-      ], { timeoutMs: LOCAL_REVIEW_TIMEOUT_MS + CALL_TIMEOUT_MS, killable: true });
+        "--timeout", String(RIVER_PILOT_TIMEOUT_MS / 1000),
+      ], { timeoutMs: RIVER_PILOT_TIMEOUT_MS + CALL_TIMEOUT_MS, killable: true });
       if (waited.code !== 0) throw failure(waited, label, redact);
       finished = true;
       const reply = parseJson(waited.stdout)?.reply;
       if (typeof reply !== "string" || !reply.trim()) {
         throw new ReviewSetupError(`River Pilot sent an empty reply${label}`, "Re-run the review.", "malformed");
       }
-      return reply;
+      return { text: reply, model };
     } finally {
       if (mayExist) await retire(title, finished);
+    }
+  };
+
+  /** Review one chunk, a second time with the other model if time runs out. */
+  const reviewChunk = async (options) => {
+    try {
+      return await reviewThread(options, model);
+    } catch (error) {
+      if (error.kind !== "timeout" || !secondModel) throw error;
+      console.error(`${error.message}; reviewing it once more with ${secondModel}`);
+      return reviewThread(options, secondModel, ", second model");
     }
   };
 
@@ -237,9 +255,10 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   return {
     cli,
     model,
+    secondModel,
     runTitle,
     review(options) {
-      const promise = reviewThread(options);
+      const promise = reviewChunk(options);
       reviewing.add(promise);
       return promise.finally(() => reviewing.delete(promise));
     },

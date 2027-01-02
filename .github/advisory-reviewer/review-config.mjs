@@ -23,6 +23,14 @@ export const MAX_REVIEW_CHUNKS = 4;
 export const LOCAL_MAX_DIFF_BYTES = 48 * 1024;
 export const LOCAL_MAX_REVIEW_CHUNKS = 48;
 export const LOCAL_REVIEW_CONCURRENCY = 8;
+// River Pilot's own limits. A 16 KiB chunk finishes more often than a 48 KiB
+// one, and 144 of them cover the same 1 MiB.
+export const RIVER_PILOT_MAX_DIFF_BYTES = 16 * 1024;
+export const RIVER_PILOT_MAX_REVIEW_CHUNKS = 144;
+// For each model that tries a chunk. On PR 115, 19 DeepSeek reviews of 16 KiB
+// chunks finished, the slowest after 14.4 minutes; 9 more were still running
+// after 30. Kimi took at most 4.5 minutes.
+export const RIVER_PILOT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 export const LOCAL_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 // The merged local review. It stays under GitHub's 65,536-character comment
