@@ -15,7 +15,7 @@ import { ReviewSetupError, runPiProcess } from "./local-review.mjs";
 
 export const RIVER_PILOT_CLI = "/Applications/River Pilot.app/Contents/MacOS/river-pilot";
 export const RIVER_PILOT_MODEL = "river/deepseek-ai/DeepSeek-V4.1-Flash-1214";
-// Reviews a chunk that the first model did not finish in time.
+// Reviews a chunk again when the first model ran out of time or broke the format.
 export const RIVER_PILOT_SECOND_MODEL = "river/moonshotai/Kimi-K3.1-Pro";
 export const RIVER_PILOT_EFFORT = "high";
 const CALL_TIMEOUT_MS = 60_000;
@@ -193,8 +193,8 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   };
 
   /** Review one chunk in its own thread and return the reply's text. */
-  const reviewThread = async ({ chunk, prompt, cwd, label }, model, suffix = "") => {
-    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${suffix}`;
+  const reviewThread = async ({ chunk, prompt, cwd, label, model }) => {
+    const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${model === secondModel ? ", second model" : ""}`;
     const message = [
       SAFETY,
       readFileSync(PONYTAIL_PROMPT_FILE, "utf8"),
@@ -234,20 +234,9 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
       if (typeof reply !== "string" || !reply.trim()) {
         throw new ReviewSetupError(`River Pilot sent an empty reply${label}`, "Re-run the review.", "malformed");
       }
-      return { text: reply, model };
+      return reply;
     } finally {
       if (mayExist) await retire(title, finished);
-    }
-  };
-
-  /** Review one chunk, a second time with the other model if time runs out. */
-  const reviewChunk = async (options) => {
-    try {
-      return await reviewThread(options, model);
-    } catch (error) {
-      if (error.kind !== "timeout" || !secondModel) throw error;
-      console.error(`${error.message}; reviewing it once more with ${secondModel}`);
-      return reviewThread(options, secondModel, ", second model");
     }
   };
 
@@ -258,7 +247,7 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
     secondModel,
     runTitle,
     review(options) {
-      const promise = reviewChunk(options);
+      const promise = reviewThread(options);
       reviewing.add(promise);
       return promise.finally(() => reviewing.delete(promise));
     },

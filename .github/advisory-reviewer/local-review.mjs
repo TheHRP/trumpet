@@ -798,7 +798,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       console.error(`review runtime: River Pilot, ${river.cli}`);
       console.error(
         `review model: ${river.model}, effort ${RIVER_PILOT_EFFORT}, Ponytail ${PONYTAIL_VERSION}` +
-          `${river.secondModel ? `; ${river.secondModel} for a chunk that runs out of time` : ""}`,
+          `${river.secondModel ? `; ${river.secondModel} for a chunk it does not finish` : ""}`,
       );
       console.error(`review threads: "${river.runTitle} chunk ...", under Retired in River Pilot afterwards`);
       console.error("warning: the code goes to River, which may keep it, and this reviewer's tools are not limited: it is only asked to read and search.");
@@ -952,14 +952,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return parsed;
     };
 
-    const reviewChunk = async (chunk) => {
-      const chunkStarted = Date.now();
+    const reviewOnce = async (chunk, model, chunkStarted) => {
       const chunkLabel = chunk.count > 1
         ? ` (chunk ${chunk.index + 1}/${chunk.count})`
         : "";
-      if (chunk.count > 1) {
-        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
-      }
       const prompt = buildReviewPrompt({
         headDir,
         baseDir,
@@ -970,7 +966,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         chunk,
       });
       const parsed = river
-        ? await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel })
+        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel, model }) }
         : await reviewWithPi(chunk, prompt, chunkLabel);
 
       const sanitized = sanitizeReviewText(parsed.text, secrets);
@@ -996,13 +992,27 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
       const costUsd = estimateCostUsd(parsed.usage);
       estimatedCostUsd += costUsd;
-      reviews[chunk.index] = { text: sanitized.text, chunk: chunk.index, model: parsed.model };
+      reviews[chunk.index] = { text: sanitized.text, chunk: chunk.index, model };
       if (chunk.count > 1) {
         console.error(
           `finished chunk ${chunk.index + 1}/${chunk.count} in ` +
             `${((Date.now() - chunkStarted) / 1000).toFixed(1)}s` +
-            (river ? ` by ${parsed.model}` : `, $${costUsd.toFixed(4)}`),
+            (river ? ` by ${model}` : `, $${costUsd.toFixed(4)}`),
         );
+      }
+    };
+
+    const reviewChunk = async (chunk) => {
+      const chunkStarted = Date.now();
+      if (chunk.count > 1) {
+        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
+      }
+      try {
+        await reviewOnce(chunk, river?.model, chunkStarted);
+      } catch (error) {
+        if (!river?.secondModel || !["timeout", "malformed"].includes(error.kind)) throw error;
+        console.error(`${error.message}; reviewing it once more with ${river.secondModel}`);
+        await reviewOnce(chunk, river.secondModel, chunkStarted);
       }
     };
 

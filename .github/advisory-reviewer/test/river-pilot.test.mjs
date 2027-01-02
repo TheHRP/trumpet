@@ -344,7 +344,19 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     }
   });
 
-  test("a failure other than a timeout is not sent to the second model", async () => {
+  test("a chunk whose first reply breaks the format is reviewed once more by the second model", async () => {
+    const fake = setup({ wait: `if (id === "t1") { settle("idle"); say({ reply: "All good!" }); finish(0); }` });
+    try {
+      const run = await review(fake);
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stderr, /missing review preamble\); reviewing it once more/);
+      assert.match(run.stdout, new RegExp(`effort high, model ${RIVER_PILOT_SECOND_MODEL} \\(chunk 1\\)\\. Cost`));
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a failure of the model's service is not sent to the second model", async () => {
     const fake = setup({ wait: `settle("failed"); say({ reply: "over the limit" }); finish(1);` });
     try {
       assert.equal((await review(fake)).status, 1);
@@ -510,7 +522,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     const fake = setup({ start: "sleep(500);" });
     try {
       const river = await openRiverPilot({ env: fake.env, temp: fake.temp, redact: String, activeChildren: new Set() });
-      const reviewing = river.review({ chunk: { index: 0, count: 2 }, prompt: "p", cwd: fake.temp, label: "" });
+      const reviewing = river.review({ chunk: { index: 0, count: 2 }, prompt: "p", cwd: fake.temp, label: "", model: RIVER_PILOT_MODEL });
       river.abort();
       await assert.rejects(reviewing, /was stopped/);
       const { calls, threads } = fake.state();
