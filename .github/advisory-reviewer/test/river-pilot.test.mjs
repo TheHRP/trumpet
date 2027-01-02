@@ -67,7 +67,7 @@ appendFileSync(join(dir, "calls"), JSON.stringify(args) + "\\n");
 const finish = (code) => process.exit(code);
 const command = args.slice(0, 2).join(" ");
 if (command === "backend models") {
-  ${models ?? `say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }], errors: [], unavailable: [] });`}
+  ${models ?? `say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }, { id: ${JSON.stringify(RIVER_PILOT_SECOND_MODEL)} }], errors: [], unavailable: [] });`}
 } else if (command === "thread new") {
   const message = readFileSync(0, "utf8");
   const id = "t" + option("--title").match(/chunk (\\d+) of/)[1] + (option("--title").includes("second") ? "b" : "");
@@ -102,7 +102,7 @@ if (command === "backend models") {
   writeFileSync(pi, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(join(state, "pi"))}, "");`);
 
   // REVIEW_BACKEND stays unset: River Pilot is the default.
-  const env = { ...process.env, RIVER_PILOT_CLI: cli, PI_CLI: pi, TMPDIR: temp };
+  const env = { ...process.env, RIVER_PILOT_CLI: cli, PI_CLI: pi, PI_CODING_AGENT_DIR: join(dir, "agent"), TMPDIR: temp };
   delete env.REVIEW_BACKEND;
   delete env.RIVER_PILOT_MODEL;
   delete env.KEEP_REVIEW_TEMP;
@@ -358,6 +358,22 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     const fake = setup({ wait: `settle("failed"); say({ reply: "over the limit" }); finish(1);` });
     try {
       assert.equal((await review(fake)).status, 1);
+      assert.deepEqual(Object.keys(fake.state().threads), ["t1"]);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("without the second model in the app, the first one has all the time and no retry", async () => {
+    const fake = setup({
+      models: `say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }] });`,
+      wait: TIMES_OUT,
+    });
+    try {
+      const run = await review(fake);
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /timed out after 15 minutes/);
+      assert.doesNotMatch(run.stderr, /Kimi/);
       assert.deepEqual(Object.keys(fake.state().threads), ["t1"]);
     } finally {
       fake.remove();

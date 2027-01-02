@@ -113,7 +113,6 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
   const cli = resolve(env.RIVER_PILOT_CLI?.trim() || RIVER_PILOT_CLI);
   const chosen = env.RIVER_PILOT_MODEL?.trim();
   const model = chosen || RIVER_PILOT_MODEL;
-  const secondModel = chosen ? null : RIVER_PILOT_SECOND_MODEL;
   if (!existsSync(cli)) {
     throw new ReviewSetupError(
       `River Pilot is not installed: ${cli} does not exist`,
@@ -162,6 +161,7 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
     );
   }
 
+  const secondModel = !chosen && ids.includes(RIVER_PILOT_SECOND_MODEL) ? RIVER_PILOT_SECOND_MODEL : null;
   const runTitle = `Trumpet review ${basename(temp).slice(-6)}`;
 
   const warnLeft = (title) =>
