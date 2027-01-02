@@ -8,7 +8,8 @@ CI runs that script on a feed made by `publish` and compares the restored tree
 with the published one.
 
 The commands below are the manual form of the same procedure. They use only
-`sh`, `grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum`. One
+`sh`, `grep`, `sed`, `awk`, `cat`, `mkdir`, `cp` and `sha256sum` (or
+`shasum -a 256` on macOS versions that have no `sha256sum`). One
 difference is cost: the manual loop copies every ordinary version and lets
 later copies overwrite it, while `scripts/recover.sh` resolves the winners
 first and writes each path once. Prefer the script for a feed with many
@@ -82,6 +83,14 @@ LC_ALL=C
 export LC_ALL
 set -eu
 cr=$(printf '\r')
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    echo "sha256sum or shasum is required" >&2
+    exit 1
+fi
 [ -n "$OUT" ] || { echo "output folder is empty" >&2; exit 1; }
 case $INDEX in
     /*) ;;
@@ -218,8 +227,8 @@ Honour them by folding `$WORK/entries.list` in order, one dataset at a time:
   it is metadata, not user data.
 
 For a log with voids, prefer `scripts/recover.sh`: it is the tested
-implementation of these rules. It computes each entry hash with `sha256sum`,
-encodes the digest in base32 with
+implementation of these rules. It computes each entry hash with `sha256sum`
+(or `shasum -a 256`), encodes the digest in base32 with
 `awk`, and applies the current-state rules above. It is not a delete-and-
 replay of voided entries: a void of an entry that is not in force must leave
 the current state alone. By hand, compute the entry hash as base32 of
@@ -611,7 +620,7 @@ if [ -n "$checks" ]; then
     printf '%s' "$checks" |
         awk '{ latest[substr($0, 67)] = $0 }
              END { for (path in latest) print latest[path] }' |
-        (cd "$OUT" && sha256sum -c -)
+        (cd "$OUT" && sha256 -c -)
 fi
 ```
 

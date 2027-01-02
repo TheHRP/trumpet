@@ -99,7 +99,9 @@ func TestLifecycle(t *testing.T) {
 	// As soon as it has seen enough holders, the archive stops serving datasets to
 	// check the others, and a survey would wait for it in vain.
 	w.interrupt(seeder)
-	checkSurvey(w, a, group, listed)
+	w.wait("the survey to find every holder", 2*time.Minute, func() string {
+		return checkSurvey(w, a, group, listed)
+	})
 
 	w.step("step 5: the seed-and-leave report of the restarted archive")
 	seeder = a.seed("archive, restarted", "publish", "--seed-only")
@@ -559,8 +561,9 @@ func (w *world) waitAdopted(seeder *process, group []*follower) {
 	})
 }
 
-// checkSurvey compares a survey with what each process holds.
-func checkSurvey(w *world, a *archive, group []*follower, listed []index.Dataset) {
+// checkSurvey compares a survey with what each process holds, and returns what
+// is missing, or "" when the survey found every expected holder.
+func checkSurvey(w *world, a *archive, group []*follower, listed []index.Dataset) string {
 	w.t.Helper()
 	output := w.run("survey", a.address, "--format", "tsv", "--piece-check", "--lookups-per-second", "50")
 	full, files := make(map[string]int), make(map[string]int)
@@ -583,6 +586,7 @@ func checkSurvey(w *world, a *archive, group []*follower, listed []index.Dataset
 			files[get("collection")+"/"+get("path")] = min(atoi(get("full_groups")), atoi(get("piece_checked_groups")))
 		}
 	}
+	var missing []string
 	for _, dataset := range listed {
 		expected := 0
 		for _, f := range group {
@@ -592,24 +596,36 @@ func checkSurvey(w *world, a *archive, group []*follower, listed []index.Dataset
 		}
 		w.step("survey: %s: %d holders served a correct piece, %d expected", dataset.Name, full[dataset.DatasetID], expected)
 		if full[dataset.DatasetID] < expected {
-			w.t.Fatalf("the survey found too few holders of %s:\n%s", dataset.Name, output)
+			missing = append(missing, fmt.Sprintf("%s has %d of %d holders", dataset.Name, full[dataset.DatasetID], expected))
 		}
 	}
 	if path := collectionA + "/" + splitFile; files[path] < followers {
-		w.t.Fatalf("the survey found %d holders of the split file %s, want %d:\n%s", files[path], path, followers, output)
+		missing = append(missing, fmt.Sprintf("the split file %s has %d of %d holders", path, files[path], followers))
 	}
+	if len(missing) > 0 {
+		return strings.Join(missing, "; ") + ":\n" + output
+	}
+	return ""
 }
 
 // recoverWithStockTools runs scripts/recover.sh on a follower's data directory,
 // with no trumpet binary on the path.
 func recoverWithStockTools(t *testing.T, a *archive, from *follower, out string) {
 	t.Helper()
-	// The system's own folders. macOS has its sha256sum in /sbin.
+	// The system's own folders. macOS 14 has no sha256sum and has shasum;
+	// macOS 15.2 has sha256sum in /sbin.
 	const path = "/usr/bin:/bin:/usr/sbin:/sbin"
+	hasChecksum := false
 	for _, folder := range filepath.SplitList(path) {
 		if exists(folder, "trumpet") {
 			t.Fatalf("there is a trumpet binary in %s", folder)
 		}
+		if exists(folder, "sha256sum") || exists(folder, "shasum") {
+			hasChecksum = true
+		}
+	}
+	if !hasChecksum {
+		t.Fatalf("recover.sh needs sha256sum or shasum, and %s has neither", path)
 	}
 	versions := filepath.Join(from.dir, "feeds", a.address, "index")
 	pointer, err := os.ReadFile(filepath.Join(versions, "current"))

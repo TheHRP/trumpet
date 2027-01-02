@@ -762,11 +762,15 @@ func (r *Real) Peers(infoHash [20]byte) ([]Peer, error) {
 	if err != nil {
 		return nil, err
 	}
+	info := tr.Info()
 	claims := make(map[string]bool)
 	for _, peerConn := range tr.PeerConns() {
-		pieces := peerConn.PeerPieces()
 		// Without the metadata, the number of pieces is unknown, and asking for it panics.
-		all := tr.Info() != nil && pieces != nil && pieces.GetCardinality() == uint64(tr.NumPieces())
+		all := false
+		if info != nil {
+			pieces := peerConn.PeerPieces()
+			all = pieces != nil && pieces.GetCardinality() == uint64(tr.NumPieces())
+		}
 		address := peerConn.RemoteAddr.String()
 		claims[address] = claims[address] || all
 	}
