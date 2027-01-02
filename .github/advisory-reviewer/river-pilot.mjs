@@ -9,6 +9,7 @@ import {
   LOCAL_MAX_STDOUT_BYTES,
   PONYTAIL_PROMPT_FILE,
   REVIEW_CONTRACT_FILE,
+  RIVER_PILOT_FIRST_TIMEOUT_MS,
   RIVER_PILOT_TIMEOUT_MS,
 } from "./review-config.mjs";
 import { ReviewSetupError, runPiProcess } from "./local-review.mjs";
@@ -38,7 +39,7 @@ const ERGO_HINT = "Or review with Ergo, which is paid: REVIEW_BACKEND=pi make re
 const FAILURES = {
   1: ["model_error", "River Pilot could not finish the review", "Open River Pilot to check the model's service and your usage limits, then re-run."],
   2: ["needs_user", "the River Pilot thread asked for an answer or an approval", "make review never answers or approves anything, so the thread was stopped. Re-run the review."],
-  3: ["timeout", `the River Pilot review timed out after ${RIVER_PILOT_TIMEOUT_MS / 60_000} minutes`, "Re-run with a smaller diff, or raise RIVER_PILOT_TIMEOUT_MS in review-config.mjs."],
+  3: ["timeout", "the River Pilot review timed out", "Re-run with a smaller diff, or raise RIVER_PILOT_TIMEOUT_MS in review-config.mjs."],
   64: ["runtime", "River Pilot did not accept the command line", "This version of the app may have changed its options; compare `river-pilot cli thread new --help` with river-pilot.mjs."],
   69: ["runtime", "River Pilot is not running, or is too old", `Open the River Pilot app, update it if it asks, then re-run.\n${ERGO_HINT}`],
   70: ["refused", "River Pilot refused the call", "The reason River Pilot gave is above."],
@@ -194,6 +195,7 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
 
   /** Review one chunk in its own thread and return the reply's text. */
   const reviewThread = async ({ chunk, prompt, cwd, label, model }) => {
+    const timeoutMs = secondModel && model !== secondModel ? RIVER_PILOT_FIRST_TIMEOUT_MS : RIVER_PILOT_TIMEOUT_MS;
     const title = `${runTitle} chunk ${chunk.index + 1} of ${chunk.count}${model === secondModel ? ", second model" : ""}`;
     const message = [
       SAFETY,
@@ -226,9 +228,11 @@ export async function openRiverPilot({ env, temp, redact, activeChildren }) {
       unlessAborted();
       const waited = await call([
         "thread", "wait", ids.threadId, ids.requestId,
-        "--timeout", String(RIVER_PILOT_TIMEOUT_MS / 1000),
-      ], { timeoutMs: RIVER_PILOT_TIMEOUT_MS + CALL_TIMEOUT_MS, killable: true });
-      if (waited.code !== 0) throw failure(waited, label, redact);
+        "--timeout", String(timeoutMs / 1000),
+      ], { timeoutMs: timeoutMs + CALL_TIMEOUT_MS, killable: true });
+      if (waited.code !== 0) {
+        throw failure(waited, `${waited.code === 3 ? ` after ${timeoutMs / 60_000} minutes` : ""}${label}`, redact);
+      }
       finished = true;
       const reply = parseJson(waited.stdout)?.reply;
       if (typeof reply !== "string" || !reply.trim()) {

@@ -29,9 +29,11 @@ export const RIVER_PILOT_MAX_DIFF_BYTES = 16 * 1024;
 export const RIVER_PILOT_MAX_REVIEW_CHUNKS = 144;
 // River's free tier does not cope well with many requests at the same time.
 export const RIVER_PILOT_REVIEW_CONCURRENCY = 1;
-// For each model that tries a chunk. On PR 115, 19 DeepSeek reviews of 16 KiB
-// chunks finished, the slowest after 14.4 minutes; 9 more were still running
-// after 30. Kimi took at most 4.5 minutes.
+// On PR 115, 21 DeepSeek reviews of 16 KiB chunks finished: 16 within 6 minutes
+// and the slowest after 14.4. 9 more were still running after 30. Chunks wait
+// for each other, so the first model gets 6 minutes when a second one can follow.
+// Kimi took at most 4.5 minutes.
+export const RIVER_PILOT_FIRST_TIMEOUT_MS = 6 * 60 * 1000;
 export const RIVER_PILOT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 export const LOCAL_MAX_STDOUT_BYTES = 32 * 1024 * 1024;

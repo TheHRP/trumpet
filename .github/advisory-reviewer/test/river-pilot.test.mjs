@@ -312,6 +312,8 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.deepEqual([t1.stopped, t1.placement], [undefined, "retired"]);
       for (const thread of [t2, t2b]) assert.deepEqual([thread.stopped, thread.placement], [true, "retired"]);
       assert.deepEqual([t2.model, t2b.model], [RIVER_PILOT_MODEL, RIVER_PILOT_SECOND_MODEL]);
+      const waits = fake.state().calls.filter((args) => args[1] === "wait");
+      assert.deepEqual(waits.map((args) => [args[2], args.at(-2)]), [["t1", "360"], ["t2", "360"], ["t2b", "900"]]);
     } finally {
       fake.remove();
     }
@@ -326,7 +328,7 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       addTwoChunks(fake);
       const run = await review(fake);
       assert.equal(run.status, 0, run.stderr);
-      assert.match(run.stderr, /timed out after 15 minutes \(chunk 1\/2\); reviewing it once more with river\/moonshotai\/Kimi/);
+      assert.match(run.stderr, /timed out after 6 minutes \(chunk 1\/2\); reviewing it once more with river\/moonshotai\/Kimi/);
       assert.match(run.stderr, /2 model call\(s\) of at most 16 KiB each, one at a time/);
       assert.match(run.stderr, /across 2 of 2 chunk\(s\), model cost not available\.\n/);
       assert.doesNotMatch(run.stdout + run.stderr, /failed|Partial/);

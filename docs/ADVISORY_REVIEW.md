@@ -133,7 +133,7 @@ renumbered into a single review. The limits differ:
 | Chunk size | 16 KiB | 48 KiB | 256 KiB |
 | Chunks reviewed | 144 | 48 | 4 |
 | Chunks running at once | 1 | 8 | 1 |
-| Time | 15 minutes per chunk and model | 30 minutes per chunk | 10 minutes for all chunks |
+| Time per chunk | 6 minutes, then 15 for the second model | 30 minutes | 10 minutes for all chunks |
 | Findings in the merged review | 200 | 200 | 12 |
 | Merged review | 60,000 characters | 60,000 characters | 20,000 characters |
 
@@ -178,8 +178,9 @@ It runs the model step in the River Pilot app. The Ponytail prompt, the review
 contract, the merging and the output checks are the ones Pi uses.
 
 `river/deepseek-ai/DeepSeek-V4.1-Flash-1214` reviews each chunk first. If it does
-not finish within 15 minutes, or its reply breaks the report format, its thread
-is stopped and `river/moonshotai/Kimi-K3.1-Pro` reviews that chunk once more.
+not finish within 6 minutes, or its reply breaks the report format, its thread
+is stopped and `river/moonshotai/Kimi-K3.1-Pro` reviews that chunk once more, with
+15 minutes. A model that you choose yourself has 15 minutes too.
 Kimi is fast, but more of its findings were false. The last line of the report
 says which model reviewed each chunk. A chunk that fails with both leaves the
 review partial. Chunks are reviewed one at a time, because River's free tier does
@@ -189,9 +190,9 @@ not cope well with many requests at once.
 RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review   # this model only, with no second one
 ```
 
-The 15 minutes come from #115: of 28 DeepSeek reviews of 16 KiB chunks, 19
-finished, the slowest after 14.4 minutes, and the other 9 were still running
-after 30. The comparison with Ergo is on #116.
+The 6 minutes come from #115. Of 21 DeepSeek reviews of 16 KiB chunks that
+finished, 16 took less than that, and the slowest took 14.4 minutes. Nine others
+were still running after 30. The comparison with Ergo is on #116.
 
 The runner uses the app's own command line and never reads its sign-in.
 `RIVER_PILOT_CLI` names the program when it is not in `/Applications`.
