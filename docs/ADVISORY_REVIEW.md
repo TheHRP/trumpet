@@ -44,8 +44,9 @@ GitHub variable and AWS OIDC role described below.
 The port also includes `make review`, a local entry point to the same reviewer. It is for
 reviewing real work before a pull request exists. It needs no GitHub
 configuration and does not use GitHub OIDC, repository AWS keys, a credential
-broker, a PR comment, or sudo. It prints the review to stdout and never edits
-code, stages files, or posts anything.
+broker, a PR comment, or sudo. It prints the review to stdout and never stages
+files or posts anything. Its default reviewer, Pi, can only read and search.
+[River Pilot](#reviewing-with-river-pilot-instead) has no such limit.
 
 ```sh
 make review                      # diff against local main
@@ -99,7 +100,7 @@ symlinks inside that snapshot, and rejects output that contains known
 credential material. SIGINT and SIGTERM kill every running reviewer and remove
 both temporary directories.
 
-The reviewer runs with the same vendored Ponytail prompt, review contract,
+With Pi, the reviewer runs with the same vendored Ponytail prompt, review contract,
 `us.amazon.ergo-1.0` model, thinking setting and `read,grep,find,ls` allowlist
 as CI. It receives a temporary base checkout, a temporary snapshot of tracked
 working-tree files, and a bounded diff; the live checkout is not the reviewer's

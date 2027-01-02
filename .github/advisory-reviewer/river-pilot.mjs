@@ -39,6 +39,8 @@ const FAILURES = {
   70: ["refused", "River Pilot refused the call", "The reason River Pilot gave is above."],
 };
 const SIGN_IN = /\bsign(?:ed)?[ -](?:in|out)\b/i;
+// The app's own sentence. A failed review can quote code that mentions signing in.
+const SIGN_IN_REPLY = /^sign in to\b/i;
 const SIGN_IN_HINT = "Open River Pilot, sign in under Settings > Providers, then re-run.";
 
 function parseJson(text) {
@@ -61,7 +63,7 @@ function failure(run, label, redact) {
     ? ["output_limit", "River Pilot printed more output than the local runner allows", "Re-run the review."]
     : FAILURES[run.code] ||
       ["runtime", `River Pilot ended with ${run.code === null ? `signal ${run.signal}` : `status ${run.code}`}`, ""];
-  if ((kind === "model_error" || kind === "refused") && SIGN_IN.test(detail)) {
+  if ((kind === "model_error" || kind === "refused") && (said === answer?.reply ? SIGN_IN_REPLY : SIGN_IN).test(detail)) {
     return new ReviewSetupError(`River Pilot is not signed in${label}`, `${detail}\n${SIGN_IN_HINT}`, "auth");
   }
   return new ReviewSetupError(`${message}${label}`, [detail, hint].filter(Boolean).join("\n"), kind);

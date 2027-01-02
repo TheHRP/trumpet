@@ -229,6 +229,8 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
     ["and then deleted copy", `writeFileSync(join(repo, "new.txt"), "x"); require("node:fs").rmSync(join(cwd, ".."), { recursive: true });`, /your checkout: new\.txt[\s\S]*review copy: it cannot be read/],
     ["copy", `writeFileSync(join(cwd, "tracked.txt"), "three\\n");`, /review copy: head\/tracked\.txt/],
     ["checkout", `writeFileSync(join(repo, "new.txt"), "x");`, /your checkout: new\.txt/],
+    ["checkout without its .git", `require("node:fs").rmSync(join(repo, ".git"), { recursive: true });`, /your checkout: it cannot be read/],
+    ["file name with terminal codes", `writeFileSync(join(repo, "a\\u001b[2Jb"), "");`, /your checkout: a\\x1b\[2Jb/],
     ["branch at the same commit", `git("checkout", "-q", "-b", "other");`, /your checkout: \.git\/HEAD/],
     ["index flag", `git("update-index", "--assume-unchanged", "tracked.txt");`, /your checkout: \.git\/index/],
   ]) {
@@ -367,6 +369,28 @@ describe("River Pilot backend", { skip: process.platform === "win32", concurrenc
       assert.ok(Date.now() - second < 5000);
       assert.match(stderr, /warning: could not stop and retire "Trumpet review \w+ \.\.\."/);
       assert.equal(fake.left(), "");
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("an edit to the checkout while the run is being set up fails it", async () => {
+    const fake = setup({ models: `writeFileSync(join(repo, "tracked.txt"), "three\\n"); say({ models: [{ id: ${JSON.stringify(RIVER_PILOT_MODEL)} }] });` });
+    try {
+      const run = await review(fake);
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /your checkout: tracked\.txt/);
+    } finally {
+      fake.remove();
+    }
+  });
+
+  test("a failed reply is printed without terminal codes, and may mention signing in", async () => {
+    const fake = setup({ wait: `settle("failed"); say({ reply: "\\u001b[2JThe sign-in form loses its redirect." }); finish(1);` });
+    try {
+      const run = await review(fake);
+      assert.match(run.stderr, /could not finish the review\n\\x1b\[2JThe sign-in form/);
+      assert.doesNotMatch(run.stderr, /\u001b|is not signed in/);
     } finally {
       fake.remove();
     }

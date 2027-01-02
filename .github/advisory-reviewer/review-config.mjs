@@ -272,7 +272,8 @@ function unquoteGitPath(token) {
   return displayPath(decoded);
 }
 
-function displayPath(path) {
+/** A path with control and format characters written out, safe to print. */
+export function displayPath(path) {
   const named = {
     "\0": "\\0",
     "\b": "\\b",

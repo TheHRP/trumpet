@@ -30,6 +30,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildPiArgs,
   buildReviewPrompt,
+  displayPath,
   LOCAL_MAX_DIFF_BYTES,
   LOCAL_MAX_REVIEW_CHUNKS,
   LOCAL_MAX_STDOUT_BYTES,
@@ -627,11 +628,18 @@ function riverMalformedHint() {
 
 /** The checkout as it is now, without ignored files. */
 function snapshotCheckout(root) {
-  const names = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout ?? "";
+  const read = (...args) => {
+    const result = git(root, args);
+    if (result.status !== 0) {
+      throw new ReviewSetupError("could not list the files of your checkout to watch them for changes", (result.stderr || "").trim());
+    }
+    return result.stdout;
+  };
+  const names = read("ls-files", "-z", "--cached", "--others", "--exclude-standard");
   const files = snapshot(root, names.split("\0").filter(Boolean));
   // Git tracks nothing under .git, so these cannot be names of files above.
-  files.set(".git/HEAD", git(root, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).stdout);
-  files.set(".git/index", git(root, ["ls-files", "--stage", "-v", "-z"]).stdout); // -v shows flags such as assume-unchanged
+  files.set(".git/HEAD", read("rev-parse", "HEAD", "--symbolic-full-name", "HEAD"));
+  files.set(".git/index", read("ls-files", "--stage", "-v", "-z")); // -v shows flags such as assume-unchanged
   return files;
 }
 
@@ -709,6 +717,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const { mergeBase } = resolveBase(root, base);
     temp = mkdtempSync(join(tmpdir(), "trumpet-review-"));
 
+    // Taken before the copies, so that they cannot be older than it.
+    const checkout = backend === "river-pilot" ? snapshotCheckout(root) : new Map();
+    const unseen = [...checkout].filter(([, state]) => typeof state === "symbol");
+    if (unseen.length > 0) {
+      throw new ReviewSetupError(
+        `cannot watch these files of your checkout for changes: ${unseen.map(([name]) => displayPath(name)).join(", ")}`,
+        "Make them readable, with names in valid UTF-8, or move them away.",
+      );
+    }
+
     const untrackedCount = countUntracked(root);
     const diffFile = join(temp, "change.diff");
     const prepared = writeLocalDiffChunks(
@@ -763,7 +781,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
       secrets = secretValues(env, storedPiSecrets(env));
       river = await openRiverPilot({
-        env, temp, activeChildren, redact: (text) => redact(text, secrets),
+        env,
+        temp,
+        activeChildren,
+        // Without control characters too, since a model may have written the text.
+        redact: (text) => redact(text, secrets).split("\n").map(displayPath).join("\n"),
       });
       console.error(baseLine);
       console.error(`review runtime: River Pilot, ${river.cli}`);
@@ -979,21 +1001,19 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     let fatal = null;
     const queue = [...prepared.chunks];
     if (river) {
-      const before = { copy: snapshot(temp), checkout: snapshotCheckout(root) };
-      const unseen = [...before.checkout].filter(([, state]) => typeof state === "symbol");
-      if (unseen.length > 0) {
-        throw new ReviewSetupError(
-          `cannot watch these files of your checkout for changes: ${unseen.map(([name]) => name).join(", ")}`,
-          "Make them readable, with names in valid UTF-8, or move them away.",
-        );
-      }
+      const copy = snapshot(temp);
       changes = () => {
-        const changed = changedPaths(before.checkout, snapshotCheckout(root)).map((name) => `your checkout: ${name}`);
-        try {
-          changed.push(...changedPaths(before.copy, snapshot(temp)).map((name) => `review copy: ${name}`));
-        } catch {
-          changed.push("review copy: it cannot be read any more");
-        }
+        const compare = (what, before, now) => {
+          try {
+            return changedPaths(before, now()).map((name) => `${what}: ${displayPath(name)}`);
+          } catch {
+            return [`${what}: it cannot be read any more`];
+          }
+        };
+        const changed = [
+          ...compare("your checkout", checkout, () => snapshotCheckout(root)),
+          ...compare("review copy", copy, () => snapshot(temp)),
+        ];
         return changed.length === 0 ? null
           : `files changed while River Pilot was reviewing:\n  ${changed.slice(0, 20).join("\n  ")}` +
             `${changed.length > 20 ? `\n  and ${changed.length - 20} more` : ""}`;
