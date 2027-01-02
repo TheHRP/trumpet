@@ -2,7 +2,6 @@
 // run as threads of the River Pilot app. CI never uses this. The app has no
 // setting that limits a thread's tools, so a reviewer here can edit files and
 // run commands; snapshot() is how a run notices that it did.
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -15,9 +14,11 @@ import {
 import { ReviewSetupError, runPiProcess } from "./local-review.mjs";
 
 export const RIVER_PILOT_CLI = "/Applications/River Pilot.app/Contents/MacOS/river-pilot";
-export const RIVER_PILOT_MODEL = "river/moonshotai/Kimi-K3.1-Pro";
+export const RIVER_PILOT_MODEL = "river/deepseek-ai/DeepSeek-V4.1-Flash-1214";
 export const RIVER_PILOT_EFFORT = "high";
 const CALL_TIMEOUT_MS = 60_000;
+// Stopping and retiring answer at once, unless the app hangs.
+const RETIRE_TIMEOUT_MS = 10_000;
 
 const SAFETY = [
   "You are an independent adversarial code reviewer working in a throwaway copy of a repository.",
@@ -99,8 +100,8 @@ export function changedPaths(before, after) {
 }
 
 /** Check the app and the model, and return what one review run needs. */
-export function openRiverPilot({ env, temp, redact, activeChildren }) {
-  // Absolute, because the threads are started from another folder.
+export async function openRiverPilot({ env, temp, redact, activeChildren }) {
+  // Absolute, so that it names one file and is never looked up on PATH.
   const cli = resolve(env.RIVER_PILOT_CLI?.trim() || RIVER_PILOT_CLI);
   const model = env.RIVER_PILOT_MODEL?.trim() || RIVER_PILOT_MODEL;
   if (!existsSync(cli)) {
@@ -110,21 +111,29 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
     );
   }
   let aborted = false;
-  const call = (...args) => {
-    const run = spawnSync(cli, ["cli", ...args, "--json"], {
-      env,
-      encoding: "utf8",
-      timeout: CALL_TIMEOUT_MS,
-      maxBuffer: LOCAL_MAX_STDOUT_BYTES,
-    });
-    const timedOut = run.error?.code === "ETIMEDOUT";
-    if (run.error && !timedOut) {
-      throw new ReviewSetupError(`River Pilot could not be started: ${run.error.message}`);
+  /** Run one command of the app. An interrupt kills it only if it is killable. */
+  const call = async (args, { input, timeoutMs = CALL_TIMEOUT_MS, killable = false } = {}) => {
+    let child;
+    try {
+      return await runPiProcess({
+        command: cli,
+        args: ["cli", ...args, "--json"],
+        env,
+        input,
+        timeoutMs,
+        idleTimeoutMs: timeoutMs,
+        maxStdoutBytes: LOCAL_MAX_STDOUT_BYTES,
+        onChild: (spawned) => {
+          if (spawned && killable) activeChildren.add(child = spawned);
+          else activeChildren.delete(child);
+        },
+      });
+    } catch (error) {
+      throw new ReviewSetupError(`River Pilot could not be started: ${error.message}`, "", "runtime");
     }
-    return { ...run, code: run.status, timedOut };
   };
 
-  const listing = call("backend", "models");
+  const listing = await call(["backend", "models"], { killable: true });
   if (listing.code !== 0) throw failure(listing, "", redact);
   const models = parseJson(listing.stdout);
   if (!Array.isArray(models?.models)) {
@@ -145,50 +154,32 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
 
   const runTitle = `Trumpet review ${basename(temp).slice(-6)}`;
 
+  const warnLeft = (title) =>
+    console.error(`warning: could not stop and retire "${title}"; look for it in River Pilot and do it there.`);
+
   /**
    * Retire the thread with this title. It is found by title, so that one whose
    * start was not answered is found too, and stopped first unless it has
    * finished: one that waits for an approval can look idle.
    */
-  const retire = (title, finished) => {
+  const retire = async (title, finished) => {
+    const succeeds = async (...args) => (await call(args, { timeoutMs: RETIRE_TIMEOUT_MS })).code === 0;
     try {
-      const list = call("thread", "list");
-      const threads = parseJson(list.stdout);
-      let ok = list.code === 0 && Array.isArray(threads);
-      for (const { id } of ok ? threads.filter((thread) => thread.title === title) : []) {
-        if (!finished && call("thread", "stop", id).code !== 0) ok = false;
-        if (call("thread", "move", id, "retired").code !== 0) ok = false;
+      const list = await call(["thread", "list"], { timeoutMs: RETIRE_TIMEOUT_MS });
+      const thread = list.code === 0 && parseJson(list.stdout)?.find((entry) => entry.title === title);
+      // A thread that is not listed may still be starting, so that is no success.
+      if (thread) {
+        const stopped = finished || await succeeds("thread", "stop", thread.id);
+        if (await succeeds("thread", "move", thread.id, "retired") && stopped) return;
       }
-      if (ok) return;
     } catch {
-      // The warning below says what to do.
+      // The warning says what to do.
     }
-    console.error(`warning: could not stop and retire the thread "${title}"; do it in River Pilot.`);
+    warnLeft(title);
   };
 
-  const run = async (args, input, timeoutMs) => {
-    // A stop kills a wait, and this keeps the next command from starting. A start
-    // is never killed: its thread could then appear after retire has looked.
+  const unlessAborted = () => {
     if (aborted) throw new ReviewSetupError("the review was stopped", "", "aborted");
-    let child;
-    try {
-      return await runPiProcess({
-        command: cli,
-        args: ["cli", ...args, "--json"],
-        cwd: temp,
-        env,
-        input,
-        timeoutMs,
-        idleTimeoutMs: timeoutMs,
-        maxStdoutBytes: LOCAL_MAX_STDOUT_BYTES,
-        onChild: (spawned) => {
-          if (spawned && input === undefined) activeChildren.add(child = spawned);
-          else activeChildren.delete(child);
-        },
-      });
-    } catch (error) {
-      throw new ReviewSetupError(`River Pilot could not be started: ${error.message}`, "", "runtime");
-    }
   };
 
   /** Review one chunk in its own thread and return the reply's text. */
@@ -200,27 +191,33 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       readFileSync(REVIEW_CONTRACT_FILE, "utf8"),
       prompt,
     ].join("\n\n");
+    let mayExist = false;
     let finished = false;
     try {
       // Two commands, not `new --wait`: a key makes the start safe to repeat,
       // and the wait then needs only the two ids.
-      const started = await run([
+      // The start is not killable: its thread could then appear after retire
+      // has looked for it.
+      unlessAborted();
+      const started = await call([
         "thread", "new", "-",
         "--cwd", cwd,
         "--model", model,
         "--effort", RIVER_PILOT_EFFORT,
         "--title", title,
         "--key", title,
-      ], message, CALL_TIMEOUT_MS);
+      ], { input: message });
+      mayExist = ![64, 69, 70].includes(started.code); // those refuse the start
       if (started.code !== 0) throw failure(started, label, redact);
       const ids = parseJson(started.stdout);
       if (!ids?.threadId || !ids?.requestId) {
         throw new ReviewSetupError(`River Pilot did not say which thread it started${label}`, FAILURES[64][2], "runtime");
       }
-      const waited = await run([
+      unlessAborted();
+      const waited = await call([
         "thread", "wait", ids.threadId, ids.requestId,
         "--timeout", String(LOCAL_REVIEW_TIMEOUT_MS / 1000),
-      ], undefined, LOCAL_REVIEW_TIMEOUT_MS + CALL_TIMEOUT_MS);
+      ], { timeoutMs: LOCAL_REVIEW_TIMEOUT_MS + CALL_TIMEOUT_MS, killable: true });
       if (waited.code !== 0) throw failure(waited, label, redact);
       finished = true;
       const reply = parseJson(waited.stdout)?.reply;
@@ -229,7 +226,7 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
       }
       return reply;
     } finally {
-      retire(title, finished);
+      if (mayExist) await retire(title, finished);
     }
   };
 
@@ -246,5 +243,9 @@ export function openRiverPilot({ env, temp, redact, activeChildren }) {
     abort: () => { aborted = true; },
     /** Resolves when every thread has been retired. */
     settled: () => Promise.allSettled(reviewing),
+    /** Names the threads that a run leaves behind when it cannot wait. */
+    warnLeft: () => {
+      if (reviewing.size > 0) warnLeft(`${runTitle} ...`);
+    },
   };
 }

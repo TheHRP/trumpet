@@ -666,7 +666,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         cleanup();
         process.exit(128 + number);
       };
-      if (!river || interrupted) return end(); // a second Ctrl-C does not wait
+      if (interrupted) river.warnLeft(); // a second Ctrl-C does not wait
+      if (!river || interrupted) return end();
       interrupted = true;
       river.abort();
       river.settled().then(end);
@@ -761,7 +762,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         );
       }
       secrets = secretValues(env, storedPiSecrets(env));
-      river = openRiverPilot({
+      river = await openRiverPilot({
         env, temp, activeChildren, redact: (text) => redact(text, secrets),
       });
       console.error(baseLine);

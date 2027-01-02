@@ -158,11 +158,11 @@ sensitive data; delete them when done.
 
 ```sh
 REVIEW_BACKEND=river-pilot make review BASE=origin/main
-REVIEW_BACKEND=river-pilot RIVER_PILOT_MODEL=river/deepseek-ai/DeepSeek-V4.1-Flash-1214 make review
+REVIEW_BACKEND=river-pilot RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review
 ```
 
 This runs the model step in the River Pilot app, with
-`river/moonshotai/Kimi-K3.1-Pro` unless `RIVER_PILOT_MODEL` names another model.
+`river/deepseek-ai/DeepSeek-V4.1-Flash-1214` unless `RIVER_PILOT_MODEL` names another model.
 Everything else is the same: the diff and its chunks, the Ponytail prompt, the
 review contract, the merging, the limits and the output checks. Without
 `REVIEW_BACKEND`, `make review` uses Pi. CI always does.
@@ -170,6 +170,11 @@ review contract, the merging, the limits and the output checks. Without
 The app must be installed, running and signed in. The runner uses the app's own
 command line and never reads its sign-in. `RIVER_PILOT_CLI` names the program
 when it is not in `/Applications`.
+
+Use it for small changes, as a second opinion. On the 2,300-line change of #115
+before its fixes, every DeepSeek run was partial: the chunks with the hardest
+files reached the 30-minute limit. What it did report was good. Kimi finished in
+minutes, but many of its findings were false. The comparison is on #116.
 
 **The risk: this reviewer is not limited to reading.** River Pilot 0.1.0 has no
 setting that limits a thread's tools, and its commands run with your
@@ -197,7 +202,9 @@ reads, and may keep it. Do not use this backend for code that is not public.
 Each chunk is one thread, named `Trumpet review ...`. The runner moves it to
 Retired when it ends, where you can still read it. A timeout (30 minutes per
 chunk) or Ctrl-C stops the thread first. If the app stops answering, the runner
-names the threads that you must stop yourself. The report ends with the backend,
+names the threads that you must stop yourself; a second Ctrl-C does not wait for
+the app at all. A message to a retired review thread starts it again, but its copy
+of the code is gone. The report ends with the backend,
 the model and a note that no cost is available, because River Pilot reports none.
 
 ## What runs
