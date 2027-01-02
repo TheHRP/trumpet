@@ -841,7 +841,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         `note: ${untrackedCount} untracked file(s) are not in the diff. Include them with: git add -N <paths>`,
       );
     }
-    console.error("running local review (this can take a few minutes${river ? " per chunk" : ""})...\n");
+    console.error(`running local review (this can take a few minutes${river ? " per chunk" : ""})...\n`);
 
     const started = Date.now();
     // Both are indexed by chunk, so the output order never depends on timing.
