@@ -47,6 +47,9 @@ import {
   prepareDiff,
   prepareDiffChunks,
   REVIEW_CONTRACT_FILE,
+  RIVER_PILOT_MAX_DIFF_BYTES,
+  RIVER_PILOT_MAX_REVIEW_CHUNKS,
+  RIVER_PILOT_REVIEW_CONCURRENCY,
   withPinnedModelConfig,
 } from "./review-config.mjs";
 import {
@@ -69,9 +72,11 @@ const USAGE = `Usage:
 BASE defaults to main. The review covers committed, staged and unstaged
 changes to tracked files between BASE and the working tree.
 
-REVIEW_BACKEND=river-pilot runs the review in the River Pilot app instead of Pi;
-RIVER_PILOT_MODEL chooses its model. Read docs/ADVISORY_REVIEW.md first: that
-reviewer's tools are not limited.`;
+The review runs in the River Pilot app, which must be open and signed in. The code
+goes to River, which may keep it, and the reviewer's tools are not limited.
+RIVER_PILOT_MODEL uses one model only. REVIEW_BACKEND=pi uses Pi with Ergo
+instead, which is paid. Check every finding against the code before you act on
+it. See docs/ADVISORY_REVIEW.md.`;
 
 export class ReviewSetupError extends Error {
   constructor(message, hint, kind = "setup") {
@@ -610,7 +615,7 @@ function limitHint(kind) {
     : "the model's output-token/JSON-stream limit or the 20,000-character review cap";
   return [
     `The review exceeded ${what}. This is an oversized-review failure, not an authentication failure.`,
-    "Re-run with a smaller change or lower LOCAL_MAX_DIFF_BYTES in review-config.mjs. LOCAL_MAX_REVIEW_CHUNKS controls coverage, not chunk size; any hard limit is reported in Not checked.",
+    "Re-run with a smaller change or a smaller chunk size in review-config.mjs (RIVER_PILOT_MAX_DIFF_BYTES, or LOCAL_MAX_DIFF_BYTES for Pi). RIVER_PILOT_MAX_REVIEW_CHUNKS, or LOCAL_MAX_REVIEW_CHUNKS for Pi, controls coverage, not chunk size; any hard limit is reported in Not checked.",
   ].join("\n");
 }
 
@@ -691,13 +696,24 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return 0;
     }
     checkNodeVersion();
-    const backend = env.REVIEW_BACKEND?.trim() || "pi";
+    const backend = env.REVIEW_BACKEND?.trim() || "river-pilot";
     if (backend !== "pi" && backend !== "river-pilot") {
       throw new ReviewSetupError(
         `unknown REVIEW_BACKEND: ${backend}`,
-        "Use river-pilot, or leave it unset for the default reviewer.",
+        "Use pi for Ergo, which is paid, or leave it unset for River Pilot.",
       );
     }
+    const limits = backend === "pi"
+      ? {
+          maxBytes: LOCAL_MAX_DIFF_BYTES,
+          maxChunks: LOCAL_MAX_REVIEW_CHUNKS,
+          concurrency: LOCAL_REVIEW_CONCURRENCY,
+        }
+      : {
+          maxBytes: RIVER_PILOT_MAX_DIFF_BYTES,
+          maxChunks: RIVER_PILOT_MAX_REVIEW_CHUNKS,
+          concurrency: RIVER_PILOT_REVIEW_CONCURRENCY,
+        };
 
     const rootResult = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
     if (rootResult.status !== 0) {
@@ -734,7 +750,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       mergeBase,
       diffFile,
       untrackedCount,
-      { maxBytes: LOCAL_MAX_DIFF_BYTES, maxChunks: LOCAL_MAX_REVIEW_CHUNKS },
+      limits,
     );
 
     const headDir = join(temp, "head");
@@ -789,9 +805,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       });
       console.error(baseLine);
       console.error(`review runtime: River Pilot, ${river.cli}`);
-      console.error(`review model: ${river.model}, effort ${RIVER_PILOT_EFFORT}, Ponytail ${PONYTAIL_VERSION}`);
+      console.error(
+        `review model: ${river.model}, effort ${RIVER_PILOT_EFFORT}, Ponytail ${PONYTAIL_VERSION}` +
+          `${river.secondModel ? `; ${river.secondModel} for a chunk it does not finish` : ""}`,
+      );
       console.error(`review threads: "${river.runTitle} chunk ...", under Retired in River Pilot afterwards`);
-      console.error("warning: River Pilot cannot limit this reviewer's tools. It is only asked to read and search.");
+      console.error("warning: the code goes to River, which may keep it, and this reviewer's tools are not limited: it is only asked to read and search.");
     } else {
       runtime = resolvePiRuntime(env);
       agentTemp = mkdtempSync(join(tmpdir(), "trumpet-review-agent-"));
@@ -806,13 +825,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const malformed = river ? riverMalformedHint : malformedHint;
     if (prepared.chunks.length > 1) {
       console.error(
-        `review chunks: ${prepared.chunks.length} model call(s) of at most ${LOCAL_MAX_DIFF_BYTES / 1024} KiB each, up to ${LOCAL_REVIEW_CONCURRENCY} at once.`,
+        `review chunks: ${prepared.chunks.length} model call(s) of at most ${limits.maxBytes / 1024} KiB each, ${limits.concurrency > 1 ? `up to ${limits.concurrency} at once` : "one at a time"}.`,
       );
     }
     if (prepared.hardLimited) {
       const omittedFiles = prepared.omittedFiles.slice(0, 10).join(", ");
       console.error(
-        `note: the diff needs ${prepared.totalChunks} chunks; the hard limit is ${LOCAL_MAX_REVIEW_CHUNKS}. ` +
+        `note: the diff needs ${prepared.totalChunks} chunks; the hard limit is ${limits.maxChunks}. ` +
           `${prepared.omittedChunks} chunk(s) are not reviewed` +
           `${omittedFiles ? `: ${omittedFiles}${prepared.omittedFiles.length > 10 ? ", ..." : ""}` : ""}.`,
       );
@@ -822,7 +841,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         `note: ${untrackedCount} untracked file(s) are not in the diff. Include them with: git add -N <paths>`,
       );
     }
-    console.error("running local review (this can take a few minutes)...\n");
+    console.error(`running local review (this can take a few minutes${river ? " per chunk" : ""})...\n`);
 
     const started = Date.now();
     // Both are indexed by chunk, so the output order never depends on timing.
@@ -831,7 +850,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const gaps = [];
     if (prepared.hardLimited) {
       gaps.push(
-        `the ${LOCAL_MAX_REVIEW_CHUNKS}-chunk review limit was reached; ${prepared.omittedChunks} later chunk(s)` +
+        `the ${limits.maxChunks}-chunk review limit was reached; ${prepared.omittedChunks} later chunk(s)` +
           `${prepared.omittedFiles.length > 0 ? ` with unreviewed content in ${prepared.omittedFiles.slice(0, 20).join(", ")}` : ""}` +
           " were not reviewed.",
       );
@@ -942,14 +961,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return parsed;
     };
 
-    const reviewChunk = async (chunk) => {
-      const chunkStarted = Date.now();
+    const reviewOnce = async (chunk, model, attempt, chunkStarted) => {
       const chunkLabel = chunk.count > 1
         ? ` (chunk ${chunk.index + 1}/${chunk.count})`
         : "";
-      if (chunk.count > 1) {
-        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
-      }
       const prompt = buildReviewPrompt({
         headDir,
         baseDir,
@@ -960,7 +975,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         chunk,
       });
       const parsed = river
-        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel }) }
+        ? { text: await river.review({ chunk, prompt, cwd: headDir, label: chunkLabel, model, attempt }) }
         : await reviewWithPi(chunk, prompt, chunkLabel);
 
       const sanitized = sanitizeReviewText(parsed.text, secrets);
@@ -986,13 +1001,38 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
       const costUsd = estimateCostUsd(parsed.usage);
       estimatedCostUsd += costUsd;
-      reviews[chunk.index] = { text: sanitized.text, chunk: chunk.index };
+      reviews[chunk.index] = { text: sanitized.text, chunk: chunk.index, model };
       if (chunk.count > 1) {
         console.error(
           `finished chunk ${chunk.index + 1}/${chunk.count} in ` +
             `${((Date.now() - chunkStarted) / 1000).toFixed(1)}s` +
-            (river ? "" : `, $${costUsd.toFixed(4)}`),
+            (river ? ` by ${model}` : `, $${costUsd.toFixed(4)}`),
         );
+      }
+    };
+
+    const reviewChunk = async (chunk) => {
+      const chunkStarted = Date.now();
+      if (chunk.count > 1) {
+        console.error(`reviewing chunk ${chunk.index + 1}/${chunk.count}${chunk.files.length > 0 ? `: ${chunk.files.join(", ")}` : ""}`);
+      }
+      let model = river?.model;
+      let appFailed = false;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await reviewOnce(chunk, model, attempt, chunkStarted);
+        } catch (error) {
+          if (!river || fatal || interrupted) throw error;
+          if (error.kind === "runtime" && !appFailed) {
+            // The app can miss one answer, for example while the computer sleeps.
+            appFailed = true;
+          } else if (["timeout", "malformed"].includes(error.kind) && river.secondModel && model !== river.secondModel) {
+            model = river.secondModel;
+          } else {
+            throw error;
+          }
+          console.error(`${error.message}; reviewing it once more with ${model}`);
+        }
       }
     };
 
@@ -1046,7 +1086,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         }
       }
     };
-    await Promise.all(Array.from({ length: LOCAL_REVIEW_CONCURRENCY }, worker));
+    await Promise.all(Array.from({ length: limits.concurrency }, worker));
     if (interrupted) await new Promise(() => {}); // the signal handler ends the run
     // Checked first: what the reviewers changed matters more than any review.
     const changed = changes();
@@ -1094,8 +1134,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const durationMs = Date.now() - started;
     console.log(sanitized.text);
     if (river) {
+      const reviewers = Map.groupBy(completed, (review) => review.model);
+      const models = [...reviewers].map(([model, done]) =>
+        `${model} (chunk ${done.map((review) => review.chunk + 1).join(", ")})`);
       console.log(
-        `\nReviewer: River Pilot, model ${river.model}, effort ${RIVER_PILOT_EFFORT}. ` +
+        `\nReviewer: River Pilot, effort ${RIVER_PILOT_EFFORT}, model ${models.join("; model ")}. ` +
           "Cost: not available; River Pilot does not report one.",
       );
     }

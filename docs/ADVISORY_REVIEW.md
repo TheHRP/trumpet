@@ -41,17 +41,24 @@ GitHub variable and AWS OIDC role described below.
 
 ## Local review before a PR
 
-The port also includes `make review`, a local entry point to the same reviewer. It is for
-reviewing real work before a pull request exists. It needs no GitHub
+The port also includes `make review`, a local entry point to the same pipeline.
+It is for reviewing real work before a pull request exists. It runs the model
+step in the River Pilot app; CI and `REVIEW_BACKEND=pi` use Pi with Ergo. It needs no GitHub
 configuration and does not use GitHub OIDC, repository AWS keys, a credential
 broker, a PR comment, or sudo. It prints the review to stdout and never stages
-files or posts anything. Its default reviewer, Pi, can only read and search.
-[River Pilot](#reviewing-with-river-pilot-instead) has no such limit.
+files or posts anything. Nothing limits the River Pilot reviewer's tools, and it
+sends the code to River: read [the risk](#the-river-pilot-reviewer) first. With
+Pi, the reviewer can only read and search.
+
+**Check every finding against the code before you act on it.** Both reviewers
+report some things that are not true. Answer a false finding with the reason why
+it is false, and change nothing for it.
 
 ```sh
 make review                      # diff against local main
 make review BASE=origin/main     # choose another base
 make review BASE=HEAD~3          # any branch, tag or commit works
+REVIEW_BACKEND=pi make review    # Pi with Ergo, which is paid
 ```
 
 `BASE` defaults to `main`. The review diff is assembled in layers: commits
@@ -70,6 +77,13 @@ too; the point is to make new files visible in `git diff`.
 Prerequisites:
 
 - Node.js >=22.19.0 and Git on `PATH`.
+- The River Pilot app, installed, running and signed in.
+
+If the app is missing, closed or signed out, `make review` says so and stops. It
+never uses Ergo by itself, because Ergo costs money.
+
+With `REVIEW_BACKEND=pi` you need these instead of the app:
+
 - A Pi runtime. The local runner uses `PI_CLI=/path/to/pi/dist/cli.js` when
   set, otherwise `.github/advisory-reviewer/node_modules` when present
   (install the pinned runtime with
@@ -92,9 +106,10 @@ Prerequisites:
   and preserves a smaller developer override rather than exceeding it. The
   local 65,536 value is an output-token cap, not a context-window setting.
 
-The local runner cannot create CI's separate-UID sandbox without sudo. Pi runs
-with the developer's permissions, so review only checkouts and files you trust.
-The runner limits Pi to read/search tools, gives it a temporary snapshot of
+The local runner cannot create CI's separate-UID sandbox without sudo. The
+reviewer runs with the developer's permissions, so review only checkouts and
+files you trust. The runner limits Pi to read/search tools, gives the reviewer a
+temporary snapshot of
 tracked working-tree files instead of the live checkout, keeps relative
 symlinks inside that snapshot, and rejects output that contains known
 credential material. SIGINT and SIGTERM kill every running reviewer and remove
@@ -113,25 +128,25 @@ large for one chunk is split with its header repeated on every piece. Each
 chunk gets its own model call, and findings are merged by path and line and
 renumbered into a single review. The limits differ:
 
-| Limit | `make review` | CI |
-| --- | ---: | ---: |
-| Chunk size | 48 KiB | 256 KiB |
-| Chunks reviewed | 48 | 4 |
-| Chunks running at once | 8 | 1 |
-| Time | 30 minutes per chunk | 10 minutes for all chunks |
-| Findings in the merged review | 200 | 12 |
-| Merged review | 60,000 characters | 20,000 characters |
+| Limit | `make review` | with `REVIEW_BACKEND=pi` | CI |
+| --- | ---: | ---: | ---: |
+| Chunk size | 16 KiB | 48 KiB | 256 KiB |
+| Chunks reviewed | 144 | 48 | 4 |
+| Chunks running at once | 1 | 8 | 1 |
+| Time per chunk | 6 minutes, then 15 for the second model; 15 when there is only one | 30 minutes | 10 minutes for all chunks |
+| Findings in the merged review | 200 | 200 | 12 |
+| Merged review | 60,000 characters | 60,000 characters | 20,000 characters |
 
-The 48 local chunks cover any diff that fits in CI's 1 MiB. Anything past the
+The local chunks cover any diff that fits in CI's 1 MiB. Anything past the
 chunk limit is named in the review's `Not checked` line and on stderr, with the
 affected files. When the findings do not fit in the merged review, the least
 severe are left out and `Not checked` says how many.
 
 A local chunk that fails costs only itself: the others are kept, and `Not
 checked` names the failed chunk, its files and the kind of failure. The reason
-is on stderr. After a failed login or a Pi that cannot start, no waiting chunk
-is started. There is no review only when every chunk fails, or when a chunk's
-output contains credential material, which stops the run. Findings are
+is on stderr. After a failed login or a reviewer that cannot start, no waiting chunk
+is started. River Pilot gets one more try at the chunk first. There is no review
+only when every chunk fails, or when a chunk's output contains credential material, which stops the run. Findings are
 printed by severity and then in diff order; when a chunk finishes makes no
 difference.
 
@@ -139,43 +154,52 @@ Each chunk's reviewer can read the whole tree but is asked to review only its
 own part of the diff, so smaller chunks make it easier to miss a problem that
 shows only when two parts of the change are read together.
 
-A local review also stops a chunk when Pi sends no event for five minutes, and
+With Pi, a local review also stops a chunk when Pi sends no event for five
+minutes, and
 either local timeout reports how far Pi got.
 
 A successful review exits 0 whether or not it has findings: it is advisory.
 Failures are classified and reported separately: timeout/deadline,
-authentication/authorization (only when Pi reports auth evidence), model or
+authentication/authorization (only when River Pilot or Pi reports it), model or
 service errors, malformed output, and context/output-limit (oversized review)
 failures. Non-auth failures never claim a credentials problem. Missing Node,
-Git, Pi, a bad base, an empty diff and invalid reviewer output also exit
+Git, River Pilot or Pi, a bad base, an empty diff and invalid reviewer output also exit
 nonzero and say that no review was produced. Those messages are
 setup/infrastructure failures, not code findings.
 
 For debugging, `KEEP_REVIEW_TEMP=1 make review` keeps the temporary review
-files and the separate auth copy and prints their paths. Both contain
+files, and with Pi the separate auth copy, and prints their paths. They contain
 sensitive data; delete them when done.
 
-### Reviewing with River Pilot instead
+### The River Pilot reviewer
+
+The maintainer made it the default on 2027-01-01, mainly because of Ergo's cost.
+It runs the model step in the River Pilot app. The Ponytail prompt, the review
+contract, the merging and the output checks are the ones Pi uses.
+
+`river/deepseek-ai/DeepSeek-V4.1-Flash-1214` reviews each chunk first. If it does
+not finish within 6 minutes, or its reply breaks the report format, its thread
+is stopped and `river/moonshotai/Kimi-K3.1-Pro` reviews that chunk once more, with
+15 minutes. A model that you choose yourself has 15 minutes too.
+Kimi is fast, but more of its findings were false. The last line of the report
+says which model reviewed each chunk. A chunk that fails with both leaves the
+review partial. Chunks are reviewed one at a time, because River's free tier does
+not cope well with many requests at once. A large review therefore takes long: a
+hard chunk takes 8 to 12 minutes, and #115 has 14 chunks. Keep the computer on
+power and awake. If the app misses an answer, for example because the computer
+slept, the same model reviews that chunk once more; if the app then fails again,
+the chunks that are left are not reviewed.
 
 ```sh
-REVIEW_BACKEND=river-pilot make review BASE=origin/main
-REVIEW_BACKEND=river-pilot RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review
+RIVER_PILOT_MODEL=river/moonshotai/Kimi-K3.1-Pro make review   # this model only, with no second one
 ```
 
-This runs the model step in the River Pilot app, with
-`river/deepseek-ai/DeepSeek-V4.1-Flash-1214` unless `RIVER_PILOT_MODEL` names another model.
-Everything else is the same: the diff and its chunks, the Ponytail prompt, the
-review contract, the merging, the limits and the output checks. Without
-`REVIEW_BACKEND`, `make review` uses Pi. CI always does.
+The 6 minutes come from #115. Of 21 DeepSeek reviews of 16 KiB chunks that
+finished, 16 took less than that, and the slowest took 14.4 minutes. Nine others
+were still running after 30. The comparison with Ergo is on #116.
 
-The app must be installed, running and signed in. The runner uses the app's own
-command line and never reads its sign-in. `RIVER_PILOT_CLI` names the program
-when it is not in `/Applications`.
-
-Use it for small changes, as a second opinion. On the 2,300-line change of #115
-before its fixes, every DeepSeek run was partial: the chunks with the hardest
-files reached the 30-minute limit. What it did report was good. Kimi finished in
-minutes, but many of its findings were false. The comparison is on #116.
+The runner uses the app's own command line and never reads its sign-in.
+`RIVER_PILOT_CLI` names the program when it is not in `/Applications`.
 
 **The risk: this reviewer is not limited to reading.** River Pilot 0.1.0 has no
 setting that limits a thread's tools, and its commands run with your
@@ -198,15 +222,16 @@ and does not do about it:
 
 **What River receives.** The app lists both models above as free with trace
 sharing required. River therefore gets the diff and whatever else the reviewer
-reads, and may keep it. Do not use this backend for code that is not public.
+reads, and may keep it. Each run says so in one line before it starts. Do not
+use this reviewer for code that is not public.
 
-Each chunk is one thread, named `Trumpet review ...`. The runner moves it to
-Retired when it ends, where you can still read it. A timeout (30 minutes per
-chunk) or Ctrl-C stops the thread first. If the app stops answering, the runner
+Each attempt at a chunk is one thread, named `Trumpet review ...`. The runner
+moves a thread to Retired when it ends, where you can still read it. A timeout
+or Ctrl-C stops the thread first. If the app stops answering, the runner
 names the threads that you must stop yourself; a second Ctrl-C does not wait for
 the app at all. A message to a retired review thread starts it again, but its copy
 of the code is gone. The report ends with the backend,
-the model and a note that no cost is available, because River Pilot reports none.
+the models and a note that no cost is available, because River Pilot reports none.
 
 ## What runs
 
@@ -416,7 +441,7 @@ minutes. Later chunks beyond the hard limit are named but not reviewed. It
 does not set a hard AWS spend cap; use an AWS Budgets alert for the account or
 role if needed.
 
-A local review of a large diff costs more, because every chunk is a separate
+A local Ergo review of a large diff costs more, because every chunk is a separate
 review. Pull request 73 (325 KB, 8 chunks at once) took 20 min 44 s and about
 $11.28 on 2026-12-29. Single chunks took between 3 and 21 minutes and cost
 $0.59 to $2.98. The printed cost leaves out chunks that failed.
@@ -467,6 +492,11 @@ The fixtures are in `test/advisory-review/fixtures/`.
 
 ## Troubleshooting
 
+When `make review` runs in River Pilot, the message itself names the fix: open
+the app, sign in under Settings > Providers, or check the model's service and
+your usage limits there. The entries about AWS, Bedrock and Pi are for CI and
+`REVIEW_BACKEND=pi`.
+
 - **Setup comment on every PR:** the role variable is empty. Add
   `TRUMPET_BEDROCK_REVIEW_ROLE_ARN`; no AWS keys are needed.
 - **AWS credentials notice:** check the role trust conditions, the OIDC
@@ -477,14 +507,17 @@ The fixtures are in `test/advisory-review/fixtures/`.
   model access. Timeout, malformed-output, context-limit and model/service
   notices do not claim an auth failure.
 - **Timeout notice:** the review did not finish within its deadline. The diff
-  is split into chunks first; reduce the change size or raise
-  `LOCAL_REVIEW_TIMEOUT_MS` for local runs. CI keeps one 10-minute budget for
-  all chunks.
+  is split into chunks first; reduce the change size, or edit
+  the limits in `review-config.mjs` for local runs: `RIVER_PILOT_FIRST_TIMEOUT_MS`
+  for the first model when a second one can follow, `RIVER_PILOT_TIMEOUT_MS` for
+  the second model or the only one, and `LOCAL_REVIEW_TIMEOUT_MS` with Pi. CI
+  keeps one 10-minute budget for all chunks.
 - **Model error:** check Bedrock service health/quota and that
   `us.amazon.ergo-1.0` is still available. The existing CI jobs are unaffected.
 - **Malformed/output-limit notice:** inspect the run's artifacts and logs. Raw
   model output is not posted as a finding. Re-run the fixture verifier before
-  changing validation. `KEEP_REVIEW_TEMP=1 make review` keeps local Pi output.
+  changing validation. `KEEP_REVIEW_TEMP=1 make review` keeps local Pi output;
+  River Pilot keeps its replies in its retired threads.
 - **Context-limit / oversized review:** split the PR. `make review` already
   chunks up to the hard limit and names anything left out; it never reports an
   oversized review as a credentials failure.

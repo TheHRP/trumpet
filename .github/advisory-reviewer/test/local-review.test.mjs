@@ -31,6 +31,8 @@ import {
   PONYTAIL_PROMPT_FILE,
   prepareDiffChunks,
   REVIEW_CONTRACT_FILE,
+  RIVER_PILOT_MAX_DIFF_BYTES,
+  RIVER_PILOT_MAX_REVIEW_CHUNKS,
   withPinnedModelConfig,
 } from "../review-config.mjs";
 import {
@@ -47,6 +49,8 @@ import {
   runPiProcess,
   writeLocalDiff,
 } from "../local-review.mjs";
+
+process.env.REVIEW_BACKEND = "pi"; // for every run below; River Pilot has its own tests
 
 const here = dirname(fileURLToPath(import.meta.url));
 const reviewerRoot = dirname(here);
@@ -1023,11 +1027,14 @@ await until(() => false);
   assert.ok(Date.now() - started < 20_000, "the other chunks were not stopped");
 });
 
-test("local chunk limits cover any diff that CI's limits cover", () => {
+for (const [name, maxBytes, maxChunks] of [
+  ["Pi", LOCAL_MAX_DIFF_BYTES, LOCAL_MAX_REVIEW_CHUNKS],
+  ["River Pilot", RIVER_PILOT_MAX_DIFF_BYTES, RIVER_PILOT_MAX_REVIEW_CHUNKS],
+]) test(`local chunk limits for ${name} cover any diff that CI's limits cover`, () => {
   const out = tempDir("trumpet-local-review-coverage-");
   try {
     // The worst packing: each file is just too big to share a chunk.
-    const size = LOCAL_MAX_DIFF_BYTES / 2 + 1;
+    const size = maxBytes / 2 + 1;
     const files = Math.floor((MAX_DIFF_BYTES * MAX_REVIEW_CHUNKS) / size);
     const sections = Array.from({ length: files }, (_, index) => {
       const header = `diff --git a/f${index} b/f${index}\n--- a/f${index}\n+++ b/f${index}\n@@ -1 +1 @@\n`;
@@ -1035,8 +1042,8 @@ test("local chunk limits cover any diff that CI's limits cover", () => {
     });
     writeFileSync(join(out, "raw"), sections.join(""));
     const prepared = prepareDiffChunks(join(out, "raw"), join(out, "diff"), {
-      maxBytes: LOCAL_MAX_DIFF_BYTES,
-      maxChunks: LOCAL_MAX_REVIEW_CHUNKS,
+      maxBytes,
+      maxChunks,
     });
     assert.equal(prepared.chunks.length, files);
     assert.equal(prepared.hardLimited, false);
