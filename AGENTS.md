@@ -46,11 +46,13 @@ make cross    # compile every target in ARCHITECTURE.md
 These are not part of `make check`:
 
 ```
-make review BASE=origin/main  # local advisory review; needs Node and Bedrock access
+make review BASE=origin/main  # local advisory review; needs Node and the River Pilot app, and sends the code to River
 make network-test             # tests that use the public DHT or a stock BitTorrent client
 make e2e                      # the real binary through a feed's whole life, on loopback only
 make bench                    # index scale benchmarks
 ```
+
+Check every finding of `make review` against the code before you act on it, and answer a false one with a reason. `REVIEW_BACKEND=pi` reviews with Ergo instead, which is paid. ([docs/ADVISORY_REVIEW.md](docs/ADVISORY_REVIEW.md))
 
 The Makefile sets `CGO_ENABLED=0` for every command. Run `make check` before calling a change done.
 

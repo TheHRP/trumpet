@@ -74,10 +74,11 @@ e2e:
 	go vet -tags e2e ./cmd/trumpet ./internal/swarm ./test/e2e
 	go test -tags e2e -count=1 -v -timeout 15m ./test/e2e
 
-# Local advisory review. This needs Node and a Pi/Bedrock authentication; it is
-# deliberately not part of `check`, which stays offline and Go-only.
-# REVIEW_BACKEND=river-pilot uses the River Pilot app instead; read its risk in
-# docs/ADVISORY_REVIEW.md first.
+# Local advisory review. This needs Node and the River Pilot app; it is
+# deliberately not part of `check`, which stays offline and Go-only. The code
+# goes to River and the reviewer's tools are not limited: read the risk in
+# docs/ADVISORY_REVIEW.md first. REVIEW_BACKEND=pi uses Pi with Ergo, which is
+# paid. Check every finding against the code before you act on it.
 review:
 	@command -v git >/dev/null 2>&1 || { echo "git is required for make review"; exit 1; }
 	@command -v node >/dev/null 2>&1 || { echo "node >= 22.19.0 is required for make review"; exit 1; }
